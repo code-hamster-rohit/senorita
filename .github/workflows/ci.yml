@@ -28,7 +28,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        # macOS is supported on Python 3.15+ only (see readme, Supported platforms).
+        # macOS runners are scarce: PRs test macOS on 3.15 only, although 3.11+ is
+        # supported there (see readme, Supported platforms).
         exclude:
           - os: macos-latest
             python: "3.11"
