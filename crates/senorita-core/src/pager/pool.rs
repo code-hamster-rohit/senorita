@@ -184,6 +184,11 @@ impl Pool {
         Ok(index)
     }
 
+    /// Add a pin to a frame the caller already has pinned.
+    pub(crate) fn pin_again(&self, index: usize) {
+        self.frames[index].pins.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(crate) fn unpin(&self, index: usize) {
         self.frames[index].pins.fetch_sub(1, Ordering::AcqRel);
     }

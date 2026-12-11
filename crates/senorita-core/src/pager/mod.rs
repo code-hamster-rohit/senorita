@@ -195,6 +195,34 @@ pub struct Pager {
     pool: Pool,
     meta: Mutex<Meta>,
     flush_lock: Mutex<()>,
+    batch: Mutex<Batch>,
+}
+
+/// The part of the meta state that a commit changes and the WAL records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetaState {
+    pub page_count: u64,
+    pub free_head: PageId,
+    pub free_count: u64,
+    pub roots: [PageId; ROOT_SLOTS],
+}
+
+/// Full page images, as carried by a WAL commit record.
+pub type PageImages = Vec<(PageId, Vec<u8>)>;
+
+/// A page changed by the open batch: its frame (kept pinned, so it cannot be
+/// evicted before commit) and its contents before the batch touched it.
+struct Touched {
+    frame: usize,
+    pre_image: Box<[u8]>,
+    was_dirty: bool,
+}
+
+#[derive(Default)]
+struct Batch {
+    active: bool,
+    meta_before: Option<MetaState>,
+    pages: std::collections::BTreeMap<PageId, Touched>,
 }
 
 impl fmt::Debug for Pager {
@@ -253,6 +281,7 @@ impl Pager {
             pool: Pool::new(cache_pages, page_size),
             meta: Mutex::new(meta),
             flush_lock: Mutex::new(()),
+            batch: Mutex::new(Batch::default()),
         }
     }
 
@@ -376,6 +405,22 @@ impl Pager {
     fn page_mut(&self, frame: usize, id: PageId) -> PageMut<'_> {
         let f = self.pool.frame(frame);
         let guard = f.data.write().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut batch = lock(&self.batch);
+            if batch.active && !batch.pages.contains_key(&id) {
+                // First change in this batch: keep the page pinned until the
+                // batch ends, and remember its contents for rollback.
+                self.pool.pin_again(frame);
+                batch.pages.insert(
+                    id,
+                    Touched {
+                        frame,
+                        pre_image: guard.clone(),
+                        was_dirty: f.dirty.load(Ordering::Acquire),
+                    },
+                );
+            }
+        }
         f.dirty.store(true, Ordering::Release);
         PageMut {
             pager: self,
@@ -447,6 +492,11 @@ impl Pager {
     /// Write every dirty page, sync, then save and sync the meta page.
     pub fn flush(&self) -> Result<()> {
         let _flushing = lock(&self.flush_lock);
+        if lock(&self.batch).active {
+            return Err(Error::InvalidArgument(
+                "cannot flush while a batch is open: commit or roll it back first".into(),
+            ));
+        }
         for frame in self.pool.dirty_frames() {
             self.pool.write_back(&self.disk, frame)?;
         }
@@ -460,6 +510,135 @@ impl Pager {
         let buf = snapshot.encode(self.disk.page_size, slot);
         self.disk.file.write_all_at(&buf, self.disk.offset(slot))?;
         self.disk.file.sync_data()?;
+        Ok(())
+    }
+}
+
+/// Batches: the unit of atomic change that the WAL commits (readme 8.5).
+///
+/// Between [`Pager::begin_batch`] and [`Pager::end_batch`], every page the
+/// caller changes stays pinned, so an uncommitted change can never reach the
+/// data file. The data file therefore only ever holds committed data, and
+/// the WAL never needs undo records.
+impl Pager {
+    /// Start tracking changes. Only one batch can be open at a time.
+    pub fn begin_batch(&self) -> Result<()> {
+        // Lock order is meta -> batch (free() holds meta while it changes a
+        // page), so read the meta state before taking the batch lock.
+        let meta_before = self.meta_state();
+        let mut batch = lock(&self.batch);
+        if batch.active {
+            return Err(Error::InvalidArgument("a batch is already open".into()));
+        }
+        batch.active = true;
+        batch.meta_before = Some(meta_before);
+        batch.pages.clear();
+        Ok(())
+    }
+
+    /// The meta state and the current image of every page the open batch
+    /// changed: the contents of the WAL commit record.
+    pub fn batch_images(&self) -> Result<(MetaState, PageImages)> {
+        let touched: Vec<(PageId, usize)> = {
+            let batch = lock(&self.batch);
+            if !batch.active {
+                return Err(Error::InvalidArgument("no batch is open".into()));
+            }
+            batch.pages.iter().map(|(&id, t)| (id, t.frame)).collect()
+        };
+        let images = touched
+            .into_iter()
+            .map(|(id, frame)| {
+                let data = self
+                    .pool
+                    .frame(frame)
+                    .data
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                (id, data.to_vec())
+            })
+            .collect();
+        Ok((self.meta_state(), images))
+    }
+
+    /// Close the open batch.
+    ///
+    /// * `Some(lsn)`: committed at `lsn`. The pages keep their changes, get
+    ///   `lsn` as their page LSN and may now be written back.
+    /// * `None`: rolled back. Pages and meta state return to how they were.
+    pub fn end_batch(&self, commit_lsn: Option<Lsn>) {
+        let (pages, meta_before) = {
+            let mut batch = lock(&self.batch);
+            batch.active = false;
+            (std::mem::take(&mut batch.pages), batch.meta_before.take())
+        };
+        for (_, touched) in pages {
+            let frame = self.pool.frame(touched.frame);
+            {
+                let mut data = frame.data.write().unwrap_or_else(PoisonError::into_inner);
+                match commit_lsn {
+                    Some(lsn) => page::set_lsn(&mut data, lsn),
+                    None => {
+                        data.copy_from_slice(&touched.pre_image);
+                        frame.dirty.store(touched.was_dirty, Ordering::Release);
+                    }
+                }
+            }
+            self.pool.unpin(touched.frame);
+        }
+        if commit_lsn.is_none()
+            && let Some(meta) = meta_before
+        {
+            self.set_meta_state(meta);
+        }
+    }
+
+    /// Pages changed by the open batch so far.
+    #[must_use]
+    pub fn batch_len(&self) -> usize {
+        lock(&self.batch).pages.len()
+    }
+
+    #[must_use]
+    pub fn meta_state(&self) -> MetaState {
+        let meta = lock(&self.meta);
+        MetaState {
+            page_count: meta.page_count,
+            free_head: meta.free_head,
+            free_count: meta.free_count,
+            roots: meta.roots,
+        }
+    }
+
+    /// Recovery: adopt the meta state recorded in a WAL commit.
+    pub fn set_meta_state(&self, state: MetaState) {
+        let mut meta = lock(&self.meta);
+        meta.page_count = state.page_count;
+        meta.free_head = state.free_head;
+        meta.free_count = state.free_count;
+        meta.roots = state.roots;
+    }
+
+    /// Recovery: replace page `id` with an image from the WAL. The page on
+    /// disk is never read, because it may be torn.
+    pub fn restore_page(&self, id: PageId, image: &[u8], lsn: Lsn) -> Result<()> {
+        if image.len() != self.disk.page_size {
+            return Err(Error::Corruption(format!(
+                "WAL image of page {id} has {} bytes, expected {}",
+                image.len(),
+                self.disk.page_size
+            )));
+        }
+        self.check_id(id)?;
+        let frame = self.pool.pin(&self.disk, id, Load::Fresh)?;
+        let f = self.pool.frame(frame);
+        {
+            let mut data = f.data.write().unwrap_or_else(PoisonError::into_inner);
+            data.copy_from_slice(image);
+            page::set_lsn(&mut data, lsn);
+        }
+        f.dirty.store(true, Ordering::Release);
+        self.pool.unpin(frame);
         Ok(())
     }
 }

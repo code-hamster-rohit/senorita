@@ -1,0 +1,360 @@
+//! A durable page store: the pager plus the write-ahead log.
+//!
+//! ```text
+//! <dir>/data.sdb      pages (pager)
+//! <dir>/wal/*.wal     write-ahead log segments
+//! ```
+//!
+//! Changes happen inside a [`WriteTxn`]. Committing writes **one** WAL record
+//! holding the final image of every page the transaction changed, plus the
+//! pager's meta state, and waits for it to be durable. Recovery restores those
+//! images in order. Whole-page images also repair pages torn by a crash
+//! during a checkpoint, so no separate torn-page mechanism is needed.
+//!
+//! Images are zero-run compressed: slotted pages are often half empty, and
+//! the empty half is zeros. Logging only the changed bytes of each page is a
+//! later optimisation.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::error::{Error, Result};
+use crate::pager::{Lsn, MetaState, PageId, PageImages, Pager, PagerOptions, ROOT_SLOTS};
+use crate::vfs::Vfs;
+use crate::wal::{KIND_COMMIT, Record, Wal, WalLog, WalOptions, WalRecovery};
+
+#[cfg(test)]
+mod tests;
+
+pub const DATA_FILE: &str = "data.sdb";
+pub const WAL_DIR: &str = "wal";
+const COMMIT_FORMAT: u8 = 1;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StoreOptions {
+    pub pager: PagerOptions,
+    pub wal: WalOptions,
+}
+
+/// What [`Store::open`] did to bring the store up to date.
+pub type Recovery = WalRecovery;
+
+/// Pages plus WAL. Thread-safe; one write transaction at a time.
+#[derive(Debug)]
+pub struct Store {
+    pager: Arc<Pager>,
+    wal: Arc<Wal>,
+    writer: Mutex<()>,
+    dir: PathBuf,
+}
+
+impl Store {
+    /// Create a new store in `dir` (created if needed; must not hold a store).
+    pub fn create(vfs: Arc<dyn Vfs>, dir: &Path, options: StoreOptions) -> Result<Self> {
+        vfs.create_dir_all(dir)?;
+        let pager = Pager::create(vfs.as_ref(), &dir.join(DATA_FILE), options.pager)?;
+        let wal = Arc::new(Wal::create(
+            Arc::clone(&vfs),
+            &dir.join(WAL_DIR),
+            options.wal,
+            0,
+        )?);
+        vfs.sync_dir(dir)?;
+        Ok(Self::assemble(pager, wal, dir))
+    }
+
+    /// Open an existing store, replaying the WAL from the last checkpoint and
+    /// then checkpointing, so the store starts clean.
+    pub fn open(vfs: Arc<dyn Vfs>, dir: &Path, options: StoreOptions) -> Result<(Self, Recovery)> {
+        let pager = Pager::open(vfs.as_ref(), &dir.join(DATA_FILE), options.pager)?;
+        let from = pager.checkpoint_lsn();
+        let (wal, report) = Wal::recover(
+            Arc::clone(&vfs),
+            &dir.join(WAL_DIR),
+            options.wal,
+            from,
+            |record| apply_commit(&pager, &record),
+        )?;
+        let store = Self::assemble(pager, Arc::new(wal), dir);
+        store.checkpoint()?;
+        Ok((store, report))
+    }
+
+    fn assemble(pager: Pager, wal: Arc<Wal>, dir: &Path) -> Self {
+        let pager = Arc::new(pager.with_log(Box::new(WalLog(Arc::clone(&wal)))));
+        Self {
+            pager,
+            wal,
+            writer: Mutex::new(()),
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    #[must_use]
+    pub fn pager(&self) -> &Arc<Pager> {
+        &self.pager
+    }
+
+    #[must_use]
+    pub fn wal(&self) -> &Arc<Wal> {
+        &self.wal
+    }
+
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn writer_lock(&self) -> MutexGuard<'_, ()> {
+        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Start the write transaction. Waits while another one is open.
+    pub fn begin(&self) -> Result<WriteTxn<'_>> {
+        let guard = self.writer_lock();
+        self.pager.begin_batch()?;
+        Ok(WriteTxn {
+            store: self,
+            _guard: guard,
+            done: false,
+        })
+    }
+
+    /// Write every committed page to the data file, record the checkpoint and
+    /// drop the WAL segments recovery no longer needs.
+    pub fn checkpoint(&self) -> Result<()> {
+        let _guard = self.writer_lock();
+        let lsn = self.wal.next_lsn();
+        self.pager.set_checkpoint_lsn(lsn);
+        self.pager.flush()?;
+        self.wal.remove_segments_before(lsn)
+    }
+}
+
+/// The open write transaction. Dropping it without committing rolls it back.
+pub struct WriteTxn<'a> {
+    store: &'a Store,
+    _guard: MutexGuard<'a, ()>,
+    done: bool,
+}
+
+impl WriteTxn<'_> {
+    #[must_use]
+    pub fn pager(&self) -> &Arc<Pager> {
+        &self.store.pager
+    }
+
+    /// Make every change durable, atomically. On error the changes are rolled
+    /// back in memory; if the WAL's fsync failed, whether the commit reached
+    /// disk is unknown until the store is reopened and recovered.
+    pub fn commit(mut self) -> Result<Lsn> {
+        self.done = true;
+        let pager = &self.store.pager;
+        let result = pager.batch_images().and_then(|(meta, images)| {
+            let payload = encode_commit(&meta, &images, pager.page_size())?;
+            self.store.wal.commit(KIND_COMMIT, &payload)
+        });
+        match result {
+            Ok(lsn) => {
+                pager.end_batch(Some(lsn));
+                Ok(lsn)
+            }
+            Err(e) => {
+                pager.end_batch(None);
+                Err(e)
+            }
+        }
+    }
+
+    /// Undo every change made in this transaction.
+    pub fn rollback(mut self) {
+        self.done = true;
+        self.store.pager.end_batch(None);
+    }
+}
+
+impl Drop for WriteTxn<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.store.pager.end_batch(None);
+        }
+    }
+}
+
+// --- commit record --------------------------------------------------------------------
+//
+// u8 format | u64 page_count | u64 free_head | u64 free_count | 8 x u64 roots
+// | u32 page count n | n x (u64 page id | u32 compressed length | bytes)
+
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, v: usize) -> Result<()> {
+    let v = u32::try_from(v)
+        .map_err(|_| Error::InvalidArgument("commit record field too large".into()))?;
+    out.extend_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+
+pub(crate) fn encode_commit(
+    meta: &MetaState,
+    images: &[(PageId, Vec<u8>)],
+    page_size: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(128 + images.len() * page_size / 2);
+    out.push(COMMIT_FORMAT);
+    put_u64(&mut out, meta.page_count);
+    put_u64(&mut out, meta.free_head);
+    put_u64(&mut out, meta.free_count);
+    for root in meta.roots {
+        put_u64(&mut out, root);
+    }
+    put_u32(&mut out, images.len())?;
+    for (id, image) in images {
+        put_u64(&mut out, *id);
+        let packed = compress_zeros(image)?;
+        put_u32(&mut out, packed.len())?;
+        out.extend_from_slice(&packed);
+    }
+    Ok(out)
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    lsn: Lsn,
+}
+
+impl Reader<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8]> {
+        let end = self.pos.checked_add(n).filter(|&e| e <= self.data.len());
+        let Some(end) = end else {
+            return Err(Error::Corruption(format!(
+                "WAL commit record at LSN {} is truncated",
+                self.lsn
+            )));
+        };
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().expect("8 bytes"),
+        ))
+    }
+
+    fn u32(&mut self) -> Result<usize> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")) as usize)
+    }
+}
+
+pub(crate) fn decode_commit(record: &Record, page_size: usize) -> Result<(MetaState, PageImages)> {
+    let mut r = Reader {
+        data: &record.payload,
+        pos: 0,
+        lsn: record.lsn,
+    };
+    let format = r.take(1)?[0];
+    if format != COMMIT_FORMAT {
+        return Err(Error::Format(format!(
+            "unknown commit record format {format} at LSN {}",
+            record.lsn
+        )));
+    }
+    let page_count = r.u64()?;
+    let free_head = r.u64()?;
+    let free_count = r.u64()?;
+    let mut roots = [0; ROOT_SLOTS];
+    for root in &mut roots {
+        *root = r.u64()?;
+    }
+    let n = r.u32()?;
+    let mut images = Vec::with_capacity(n.min(1 << 16));
+    for _ in 0..n {
+        let id = r.u64()?;
+        let len = r.u32()?;
+        let image = expand_zeros(r.take(len)?, page_size, record.lsn)?;
+        images.push((id, image));
+    }
+    Ok((
+        MetaState {
+            page_count,
+            free_head,
+            free_count,
+            roots,
+        },
+        images,
+    ))
+}
+
+fn apply_commit(pager: &Pager, record: &Record) -> Result<()> {
+    if record.kind != KIND_COMMIT {
+        return Err(Error::Format(format!(
+            "unknown WAL record kind {} at LSN {}",
+            record.kind, record.lsn
+        )));
+    }
+    let (meta, images) = decode_commit(record, pager.page_size())?;
+    pager.set_meta_state(meta);
+    for (id, image) in images {
+        pager.restore_page(id, &image, record.lsn)?;
+    }
+    Ok(())
+}
+
+/// `[u32 literal length][literal][u32 zero run]...`, repeated to the end.
+fn compress_zeros(page: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(page.len() / 2);
+    let mut pos = 0;
+    while pos < page.len() {
+        let literal_start = pos;
+        // A literal ends at the next run of at least 8 zeros (shorter runs
+        // cost more to encode than to copy).
+        let mut zeros_at = page.len();
+        let mut i = pos;
+        while i < page.len() {
+            if page[i] == 0 {
+                let run = page[i..].iter().take_while(|&&b| b == 0).count();
+                if run >= 8 || i + run == page.len() {
+                    zeros_at = i;
+                    break;
+                }
+                i += run;
+            } else {
+                i += 1;
+            }
+        }
+        let run = page[zeros_at..].iter().take_while(|&&b| b == 0).count();
+        put_u32(&mut out, zeros_at - literal_start)?;
+        out.extend_from_slice(&page[literal_start..zeros_at]);
+        put_u32(&mut out, run)?;
+        pos = zeros_at + run;
+    }
+    Ok(out)
+}
+
+fn expand_zeros(packed: &[u8], page_size: usize, lsn: Lsn) -> Result<Vec<u8>> {
+    let bad = || Error::Corruption(format!("damaged page image in the WAL record at LSN {lsn}"));
+    let mut out = Vec::with_capacity(page_size);
+    let mut r = Reader {
+        data: packed,
+        pos: 0,
+        lsn,
+    };
+    while r.pos < packed.len() {
+        let literal = r.u32()?;
+        out.extend_from_slice(r.take(literal)?);
+        let zeros = r.u32()?;
+        if out.len() + zeros > page_size {
+            return Err(bad());
+        }
+        out.resize(out.len() + zeros, 0);
+    }
+    if out.len() != page_size {
+        return Err(bad());
+    }
+    Ok(out)
+}

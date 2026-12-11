@@ -681,14 +681,18 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 
 ### 8.5 WAL, checkpoints and recovery
 
+> **Status (M1):** implemented in `crates/senorita-core/src/wal/` and `store/`. Two choices differ from the first draft of this section: what a record contains (page images, below) and how recovery tells a torn tail from corruption (see Recovery).
+
 **WAL format**
-- Segments are fixed-size (64 MiB) and **preallocated**, so appends never change file metadata and `fdatasync` is enough.
-- Record layout: `[u32 len][u8 type][u64 commit_ts][payload][u32 crc32c]`. The LSN is a 64-bit offset that keeps growing across segments.
-- One WAL record holds the whole write batch of one commit, so a commit is atomic.
+- Segments (64 MiB by default) are **preallocated**, so appends never change file metadata and `fdatasync` is enough. Each segment starts with a checksummed header that holds the LSN of its first record.
+- Record layout: `[u32 length][u32 crc32c][u64 LSN][u8 kind][payload]`. The LSN is a byte position in the whole log, so it keeps growing across segments.
+- One WAL record holds the whole commit, so a commit is atomic.
 
-**Why the WAL can be redo-only:** transactions keep their writes in a private write set until commit (section 8.6). The engine therefore receives only committed batches, so nothing ever has to be undone. Recovery is "replay everything after the last checkpoint".
+**What a commit record holds (M1):** the **full image of every page the transaction changed**, plus the pager's meta state (page count, free list, roots). Recovery copies the images back in order and never has to understand B+tree operations. Because every image is a whole page, a page torn during a checkpoint is simply overwritten with a good copy, so torn pages need no separate mechanism. Images are zero-run compressed, since slotted pages are often half empty. The cost is that small changes log whole pages; logging only changed bytes is a later optimisation.
 
-**Group commit:** a single commit-sequencer thread collects every commit that is waiting, writes them as one append, calls `fsync` once, and then wakes all their callers. Do not add an artificial delay. Batch whatever has piled up while the previous `fsync` was running: batches grow automatically under load and stay at size 1 when traffic is light.
+**Why the WAL can be redo-only:** while a transaction is open, every page it changes stays pinned in the buffer pool, together with a copy of its previous contents. So uncommitted changes never reach the data file, and rollback restores the copies in memory. Recovery is "replay everything after the last checkpoint". One consequence: a transaction can touch at most as many pages as the cache holds; beyond that it fails cleanly with a pool-exhausted error.
+
+**Group commit:** the first thread that needs durability becomes the leader. It calls `fsync` once for everything appended so far, while the others wait and then return together. There is no artificial delay: batches grow automatically under load and stay at size 1 when traffic is light.
 
 **Getting `fsync` right on every OS**
 - **Linux:** call `fdatasync` on WAL segments, and `fsync` the *directory* after creating, renaming or deleting files. Without the directory sync, a new file can vanish after a power cut.
@@ -696,21 +700,21 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 - **Windows:** use `FlushFileBuffers`, and `MoveFileEx` with `MOVEFILE_WRITE_THROUGH` for renames.
 - **Treat a failed `fsync` as fatal.** Do not retry: after a failure, Linux may mark the dirty pages clean and drop them, so a retry can "succeed" without the data reaching disk (the PostgreSQL "fsyncgate" lesson of 2018). Stop accepting writes, restart, and recover from the WAL.
 
-**Torn pages:** a crash in the middle of a page write leaves half-old, half-new data on disk. The checksum detects it, but the page then needs a clean base to replay onto. The first time a page changes after a checkpoint, write a **full page image** to the WAL. Recovery restores that image, then replays later records.
+**Torn pages:** a crash in the middle of a page write leaves half-old, half-new data on disk. The page checksum detects it, and the full page images in the WAL repair it (see above).
 
-**Checkpoints (fuzzy, in the background)**
-1. Write a `checkpoint-begin` record and note its LSN.
-2. Flush dirty pages in the background with rate limiting, so foreground latency stays flat.
+**Checkpoints**
+1. Note the current end of the WAL as the checkpoint LSN.
+2. Write every dirty page to the data file and sync it. (M1 does this in the foreground; a background, rate-limited checkpointer comes later.)
 3. Write the checkpoint LSN to **two alternating meta pages**, each with a checksum and a counter. At startup, the valid meta page with the highest counter wins. This makes the meta-page update atomic without relying on atomic sector writes.
-4. Recycle WAL segments that are older than the checkpoint and are no longer needed by backups, PITR or replicas.
+4. Start a fresh WAL segment and delete the older ones. Later milestones keep segments that backups, PITR or replicas still need.
 
 **Recovery**
 1. Read the meta pages and find the last checkpoint LSN.
-2. Scan the WAL forward, checking each record's CRC. Replay a record if the target page's LSN is older than the record's LSN.
-3. At the first invalid record, decide which case it is:
-   - **Torn tail** (nothing valid after it): normal after a crash. Truncate and continue.
-   - **Valid records after the bad one:** real corruption. Refuse to open, with a clear `CorruptionError` that points to `senorita repair`. Never quietly skip it.
-4. Rebuild in-memory state (free list, timestamp counter), checkpoint, then accept traffic.
+2. Scan the WAL forward from there, checking each record's CRC and LSN, and restore each commit's page images.
+3. Stop at the first incomplete or damaged record, and decide which case it is:
+   - **In the newest segment:** this is the torn tail of a crash. Unsynced writes can persist out of order, so a valid record *after* a damaged one is also possible here and proves nothing. The tail is erased, and the number of unreadable bytes is reported.
+   - **In an older segment:** each segment is fully synced before the next one is created, so damage there is real corruption. Senorita refuses to open with a `CorruptionError` instead of quietly skipping records.
+4. Checkpoint, then accept traffic.
 
 ### 8.6 Transactions and MVCC
 

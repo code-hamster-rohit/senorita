@@ -10,7 +10,9 @@ pub mod btree;
 pub mod checksum;
 pub mod error;
 pub mod pager;
+pub mod store;
 pub mod vfs;
+pub mod wal;
 
 pub use error::{Error, Result};
 
