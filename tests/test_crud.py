@@ -1,0 +1,302 @@
+"""Record-level CRUD, following the readme quick start."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+import pytest
+
+import senorita
+from senorita import ReturnDocument
+from senorita.errors import DuplicateKeyError, InvalidOperation, ValidationError
+
+
+@pytest.fixture
+def stocked(coll: senorita.Collection) -> senorita.Collection:
+    coll.insert_one({"_id": 1, "name": "Laptop", "price": 999.0, "tags": ["tech"], "stock": 5})
+    coll.insert_many(
+        [
+            {"_id": 2, "name": "Mouse", "price": 19.9, "tags": ["tech"], "stock": 50},
+            {"_id": 3, "name": "Desk", "price": 249.0, "tags": ["home"], "stock": 0},
+        ]
+    )
+    return coll
+
+
+def names(docs: Any) -> list[str]:
+    return [d["name"] for d in docs]
+
+
+# --- create -------------------------------------------------------------------------
+
+
+def test_insert_generates_uuid7_and_keeps_caller_dict(coll: senorita.Collection) -> None:
+    record = {"name": "Laptop"}
+    result = coll.insert_one(record)
+    assert isinstance(result.inserted_id, uuid.UUID) and result.inserted_id.version == 7
+    assert record == {"name": "Laptop"}  # not mutated
+    assert coll.find_one({"_id": result.inserted_id}) == {
+        "_id": result.inserted_id,
+        "name": "Laptop",
+    }
+
+
+def test_generated_ids_keep_insertion_order(coll: senorita.Collection) -> None:
+    ids = coll.insert_many([{"i": i} for i in range(200)]).inserted_ids
+    assert [d["i"] for d in coll.find()] == list(range(200))
+    assert ids == sorted(ids)
+
+
+def test_id_is_stored_first(coll: senorita.Collection) -> None:
+    coll.insert_one({"a": 1, "_id": "x"})
+    assert list(coll.find_one({})) == ["_id", "a"]  # type: ignore[arg-type]
+
+
+def test_duplicate_id(stocked: senorita.Collection) -> None:
+    with pytest.raises(DuplicateKeyError) as info:
+        stocked.insert_one({"_id": 1})
+    assert info.value.key == 1
+    with pytest.raises(DuplicateKeyError):
+        stocked.insert_one({"_id": 1.0})  # 1 == 1.0
+
+
+def test_insert_many_is_atomic(coll: senorita.Collection) -> None:
+    coll.insert_one({"_id": 5})
+    with pytest.raises(DuplicateKeyError):
+        coll.insert_many([{"_id": 1}, {"_id": 5}])
+    with pytest.raises(DuplicateKeyError):
+        coll.insert_many([{"_id": 2}, {"_id": 2}])
+    with pytest.raises(ValidationError):
+        coll.insert_many([{"_id": 3}, {"bad": {1, 2}}])
+    assert coll.count() == 1
+
+
+def test_insert_many_edge_cases(coll: senorita.Collection) -> None:
+    assert coll.insert_many([]).inserted_ids == []
+    assert coll.insert_many({"i": i} for i in range(3)).inserted_ids
+    with pytest.raises(ValidationError):
+        coll.insert_many({"not": "a list"})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_id", [None, [1], {"a": 1}, True, float("nan")])
+def test_invalid_ids(coll: senorita.Collection, bad_id: Any) -> None:
+    with pytest.raises(ValidationError):
+        coll.insert_one({"_id": bad_id})
+
+
+def test_record_must_be_dict(coll: senorita.Collection) -> None:
+    with pytest.raises(ValidationError):
+        coll.insert_one(["not", "a", "dict"])  # type: ignore[arg-type]
+
+
+def test_limits_come_from_config() -> None:
+    with senorita.open(config=senorita.Config(max_record_size=100)) as cluster:
+        coll = cluster["d"]["c"]
+        coll.insert_one({"x": "a" * 10})
+        with pytest.raises(senorita.ResourceLimitExceeded):
+            coll.insert_one({"x": "a" * 200})
+
+
+# --- read ---------------------------------------------------------------------------
+
+
+def test_find_filter_projection_sort_limit(stocked: senorita.Collection) -> None:
+    cheap = stocked.find({"price": {"$lt": 300}}, projection={"name": 1, "price": 1})
+    assert cheap.sort("price").limit(10).to_list() == [
+        {"_id": 2, "name": "Mouse", "price": 19.9},
+        {"_id": 3, "name": "Desk", "price": 249.0},
+    ]
+
+
+def test_sort_forms(stocked: senorita.Collection) -> None:
+    assert names(stocked.find().sort("price", -1)) == ["Laptop", "Desk", "Mouse"]
+    assert names(stocked.find(sort=[("stock", senorita.DESC)])) == ["Mouse", "Laptop", "Desk"]
+    assert names(stocked.find(sort={"tags": 1, "price": -1})) == ["Desk", "Laptop", "Mouse"]
+
+
+def test_skip_and_limit(stocked: senorita.Collection) -> None:
+    assert names(stocked.find().skip(1)) == ["Mouse", "Desk"]
+    assert names(stocked.find(skip=1, limit=1)) == ["Mouse"]
+    assert names(stocked.find().sort("price").skip(1).limit(5)) == ["Desk", "Laptop"]
+    with pytest.raises(ValidationError):
+        stocked.find().limit(-1)
+
+
+def test_cursor_cannot_change_after_start(stocked: senorita.Collection) -> None:
+    cursor = stocked.find()
+    next(cursor)
+    with pytest.raises(InvalidOperation):
+        cursor.limit(1)
+
+
+def test_cursor_is_a_snapshot(stocked: senorita.Collection) -> None:
+    cursor = stocked.find()
+    first = next(cursor)
+    stocked.insert_one({"_id": 4, "name": "Lamp"})
+    stocked.delete_one({"_id": 3})
+    assert [first["_id"], *[d["_id"] for d in cursor]] == [1, 2, 3]
+
+
+def test_invalid_filter_fails_at_find(stocked: senorita.Collection) -> None:
+    with pytest.raises(ValidationError):
+        stocked.find({"price": {"$bogus": 1}})
+
+
+def test_find_one_count_distinct(stocked: senorita.Collection) -> None:
+    assert stocked.find_one({"name": "Desk"})["_id"] == 3  # type: ignore[index]
+    assert stocked.find_one({"name": "Nope"}) is None
+    assert stocked.find_one(sort=("price", -1))["name"] == "Laptop"  # type: ignore[index]
+    assert stocked.count() == 3
+    assert stocked.count({"tags": "tech"}) == 2
+    assert stocked.distinct("tags") == ["home", "tech"]
+    assert stocked.distinct("stock", {"stock": {"$gt": 0}}) == [5, 50]
+
+
+def test_projection_modes(stocked: senorita.Collection) -> None:
+    assert stocked.find_one({"_id": 1}, {"name": 1, "_id": 0}) == {"name": "Laptop"}
+    assert stocked.find_one({"_id": 1}, ["name"]) == {"_id": 1, "name": "Laptop"}
+    assert stocked.find_one({"_id": 3}, {"tags": 0, "stock": 0}) == {
+        "_id": 3,
+        "name": "Desk",
+        "price": 249.0,
+    }
+    with pytest.raises(ValidationError):
+        stocked.find({}, {"name": 1, "price": 0})
+
+
+def test_nested_projection(coll: senorita.Collection) -> None:
+    coll.insert_one({"_id": 1, "a": {"b": 1, "c": 2}, "items": [{"x": 1, "y": 2}, {"x": 3}]})
+    assert coll.find_one({}, {"a.b": 1, "items.x": 1}) == {
+        "_id": 1,
+        "a": {"b": 1},
+        "items": [{"x": 1}, {"x": 3}],
+    }
+    assert coll.find_one({}, {"a.c": 0, "items.y": 0}) == {
+        "_id": 1,
+        "a": {"b": 1},
+        "items": [{"x": 1}, {"x": 3}],
+    }
+
+
+def test_returned_records_are_independent(stocked: senorita.Collection) -> None:
+    doc = stocked.find_one({"_id": 1})
+    assert doc is not None
+    doc["tags"].append("mutated")
+    assert stocked.find_one({"_id": 1})["tags"] == ["tech"]  # type: ignore[index]
+
+
+# --- update -------------------------------------------------------------------------
+
+
+def test_update_one_and_many(stocked: senorita.Collection) -> None:
+    res = stocked.update_one({"name": "Laptop"}, {"$inc": {"stock": -1}, "$set": {"on_sale": True}})
+    assert (res.matched_count, res.modified_count, res.upserted_id) == (1, 1, None)
+    assert stocked.find_one({"_id": 1}, {"stock": 1, "on_sale": 1}) == {
+        "_id": 1,
+        "stock": 4,
+        "on_sale": True,
+    }
+    res = stocked.update_many({"tags": "tech"}, {"$set": {"category": "tech"}})
+    assert (res.matched_count, res.modified_count) == (2, 2)
+
+
+def test_noop_update_is_not_counted_as_modified(stocked: senorita.Collection) -> None:
+    res = stocked.update_one({"_id": 1}, {"$set": {"stock": 5}})
+    assert (res.matched_count, res.modified_count) == (1, 0)
+
+
+def test_update_with_sort_picks_first(stocked: senorita.Collection) -> None:
+    stocked.update_one({}, {"$set": {"cheapest": True}}, sort=("price", 1))
+    assert stocked.find_one({"cheapest": True})["name"] == "Mouse"  # type: ignore[index]
+
+
+def test_upsert(coll: senorita.Collection) -> None:
+    res = coll.update_one({"sku": "A1", "size": {"$eq": "L"}}, {"$inc": {"qty": 2}}, upsert=True)
+    assert res.matched_count == 0 and res.upserted_id is not None
+    doc = coll.find_one({"_id": res.upserted_id})
+    assert doc is not None and doc["sku"] == "A1" and doc["size"] == "L" and doc["qty"] == 2
+    res = coll.update_one({"sku": "A1"}, {"$inc": {"qty": 2}}, upsert=True)
+    assert (res.matched_count, res.upserted_id) == (1, None)
+    assert coll.count() == 1
+
+
+def test_upsert_with_id_and_set_on_insert(coll: senorita.Collection) -> None:
+    for _ in range(2):
+        coll.update_one(
+            {"_id": "u1"}, {"$setOnInsert": {"created": True}, "$inc": {"visits": 1}}, upsert=True
+        )
+    assert coll.find_one({"_id": "u1"}) == {"_id": "u1", "created": True, "visits": 2}
+
+
+def test_update_rejects_bad_specs(stocked: senorita.Collection) -> None:
+    for spec in ({"name": "x"}, {}, {"$set": {"_id": 9}}, {"$set": {"a": 1}, "$inc": {"a": 1}}):
+        with pytest.raises(ValidationError):
+            stocked.update_one({"_id": 1}, spec)
+    with pytest.raises(ValidationError):
+        stocked.update_one(None, {"$set": {"a": 1}})
+
+
+def test_failed_update_many_changes_nothing(stocked: senorita.Collection) -> None:
+    stocked.update_one({"_id": 3}, {"$set": {"stock": "zero"}})
+    with pytest.raises(ValidationError):
+        stocked.update_many({}, {"$inc": {"stock": 1}})  # fails on _id 3, after 1 and 2
+    assert [d["stock"] for d in stocked.find()] == [5, 50, "zero"]
+
+
+def test_replace_one(stocked: senorita.Collection) -> None:
+    res = stocked.replace_one({"_id": 3}, {"name": "Standing desk", "price": 499.0})
+    assert res.modified_count == 1
+    assert stocked.find_one({"_id": 3}) == {"_id": 3, "name": "Standing desk", "price": 499.0}
+    with pytest.raises(ValidationError):
+        stocked.replace_one({"_id": 3}, {"_id": 99, "name": "x"})
+    with pytest.raises(ValidationError):
+        stocked.replace_one({"_id": 3}, {"$set": {"name": "x"}})
+    res = stocked.replace_one({"_id": 7}, {"name": "Chair"}, upsert=True)
+    assert res.upserted_id == 7
+
+
+def test_find_one_and_update(stocked: senorita.Collection) -> None:
+    before = stocked.find_one_and_update({"_id": 2}, {"$inc": {"stock": -10}})
+    assert before is not None and before["stock"] == 50
+    after = stocked.find_one_and_update(
+        {"_id": 2},
+        {"$inc": {"stock": -10}},
+        projection={"stock": 1},
+        return_document=ReturnDocument.AFTER,
+    )
+    assert after == {"_id": 2, "stock": 30}
+    assert stocked.find_one_and_update({"_id": 99}, {"$set": {"a": 1}}) is None
+    created = stocked.find_one_and_update(
+        {"_id": 99}, {"$set": {"a": 1}}, upsert=True, return_document=ReturnDocument.AFTER
+    )
+    assert created == {"_id": 99, "a": 1}
+
+
+# --- delete -------------------------------------------------------------------------
+
+
+def test_delete(stocked: senorita.Collection) -> None:
+    assert stocked.delete_one({"tags": "tech"}).deleted_count == 1
+    assert stocked.find_one({"_id": 1}) is None
+    assert stocked.delete_many({"price": {"$gt": 0}}).deleted_count == 2
+    assert stocked.count() == 0
+    assert stocked.delete_many({}).deleted_count == 0
+
+
+def test_delete_requires_filter(stocked: senorita.Collection) -> None:
+    with pytest.raises(ValidationError):
+        stocked.delete_many(None)
+
+
+def test_find_one_and_delete(stocked: senorita.Collection) -> None:
+    gone = stocked.find_one_and_delete({}, sort=("price", -1), projection={"name": 1})
+    assert gone == {"_id": 1, "name": "Laptop"}
+    assert stocked.count() == 2
+    assert stocked.find_one_and_delete({"_id": 1}) is None
+
+
+def test_point_lookups_by_id(stocked: senorita.Collection) -> None:
+    assert names(stocked.find({"_id": {"$in": [3, 1, 42]}})) == ["Laptop", "Desk"]
+    assert stocked.find_one({"_id": 2.0})["name"] == "Mouse"  # type: ignore[index]
+    assert stocked.find_one({"_id": senorita.literal(2), "stock": 0}) is None

@@ -1,0 +1,429 @@
+"""Collection: record-level CRUD."""
+
+from __future__ import annotations
+
+import copy
+import datetime as _dt
+import uuid
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+from ..codec import decode_record, encode_record
+from ..errors import DuplicateKeyError, ValidationError
+from ..ids import uuid7
+from ..keys import encode_key
+from ..query import Literal, compile_filter, compile_sort, compile_update, normalize_sort
+from ..query.filter import is_operator_dict
+from ..query.paths import resolve, split_path
+from ..query.shape import compile_projection
+from ..query.update import _set
+from ..storage import Snapshot, TreeId, WriteBatch
+from . import _catalog
+from ._scan import id_keys, select
+from .cursor import Cursor
+from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
+
+if TYPE_CHECKING:
+    from .database import Database
+
+__all__ = ["Collection"]
+
+Filter = Mapping[str, Any] | None
+Projection = Mapping[str, Any] | Sequence[str] | None
+_ID_TYPES = (str, int, float, Decimal, bytes, uuid.UUID, _dt.date)
+
+
+class _Prepared(NamedTuple):
+    record_id: Any
+    key: bytes
+    raw: bytes
+
+
+class _Outcome(NamedTuple):
+    matched: int
+    modified: int
+    upserted_id: Any
+    before: dict[str, Any] | None
+    after: dict[str, Any] | None
+
+
+class Collection:
+    """A handle to a collection. Thread-safe and cheap to create.
+
+    Every single-record operation is atomic. ``insert_many`` and the ``*_many``
+    writes are atomic too: they apply all of their changes or none.
+    """
+
+    def __init__(self, database: Database, name: str) -> None:
+        self._db = database
+        self._name = name
+
+    # --- identity -----------------------------------------------------------------
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def database(self) -> Database:
+        return self._db
+
+    @property
+    def full_name(self) -> str:
+        return f"{self._db.name}.{self._name}"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Collection) and other._db == self._db and other._name == self._name
+
+    def __hash__(self) -> int:
+        return hash((self._db, self._name))
+
+    def __repr__(self) -> str:
+        return f"<Collection {self.full_name!r}>"
+
+    # --- create ---------------------------------------------------------------------
+
+    def insert_one(self, record: Mapping[str, Any]) -> InsertOneResult:
+        """Insert one record. ``_id`` is generated (UUIDv7) when missing.
+
+        The caller's dict is not modified.
+        """
+        return InsertOneResult(self._insert([record])[0])
+
+    def insert_many(self, records: Iterable[Mapping[str, Any]]) -> InsertManyResult:
+        """Insert records atomically: if any one fails, none is inserted."""
+        if isinstance(records, (Mapping, str, bytes)):
+            raise ValidationError("insert_many needs an iterable of records, not a single record")
+        return InsertManyResult(self._insert(list(records)))
+
+    def _insert(self, records: list[Mapping[str, Any]]) -> list[Any]:
+        prepared = [self._prepare(r) for r in records]  # encode outside the lock
+        seen: set[bytes] = set()
+        for p in prepared:
+            if p.key in seen:
+                raise DuplicateKeyError(
+                    f"duplicate _id {p.record_id!r} in the batch", key=p.record_id
+                )
+            seen.add(p.key)
+        if not prepared:
+            return []
+        cluster = self._db.cluster
+        with cluster._write_lock:
+            view = cluster._writer_view()
+            batch = WriteBatch()
+            tree = cluster._ensure_collection(view, batch, self._db.name, self._name)
+            for p in prepared:
+                self._check_unique(view, tree, p)
+                batch.put(tree, p.key, p.raw)
+            cluster._apply(batch)
+        return [p.record_id for p in prepared]
+
+    # --- read -----------------------------------------------------------------------
+
+    def find(
+        self,
+        filter: Filter = None,
+        projection: Projection = None,
+        *,
+        sort: Any = None,
+        skip: int = 0,
+        limit: int = 0,
+    ) -> Cursor:
+        """Return a lazy cursor over matching records (``limit=0`` means no limit)."""
+        return Cursor(self, filter, projection, sort, skip, limit)
+
+    def find_one(
+        self, filter: Filter = None, projection: Projection = None, *, sort: Any = None
+    ) -> dict[str, Any] | None:
+        with self.find(filter, projection, sort=sort, limit=1) as cursor:
+            return next(cursor, None)
+
+    def count(self, filter: Filter = None) -> int:
+        snapshot = self._db.cluster._snapshot()
+        tree = self._tree(snapshot)
+        if tree is None:
+            compile_filter(filter)  # still report an invalid filter
+            return 0
+        if not filter:
+            return snapshot.count(tree)
+        return sum(1 for _ in self.find(filter))
+
+    def distinct(self, field: str, filter: Filter = None) -> list[Any]:
+        """Distinct values of ``field`` (array elements counted one by one), in sort order."""
+        parts = split_path(field)
+        values: dict[bytes, Any] = {}
+        for doc in self.find(filter):
+            for value in resolve(doc, parts):
+                items = value if isinstance(value, list) else [value]
+                for item in items:
+                    values.setdefault(encode_key(item, "utc"), item)
+        return [values[k] for k in sorted(values)]
+
+    # --- update ---------------------------------------------------------------------
+
+    def update_one(
+        self, filter: Filter, update: Mapping[str, Any], *, upsert: bool = False, sort: Any = None
+    ) -> UpdateResult:
+        out = self._update(filter, update, many=False, upsert=upsert, sort=sort)
+        return UpdateResult(out.matched, out.modified, out.upserted_id)
+
+    def update_many(
+        self, filter: Filter, update: Mapping[str, Any], *, upsert: bool = False
+    ) -> UpdateResult:
+        out = self._update(filter, update, many=True, upsert=upsert, sort=None)
+        return UpdateResult(out.matched, out.modified, out.upserted_id)
+
+    def replace_one(
+        self, filter: Filter, replacement: Mapping[str, Any], *, upsert: bool = False
+    ) -> UpdateResult:
+        """Replace a whole record, keeping its ``_id``."""
+        if not isinstance(replacement, Mapping):
+            raise ValidationError("replacement must be a dict")
+        if any(isinstance(k, str) and k.startswith("$") for k in replacement):
+            raise ValidationError("replacement must not contain operators; use update_one()")
+        naive = self._naive
+
+        def transform(doc: dict[str, Any]) -> dict[str, Any]:
+            if "_id" in replacement and encode_key(replacement["_id"], naive) != encode_key(
+                doc["_id"], "utc"
+            ):
+                raise ValidationError("_id is immutable and cannot be replaced")
+            return {"_id": doc["_id"], **{k: v for k, v in replacement.items() if k != "_id"}}
+
+        def build() -> dict[str, Any]:
+            new = dict(replacement)
+            seed = _upsert_seed(filter)
+            if "_id" not in new and "_id" in seed:
+                new["_id"] = seed["_id"]
+            return new
+
+        out = self._modify(
+            filter, transform, many=False, sort=None, build=build if upsert else None
+        )
+        return UpdateResult(out.matched, out.modified, out.upserted_id)
+
+    def find_one_and_update(
+        self,
+        filter: Filter,
+        update: Mapping[str, Any],
+        *,
+        projection: Projection = None,
+        sort: Any = None,
+        upsert: bool = False,
+        return_document: ReturnDocument = ReturnDocument.BEFORE,
+    ) -> dict[str, Any] | None:
+        """Atomically update one record and return it (before or after the update)."""
+        project = compile_projection(projection)
+        out = self._update(filter, update, many=False, upsert=upsert, sort=sort)
+        doc = out.after if return_document is ReturnDocument.AFTER else out.before
+        if doc is None:
+            return None
+        return project(doc) if project is not None else doc
+
+    def _update(
+        self, filter: Filter, update: Mapping[str, Any], *, many: bool, upsert: bool, sort: Any
+    ) -> _Outcome:
+        updater = compile_update(update, naive=self._naive)
+
+        def transform(doc: dict[str, Any]) -> dict[str, Any]:
+            updater(doc, False)
+            return doc
+
+        def build() -> dict[str, Any]:
+            seed = _upsert_seed(filter)
+            updater(seed, True)
+            return seed
+
+        return self._modify(
+            filter, transform, many=many, sort=sort, build=build if upsert else None
+        )
+
+    # --- delete ---------------------------------------------------------------------
+
+    def delete_one(self, filter: Filter, *, sort: Any = None) -> DeleteResult:
+        return DeleteResult(len(self._delete(filter, many=False, sort=sort)))
+
+    def delete_many(self, filter: Filter) -> DeleteResult:
+        """Delete every matching record. ``delete_many({})`` empties the collection."""
+        return DeleteResult(len(self._delete(filter, many=True, sort=None)))
+
+    def find_one_and_delete(
+        self, filter: Filter, *, projection: Projection = None, sort: Any = None
+    ) -> dict[str, Any] | None:
+        project = compile_projection(projection)
+        deleted = self._delete(filter, many=False, sort=sort)
+        if not deleted:
+            return None
+        return project(deleted[0]) if project is not None else deleted[0]
+
+    def _delete(self, filter: Filter, *, many: bool, sort: Any) -> list[dict[str, Any]]:
+        if filter is None:
+            raise ValidationError("delete needs a filter; use {} to match every record")
+        pred = compile_filter(filter, naive=self._naive)
+        keys = id_keys(filter, self._naive)
+        sort_key = compile_sort(normalize_sort(sort)) if sort is not None else None
+        cluster = self._db.cluster
+        with cluster._write_lock:
+            view = cluster._writer_view()
+            tree = self._tree(view)
+            matches = select(view, tree, pred, keys, sort_key, None if many else 1)
+            if matches:
+                batch = WriteBatch()
+                for key, _, _ in matches:
+                    batch.delete(tree, key)  # type: ignore[arg-type]
+                cluster._apply(batch)
+        return [doc for _, _, doc in matches]
+
+    # --- collection-level operations --------------------------------------------------
+
+    def drop(self) -> bool:
+        return self._db.drop_collection(self._name)
+
+    def truncate(self) -> int:
+        """Delete every record but keep the collection. Returns how many were removed."""
+        cluster = self._db.cluster
+        with cluster._write_lock:
+            view = cluster._writer_view()
+            tree = self._tree(view)
+            if tree is None:
+                return 0
+            removed = view.count(tree)
+            batch = WriteBatch()
+            batch.drop_tree(tree)
+            cluster._apply(batch)
+            return removed
+
+    def rename(self, new_name: str) -> Collection:
+        """Rename within the same database. Returns a handle with the new name."""
+        return self._db._rename_collection(self._name, new_name)
+
+    def exists(self) -> bool:
+        return self._tree(self._db.cluster._snapshot()) is not None
+
+    def stats(self) -> dict[str, Any]:
+        snapshot = self._db.cluster._snapshot()
+        tree = self._tree(snapshot)
+        if tree is None:
+            return {"name": self.full_name, "records": 0, "size_bytes": 0}
+        return {
+            "name": self.full_name,
+            "records": snapshot.count(tree),
+            "size_bytes": sum(len(raw) for _, raw in snapshot.scan(tree)),
+        }
+
+    # --- internals --------------------------------------------------------------------
+
+    @property
+    def _naive(self) -> Any:
+        return self._db.cluster.config.naive_datetime
+
+    def _tree(self, view: Snapshot) -> TreeId | None:
+        meta = _catalog.get_coll(view, self._db.name, self._name)
+        return None if meta is None else int(meta["tree"])
+
+    def _encode(self, doc: Mapping[str, Any]) -> bytes:
+        cfg = self._db.cluster.config
+        return encode_record(
+            doc,
+            max_size=cfg.max_record_size,
+            max_depth=cfg.max_nesting_depth,
+            naive=cfg.naive_datetime,
+        )
+
+    def _prepare(self, record: Mapping[str, Any]) -> _Prepared:
+        if not isinstance(record, Mapping):
+            raise ValidationError(f"a record must be a dict, got {type(record).__name__}")
+        record_id = record["_id"] if "_id" in record else uuid7()
+        _check_id(record_id)
+        doc = {"_id": record_id, **{k: v for k, v in record.items() if k != "_id"}}
+        return _Prepared(record_id, encode_key(record_id, self._naive), self._encode(doc))
+
+    def _check_unique(self, view: Snapshot, tree: TreeId, p: _Prepared) -> None:
+        if view.get(tree, p.key) is not None:
+            raise DuplicateKeyError(
+                f"duplicate _id {p.record_id!r} in {self.full_name}", key=p.record_id
+            )
+
+    def _modify(
+        self,
+        filter: Filter,
+        transform: Callable[[dict[str, Any]], dict[str, Any]],
+        *,
+        many: bool,
+        sort: Any,
+        build: Callable[[], dict[str, Any]] | None,
+    ) -> _Outcome:
+        """Select, transform and write back atomically; insert ``build()`` when nothing matched."""
+        if filter is None:
+            raise ValidationError("update needs a filter; use {} to match every record")
+        pred = compile_filter(filter, naive=self._naive)
+        keys = id_keys(filter, self._naive)
+        sort_key = compile_sort(normalize_sort(sort)) if sort is not None else None
+        cluster = self._db.cluster
+        with cluster._write_lock:
+            view = cluster._writer_view()
+            tree = self._tree(view)
+            matches = select(view, tree, pred, keys, sort_key, None if many else 1)
+            batch = WriteBatch()
+            modified = 0
+            before = after = None
+            upserted_id = None
+            for key, raw, doc in matches:
+                if not many:
+                    before = decode_record(raw)  # an independent copy
+                new_raw = self._encode(transform(doc))
+                if new_raw != raw:
+                    batch.put(tree, key, new_raw)  # type: ignore[arg-type]
+                    modified += 1
+                if not many:
+                    after = decode_record(new_raw)
+            if not matches and build is not None:
+                p = self._prepare(build())
+                tree = cluster._ensure_collection(view, batch, self._db.name, self._name)
+                self._check_unique(view, tree, p)
+                batch.put(tree, p.key, p.raw)
+                upserted_id = p.record_id
+                after = decode_record(p.raw)
+            cluster._apply(batch)
+        return _Outcome(len(matches), modified, upserted_id, before, after)
+
+
+def _check_id(record_id: Any) -> None:
+    if isinstance(record_id, bool) or not isinstance(record_id, _ID_TYPES):
+        raise ValidationError(
+            f"_id must be a str, int, float, Decimal, bytes, UUID, datetime or date; "
+            f"got {type(record_id).__name__}"
+        )
+    if (isinstance(record_id, float) and record_id != record_id) or (
+        isinstance(record_id, Decimal) and record_id.is_nan()
+    ):
+        raise ValidationError("_id must not be NaN")
+
+
+def _upsert_seed(filter: Filter) -> dict[str, Any]:
+    """The record an upsert starts from: the equality conditions of the filter."""
+    seed: dict[str, Any] = {}
+
+    def visit(spec: Mapping[str, Any]) -> None:
+        for name, cond in spec.items():
+            if name == "$and":
+                for sub in cond:
+                    visit(sub)
+                continue
+            if name.startswith("$"):
+                continue
+            if isinstance(cond, Literal):
+                value = cond.value
+            elif is_operator_dict(cond):
+                if "$eq" not in cond:
+                    continue
+                value = cond["$eq"]
+                value = value.value if isinstance(value, Literal) else value
+            else:
+                value = cond
+            _set(seed, split_path(name), copy.deepcopy(value))
+
+    if filter:
+        visit(filter)
+    return seed
