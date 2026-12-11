@@ -6,6 +6,7 @@
 //! M1 builds this crate up layer by layer: checksums, the VFS, the pager,
 //! the B+tree, the WAL and recovery.
 
+pub mod btree;
 pub mod checksum;
 pub mod error;
 pub mod pager;
