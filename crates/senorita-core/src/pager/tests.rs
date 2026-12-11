@@ -1,0 +1,412 @@
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::*;
+use crate::vfs::{Crash, MemVfs, OpenMode, Vfs};
+
+const PS: usize = 4096;
+
+fn opts(cache_pages: usize) -> PagerOptions {
+    PagerOptions {
+        page_size: PS,
+        cache_pages,
+    }
+}
+
+fn db() -> &'static Path {
+    Path::new("test.sdb")
+}
+
+/// Allocate `n` raw pages whose bodies start with their own page id.
+fn fill(pager: &Pager, n: usize) -> Vec<PageId> {
+    (0..n)
+        .map(|_| {
+            let mut page = pager.allocate(PageType::Raw).unwrap();
+            let id = page.id();
+            page.body_mut()[..8].copy_from_slice(&id.to_le_bytes());
+            id
+        })
+        .collect()
+}
+
+fn check(pager: &Pager, ids: &[PageId]) {
+    for &id in ids {
+        let page = pager.read(id).unwrap();
+        assert_eq!(page.page_type(), PageType::Raw);
+        assert_eq!(&page.body()[..8], &id.to_le_bytes(), "page {id}");
+    }
+}
+
+fn corrupt(vfs: &MemVfs, offset: u64, bytes: &[u8]) {
+    let file = vfs.open(db(), OpenMode::Open).unwrap();
+    file.write_all_at(bytes, offset).unwrap();
+}
+
+#[test]
+fn create_flush_reopen_roundtrip() {
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(64)).unwrap();
+    assert_eq!(pager.page_count(), FIRST_DATA_PAGE);
+    let ids = fill(&pager, 10);
+    pager.set_root(0, ids[3]);
+    pager.set_checkpoint_lsn(77);
+    pager.flush().unwrap();
+    drop(pager);
+
+    let pager = Pager::open(&vfs, db(), opts(64)).unwrap();
+    assert_eq!(pager.page_size(), PS);
+    assert_eq!(pager.page_count(), FIRST_DATA_PAGE + 10);
+    assert_eq!(pager.root(0), ids[3]);
+    assert_eq!(pager.checkpoint_lsn(), 77);
+    check(&pager, &ids);
+}
+
+#[test]
+fn page_size_is_detected_on_open() {
+    for size in [4096, 16384, 65536] {
+        let vfs = MemVfs::new();
+        let pager = Pager::create(
+            &vfs,
+            db(),
+            PagerOptions {
+                page_size: size,
+                cache_pages: 8,
+            },
+        )
+        .unwrap();
+        let ids = fill(&pager, 3);
+        pager.flush().unwrap();
+        drop(pager);
+        let pager = Pager::open(&vfs, db(), opts(8)).unwrap();
+        assert_eq!(pager.page_size(), size);
+        assert_eq!(pager.body_size(), size - HEADER_SIZE);
+        check(&pager, &ids);
+    }
+}
+
+#[test]
+fn invalid_page_sizes() {
+    for size in [0, 1000, 2048, 131_072, 5000] {
+        let err = Pager::create(
+            &MemVfs::new(),
+            db(),
+            PagerOptions {
+                page_size: size,
+                cache_pages: 8,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{size}: {err}");
+    }
+}
+
+#[test]
+fn create_refuses_existing_file() {
+    let vfs = MemVfs::new();
+    Pager::create(&vfs, db(), opts(8)).unwrap();
+    assert!(matches!(
+        Pager::create(&vfs, db(), opts(8)).unwrap_err(),
+        Error::Io(e) if e.kind() == io::ErrorKind::AlreadyExists
+    ));
+}
+
+#[test]
+fn not_a_senorita_file() {
+    let vfs = MemVfs::new();
+    let file = vfs.open(db(), OpenMode::CreateNew).unwrap();
+    file.write_all_at(&[0xAB; 3 * PS], 0).unwrap();
+    assert!(matches!(
+        Pager::open(&vfs, db(), opts(8)).unwrap_err(),
+        Error::Format(_)
+    ));
+    let empty = MemVfs::new();
+    empty.open(db(), OpenMode::CreateNew).unwrap();
+    assert!(matches!(
+        Pager::open(&empty, db(), opts(8)).unwrap_err(),
+        Error::Format(_)
+    ));
+}
+
+#[test]
+fn newer_format_version_is_refused() {
+    let vfs = MemVfs::new();
+    Pager::create(&vfs, db(), opts(8)).unwrap();
+    // Bump the version in both meta pages (and re-seal them).
+    for slot in 0..2u64 {
+        let file = vfs.open(db(), OpenMode::Open).unwrap();
+        let mut buf = vec![0u8; PS];
+        file.read_exact_at(&mut buf, slot * PS as u64).unwrap();
+        page::write_u32(&mut buf, HEADER_SIZE + M_VERSION, FORMAT_VERSION + 1);
+        page::seal(&mut buf, slot);
+        file.write_all_at(&buf, slot * PS as u64).unwrap();
+    }
+    let err = Pager::open(&vfs, db(), opts(8)).unwrap_err();
+    assert!(
+        matches!(&err, Error::Format(m) if m.contains("newer")),
+        "{err}"
+    );
+}
+
+#[test]
+fn checksum_mismatch_is_detected() {
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(8)).unwrap();
+    let ids = fill(&pager, 3);
+    pager.flush().unwrap();
+    drop(pager);
+    corrupt(&vfs, ids[1] * PS as u64 + 100, &[0xFF]); // one flipped byte
+    let pager = Pager::open(&vfs, db(), opts(8)).unwrap();
+    let err = pager.read(ids[1]).err().unwrap();
+    assert!(
+        matches!(&err, Error::Corruption(m) if m.contains("checksum")),
+        "{err}"
+    );
+    check(&pager, &[ids[0], ids[2]]);
+}
+
+#[test]
+fn misdirected_write_is_detected() {
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(8)).unwrap();
+    let ids = fill(&pager, 2);
+    pager.flush().unwrap();
+    drop(pager);
+    // Copy page a's bytes over page b: a valid page, in the wrong place.
+    let file = vfs.open(db(), OpenMode::Open).unwrap();
+    let mut buf = vec![0u8; PS];
+    file.read_exact_at(&mut buf, ids[0] * PS as u64).unwrap();
+    file.write_all_at(&buf, ids[1] * PS as u64).unwrap();
+    let pager = Pager::open(&vfs, db(), opts(8)).unwrap();
+    let err = pager.read(ids[1]).err().unwrap();
+    assert!(
+        matches!(&err, Error::Corruption(m) if m.contains("misdirected")),
+        "{err}"
+    );
+}
+
+#[test]
+fn newest_meta_page_wins_and_a_corrupt_one_falls_back() {
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(8)).unwrap();
+    fill(&pager, 1);
+    pager.flush().unwrap(); // counter 2 -> slot 0
+    fill(&pager, 1);
+    pager.flush().unwrap(); // counter 3 -> slot 1
+    drop(pager);
+    assert_eq!(Pager::open(&vfs, db(), opts(8)).unwrap().page_count(), 4);
+
+    corrupt(&vfs, PS as u64 + 50, &[0x55]); // damage slot 1, the newest
+    let pager = Pager::open(&vfs, db(), opts(8)).unwrap();
+    assert_eq!(pager.page_count(), 3, "fell back to the previous meta page");
+    drop(pager);
+
+    corrupt(&vfs, 50, &[0x55]); // damage slot 0 as well
+    let err = Pager::open(&vfs, db(), opts(8)).unwrap_err();
+    assert!(
+        matches!(&err, Error::Corruption(m) if m.contains("both meta")),
+        "{err}"
+    );
+}
+
+#[test]
+fn flushed_state_survives_crashes_and_unflushed_state_never_half_appears() {
+    for seed in 0..50 {
+        let vfs = MemVfs::new();
+        let pager = Pager::create(&vfs, db(), opts(16)).unwrap();
+        let ids = fill(&pager, 5);
+        pager.flush().unwrap();
+        fill(&pager, 5); // allocated after the flush, never flushed
+        drop(pager);
+        vfs.crash(Crash::Random(seed));
+        let pager = Pager::open(&vfs, db(), opts(16)).unwrap();
+        assert_eq!(pager.page_count(), FIRST_DATA_PAGE + 5, "seed {seed}");
+        check(&pager, &ids);
+    }
+}
+
+#[test]
+fn free_list_reuses_pages_and_persists() {
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(16)).unwrap();
+    let ids = fill(&pager, 6);
+    pager.free(ids[1]).unwrap();
+    pager.free(ids[4]).unwrap();
+    assert_eq!(pager.free_count(), 2);
+    assert!(matches!(
+        pager.free(ids[4]).unwrap_err(),
+        Error::InvalidArgument(_)
+    ));
+    pager.flush().unwrap();
+    drop(pager);
+
+    let pager = Pager::open(&vfs, db(), opts(16)).unwrap();
+    assert_eq!(pager.free_count(), 2);
+    let a = pager.allocate(PageType::Raw).unwrap().id();
+    let b = pager.allocate(PageType::Raw).unwrap().id();
+    assert_eq!((a, b), (ids[4], ids[1]), "most recently freed first");
+    assert!(
+        pager
+            .allocate(PageType::Raw)
+            .unwrap()
+            .body()
+            .iter()
+            .all(|&x| x == 0)
+    );
+    assert_eq!(pager.free_count(), 0);
+    assert_eq!(pager.page_count(), FIRST_DATA_PAGE + 7);
+}
+
+#[test]
+fn reused_page_comes_back_zeroed() {
+    let pager = Pager::create(&MemVfs::new(), db(), opts(16)).unwrap();
+    let ids = fill(&pager, 1);
+    pager.free(ids[0]).unwrap();
+    let page = pager.allocate(PageType::BTreeLeaf).unwrap();
+    assert_eq!(page.id(), ids[0]);
+    assert_eq!(page.page_type(), PageType::BTreeLeaf);
+    assert!(page.body().iter().all(|&b| b == 0));
+}
+
+#[test]
+fn meta_pages_and_unallocated_pages_are_off_limits() {
+    let pager = Pager::create(&MemVfs::new(), db(), opts(8)).unwrap();
+    for id in [0, 1, 2, 99] {
+        assert!(matches!(
+            pager.read(id).err().unwrap(),
+            Error::InvalidArgument(_)
+        ));
+    }
+}
+
+#[test]
+fn eviction_writes_back_dirty_pages() {
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(16)).unwrap();
+    let ids = fill(&pager, 200); // far more than the 16 frames
+    let stats = pager.stats();
+    assert!(stats.evictions >= 184, "{stats:?}");
+    assert!(stats.writes >= 184, "{stats:?}");
+    check(&pager, &ids); // re-read evicted pages from disk
+    pager.flush().unwrap();
+    drop(pager);
+    check(&Pager::open(&vfs, db(), opts(16)).unwrap(), &ids);
+}
+
+#[test]
+fn scan_does_not_evict_the_hot_set() {
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(64)).unwrap();
+    let ids = fill(&pager, 1000);
+    pager.flush().unwrap();
+    let (hot, cold) = ids.split_at(8);
+    for _ in 0..3 {
+        check(&pager, hot); // hot pages earn frequency and move to main
+    }
+    check(&pager, cold); // one full scan of cold pages
+    let before = pager.stats();
+    check(&pager, hot);
+    let after = pager.stats();
+    assert_eq!(after.misses, before.misses, "the scan pushed out hot pages");
+}
+
+#[test]
+fn pool_exhaustion_is_an_error_not_a_hang() {
+    let pager = Pager::create(&MemVfs::new(), db(), opts(4)).unwrap();
+    let ids = fill(&pager, 5);
+    let pinned: Vec<_> = ids[..4].iter().map(|&id| pager.read(id).unwrap()).collect();
+    assert!(matches!(
+        pager.read(ids[4]).err().unwrap(),
+        Error::PoolExhausted
+    ));
+    drop(pinned);
+    pager.read(ids[4]).unwrap();
+}
+
+#[test]
+fn io_errors_surface() {
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(8)).unwrap();
+    fill(&pager, 2);
+    vfs.set_faults(crate::vfs::Faults {
+        fail_syncs: 1,
+        ..Default::default()
+    });
+    assert!(matches!(pager.flush().unwrap_err(), Error::Io(_)));
+}
+
+#[derive(Default)]
+struct RecordingLog {
+    max_requested: AtomicU64,
+}
+
+impl LogSync for Arc<RecordingLog> {
+    fn flush_to(&self, lsn: Lsn) -> io::Result<()> {
+        self.max_requested.fetch_max(lsn, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct FailingLog;
+
+impl LogSync for FailingLog {
+    fn flush_to(&self, _lsn: Lsn) -> io::Result<()> {
+        Err(io::Error::other("wal unavailable"))
+    }
+}
+
+#[test]
+fn write_ahead_rule_is_enforced() {
+    let log = Arc::new(RecordingLog::default());
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(8))
+        .unwrap()
+        .with_log(Box::new(Arc::clone(&log)));
+    {
+        let mut page = pager.allocate(PageType::Raw).unwrap();
+        page.set_lsn(42);
+    }
+    pager.flush().unwrap();
+    assert_eq!(log.max_requested.load(Ordering::SeqCst), 42);
+
+    // If the WAL cannot be made durable, the page must not be written.
+    let pager = Pager::open(&vfs, db(), opts(8))
+        .unwrap()
+        .with_log(Box::new(FailingLog));
+    pager.write(FIRST_DATA_PAGE).unwrap().set_lsn(43);
+    assert!(matches!(pager.flush().unwrap_err(), Error::Io(_)));
+}
+
+#[test]
+fn concurrent_readers_and_writers() {
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(32)).unwrap();
+    let ids = fill(&pager, 64);
+    pager.flush().unwrap();
+    std::thread::scope(|s| {
+        for t in 0..8u8 {
+            let pager = &pager;
+            let ids = &ids;
+            s.spawn(move || {
+                for round in 0..50usize {
+                    let id = ids[(usize::from(t) * 8 + round) % ids.len()];
+                    if round % 3 == 0 {
+                        let mut page = pager.write(id).unwrap();
+                        page.body_mut()[8] = t;
+                    } else {
+                        let page = pager.read(id).unwrap();
+                        assert_eq!(&page.body()[..8], &id.to_le_bytes());
+                    }
+                }
+            });
+        }
+        s.spawn(|| {
+            for _ in 0..5 {
+                pager.flush().unwrap();
+            }
+        });
+    });
+    pager.flush().unwrap();
+    check(&pager, &ids);
+}

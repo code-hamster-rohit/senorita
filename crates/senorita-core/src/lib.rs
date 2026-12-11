@@ -7,7 +7,11 @@
 //! the B+tree, the WAL and recovery.
 
 pub mod checksum;
+pub mod error;
+pub mod pager;
 pub mod vfs;
+
+pub use error::{Error, Result};
 
 /// Version of the engine crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
