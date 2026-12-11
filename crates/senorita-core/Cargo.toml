@@ -1,0 +1,19 @@
+[package]
+name = "senorita-core"
+description = "Senorita storage engine: pure Rust, no Python dependency."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }

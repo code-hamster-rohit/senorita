@@ -19,8 +19,16 @@ from .errors import ConfigurationError
 
 __all__ = ["Config", "parse_size"]
 
-ENGINES = ("memory",)
-_PLANNED_ENGINES = {"btree": "M1", "lsm": "M8"}
+#: "auto" picks "memory" without a path and "btree" with one.
+ENGINES = ("auto", "memory", "btree")
+_PLANNED_ENGINES = {"lsm": "M8"}
+_SIZE_FIELDS = (
+    "max_record_size",
+    "page_size",
+    "cache_size",
+    "wal_segment_size",
+    "checkpoint_wal_size",
+)
 _NAIVE_POLICIES = ("reject", "utc")
 _MAX_DEPTH_CAP = 500  # keeps recursive encoders well inside Python's recursion limit
 
@@ -72,6 +80,10 @@ def _parse_str(value: Any) -> str:
 # (section, key) in senorita.toml -> (Config field, parser)
 _SCHEMA: dict[tuple[str, str], tuple[str, Callable[[Any], Any]]] = {
     ("storage", "engine"): ("engine", _parse_str),
+    ("storage", "page_size"): ("page_size", parse_size),
+    ("storage", "cache_size"): ("cache_size", parse_size),
+    ("durability", "wal_segment_size"): ("wal_segment_size", parse_size),
+    ("durability", "checkpoint_wal_size"): ("checkpoint_wal_size", parse_size),
     ("limits", "max_record_size"): ("max_record_size", parse_size),
     ("limits", "max_nesting_depth"): ("max_nesting_depth", _parse_int),
     ("data", "naive_datetime"): ("naive_datetime", _parse_str),
@@ -82,7 +94,14 @@ _SCHEMA: dict[tuple[str, str], tuple[str, Callable[[Any], Any]]] = {
 class Config:
     """Validated, immutable configuration of one cluster."""
 
-    engine: str = "memory"
+    engine: str = "auto"
+    #: Page size for a new on-disk cluster (fixed once created).
+    page_size: int = 16 * 2**10
+    #: Buffer pool size. One transaction can touch at most this much data.
+    cache_size: int = 64 * 2**20
+    wal_segment_size: int = 64 * 2**20
+    #: Checkpoint automatically once the WAL holds this much.
+    checkpoint_wal_size: int = 2**30
     max_record_size: int = 16 * 2**20
     max_nesting_depth: int = 100
     naive_datetime: Literal["reject", "utc"] = "reject"
@@ -94,6 +113,17 @@ class Config:
             raise ConfigurationError(
                 f"unknown or unavailable engine {self.engine!r}{hint}; available: {ENGINES}"
             )
+        ps = self.page_size
+        if ps & (ps - 1) or not 4096 <= ps <= 65536:
+            raise ConfigurationError(
+                f"page_size must be a power of two from 4KiB to 64KiB, got {ps}"
+            )
+        if self.cache_size < 64 * ps:
+            raise ConfigurationError(f"cache_size must hold at least 64 pages ({64 * ps} bytes)")
+        if self.wal_segment_size < 64 * 2**10:
+            raise ConfigurationError("wal_segment_size must be at least 64KiB")
+        if self.checkpoint_wal_size <= 0:
+            raise ConfigurationError("checkpoint_wal_size must be positive")
         if self.max_record_size <= 0:
             raise ConfigurationError("max_record_size must be positive")
         if not 1 <= self.max_nesting_depth <= _MAX_DEPTH_CAP:
@@ -120,12 +150,15 @@ class Config:
             if name not in known:
                 raise ConfigurationError(f"unknown configuration option {name!r}")
             values[name] = value
-        if "max_record_size" in values:
-            values["max_record_size"] = parse_size(values["max_record_size"])
-        return cls(**values)
+        return cls(**_sizes(values))
 
     def with_overrides(self, **overrides: Any) -> Config:
-        return replace(self, **overrides) if overrides else self
+        return replace(self, **_sizes(overrides)) if overrides else self
+
+
+def _sizes(values: dict[str, Any]) -> dict[str, Any]:
+    """Accept "16MiB"-style strings for every size field."""
+    return {k: parse_size(v) if k in _SIZE_FIELDS else v for k, v in values.items()}
 
 
 def _from_toml(path: Path) -> dict[str, Any]:

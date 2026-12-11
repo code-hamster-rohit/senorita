@@ -11,6 +11,7 @@ Milestone M0: in-memory engine and the synchronous CRUD API::
 """
 
 from .client import (
+    CloudSyncWarning,
     Cluster,
     Collection,
     Cursor,
@@ -35,6 +36,7 @@ open = open_cluster
 __all__ = [
     "ASC",
     "DESC",
+    "CloudSyncWarning",
     "Cluster",
     "Collection",
     "Config",

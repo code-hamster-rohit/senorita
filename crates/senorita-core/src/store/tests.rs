@@ -1,0 +1,377 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use super::*;
+use crate::btree::BTree;
+use crate::pager::{FIRST_DATA_PAGE, PageType};
+use crate::vfs::{Crash, Faults, MemVfs, Vfs};
+
+fn dir() -> &'static Path {
+    Path::new("db")
+}
+
+fn options() -> StoreOptions {
+    StoreOptions {
+        pager: PagerOptions {
+            page_size: 4096,
+            // A transaction keeps every page it touches pinned, so the cache
+            // bounds transaction size (see a_transaction_larger_than_the_cache).
+            cache_pages: 512,
+        },
+        wal: WalOptions {
+            segment_size: 64 * 1024,
+        },
+    }
+}
+
+fn vfs_arc(vfs: &MemVfs) -> Arc<dyn Vfs> {
+    Arc::new(vfs.clone())
+}
+
+fn create(vfs: &MemVfs) -> Store {
+    Store::create(vfs_arc(vfs), dir(), options()).unwrap()
+}
+
+fn reopen(vfs: &MemVfs) -> (Store, Recovery) {
+    Store::open(vfs_arc(vfs), dir(), options()).unwrap()
+}
+
+/// Create a store with an empty tree whose root is in root slot 0.
+fn with_tree(vfs: &MemVfs) -> Store {
+    let store = create(vfs);
+    let txn = store.begin().unwrap();
+    let tree = BTree::create(Arc::clone(txn.pager())).unwrap();
+    txn.pager().set_root(0, tree.root());
+    txn.commit().unwrap();
+    store
+}
+
+fn tree_of(store: &Store) -> BTree {
+    BTree::open(Arc::clone(store.pager()), store.pager().root(0)).unwrap()
+}
+
+fn contents(tree: &BTree) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    tree.iter()
+        .unwrap()
+        .collect::<Result<BTreeMap<_, _>>>()
+        .unwrap()
+}
+
+#[test]
+fn zero_run_compression_roundtrips() {
+    let cases: Vec<Vec<u8>> = vec![
+        vec![0; 4096],
+        vec![7; 4096],
+        {
+            let mut v = vec![0; 4096];
+            v[0] = 1;
+            v[4095] = 2;
+            v[100..110].copy_from_slice(&[0, 1, 0, 0, 2, 0, 0, 0, 0, 3]);
+            v
+        },
+        (0..4096u32).map(|i| (i % 3) as u8).collect(),
+    ];
+    for page in cases {
+        let packed = compress_zeros(&page).unwrap();
+        assert_eq!(expand_zeros(&packed, 4096, 0).unwrap(), page);
+    }
+    assert!(compress_zeros(&[0; 4096]).unwrap().len() < 16);
+}
+
+#[test]
+fn committed_changes_survive_a_crash_without_any_checkpoint() {
+    let vfs = MemVfs::new();
+    let store = with_tree(&vfs);
+    let tree = tree_of(&store);
+    for i in 0..500u32 {
+        let txn = store.begin().unwrap();
+        tree.insert(&i.to_be_bytes(), &[1u8; 50]).unwrap();
+        txn.commit().unwrap();
+    }
+    drop(tree);
+    drop(store);
+    vfs.crash(Crash::LoseUnsynced); // the data file never got these pages
+
+    let (store, recovery) = reopen(&vfs);
+    assert!(recovery.records >= 500, "{recovery:?}");
+    let tree = tree_of(&store);
+    assert_eq!(tree.check().unwrap().entries, 500);
+}
+
+#[test]
+fn rollback_restores_pages_free_list_and_page_count() {
+    let vfs = MemVfs::new();
+    let store = with_tree(&vfs);
+    let tree = tree_of(&store);
+    {
+        let txn = store.begin().unwrap();
+        for i in 0..300u32 {
+            tree.insert(&i.to_be_bytes(), &[2u8; 40]).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let pager = Arc::clone(store.pager());
+    let before = (pager.meta_state(), contents(&tree));
+    {
+        let txn = store.begin().unwrap();
+        for i in 0..300u32 {
+            tree.delete(&i.to_be_bytes()).unwrap(); // frees pages
+        }
+        for i in 1000..1400u32 {
+            tree.insert(&i.to_be_bytes(), &[3u8; 40]).unwrap(); // allocates pages
+        }
+        tree.insert(b"big", &[9u8; 20_000]).unwrap();
+        txn.rollback();
+    }
+    assert_eq!((pager.meta_state(), contents(&tree)), before);
+    tree.check().unwrap();
+
+    // Dropping a transaction without committing also rolls back.
+    {
+        let _txn = store.begin().unwrap();
+        tree.insert(b"dropped", b"x").unwrap();
+    }
+    assert_eq!(tree.get(b"dropped").unwrap(), None);
+}
+
+#[test]
+fn uncommitted_pages_never_reach_the_data_file() {
+    let vfs = MemVfs::new();
+    let store = with_tree(&vfs);
+    let tree = tree_of(&store);
+    store.checkpoint().unwrap();
+    let txn = store.begin().unwrap();
+    for i in 0..40u32 {
+        tree.insert(&i.to_be_bytes(), &[4u8; 50]).unwrap();
+    }
+    // Writing many other pages would evict them, but they are pinned.
+    let stats_before = store.pager().stats();
+    assert!(store.pager().batch_len() > 0);
+    drop(txn);
+    assert_eq!(store.pager().stats().writes, stats_before.writes);
+    drop(tree);
+    drop(store);
+    vfs.crash(Crash::KeepUnsynced);
+    let (store, _) = reopen(&vfs);
+    assert!(contents(&tree_of(&store)).is_empty());
+}
+
+#[test]
+fn a_transaction_larger_than_the_cache_fails_cleanly() {
+    let vfs = MemVfs::new();
+    let store = Store::create(
+        vfs_arc(&vfs),
+        dir(),
+        StoreOptions {
+            pager: PagerOptions {
+                page_size: 4096,
+                cache_pages: 8,
+            },
+            ..options()
+        },
+    )
+    .unwrap();
+    let txn = store.begin().unwrap();
+    let mut failed = false;
+    for _ in 0..20 {
+        match txn.pager().allocate(PageType::Raw) {
+            Ok(_) => {}
+            Err(Error::PoolExhausted) => {
+                failed = true;
+                break;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert!(
+        failed,
+        "a batch can only pin as many pages as the cache holds"
+    );
+    txn.rollback();
+    assert_eq!(store.pager().page_count(), FIRST_DATA_PAGE);
+    store.pager().allocate(PageType::Raw).unwrap(); // usable again
+}
+
+#[test]
+fn checkpoint_truncates_the_wal_and_recovery_starts_there() {
+    let vfs = MemVfs::new();
+    let store = with_tree(&vfs);
+    let tree = tree_of(&store);
+    for i in 0..200u32 {
+        let txn = store.begin().unwrap();
+        tree.insert(&i.to_be_bytes(), &[5u8; 200]).unwrap();
+        txn.commit().unwrap();
+    }
+    assert!(store.wal().segment_count() > 1);
+    store.checkpoint().unwrap();
+    assert_eq!(store.wal().segment_count(), 1);
+    let txn = store.begin().unwrap();
+    tree.insert(b"after", b"checkpoint").unwrap();
+    txn.commit().unwrap();
+    drop(tree);
+    drop(store);
+    vfs.crash(Crash::LoseUnsynced);
+    let (store, recovery) = reopen(&vfs);
+    assert_eq!(recovery.records, 1, "only the commit after the checkpoint");
+    let tree = tree_of(&store);
+    assert_eq!(tree.check().unwrap().entries, 201);
+}
+
+#[test]
+fn a_failed_commit_fsync_is_atomic_after_recovery() {
+    for seed in 0..40 {
+        let vfs = MemVfs::new();
+        let store = with_tree(&vfs);
+        let tree = tree_of(&store);
+        {
+            let txn = store.begin().unwrap();
+            for i in 0..100u32 {
+                tree.insert(&i.to_be_bytes(), b"committed").unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let committed = contents(&tree);
+        vfs.set_faults(Faults {
+            fail_syncs: 1,
+            ..Faults::default()
+        });
+        let txn = store.begin().unwrap();
+        for i in 50..250u32 {
+            tree.insert(&i.to_be_bytes(), b"maybe").unwrap();
+        }
+        let after_attempt = contents(&tree);
+        assert!(txn.commit().is_err());
+        assert_eq!(contents(&tree), committed, "rolled back in memory");
+        // The WAL is now unusable, by design.
+        assert!(store.begin().unwrap().commit().is_err());
+        drop(tree);
+        drop(store);
+        vfs.crash(Crash::Random(seed));
+
+        let (store, _) = reopen(&vfs);
+        let tree = tree_of(&store);
+        tree.check().unwrap();
+        let got = contents(&tree);
+        assert!(
+            got == committed || got == after_attempt,
+            "seed {seed}: the failed commit was applied partially"
+        );
+    }
+}
+
+#[test]
+fn a_crash_during_checkpoint_is_repaired_from_the_wal() {
+    for seed in 0..40 {
+        let vfs = MemVfs::new();
+        let store = with_tree(&vfs);
+        let tree = tree_of(&store);
+        for round in 0..5u32 {
+            let txn = store.begin().unwrap();
+            for i in 0..80u32 {
+                tree.insert(&(round * 1000 + i).to_be_bytes(), &[6u8; 120])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let expected = contents(&tree);
+        // The checkpoint writes pages in place, then fails to sync them: a
+        // crash now can leave torn data pages and an old meta page.
+        vfs.set_faults(Faults {
+            fail_syncs: 1,
+            ..Faults::default()
+        });
+        assert!(store.checkpoint().is_err());
+        drop(tree);
+        drop(store);
+        vfs.crash(Crash::Random(seed));
+
+        let (store, _) = reopen(&vfs);
+        let tree = tree_of(&store);
+        tree.check().unwrap();
+        assert_eq!(contents(&tree), expected, "seed {seed}");
+    }
+}
+
+/// splitmix64
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+#[test]
+fn random_transactions_and_crashes_never_lose_committed_data() {
+    // SENORITA_TEST_SEEDS=200 searches longer.
+    let seeds: u64 = std::env::var("SENORITA_TEST_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
+    for seed in 0..seeds {
+        let mut rng = Rng(seed);
+        let vfs = MemVfs::new();
+        let mut store = with_tree(&vfs);
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let mut crashes = 0;
+        for step in 0..150 {
+            match rng.below(20) {
+                0 => store.checkpoint().unwrap(),
+                1 => {
+                    // Power cut, then restart.
+                    drop(store);
+                    vfs.crash(Crash::Random(rng.next()));
+                    store = reopen(&vfs).0;
+                    crashes += 1;
+                    let tree = tree_of(&store);
+                    tree.check().unwrap();
+                    assert_eq!(contents(&tree), model, "seed {seed} step {step}");
+                }
+                _ => {
+                    let tree = tree_of(&store);
+                    let txn = store.begin().unwrap();
+                    let mut pending = model.clone();
+                    for _ in 0..rng.below(30) + 1 {
+                        let key = format!("key{:04}", rng.below(800)).into_bytes();
+                        if rng.below(3) == 0 {
+                            tree.delete(&key).unwrap();
+                            pending.remove(&key);
+                        } else {
+                            let len = if rng.below(25) == 0 {
+                                5000 + rng.below(10_000)
+                            } else {
+                                rng.below(150)
+                            };
+                            let value = vec![u8::try_from(rng.below(256)).unwrap(); len as usize];
+                            tree.insert(&key, &value).unwrap();
+                            pending.insert(key, value);
+                        }
+                    }
+                    if rng.below(5) == 0 {
+                        txn.rollback();
+                    } else {
+                        txn.commit().unwrap();
+                        model = pending;
+                    }
+                    assert_eq!(contents(&tree), model, "seed {seed} step {step}");
+                }
+            }
+        }
+        assert!(crashes > 0, "seed {seed} never crashed");
+        drop(store);
+        vfs.crash(Crash::Random(seed ^ 0xFFFF));
+        let (store, _) = reopen(&vfs);
+        let tree = tree_of(&store);
+        tree.check().unwrap();
+        assert_eq!(contents(&tree), model, "seed {seed} final");
+    }
+}

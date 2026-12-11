@@ -1,0 +1,114 @@
+"""The durable ``btree`` engine (Rust core, ``senorita._core.BTreeEngine``).
+
+Layout of a cluster directory::
+
+    <dir>/data.sdb     pages
+    <dir>/wal/*.wal    write-ahead log
+    <dir>/LOCK         held (OS lock) while a process has the cluster open
+
+Every ``apply`` is one durable, atomic WAL transaction. Reads never see a
+half-applied batch.
+
+M1 snapshot semantics: ``scan`` copies its whole range in one consistent read,
+so a cursor never sees writes made after it started, at the cost of memory for
+large scans. ``get`` and ``count`` read the latest committed state. True
+snapshots without copying arrive with MVCC in M3.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+from .. import _core
+from ..config import Config
+from .base import Delete, Put, TreeId, WriteBatch
+
+__all__ = ["BTreeEngine"]
+
+_PUT, _DELETE, _DROP = 0, 1, 2
+
+
+class _View:
+    """Read access for ``snapshot()`` and ``writer_view()``."""
+
+    __slots__ = ("_core",)
+
+    def __init__(self, core: _core.BTreeEngine) -> None:
+        self._core = core
+
+    def get(self, tree: TreeId, key: bytes) -> bytes | None:
+        return self._core.get(tree, key)
+
+    def scan(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+    ) -> Iterator[tuple[bytes, bytes]]:
+        return iter(self._core.scan(tree, lo, hi, reverse))
+
+    def count(self, tree: TreeId) -> int:
+        return self._core.count(tree)
+
+
+class BTreeEngine:
+    name = "btree"
+
+    def __init__(self, path: str | os.PathLike[str], *, create: bool, config: Config) -> None:
+        self.path = Path(path)
+        self._core = _core.BTreeEngine(
+            str(self.path),
+            create=create,
+            page_size=config.page_size,
+            cache_pages=config.cache_size // config.page_size,
+            wal_segment_size=config.wal_segment_size,
+            checkpoint_wal_size=config.checkpoint_wal_size,
+            owner=f"pid {os.getpid()} on {socket.gethostname()}",
+        )
+
+    @property
+    def closed(self) -> bool:
+        return self._core.closed
+
+    def snapshot(self) -> _View:
+        return self._view()
+
+    def writer_view(self) -> _View:
+        return self._view()
+
+    def _view(self) -> _View:
+        if self._core.closed:
+            from ..errors import InvalidOperation
+
+            raise InvalidOperation("storage engine is closed")
+        return _View(self._core)
+
+    def apply(self, batch: WriteBatch, *, sync: bool = True) -> int:
+        ops: list[tuple[int, int, bytes | None, bytes | None]] = []
+        for op in batch:
+            if isinstance(op, Put):
+                ops.append((_PUT, op.tree, op.key, op.value))
+            elif isinstance(op, Delete):
+                ops.append((_DELETE, op.tree, op.key, None))
+            else:
+                ops.append((_DROP, op.tree, None, None))
+        return self._core.apply(ops)
+
+    def checkpoint(self) -> None:
+        self._core.checkpoint()
+
+    def check(self) -> dict[int, int]:
+        """Verify every tree's structure; returns {tree: entry count}."""
+        return self._core.check()
+
+    def stats(self) -> dict[str, Any]:
+        return self._core.stats()
+
+    def close(self) -> None:
+        self._core.close()

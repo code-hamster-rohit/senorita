@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import threading
+import warnings
+from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
@@ -14,9 +16,34 @@ from ..storage import MemoryEngine, Snapshot, StorageEngine, TreeId, WriteBatch
 from . import _catalog
 from .database import Database
 
-__all__ = ["Cluster", "open_cluster"]
+__all__ = ["CloudSyncWarning", "Cluster", "open_cluster"]
 
 MEMORY_PATH = ":memory:"
+DATA_FILE = "data.sdb"
+CONFIG_FILE = "senorita.toml"
+
+
+class CloudSyncWarning(UserWarning):
+    """The cluster directory is inside a folder that a cloud service syncs."""
+
+
+def _cloud_sync_root(path: Path) -> Path | None:
+    """The cloud-synced folder that contains ``path``, if any (readme 10.4)."""
+    candidates = [
+        os.environ.get(var) for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")
+    ]
+    home = Path.home()
+    candidates += [
+        str(home / "Dropbox"),
+        str(home / "Google Drive"),
+        str(home / "Library" / "Mobile Documents"),  # iCloud Drive
+        str(home / "Library" / "CloudStorage"),  # macOS File Provider clouds
+    ]
+    resolved = path.resolve()
+    for candidate in candidates:
+        if candidate and resolved.is_relative_to(Path(candidate).resolve()):
+            return Path(candidate)
+    return None
 
 
 def open_cluster(
@@ -28,22 +55,59 @@ def open_cluster(
 ) -> Cluster:
     """Open a cluster.
 
-    In M0 only the in-memory engine exists: call ``senorita.open()`` or
-    ``senorita.open(":memory:")``. Opening a directory needs the durable btree
-    engine (milestone M1) and raises ``ConfigurationError`` until then, rather
-    than silently keeping your data in memory.
+    * ``senorita.open()`` or ``senorita.open(":memory:")``: in memory, nothing
+      is saved.
+    * ``senorita.open("./data")``: the durable ``btree`` engine. With
+      ``create=True`` a missing cluster is created; an existing one is opened.
 
-    Configuration: ``config`` if given, otherwise environment variables
-    (``SENORITA_<SECTION>__<KEY>``) and defaults; keyword overrides win.
+    Configuration: ``config`` if given, otherwise ``<path>/senorita.toml`` (if
+    present), environment variables (``SENORITA_<SECTION>__<KEY>``) and
+    defaults; keyword overrides win.
     """
-    if path is not None and os.fspath(path) != MEMORY_PATH:
-        raise ConfigurationError(
-            "durable on-disk clusters arrive in milestone M1 (btree engine); for now use "
-            "senorita.open() or senorita.open(':memory:') for an in-memory cluster"
+    in_memory = path is None or os.fspath(path) == MEMORY_PATH
+    if config is not None:
+        cfg = config.with_overrides(**overrides)
+    else:
+        toml = None if in_memory else Path(os.fspath(path)) / CONFIG_FILE  # type: ignore[arg-type]
+        cfg = Config.load(
+            toml if toml is not None and toml.is_file() else None,
+            env=os.environ,
+            **overrides,
         )
-    del create  # meaningful once clusters live on disk
-    cfg = config.with_overrides(**overrides) if config else Config.load(env=os.environ, **overrides)
-    return Cluster(MemoryEngine(), cfg)
+
+    if in_memory:
+        if cfg.engine == "btree":
+            raise ConfigurationError("the btree engine needs a directory: senorita.open('./data')")
+        return Cluster(MemoryEngine(), cfg)
+
+    if cfg.engine == "memory":
+        raise ConfigurationError("engine='memory' keeps nothing on disk; open it without a path")
+    directory = Path(os.fspath(path))  # type: ignore[arg-type]
+    if not (directory / DATA_FILE).exists():
+        if not create:
+            raise ConfigurationError(
+                f"no Senorita cluster at {directory}; pass create=True to create one"
+            )
+        if directory.exists() and (
+            not directory.is_dir()
+            or any(p.name not in (CONFIG_FILE, "LOCK", "LOCK.owner") for p in directory.iterdir())
+        ):
+            raise ConfigurationError(
+                f"{directory} already exists and is not an empty directory or a Senorita "
+                "cluster; choose an empty or new directory"
+            )
+    cloud = _cloud_sync_root(directory)
+    if cloud is not None:
+        warnings.warn(
+            f"{directory} is inside {cloud}, which a cloud service syncs. Syncing a live "
+            "database can corrupt it; keep clusters in a local folder and use backups to "
+            "copy them to synced folders.",
+            CloudSyncWarning,
+            stacklevel=2,
+        )
+    from ..storage.btree import BTreeEngine
+
+    return Cluster(BTreeEngine(directory, create=create, config=cfg), cfg)
 
 
 class Cluster:
@@ -121,6 +185,18 @@ class Cluster:
             "collections": collections,
             "records": records,
         }
+
+    def check(self) -> dict[str, Any]:
+        """Verify storage integrity and return a summary.
+
+        With the ``btree`` engine this checks the structure of every tree (key
+        order, page links, overflow chains) and raises ``CorruptionError`` on
+        any problem.
+        """
+        self._check_open()
+        engine_check = getattr(self._engine, "check", None)
+        trees = engine_check() if engine_check is not None else {}
+        return {"engine": self._engine.name, "ok": True, "trees": len(trees)}
 
     def close(self) -> None:
         """Close the cluster. Idempotent. Later calls raise ``InvalidOperation``."""

@@ -1,9 +1,8 @@
-# M0 is pure Python, so the build backend is hatchling.
-# M1 adds the Rust core (crates/senorita-core) and switches to maturin with
-# `python-source = "python"`; the python/ layout below is already compatible.
+# maturin builds the Rust extension (crates/senorita-python -> senorita._core)
+# and packages it with the Python code in python/.
 [build-system]
-requires = ["hatchling>=1.25"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
 
 [project]
 name = "senorita"
@@ -29,11 +28,11 @@ dev = [
     "mypy>=1.11",
 ]
 
-[tool.hatch.build.targets.wheel]
-packages = ["python/senorita"]
-
-[tool.hatch.build.targets.sdist]
-include = ["python/senorita", "tests", "readme.md"]
+[tool.maturin]
+manifest-path = "crates/senorita-python/Cargo.toml"
+python-source = "python"
+module-name = "senorita._core"
+features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

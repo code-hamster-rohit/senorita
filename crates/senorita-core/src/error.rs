@@ -1,0 +1,52 @@
+//! Engine errors. The Python bindings map each kind to the matching
+//! `senorita` exception (readme section 15).
+
+use std::fmt;
+use std::io;
+
+#[derive(Debug)]
+pub enum Error {
+    /// The operating system reported an I/O error.
+    Io(io::Error),
+    /// Stored bytes failed validation (bad checksum, impossible value).
+    /// Never ignored: the caller must stop and repair.
+    Corruption(String),
+    /// The file is not a Senorita file, or uses an unknown format version.
+    Format(String),
+    /// The caller passed something invalid, such as a page id out of range.
+    InvalidArgument(String),
+    /// Every buffer-pool frame is pinned, so no page can be loaded.
+    PoolExhausted,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Corruption(msg) => write!(f, "corruption detected: {msg}"),
+            Self::Format(msg) => write!(f, "incompatible file: {msg}"),
+            Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Self::PoolExhausted => write!(
+                f,
+                "buffer pool exhausted: every frame is pinned; increase cache_size"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
