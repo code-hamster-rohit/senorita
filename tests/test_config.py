@@ -25,15 +25,37 @@ def test_parse_size_rejects(bad: object) -> None:
 
 def test_defaults() -> None:
     cfg = Config()
-    assert cfg.engine == "memory"
+    assert cfg.engine == "auto"
+    assert cfg.page_size == 16384
+    assert cfg.cache_size == 64 * 2**20
     assert cfg.max_record_size == 16 * 2**20
     assert cfg.max_nesting_depth == 100
     assert cfg.naive_datetime == "reject"
 
 
 def test_planned_engine_gives_a_clear_error() -> None:
-    with pytest.raises(ConfigurationError, match="M1"):
-        Config(engine="btree")
+    with pytest.raises(ConfigurationError, match="M8"):
+        Config(engine="lsm")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"page_size": 1000},
+        {"page_size": 2048},
+        {"page_size": 131072},
+        {"cache_size": 4096},
+        {"wal_segment_size": 1000},
+    ],
+)
+def test_storage_bounds(bad: dict[str, int]) -> None:
+    with pytest.raises(ConfigurationError):
+        Config(**bad)  # type: ignore[arg-type]
+
+
+def test_size_strings_everywhere() -> None:
+    cfg = Config().with_overrides(cache_size="128MiB", page_size="8KiB")
+    assert (cfg.cache_size, cfg.page_size) == (128 * 2**20, 8192)
 
 
 def test_precedence_code_over_env_over_file(tmp_path: Path) -> None:
@@ -76,9 +98,11 @@ def test_depth_bounds(depth: int) -> None:
         Config(max_nesting_depth=depth)
 
 
-def test_open_directory_is_refused_until_m1() -> None:
-    with pytest.raises(ConfigurationError, match="M1"):
-        senorita.open("./data", create=True)
+def test_engine_and_path_must_agree(tmp_path: Path) -> None:
+    with pytest.raises(ConfigurationError, match="needs a directory"):
+        senorita.open(engine="btree")
+    with pytest.raises(ConfigurationError, match="nothing on disk"):
+        senorita.open(tmp_path / "c", create=True, engine="memory")
 
 
 def test_open_memory_with_overrides() -> None:

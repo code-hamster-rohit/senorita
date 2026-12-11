@@ -2,21 +2,24 @@
 
 > A modular, lightweight, secure NoSQL database library for Python. It **creates** local databases and **manages** them for their whole life. You can embed it in your application like SQLite or run it as a small server.
 
-**Status:** milestone **M0 is implemented** in pure Python: the in-memory engine and the synchronous CRUD API for cluster, database, collection and record. Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
+**Status:** milestones **M0 and M1 are implemented**: the synchronous CRUD API for cluster, database, collection and record, on two engines. `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
 
-> **M0 limits:** data lives in memory only. Use `senorita.open()`; opening a directory such as `senorita.open("./data")` raises `ConfigurationError` until the durable engine lands in M1. There are no secondary indexes, async API or multi-record transactions yet.
+> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). A scan copies its whole range, which costs memory for very large collections; real snapshots come with MVCC in M3. One write batch can touch at most `cache_size` worth of pages. There are no secondary indexes, async API or multi-record transactions yet.
 
 ### Development setup
+
+Needs Python 3.11+ and a Rust toolchain ([rustup](https://rustup.rs)); on Windows also the Visual Studio Build Tools with the C++ workload.
 
 ```bash
 python -m venv .venv
 .venv/Scripts/activate            # Windows; on Linux/macOS: source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev]"           # compiles the Rust engine with maturin
 pytest                            # HYPOTHESIS_PROFILE=ci pytest runs 500 examples per property
 ruff check . && ruff format --check . && mypy
+cargo test -p senorita-core       # SENORITA_TEST_SEEDS=200 runs the long randomized crash tests
 ```
 
-Keep test data out of cloud-synced folders. The tests use in-memory clusters and pytest's temporary directories.
+Keep test data out of cloud-synced folders; `senorita.open` warns (`CloudSyncWarning`) when a cluster is inside one. The tests use in-memory clusters and pytest's temporary directories.
 
 ### Supported platforms
 
@@ -530,6 +533,8 @@ Each layer talks only to the layer directly below it, through an interface. This
 The **VFS (virtual file system) layer** is small but essential. Every disk operation goes through it, so tests can inject crashes, torn writes, `fsync` failures and disk-full errors exactly where they want. It also hides the differences between Windows, Linux and macOS.
 
 ### 7.2 On-disk layout
+
+> **M1 layout (implemented):** `data.sdb` (all pages: catalog, collections and a directory of trees), `wal/*.wal`, `LOCK` and `LOCK.owner`, plus an optional `senorita.toml`. The per-database files, keys and audit directories below are the target layout for later milestones.
 
 ```
 data/                              one cluster
@@ -1263,9 +1268,9 @@ Precedence (highest first): **arguments in code → environment variables (`SENO
 # senorita.toml: all values shown are the defaults unless noted
 
 [storage]
-engine = "btree"                 # "btree" | "memory" | "lsm" (Later)
+engine = "auto"                  # "auto" (memory without a path, btree with one) | "memory" | "btree" | "lsm" (Later)
 page_size = "16KiB"              # fixed when the cluster is created
-cache_size = "512MiB"
+cache_size = "64MiB"             # also the most one write batch can touch
 compression = "lz4"              # "none" | "lz4" | "zstd"
 
 [durability]

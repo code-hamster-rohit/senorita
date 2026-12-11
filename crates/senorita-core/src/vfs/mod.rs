@@ -80,7 +80,7 @@ pub trait VfsFile: Send + Sync + Debug {
 }
 
 /// Held while a process owns a cluster. Dropping it releases the lock.
-pub trait VfsLock: Send + Debug {}
+pub trait VfsLock: Send + Sync + Debug {}
 
 /// A file system: real ([`OsVfs`]) or simulated ([`MemVfs`]).
 pub trait Vfs: Send + Sync + Debug {

@@ -123,7 +123,13 @@ def test_stats(cluster: senorita.Cluster) -> None:
     cluster["a"]["x"].insert_many([{}, {}])
     cluster["a"]["y"].insert_one({})
     cluster["b"]["z"].insert_one({"k": "v"})
-    assert cluster.stats() == {"engine": "memory", "databases": 2, "collections": 3, "records": 4}
+    stats = cluster.stats()
+    assert stats["engine"] in ("memory", "btree")
+    assert {k: stats[k] for k in ("databases", "collections", "records")} == {
+        "databases": 2,
+        "collections": 3,
+        "records": 4,
+    }
     assert cluster["a"].stats()["records"] == 3
     stats = cluster["b"]["z"].stats()
     assert stats["records"] == 1 and stats["size_bytes"] > 0

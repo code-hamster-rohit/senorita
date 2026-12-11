@@ -273,6 +273,26 @@ impl BTree {
         })
     }
 
+    /// Number of entries. Walks the leaves without reading any value.
+    pub fn count(&self) -> Result<u64> {
+        let _r = self.read_lock();
+        let (mut id, mut leaf) = self.edge_leaf(true)?;
+        let mut total = 0u64;
+        let limit = self.pager.page_count();
+        for _ in 0..limit {
+            let Node::Leaf { entries, next, .. } = leaf else {
+                return Err(Error::Corruption(format!("page {id} should be a leaf")));
+            };
+            total += entries.len() as u64;
+            if next == 0 {
+                return Ok(total);
+            }
+            id = next;
+            leaf = self.load(id)?;
+        }
+        Err(Error::Corruption("leaf chain loops".into()))
+    }
+
     /// Iterate over every entry in key order.
     pub fn iter(&self) -> Result<Range<'_>> {
         self.range(Bound::Unbounded, Bound::Unbounded, false)
