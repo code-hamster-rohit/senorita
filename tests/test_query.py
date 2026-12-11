@@ -115,9 +115,10 @@ def test_naive_datetime_in_query_follows_policy() -> None:
 
 
 def test_operator_injection_with_and_without_literal(coll: senorita.Collection) -> None:
-    coll.insert_one({"user": "ann", "password": "s3cret"})
+    # A login-style lookup: user name plus an invite code supplied by the client.
+    coll.insert_one({"user": "ann", "invite_code": "example-code"})
     attacker_input: Any = {"$ne": ""}
-    # The unsafe pattern matches any password:
-    assert coll.find_one({"user": "ann", "password": attacker_input}) is not None
+    # The unsafe pattern matches any code:
+    assert coll.find_one({"user": "ann", "invite_code": attacker_input}) is not None
     # literal() turns the input back into a plain value:
-    assert coll.find_one({"user": "ann", "password": literal(attacker_input)}) is None
+    assert coll.find_one({"user": "ann", "invite_code": literal(attacker_input)}) is None

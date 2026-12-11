@@ -43,7 +43,7 @@ def test_precedence_code_over_env_over_file(tmp_path: Path) -> None:
         '[data]\nnaive_datetime = "utc"\n',
         encoding="utf-8",
     )
-    env = {"SENORITA_LIMITS__MAX_NESTING_DEPTH": "40", "SENORITA_ADMIN_PASSWORD": "ignored"}
+    env = {"SENORITA_LIMITS__MAX_NESTING_DEPTH": "40", "SENORITA_APP_NAME": "ignored"}
     cfg = Config.load(toml, env=env, max_record_size="2MiB")
     assert cfg.max_record_size == 2 * 2**20  # code
     assert cfg.max_nesting_depth == 40  # env
