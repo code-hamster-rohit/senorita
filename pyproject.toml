@@ -10,6 +10,8 @@ name = "senorita"
 version = "0.0.1"
 description = "A modular, lightweight, secure NoSQL database library for Python."
 readme = "readme.md"
+# Linux and Windows: 3.11+. macOS: 3.15+ (readme, "Supported platforms").
+# requires-python cannot differ per OS, so the macOS minimum is a support policy.
 requires-python = ">=3.11"
 dependencies = []
 classifiers = [

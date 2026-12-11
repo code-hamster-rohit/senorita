@@ -18,6 +18,16 @@ ruff check . && ruff format --check . && mypy
 
 Keep test data out of cloud-synced folders. The tests use in-memory clusters and pytest's temporary directories.
 
+### Supported platforms
+
+| Operating system | Supported Python versions | Tested in CI |
+|---|---|---|
+| Linux | CPython 3.11+, and free-threaded 3.14t | 3.11, 3.12, 3.13, 3.14, 3.15, 3.14t |
+| Windows | CPython 3.11+ | 3.11, 3.12, 3.13, 3.14, 3.15 |
+| macOS | **CPython 3.15+ only** | 3.15 |
+
+On macOS, only Python 3.15 and newer is supported and tested. pip does not block older versions there (the minimum Python version cannot differ per operating system), but bug reports for macOS on Python below 3.15 are out of scope.
+
 ---
 
 ## Table of contents
@@ -1114,7 +1124,7 @@ The problems this project will hit, and how to solve each one.
 | Network file systems | NFS and SMB locks and `fsync` behave unreliably | Refuse or warn on network paths; use server mode instead |
 | Long paths on Windows | The 260-character `MAX_PATH` limit | Use `\\?\` long-path prefixes internally |
 | Shipping a native extension | Many OS, CPU and Python combinations | `maturin` + `cibuildwheel`, abi3 wheels plus free-threaded wheels, a CI matrix, and the pure-Python fallback engine |
-| Python versions keep moving | New CPython every year | Support every CPython that is not end-of-life (3.11+ at the time of writing); test pre-releases in CI |
+| Python versions keep moving | New CPython every year | Support every CPython that is not end-of-life (3.11+ at the time of writing) on Linux and Windows, and 3.15+ on macOS (see [Supported platforms](#supported-platforms)); test pre-releases in CI |
 
 ### 10.5 Security
 
