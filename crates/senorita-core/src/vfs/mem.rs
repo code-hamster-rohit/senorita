@@ -1,0 +1,564 @@
+//! An in-memory file system that simulates power loss and disk faults.
+//!
+//! It tracks two versions of everything: what the program currently sees,
+//! and what has been made durable by a sync. [`MemVfs::crash`] throws away
+//! what was never synced, the way a power cut does:
+//!
+//! * File data: each unsynced write is split at 512-byte sector boundaries,
+//!   and each sector independently survives or is lost. That produces torn
+//!   writes and out-of-order persistence. Unsynced size changes may or may not
+//!   survive.
+//! * Directory changes (create, rename, remove, mkdir): a journaling file
+//!   system commits metadata in order, so a random *prefix* of the unsynced
+//!   changes survives. A rename is therefore atomic: after a crash the file
+//!   has either its old name or its new one.
+//!
+//! [`Faults`] injects failed syncs, failed writes and a full disk.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io;
+use std::path::{Component, Path};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use super::{OpenMode, Vfs, VfsFile, VfsLock, locked_error};
+
+const SECTOR: u64 = 512;
+
+/// Faults to inject. Counters decrease each time a fault fires.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Faults {
+    /// Fail this many upcoming syncs (`sync_data`, `sync_all`, `sync_dir`).
+    pub fail_syncs: u32,
+    /// Fail this many upcoming writes.
+    pub fail_writes: u32,
+    /// Total bytes all files may hold; growing past it fails with `StorageFull`.
+    pub space_limit: Option<u64>,
+}
+
+/// What a simulated crash keeps.
+#[derive(Clone, Copy, Debug)]
+pub enum Crash {
+    /// Random, but reproducible from the seed: some unsynced changes survive.
+    Random(u64),
+    /// The worst case: every unsynced change is lost.
+    LoseUnsynced,
+    /// The luckiest case: every unsynced change survives.
+    KeepUnsynced,
+}
+
+/// A simulated file system. Clones share the same state, like two handles to
+/// one disk.
+#[derive(Clone, Debug, Default)]
+pub struct MemVfs {
+    state: Arc<Mutex<State>>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    generation: u64,
+    next_inode: u64,
+    inodes: HashMap<u64, Inode>,
+    durable_ns: Namespace,
+    current_ns: Namespace,
+    pending_ns: Vec<NsOp>,
+    locks: HashSet<String>,
+    faults: Faults,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Namespace {
+    files: BTreeMap<String, u64>,
+    dirs: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+enum NsOp {
+    Create(String, u64),
+    Remove(String),
+    Rename(String, String),
+    Mkdir(String),
+}
+
+impl Namespace {
+    fn apply(&mut self, op: &NsOp) {
+        match op {
+            NsOp::Create(path, inode) => {
+                self.files.insert(path.clone(), *inode);
+            }
+            NsOp::Remove(path) => {
+                self.files.remove(path);
+            }
+            NsOp::Rename(from, to) => {
+                if let Some(inode) = self.files.remove(from) {
+                    self.files.insert(to.clone(), inode);
+                }
+            }
+            NsOp::Mkdir(path) => {
+                self.dirs.insert(path.clone());
+            }
+        }
+    }
+
+    fn is_dir(&self, key: &str) -> bool {
+        key.is_empty() || self.dirs.contains(key)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Inode {
+    durable: Vec<u8>,
+    current: Vec<u8>,
+    pending: Vec<DataOp>,
+}
+
+#[derive(Debug)]
+enum DataOp {
+    Write { offset: u64, data: Vec<u8> },
+    SetLen(u64),
+}
+
+/// `splitmix64`: tiny, fast and good enough to pick crash outcomes.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// Decides, during a crash, which unsynced changes survive.
+struct Survival {
+    rng: Option<Rng>,
+    keep_all: bool,
+}
+
+impl Survival {
+    fn new(how: Crash) -> Self {
+        match how {
+            Crash::Random(seed) => Self {
+                rng: Some(Rng(seed)),
+                keep_all: false,
+            },
+            Crash::LoseUnsynced => Self {
+                rng: None,
+                keep_all: false,
+            },
+            Crash::KeepUnsynced => Self {
+                rng: None,
+                keep_all: true,
+            },
+        }
+    }
+
+    fn survives(&mut self) -> bool {
+        match &mut self.rng {
+            Some(rng) => rng.next() & 1 == 1,
+            None => self.keep_all,
+        }
+    }
+
+    /// How many of `n` ordered changes survive.
+    fn prefix(&mut self, n: usize) -> usize {
+        match &mut self.rng {
+            Some(rng) => usize::try_from(rng.next() % (n as u64 + 1)).unwrap_or(n),
+            None if self.keep_all => n,
+            None => 0,
+        }
+    }
+}
+
+fn key(path: &Path) -> io::Result<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "path is not valid UTF-8")
+            })?),
+            Component::CurDir => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "MemVfs paths must be relative, without '..'",
+                ));
+            }
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn parent(key: &str) -> &str {
+    key.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn not_found(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("{what} not found"))
+}
+
+fn write_into(content: &mut Vec<u8>, offset: u64, data: &[u8]) -> io::Result<()> {
+    let start = usize::try_from(offset)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset too large"))?;
+    let end = start + data.len();
+    if content.len() < end {
+        content.resize(end, 0);
+    }
+    content[start..end].copy_from_slice(data);
+    Ok(())
+}
+
+fn to_usize(len: u64) -> io::Result<usize> {
+    usize::try_from(len).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "size too large"))
+}
+
+impl MemVfs {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        // A panic while holding the lock cannot leave the state half-updated in
+        // a way that matters for tests, so recover from poisoning.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Replace the fault settings.
+    pub fn set_faults(&self, faults: Faults) {
+        self.state().faults = faults;
+    }
+
+    /// The current fault settings, including counters already used up.
+    #[must_use]
+    pub fn faults(&self) -> Faults {
+        self.state().faults.clone()
+    }
+
+    /// Simulate a power cut and restart.
+    ///
+    /// Unsynced changes are kept or lost according to `how`. All open file
+    /// handles and locks become invalid, as they would after a reboot.
+    pub fn crash(&self, how: Crash) {
+        let mut st = self.state();
+        let mut survival = Survival::new(how);
+
+        let kept = survival.prefix(st.pending_ns.len());
+        let mut ns = st.durable_ns.clone();
+        for op in &st.pending_ns[..kept] {
+            ns.apply(op);
+        }
+        st.durable_ns = ns.clone();
+        st.current_ns = ns;
+        st.pending_ns.clear();
+
+        let mut ids: Vec<u64> = st.inodes.keys().copied().collect();
+        ids.sort_unstable(); // deterministic for a given seed
+        for id in ids {
+            let inode = st.inodes.get_mut(&id).expect("inode listed above");
+            let mut content = inode.durable.clone();
+            for op in &inode.pending {
+                match op {
+                    DataOp::Write { offset, data } => {
+                        let mut pos = 0usize;
+                        while pos < data.len() {
+                            let at = offset + pos as u64;
+                            let to_boundary = (at / SECTOR + 1) * SECTOR - at;
+                            let end = data
+                                .len()
+                                .min(pos + usize::try_from(to_boundary).unwrap_or(usize::MAX));
+                            if survival.survives() {
+                                // Offsets were validated when the write happened.
+                                let _ = write_into(&mut content, at, &data[pos..end]);
+                            }
+                            pos = end;
+                        }
+                    }
+                    DataOp::SetLen(len) => {
+                        if survival.survives() {
+                            content.resize(usize::try_from(*len).unwrap_or(content.len()), 0);
+                        }
+                    }
+                }
+            }
+            inode.current.clone_from(&content);
+            inode.durable = content;
+            inode.pending.clear();
+        }
+
+        st.generation += 1;
+        st.locks.clear();
+    }
+}
+
+impl State {
+    fn take_sync_fault(&mut self) -> io::Result<()> {
+        if self.faults.fail_syncs > 0 {
+            self.faults.fail_syncs -= 1;
+            return Err(io::Error::other("injected fsync failure"));
+        }
+        Ok(())
+    }
+
+    fn used_space(&self) -> u64 {
+        self.inodes.values().map(|i| i.current.len() as u64).sum()
+    }
+
+    fn check_space(&self, inode: u64, new_len: u64) -> io::Result<()> {
+        if let Some(limit) = self.faults.space_limit {
+            let current = self
+                .inodes
+                .get(&inode)
+                .map_or(0, |i| i.current.len() as u64);
+            if new_len > current && self.used_space() - current + new_len > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected disk full",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct MemFile {
+    vfs: MemVfs,
+    inode: u64,
+    generation: u64,
+}
+
+impl MemFile {
+    fn with_inode<T>(&self, f: impl FnOnce(&mut State) -> io::Result<T>) -> io::Result<T> {
+        let mut st = self.vfs.state();
+        if st.generation != self.generation {
+            return Err(io::Error::other(
+                "stale file handle: the simulated machine crashed",
+            ));
+        }
+        f(&mut st)
+    }
+}
+
+impl VfsFile for MemFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.with_inode(|st| {
+            let content = &st.inodes[&self.inode].current;
+            let Ok(start) = usize::try_from(offset) else {
+                return Ok(0);
+            };
+            if start >= content.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(content.len() - start);
+            buf[..n].copy_from_slice(&content[start..start + n]);
+            Ok(n)
+        })
+    }
+
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        self.with_inode(|st| {
+            if st.faults.fail_writes > 0 {
+                st.faults.fail_writes -= 1;
+                return Err(io::Error::other("injected write failure"));
+            }
+            let end = offset
+                .checked_add(buf.len() as u64)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
+            let current_len = st.inodes[&self.inode].current.len() as u64;
+            st.check_space(self.inode, end.max(current_len))?;
+            let inode = st.inodes.get_mut(&self.inode).expect("open inode exists");
+            write_into(&mut inode.current, offset, buf)?;
+            inode.pending.push(DataOp::Write {
+                offset,
+                data: buf.to_vec(),
+            });
+            Ok(())
+        })
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        self.with_inode(|st| Ok(st.inodes[&self.inode].current.len() as u64))
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.with_inode(|st| {
+            let new_len = to_usize(len)?;
+            st.check_space(self.inode, len)?;
+            let inode = st.inodes.get_mut(&self.inode).expect("open inode exists");
+            inode.current.resize(new_len, 0);
+            inode.pending.push(DataOp::SetLen(len));
+            Ok(())
+        })
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        self.with_inode(|st| {
+            st.take_sync_fault()?;
+            let inode = st.inodes.get_mut(&self.inode).expect("open inode exists");
+            inode.durable.clone_from(&inode.current);
+            inode.pending.clear();
+            Ok(())
+        })
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        self.sync_data()
+    }
+}
+
+#[derive(Debug)]
+struct MemLock {
+    vfs: MemVfs,
+    key: String,
+    generation: u64,
+}
+
+impl VfsLock for MemLock {}
+
+impl Drop for MemLock {
+    fn drop(&mut self) {
+        let mut st = self.vfs.state();
+        if st.generation == self.generation {
+            st.locks.remove(&self.key);
+        }
+    }
+}
+
+impl Vfs for MemVfs {
+    fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Box<dyn VfsFile>> {
+        let key = key(path)?;
+        let mut st = self.state();
+        if !st.current_ns.is_dir(parent(&key)) {
+            return Err(not_found("parent directory"));
+        }
+        if st.current_ns.dirs.contains(&key) {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "path is a directory",
+            ));
+        }
+        let inode = match (st.current_ns.files.get(&key).copied(), mode) {
+            (Some(_), OpenMode::CreateNew) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "file already exists",
+                ));
+            }
+            (Some(inode), _) => inode,
+            (None, OpenMode::Open) => return Err(not_found("file")),
+            (None, _) => {
+                st.next_inode += 1;
+                let inode = st.next_inode;
+                st.inodes.insert(inode, Inode::default());
+                st.current_ns.files.insert(key.clone(), inode);
+                st.pending_ns.push(NsOp::Create(key, inode));
+                inode
+            }
+        };
+        Ok(Box::new(MemFile {
+            vfs: self.clone(),
+            inode,
+            generation: st.generation,
+        }))
+    }
+
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        let key = key(path)?;
+        let st = self.state();
+        Ok(st.current_ns.files.contains_key(&key) || st.current_ns.is_dir(&key))
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        let key = key(path)?;
+        let mut st = self.state();
+        if st.current_ns.files.remove(&key).is_none() {
+            return Err(not_found("file"));
+        }
+        st.pending_ns.push(NsOp::Remove(key));
+        Ok(())
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let (from, to) = (key(from)?, key(to)?);
+        let mut st = self.state();
+        if !st.current_ns.is_dir(parent(&to)) {
+            return Err(not_found("target directory"));
+        }
+        let Some(inode) = st.current_ns.files.remove(&from) else {
+            return Err(not_found("file"));
+        };
+        st.current_ns.files.insert(to.clone(), inode);
+        st.pending_ns.push(NsOp::Rename(from, to));
+        Ok(())
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        let key = key(path)?;
+        let mut st = self.state();
+        let mut prefix = String::new();
+        for part in key.split('/').filter(|p| !p.is_empty()) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if st.current_ns.files.contains_key(&prefix) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "a file is in the way",
+                ));
+            }
+            if st.current_ns.dirs.insert(prefix.clone()) {
+                st.pending_ns.push(NsOp::Mkdir(prefix.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<String>> {
+        let key = key(path)?;
+        let st = self.state();
+        if !st.current_ns.is_dir(&key) {
+            return Err(not_found("directory"));
+        }
+        let ns = &st.current_ns;
+        let mut names: Vec<String> = ns
+            .files
+            .keys()
+            .chain(ns.dirs.iter())
+            .filter(|entry| parent(entry) == key)
+            .map(|entry| entry.rsplit('/').next().unwrap_or(entry).to_string())
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        let key = key(path)?;
+        let mut st = self.state();
+        if !st.current_ns.is_dir(&key) {
+            return Err(not_found("directory"));
+        }
+        st.take_sync_fault()?;
+        // Like a journal commit, this makes every earlier metadata change durable.
+        st.durable_ns = st.current_ns.clone();
+        st.pending_ns.clear();
+        Ok(())
+    }
+
+    fn try_lock(&self, path: &Path, _owner: &str) -> io::Result<Box<dyn VfsLock>> {
+        let key = key(path)?;
+        let mut st = self.state();
+        if !st.locks.insert(key.clone()) {
+            return Err(locked_error(path, ""));
+        }
+        Ok(Box::new(MemLock {
+            vfs: self.clone(),
+            key,
+            generation: st.generation,
+        }))
+    }
+}
