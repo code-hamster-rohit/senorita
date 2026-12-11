@@ -11,3 +11,5 @@ dist/
 .coverage
 htmlcov/
 target/
+*.pyd
+*.so

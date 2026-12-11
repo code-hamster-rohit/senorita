@@ -1,0 +1,19 @@
+[package]
+name = "senorita-python"
+description = "Python bindings for the Senorita engine (the senorita._core extension)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = "0.30"
+senorita-core = { path = "../senorita-core" }
+
+[lints]
+workspace = true

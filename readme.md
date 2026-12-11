@@ -1188,9 +1188,10 @@ senorita/
 |-- CHANGELOG.md
 |-- LICENSE
 |-- crates/
-|   `-- senorita-core/              # Rust engine
+|   |-- senorita-python/            # PyO3 bindings only: builds the senorita._core extension
+|   `-- senorita-core/              # Rust engine, no Python dependency (cargo test runs anywhere)
 |       `-- src/
-|           |-- lib.rs              # PyO3 module: the Python-facing bindings only
+|           |-- checksum.rs         # CRC32C for pages and WAL records
 |           |-- vfs/                # OS file layer, fault-injecting VFS, in-memory VFS
 |           |-- pager/              # pages, buffer pool, free list
 |           |-- btree/              # B+tree, overflow pages, bulk loader
