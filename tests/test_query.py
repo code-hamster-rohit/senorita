@@ -1,0 +1,124 @@
+"""Filter operators."""
+
+from __future__ import annotations
+
+import datetime as dt
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+import senorita
+from senorita.errors import ResourceLimitExceeded, ValidationError
+from senorita.query import compile_filter, literal
+
+DOCS: list[dict[str, Any]] = [
+    {"_id": 1, "name": "ann", "age": 30, "tags": ["a", "b"], "addr": {"city": "Pune"}},
+    {"_id": 2, "name": "bob", "age": 25.5, "tags": ["b"], "addr": {"city": "Goa"}, "vip": True},
+    {"_id": 3, "name": "cy", "age": "unknown", "tags": [], "items": [{"sku": "x", "qty": 2}]},
+    {
+        "_id": 4,
+        "name": "di",
+        "age": None,
+        "items": [{"sku": "y", "qty": 5}, {"sku": "x", "qty": 1}],
+    },
+    {
+        "_id": 5,
+        "name": "ed",
+        "age": Decimal("40"),
+        "joined": dt.datetime(2026, 1, 1, tzinfo=dt.UTC),
+    },
+]
+
+
+def ids(spec: Any) -> list[int]:
+    pred = compile_filter(spec)
+    return [d["_id"] for d in DOCS if pred(d)]
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ({}, [1, 2, 3, 4, 5]),
+        ({"name": "ann"}, [1]),
+        ({"age": 30.0}, [1]),  # numbers compare by value
+        ({"age": {"$gt": 26}}, [1, 5]),  # bracketing: "unknown" and None are not numbers
+        ({"age": {"$gte": 25.5, "$lt": 40}}, [2, 1][::-1]),
+        ({"age": {"$lte": 30}}, [1, 2]),
+        ({"age": {"$ne": 30}}, [2, 3, 4, 5]),
+        ({"age": {"$in": [30, "unknown"]}}, [1, 3]),
+        ({"age": {"$nin": [30, "unknown"]}}, [2, 4, 5]),
+        ({"age": None}, [4]),
+        ({"vip": None}, [1, 3, 4, 5]),  # null matches missing fields
+        ({"vip": {"$exists": True}}, [2]),
+        ({"vip": {"$exists": False}}, [1, 3, 4, 5]),
+        ({"addr.city": "Goa"}, [2]),
+        ({"addr": {"city": "Pune"}}, [1]),  # whole-dict equality
+        ({"tags": "b"}, [1, 2]),  # array contains
+        ({"tags": ["b"]}, [2]),  # whole-array equality
+        ({"tags": {"$all": ["a", "b"]}}, [1]),
+        ({"tags": {"$size": 0}}, [3]),
+        ({"items.sku": "x"}, [3, 4]),  # path through an array of dicts
+        ({"items.0.sku": "y"}, [4]),
+        ({"items": {"$elemMatch": {"sku": "x", "qty": {"$gt": 1}}}}, [3]),
+        ({"tags": {"$elemMatch": {"$eq": "a"}}}, [1]),
+        ({"age": {"$not": {"$gt": 26}}}, [2, 3, 4]),
+        ({"$or": [{"name": "ann"}, {"vip": True}]}, [1, 2]),
+        ({"$and": [{"tags": "b"}, {"age": {"$lt": 30}}]}, [2]),
+        ({"$nor": [{"name": "ann"}, {"age": None}]}, [2, 3, 5]),
+        ({"age": {"$type": "string"}}, [3]),
+        ({"age": {"$type": ["decimal", "float"]}}, [2, 5]),
+        ({"joined": {"$gt": dt.datetime(2025, 1, 1, tzinfo=dt.UTC)}}, [5]),
+        ({"name": literal({"$ne": ""})}, []),  # injection attempt stays a plain value
+        ({"tags": {"$all": []}}, []),
+    ],
+)
+def test_operators(spec: Any, expected: list[int]) -> None:
+    assert ids(spec) == sorted(expected)
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        ("not a dict", "must be a dict"),
+        ({"a": {"$gt": 1, "b": 2}}, "cannot mix"),
+        ({"a": {"$bogus": 1}}, "unknown operator"),
+        ({"$where": "this.a > 1"}, "never runs code"),
+        ({"a": {"$regex": "x"}}, "M2"),
+        ({"$or": []}, "non-empty list"),
+        ({"a": {"$in": 5}}, "needs a list"),
+        ({"a": {"$size": -1}}, "non-negative"),
+        ({"a": {"$type": "spaceship"}}, "unknown \\$type"),
+        ({"a": {"$not": 5}}, "operator dict"),
+        ({"a..b": 1}, "invalid field path"),
+        ({"a": {"$exists": "yes"}}, "true or false"),
+    ],
+)
+def test_invalid_filters(spec: Any, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        compile_filter(spec)
+
+
+def test_filter_depth_limit() -> None:
+    spec: dict[str, Any] = {"a": 1}
+    for _ in range(150):
+        spec = {"$and": [spec]}
+    with pytest.raises(ResourceLimitExceeded):
+        compile_filter(spec)
+
+
+def test_naive_datetime_in_query_follows_policy() -> None:
+    with pytest.raises(ValidationError):
+        compile_filter({"t": dt.datetime(2026, 1, 1)})
+    pred = compile_filter({"t": dt.datetime(2026, 1, 1)}, naive="utc")
+    assert pred({"t": dt.datetime(2026, 1, 1, tzinfo=dt.UTC)})
+
+
+def test_operator_injection_with_and_without_literal(coll: senorita.Collection) -> None:
+    # A login-style lookup: user name plus an invite code supplied by the client.
+    coll.insert_one({"user": "ann", "invite_code": "example-code"})
+    attacker_input: Any = {"$ne": ""}
+    # The unsafe pattern matches any code:
+    assert coll.find_one({"user": "ann", "invite_code": attacker_input}) is not None
+    # literal() turns the input back into a plain value:
+    assert coll.find_one({"user": "ann", "invite_code": literal(attacker_input)}) is None

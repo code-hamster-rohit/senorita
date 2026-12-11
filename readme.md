@@ -2,7 +2,31 @@
 
 > A modular, lightweight, secure NoSQL database library for Python. It **creates** local databases and **manages** them for their whole life. You can embed it in your application like SQLite or run it as a small server.
 
-**Status:** design phase. This README is the specification and the build guide. The APIs shown are the target design and are not implemented yet. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
+**Status:** milestone **M0 is implemented** in pure Python: the in-memory engine and the synchronous CRUD API for cluster, database, collection and record. Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
+
+> **M0 limits:** data lives in memory only. Use `senorita.open()`; opening a directory such as `senorita.open("./data")` raises `ConfigurationError` until the durable engine lands in M1. There are no secondary indexes, async API or multi-record transactions yet.
+
+### Development setup
+
+```bash
+python -m venv .venv
+.venv/Scripts/activate            # Windows; on Linux/macOS: source .venv/bin/activate
+pip install -e ".[dev]"
+pytest                            # HYPOTHESIS_PROFILE=ci pytest runs 500 examples per property
+ruff check . && ruff format --check . && mypy
+```
+
+Keep test data out of cloud-synced folders. The tests use in-memory clusters and pytest's temporary directories.
+
+### Supported platforms
+
+| Operating system | Supported Python versions | Tested in CI |
+|---|---|---|
+| Linux | CPython 3.11+, and free-threaded 3.14t | 3.11, 3.12, 3.13, 3.14, 3.15, 3.14t |
+| Windows | CPython 3.11+ | 3.11, 3.12, 3.13, 3.14, 3.15 |
+| macOS | CPython 3.11+ | 3.15 |
+
+macOS runners on GitHub are scarce, so pull requests test macOS on Python 3.15 only. Python 3.11–3.14 on macOS are supported but not tested on every change. They passed in the first full CI run, and Linux and Windows test every version.
 
 ---
 
@@ -152,23 +176,27 @@ import senorita
 
 # Creates ./data if missing (create=True), otherwise opens it.
 with senorita.open("./data", create=True) as cluster:
-    shop = cluster.database("shop")            # or cluster["shop"]; created on first write
-    products = shop.collection("products")     # or shop["products"]
+    shop = cluster.database("shop")  # or cluster["shop"]; created on first write
+    products = shop.collection("products")  # or shop["products"]
 
     # Create
     res = products.insert_one({"name": "Laptop", "price": 999.0, "tags": ["tech"], "stock": 5})
-    print(res.inserted_id)                     # UUIDv7 by default (time-ordered)
+    print(res.inserted_id)  # UUIDv7 by default (time-ordered)
 
-    products.insert_many([
-        {"name": "Mouse", "price": 19.9, "tags": ["tech"], "stock": 50},
-        {"name": "Desk", "price": 249.0, "tags": ["home"], "stock": 0},
-    ])
+    products.insert_many(
+        [
+            {"name": "Mouse", "price": 19.9, "tags": ["tech"], "stock": 50},
+            {"name": "Desk", "price": 249.0, "tags": ["home"], "stock": 0},
+        ]
+    )
 
     # Read
     laptop = products.find_one({"name": "Laptop"})
-    cheap = (products.find({"price": {"$lt": 100}}, projection={"name": 1, "price": 1})
-                     .sort("price")
-                     .limit(10))
+    cheap = (
+        products.find({"price": {"$lt": 100}}, projection={"name": 1, "price": 1})
+        .sort("price")
+        .limit(10)
+    )
     for record in cheap:
         print(record)
 
@@ -204,6 +232,7 @@ products.find((F.price < 100) & F.tags.contains("tech")).sort(-F.price)
 import asyncio
 import senorita
 
+
 async def main() -> None:
     async with senorita.open_async("./data") as cluster:
         orders = cluster["shop"]["orders"]
@@ -214,7 +243,10 @@ async def main() -> None:
 
         # Many concurrent operations are safe: the engine handles concurrency control.
         ids = [o["_id"] async for o in orders.find({"status": "pending"})]
-        await asyncio.gather(*(orders.update_one({"_id": i}, {"$set": {"seen": True}}) for i in ids))
+        await asyncio.gather(
+            *(orders.update_one({"_id": i}, {"$set": {"seen": True}}) for i in ids)
+        )
+
 
 asyncio.run(main())
 ```
@@ -228,14 +260,16 @@ with cluster.transaction() as txn:
     accounts.update_one({"_id": "alice"}, {"$inc": {"balance": -100}})
     accounts.update_one({"_id": "bob"}, {"$inc": {"balance": 100}})
 
+
 # When two transactions modify the same record, the second one to commit raises
 # senorita.WriteConflict. run_transaction re-runs the function for you.
 def transfer(txn, src: str, dst: str, amount: int) -> None:
     accounts = txn["bank"]["accounts"]
     if accounts.find_one({"_id": src})["balance"] < amount:
-        raise ValueError("insufficient funds")      # rolls back, is not retried
+        raise ValueError("insufficient funds")  # rolls back, is not retried
     accounts.update_one({"_id": src}, {"$inc": {"balance": -amount}})
     accounts.update_one({"_id": dst}, {"$inc": {"balance": amount}})
+
 
 cluster.run_transaction(transfer, "alice", "bob", 100, max_retries=5)
 
@@ -253,7 +287,7 @@ import senorita
 cluster = senorita.open(
     "./secure-data",
     create=True,
-    encryption=senorita.Encryption(key_provider="keyring"),   # or "passphrase", "env", a KMS plugin
+    encryption=senorita.Encryption(key_provider="keyring"),  # or "passphrase", "env", a KMS plugin
     auth=senorita.Credentials("admin", os.environ["SENORITA_ADMIN_PASSWORD"]),
 )
 
@@ -266,7 +300,7 @@ admin.create_user(
     "alice",
     password=os.environ["ALICE_PASSWORD"],
     roles=["order_analyst", senorita.roles.read_write("crm")],
-    allowed_ips=["10.0.0.0/8"],             # enforced in server mode
+    allowed_ips=["10.0.0.0/8"],  # enforced in server mode
 )
 ```
 
@@ -285,16 +319,19 @@ senorita serve ./data \
 import os
 import senorita
 
-client = senorita.connect("senorita://alice@db.internal:7707/?tls=true",
-                          password=os.environ["SENORITA_PASSWORD"])
-orders = client["shop"]["orders"]           # same API as embedded mode
+client = senorita.connect(
+    "senorita://alice@db.internal:7707/?tls=true", password=os.environ["SENORITA_PASSWORD"]
+)
+orders = client["shop"]["orders"]  # same API as embedded mode
 ```
 
 ### Backup, restore and maintenance
 
 ```python
-cluster.backup("./backups/full-2026-12-10")                    # online and consistent; writes keep flowing
-cluster.backup("./backups/incr-2026-12-11", incremental=True)  # only pages changed since the last backup
+cluster.backup("./backups/full-2026-12-10")  # online and consistent; writes keep flowing
+cluster.backup(
+    "./backups/incr-2026-12-11", incremental=True
+)  # only pages changed since the last backup
 senorita.restore("./backups/full-2026-12-10", "./restored", verify=True)
 ```
 
@@ -573,16 +610,18 @@ Everything above the engine is expressed as ordered byte keys. The interface sta
 
 ```python
 class StorageEngine(Protocol):
-    def snapshot(self) -> Snapshot: ...                      # consistent read view
+    def snapshot(self) -> Snapshot: ...  # consistent read view
     def apply(self, batch: WriteBatch, *, sync: bool) -> Lsn: ...  # atomic and durable
     def checkpoint(self) -> None: ...
     def backup(self, dest: Path, *, since: Lsn | None = None) -> BackupManifest: ...
     def close(self) -> None: ...
 
+
 class Snapshot(Protocol):
     def get(self, tree: TreeId, key: bytes) -> bytes | None: ...
-    def scan(self, tree: TreeId, lo: bytes | None, hi: bytes | None,
-             *, reverse: bool = False) -> Iterator[tuple[bytes, bytes]]: ...
+    def scan(
+        self, tree: TreeId, lo: bytes | None, hi: bytes | None, *, reverse: bool = False
+    ) -> Iterator[tuple[bytes, bytes]]: ...
 ```
 
 **How data maps onto keys:**
@@ -715,7 +754,7 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 ```python
 class AsyncCollection:
     async def insert_one(self, doc: Mapping[str, Any]) -> InsertOneResult:
-        return await self._cluster._run(self._sync.insert_one, doc)   # dedicated executor
+        return await self._cluster._run(self._sync.insert_one, doc)  # dedicated executor
 ```
 
 **Faster path (v1.0):** the Rust core runs its own async runtime (tokio), and its futures are exposed as Python awaitables through `pyo3-async-runtimes`. This avoids a thread hop per operation and gives the server and client one I/O stack.
@@ -1085,7 +1124,7 @@ The problems this project will hit, and how to solve each one.
 | Network file systems | NFS and SMB locks and `fsync` behave unreliably | Refuse or warn on network paths; use server mode instead |
 | Long paths on Windows | The 260-character `MAX_PATH` limit | Use `\\?\` long-path prefixes internally |
 | Shipping a native extension | Many OS, CPU and Python combinations | `maturin` + `cibuildwheel`, abi3 wheels plus free-threaded wheels, a CI matrix, and the pure-Python fallback engine |
-| Python versions keep moving | New CPython every year | Support every CPython that is not end-of-life (3.11+ at the time of writing); test pre-releases in CI |
+| Python versions keep moving | New CPython every year | Support every CPython that is not end-of-life (3.11+ at the time of writing; see [Supported platforms](#supported-platforms)); test pre-releases in CI |
 
 ### 10.5 Security
 
@@ -1243,6 +1282,9 @@ query_timeout = "30s"
 sort_memory_limit = "100MiB"
 max_concurrent_ops = 1024
 
+[data]
+naive_datetime = "reject"        # "reject" | "utc": how datetimes without a timezone are treated
+
 [security]
 auth = true                      # always on in server mode
 strict_values = true             # refuse "$" operators in value positions
@@ -1286,6 +1328,7 @@ Every exception carries a stable numeric `.code` (identical over the wire) and a
 ```
 SenoritaError
 |-- ConfigurationError
+|-- InvalidOperation                        closed cluster, cursor changed after iteration started
 |-- NetworkError
 |   |-- OperationTimeout                   retryable
 |   `-- CommitOutcomeUnknown               retry only with an idempotency key
@@ -1294,6 +1337,7 @@ SenoritaError
 |-- NotFound
 |   |-- DatabaseNotFound
 |   `-- CollectionNotFound
+|-- AlreadyExistsError                      explicit create or rename onto a taken name
 |-- ValidationError                         bad query, bad update, validator failure
 |-- DuplicateKeyError                       unique index violation
 |-- TransactionError

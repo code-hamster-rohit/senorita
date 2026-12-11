@@ -1,0 +1,315 @@
+"""Update operators (readme section 6.3).
+
+Supported: ``$set $unset $inc $mul $min $max $rename $currentDate $setOnInsert``
+and the array operators ``$push`` (with ``$each``, ``$position``, ``$slice``),
+``$addToSet`` (with ``$each``), ``$pull`` and ``$pop``.
+
+``compile_update`` validates the whole update once and returns a function that
+applies it to a decoded record in place.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+from collections.abc import Callable, Mapping, MutableMapping
+from decimal import Decimal
+from typing import Any
+
+from ..codec import NaivePolicy
+from ..errors import ValidationError
+from ..keys import encode_key
+from .filter import Literal, compile_filter, is_operator_dict
+from .paths import split_path
+
+__all__ = ["Updater", "compile_update"]
+
+Updater = Callable[[dict[str, Any], bool], None]
+"""``updater(doc, is_insert)`` mutates ``doc`` in place."""
+
+_OPERATORS = (
+    "$set",
+    "$unset",
+    "$inc",
+    "$mul",
+    "$min",
+    "$max",
+    "$rename",
+    "$currentDate",
+    "$setOnInsert",
+    "$push",
+    "$addToSet",
+    "$pull",
+    "$pop",
+)
+
+_Step = Callable[[dict[str, Any], bool], None]
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
+
+
+def _arith(a: Any, b: Any, op: str) -> Any:
+    if isinstance(a, Decimal) or isinstance(b, Decimal):
+        a, b = Decimal(a), Decimal(b)  # exact for ints and floats
+    return a + b if op == "$inc" else a * b
+
+
+def compile_update(spec: Any, *, naive: NaivePolicy = "reject") -> Updater:
+    if not isinstance(spec, Mapping) or not spec:
+        raise ValidationError(
+            "an update must be a non-empty dict of operators, e.g. {'$set': {...}}"
+        )
+    for op in spec:
+        if not (isinstance(op, str) and op.startswith("$")):
+            raise ValidationError(
+                f"update key {op!r} is not an operator; use {{'$set': ...}}, or replace_one() "
+                "to replace a whole record"
+            )
+        if op not in _OPERATORS:
+            raise ValidationError(f"unknown update operator {op!r}")
+
+    steps: list[_Step] = []
+    seen: list[tuple[str, ...]] = []
+
+    def claim(path: Any) -> tuple[str, ...]:
+        parts = split_path(path)
+        if parts[0] == "_id":
+            raise ValidationError("_id is immutable and cannot be updated")
+        for other in seen:
+            shorter = min(len(other), len(parts))
+            if other[:shorter] == parts[:shorter]:
+                raise ValidationError(
+                    f"conflicting update paths {'.'.join(other)!r} and {'.'.join(parts)!r}"
+                )
+        seen.append(parts)
+        return parts
+
+    for op, args in spec.items():
+        if not isinstance(args, Mapping) or not args:
+            raise ValidationError(f"{op} needs a non-empty dict of field paths")
+        for path, arg in args.items():
+            parts = claim(path)
+            steps.append(_compile_step(op, parts, arg, naive, claim))
+
+    def apply(doc: dict[str, Any], is_insert: bool) -> None:
+        for step in steps:
+            step(doc, is_insert)
+
+    return apply
+
+
+def _compile_step(
+    op: str,
+    parts: tuple[str, ...],
+    arg: Any,
+    naive: NaivePolicy,
+    claim: Callable[[Any], tuple[str, ...]],
+) -> _Step:
+    if isinstance(arg, Literal):
+        arg = arg.value
+    if op in ("$set", "$setOnInsert"):
+        only_insert = op == "$setOnInsert"
+
+        def set_(doc: dict[str, Any], is_insert: bool) -> None:
+            if is_insert or not only_insert:
+                _set(doc, parts, arg)
+
+        return set_
+    if op == "$unset":
+        return lambda doc, _: _unset(doc, parts)
+    if op in ("$inc", "$mul"):
+        if not _is_number(arg):
+            raise ValidationError(f"{op} needs a number, got {arg!r}")
+
+        def arith(doc: dict[str, Any], _: bool) -> None:
+            found, current = _get(doc, parts)
+            if not found:
+                _set(doc, parts, arg if op == "$inc" else arg * 0)
+            elif _is_number(current):
+                _set(doc, parts, _arith(current, arg, op))
+            else:
+                raise ValidationError(f"{op} on non-number field {'.'.join(parts)!r}")
+
+        return arith
+    if op in ("$min", "$max"):
+        target = encode_key(arg, naive)
+
+        def minmax(doc: dict[str, Any], _: bool) -> None:
+            found, current = _get(doc, parts)
+            if not found:
+                _set(doc, parts, arg)
+                return
+            ck = encode_key(current, "utc")
+            if (op == "$min" and target < ck) or (op == "$max" and target > ck):
+                _set(doc, parts, arg)
+
+        return minmax
+    if op == "$rename":
+        new_parts = claim(arg)
+
+        def rename(doc: dict[str, Any], _: bool) -> None:
+            found, value = _get(doc, parts)
+            if found:
+                _unset(doc, parts)
+                _set(doc, new_parts, value)
+
+        return rename
+    if op == "$currentDate":
+        if arg is not True and arg != {"$type": "datetime"}:
+            raise ValidationError("$currentDate needs true or {'$type': 'datetime'}")
+        return lambda doc, _: _set(doc, parts, _dt.datetime.now(_dt.UTC))
+    if op in ("$push", "$addToSet"):
+        return _compile_push(op, parts, arg)
+    if op == "$pull":
+        return _compile_pull(parts, arg, naive)
+    # $pop
+    if arg not in (1, -1) or isinstance(arg, bool):
+        raise ValidationError("$pop needs 1 (remove last) or -1 (remove first)")
+
+    def pop(doc: dict[str, Any], _: bool) -> None:
+        found, current = _get(doc, parts)
+        if not found:
+            return
+        if not isinstance(current, list):
+            raise ValidationError(f"$pop on non-list field {'.'.join(parts)!r}")
+        if current:
+            current.pop(-1 if arg == 1 else 0)
+
+    return pop
+
+
+def _compile_push(op: str, parts: tuple[str, ...], arg: Any) -> _Step:
+    position: int | None = None
+    slice_: int | None = None
+    if isinstance(arg, Mapping) and "$each" in arg:
+        allowed = {"$each", "$position", "$slice"} if op == "$push" else {"$each"}
+        extra = set(arg) - allowed
+        if extra:
+            raise ValidationError(f"unsupported {op} modifiers: {sorted(extra)}")
+        items = arg["$each"]
+        if not isinstance(items, (list, tuple)):
+            raise ValidationError("$each needs a list")
+        items = list(items)
+        position = arg.get("$position")
+        slice_ = arg.get("$slice")
+        for name, value in (("$position", position), ("$slice", slice_)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+                raise ValidationError(f"{name} needs an int")
+    else:
+        items = [arg]
+
+    def push(doc: dict[str, Any], _: bool) -> None:
+        found, current = _get(doc, parts)
+        if not found:
+            current = []
+        elif not isinstance(current, list):
+            raise ValidationError(f"{op} on non-list field {'.'.join(parts)!r}")
+        else:
+            current = list(current)
+        if op == "$addToSet":
+            present = {encode_key(v, "utc") for v in current}
+            for item in items:
+                key = encode_key(item, "utc")
+                if key not in present:
+                    present.add(key)
+                    current.append(item)
+        else:
+            if position is None:
+                current.extend(items)
+            else:
+                current[position:position] = items
+            if slice_ is not None:
+                current = current[slice_:] if slice_ < 0 else current[:slice_]
+        _set(doc, parts, current)
+
+    return push
+
+
+def _compile_pull(parts: tuple[str, ...], arg: Any, naive: NaivePolicy) -> _Step:
+    if is_operator_dict(arg):
+        cond = compile_filter({"e": arg}, naive=naive)
+
+        def matches(element: Any) -> bool:
+            return cond({"e": element})
+    elif isinstance(arg, Mapping):
+        sub = compile_filter(arg, naive=naive)
+
+        def matches(element: Any) -> bool:
+            return isinstance(element, Mapping) and sub(element)
+    else:
+        target = encode_key(arg, naive)
+
+        def matches(element: Any) -> bool:
+            return encode_key(element, "utc") == target
+
+    def pull(doc: dict[str, Any], _: bool) -> None:
+        found, current = _get(doc, parts)
+        if not found:
+            return
+        if not isinstance(current, list):
+            raise ValidationError(f"$pull on non-list field {'.'.join(parts)!r}")
+        _set(doc, parts, [e for e in current if not matches(e)])
+
+    return pull
+
+
+# --- path helpers -----------------------------------------------------------
+
+
+def _get(doc: Any, parts: tuple[str, ...]) -> tuple[bool, Any]:
+    value = doc
+    for part in parts:
+        if isinstance(value, Mapping) and part in value:
+            value = value[part]
+        elif isinstance(value, list) and part.isdigit() and int(part) < len(value):
+            value = value[int(part)]
+        else:
+            return False, None
+    return True, value
+
+
+def _set(doc: dict[str, Any], parts: tuple[str, ...], value: Any) -> None:
+    container: Any = doc
+    for i, part in enumerate(parts[:-1]):
+        nxt: Any
+        if isinstance(container, MutableMapping):
+            nxt = container.get(part)
+            if nxt is None:
+                nxt = container[part] = {}
+        elif isinstance(container, list) and part.isdigit():
+            index = int(part)
+            container.extend([None] * (index + 1 - len(container)))
+            nxt = container[index]
+            if nxt is None:
+                nxt = container[index] = {}
+        else:
+            raise _blocked(parts, i)
+        container = nxt
+    last = parts[-1]
+    if isinstance(container, MutableMapping):
+        container[last] = value
+    elif isinstance(container, list) and last.isdigit():
+        index = int(last)
+        container.extend([None] * (index + 1 - len(container)))
+        container[index] = value
+    else:
+        raise _blocked(parts, len(parts) - 1)
+
+
+def _unset(doc: dict[str, Any], parts: tuple[str, ...]) -> None:
+    found, container = _get(doc, parts[:-1]) if len(parts) > 1 else (True, doc)
+    if not found:
+        return
+    last = parts[-1]
+    if isinstance(container, MutableMapping):
+        container.pop(last, None)
+    elif isinstance(container, list) and last.isdigit() and int(last) < len(container):
+        container[int(last)] = None  # keeps the positions of the other elements
+
+
+def _blocked(parts: tuple[str, ...], i: int) -> ValidationError:
+    return ValidationError(
+        f"cannot update {'.'.join(parts)!r}: {'.'.join(parts[:i]) or 'record'!r} "
+        "is not a dict or list"
+    )

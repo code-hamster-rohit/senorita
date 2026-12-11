@@ -1,0 +1,57 @@
+"""Dot-notation field paths (``"address.city"``, ``"items.0.sku"``)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+from typing import Any
+
+from ..errors import ValidationError
+
+__all__ = ["candidates", "resolve", "split_path"]
+
+
+def split_path(path: object) -> tuple[str, ...]:
+    if not isinstance(path, str) or not path:
+        raise ValidationError(f"field path must be a non-empty str, got {path!r}")
+    parts = tuple(path.split("."))
+    for part in parts:
+        if not part or part.startswith("$"):
+            raise ValidationError(f"invalid field path {path!r}")
+    return parts
+
+
+def resolve(doc: Any, parts: tuple[str, ...]) -> list[Any]:
+    """All values found at ``parts``; empty when the field is missing.
+
+    Arrays are traversed: ``"items.sku"`` collects ``sku`` from every dict in
+    ``items``, and a numeric part such as ``"items.0"`` also indexes the array.
+    """
+    found: list[Any] = []
+    _walk(doc, parts, 0, found)
+    return found
+
+
+def _walk(value: Any, parts: tuple[str, ...], i: int, found: list[Any]) -> None:
+    if i == len(parts):
+        found.append(value)
+        return
+    part = parts[i]
+    if isinstance(value, Mapping):
+        if part in value:
+            _walk(value[part], parts, i + 1, found)
+    elif isinstance(value, list):
+        if part.isdigit():
+            index = int(part)
+            if index < len(value):
+                _walk(value[index], parts, i + 1, found)
+        for element in value:
+            if isinstance(element, Mapping):
+                _walk(element, parts, i, found)
+
+
+def candidates(values: list[Any]) -> Iterator[Any]:
+    """Values to compare against: each value, plus the elements of each array."""
+    for value in values:
+        yield value
+        if isinstance(value, list):
+            yield from value
