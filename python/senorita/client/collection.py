@@ -27,7 +27,7 @@ from ..query.paths import resolve, split_path
 from ..query.shape import compile_projection
 from ..query.update import _set
 from ..storage import Snapshot, TreeId, WriteBatch
-from . import _catalog, _indexes, _planner
+from . import _catalog, _indexes, _ndjson, _planner
 from .aggregation import AggregationCursor
 from .cursor import Cursor
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
@@ -166,6 +166,32 @@ class Collection:
         Leading ``$match``/``$sort``/``$skip``/``$limit`` stages use indexes.
         """
         return AggregationCursor(self, pipeline, hint)
+
+    def export_ndjson(self, target: Any, filter: Filter = None) -> int:
+        """Write matching records as NDJSON (extended JSON) in ``_id`` order.
+
+        ``target`` is a file path or a text file. Memory use stays constant.
+        Returns the number of records written.
+        """
+        return _ndjson.export_ndjson(self, target, filter)
+
+    def import_ndjson(
+        self,
+        source: Any,
+        *,
+        batch_size: int = 1000,
+        mode: str = "insert",
+        start_line: int = 1,
+    ) -> _ndjson.ImportResult:
+        """Insert records from NDJSON (extended JSON), in atomic batches.
+
+        ``mode="replace"`` overwrites existing records by ``_id``. On failure
+        the error notes how many records were imported and the
+        ``start_line`` that resumes after them.
+        """
+        return _ndjson.import_ndjson(
+            self, source, batch_size=batch_size, mode=mode, start_line=start_line
+        )
 
     def count(self, filter: Filter = None) -> int:
         snapshot = self._db.cluster._snapshot()

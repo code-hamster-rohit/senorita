@@ -1,5 +1,6 @@
 """Public client objects: Cluster, Database, Collection, Cursor."""
 
+from ._ndjson import ImportResult
 from .aggregation import AggregationCursor
 from .cluster import CloudSyncWarning, Cluster, open_cluster
 from .collection import Collection
@@ -15,6 +16,7 @@ __all__ = [
     "Cursor",
     "Database",
     "DeleteResult",
+    "ImportResult",
     "InsertManyResult",
     "InsertOneResult",
     "ReturnDocument",

@@ -956,6 +956,8 @@ Pages, WAL records, temp spill files, backups
 
 ### 8.14 Backups, restore and data movement
 
+> **Status (M2):** NDJSON import and export are implemented: `collection.export_ndjson(path_or_file, filter=None)` and `collection.import_ndjson(path_or_file, batch_size=1000, mode="insert" | "replace", start_line=1)`, with the extended JSON in `senorita.ejson` (`$date`, `$dateOnly`, `$decimal`, `$binary`, `$uuid`, `$bigint`, `$float`). Exports stream in `_id` order with constant memory and are written to `<path>.partial`, then renamed, so a failed export never leaves a truncated file. Imports go in atomic batches; an error names the line and the `start_line` that resumes. An export running alongside writes sees each record exactly once but is not a point-in-time copy; that is what the backups below are for. The CLI commands come with M6.
+
 | Kind | How it works | Use it for |
 |---|---|---|
 | **Online physical backup** | Pin a snapshot, copy the data files page by page through the buffer pool, and copy the WAL from the checkpoint up to the snapshot. Writes continue throughout. | Fast full backups and restores |

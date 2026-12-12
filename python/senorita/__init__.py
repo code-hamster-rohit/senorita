@@ -10,6 +10,7 @@ Milestone M0: in-memory engine and the synchronous CRUD API::
         print(products.find_one({"price": {"$lt": 1000}}))
 """
 
+from . import ejson
 from .client import (
     CloudSyncWarning,
     Cluster,
@@ -17,6 +18,7 @@ from .client import (
     Cursor,
     Database,
     DeleteResult,
+    ImportResult,
     InsertManyResult,
     InsertOneResult,
     ReturnDocument,
@@ -43,12 +45,14 @@ __all__ = [
     "Cursor",
     "Database",
     "DeleteResult",
+    "ImportResult",
     "InsertManyResult",
     "InsertOneResult",
     "Literal",
     "ReturnDocument",
     "UpdateResult",
     "__version__",
+    "ejson",
     "literal",
     "open",
     "open_cluster",
