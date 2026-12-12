@@ -151,32 +151,51 @@ fn get_many_and_index_fetch() {
             .collect()
     };
     let (rows, examined) = engine
-        .index_fetch(2, 1, &[range("x", "y"), range("y", "z")], false, false)
+        .index_fetch(
+            2,
+            1,
+            &[range("x", "y"), range("y", "z")],
+            false,
+            false,
+            None,
+        )
         .unwrap();
     assert_eq!(
         (pks(rows), examined),
         (vec!["a".into(), "b".into(), "a".into(), "c".into()], 4)
     );
     let (rows, _) = engine
-        .index_fetch(2, 1, &[range("x", "y"), range("y", "z")], false, true)
+        .index_fetch(2, 1, &[range("x", "y"), range("y", "z")], false, true, None)
         .unwrap();
     assert_eq!(pks(rows), ["a", "b", "c"]); // deduplicated
     let (rows, _) = engine
-        .index_fetch(2, 1, &[range("x", "y"), range("y", "z")], true, false)
+        .index_fetch(2, 1, &[range("x", "y"), range("y", "z")], true, false, None)
         .unwrap();
     assert_eq!(pks(rows), ["c", "a", "b", "a"]); // ranges and entries reversed
     let (rows, examined) = engine
-        .index_fetch(2, 1, &[range("z", "{")], false, false)
+        .index_fetch(2, 1, &[range("z", "{")], false, false, None)
         .unwrap();
     assert_eq!((rows.len(), examined), (0, 1)); // the dangling entry is skipped
     assert_eq!(
         engine
-            .index_fetch(7, 1, &[(None, None)], false, false)
+            .index_fetch(7, 1, &[(None, None)], false, false, None)
             .unwrap()
             .0
             .len(),
         0
     );
+    // The limit counts returned records, after de-duplication.
+    let (rows, _) = engine
+        .index_fetch(
+            2,
+            1,
+            &[range("x", "y"), range("y", "z")],
+            false,
+            true,
+            Some(2),
+        )
+        .unwrap();
+    assert_eq!(pks(rows), ["a", "b"]);
 }
 
 #[test]

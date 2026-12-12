@@ -24,7 +24,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import Any
@@ -217,6 +217,9 @@ class Plan:
     keys: list[bytes] | None = None  # IDHACK
     provides_sort: bool = False
     reverse: bool = False
+    #: Records with equal sort keys already arrive in primary-key order, so no
+    #: regrouping is needed (and a limited read may stop at exactly the limit).
+    ties_in_pk_order: bool = False
     bounds: dict[str, Any] = field(default_factory=dict)
     candidates: list[dict[str, Any]] = field(default_factory=list)
 
@@ -277,6 +280,16 @@ def _sort_order(spec: IndexSpec, constant: set[str], sort_fields: SortFields | N
     return flip == -1
 
 
+def _covers_index(spec: IndexSpec, constant: set[str], sort_fields: SortFields) -> bool:
+    """True if every index field is pinned to one value or is a sort field.
+
+    Index keys end with the primary key, so a forward scan of such an index
+    returns records with equal sort keys in primary-key order already.
+    """
+    sorted_paths = {".".join(parts) for parts, _ in sort_fields}
+    return all(path in constant or path in sorted_paths for path, _ in spec.fields)
+
+
 def _index_plan(
     spec: IndexSpec, found: dict[str, _Bounds], sort_fields: SortFields | None
 ) -> tuple[tuple[Any, ...], Plan] | None:
@@ -333,6 +346,10 @@ def _index_plan(
         ranges=ranges,
         provides_sort=order is not None,
         reverse=bool(order),
+        ties_in_pk_order=order is not None
+        and sort_fields is not None
+        and _covers_index(spec, constant, sort_fields)
+        and (not order or spec.unique),
         bounds=bounds,
     )
 
@@ -427,9 +444,24 @@ def _scan_chunks(
         size = min(size * 2, 4096)
 
 
+Accept = Callable[[bytes, dict[str, Any]], bool]
+"""Whether a record (primary key, decoded record) belongs in the result."""
+
+
 def _source(
-    view: Snapshot, tree: TreeId, plan: Plan, pred: Predicate, stats: Explain
+    view: Snapshot,
+    tree: TreeId,
+    plan: Plan,
+    accept: Accept,
+    stats: Explain,
+    want: int | None = None,
+    run_key: SortKey | None = None,
 ) -> Iterator[Match]:
+    """Accepted records, in the plan's read order.
+
+    ``want``: how many accepted records the caller needs (``None``: all).
+    ``run_key``: the sort key, when a run of equal keys must be read whole.
+    """
     if plan.kind == "IDHACK":
         keys = plan.keys or []
         get_many = getattr(view, "get_many", None)
@@ -439,29 +471,22 @@ def _source(
             if raw is not None:
                 stats.records_examined += 1
                 doc = decode_record(raw)
-                if pred(doc):
+                if accept(pk, doc):
                     yield pk, raw, doc
+        return
+    if not getattr(view, "streaming", True):
+        yield from _bounded(view, tree, plan, accept, stats, want, run_key)
         return
     if plan.kind == "COLLSCAN":
         for lo, hi in plan.ranges:
             for pk, raw in _scan_chunks(view, tree, lo, hi, plan.reverse):
                 stats.records_examined += 1
                 doc = decode_record(raw)
-                if pred(doc):
+                if accept(pk, doc):
                     yield pk, raw, doc
         return
     index = plan.index
     assert index is not None
-    index_fetch = getattr(view, "index_fetch", None)
-    if index_fetch is not None:  # one consistent read of entries and records
-        rows, examined = index_fetch(index.tree, tree, plan.ranges, plan.reverse, index.multikey)
-        stats.keys_examined += examined
-        for pk, raw in rows:
-            stats.records_examined += 1
-            doc = decode_record(raw)
-            if pred(doc):
-                yield pk, raw, doc
-        return
     seen: set[bytes] | None = set() if index.multikey else None
     ranges = reversed(plan.ranges) if plan.reverse else plan.ranges
     for lo, hi in ranges:
@@ -476,8 +501,62 @@ def _source(
                 continue  # deleted since the index entry was read
             stats.records_examined += 1
             doc = decode_record(raw)
-            if pred(doc):
+            if accept(pk, doc):
                 yield pk, raw, doc
+
+
+def _read(
+    view: Snapshot, tree: TreeId, plan: Plan, limit: int | None
+) -> tuple[list[tuple[bytes, bytes]], int]:
+    """At most ``limit`` (primary key, record) pairs in plan order, each range
+    in one engine call; returns them and the index entries examined."""
+    if plan.kind == "COLLSCAN":
+        rows: list[tuple[bytes, bytes]] = []
+        for lo, hi in plan.ranges:
+            left = None if limit is None else limit - len(rows)
+            rows += view.scan(tree, lo, hi, reverse=plan.reverse, limit=left)
+            if limit is not None and len(rows) >= limit:
+                break
+        return rows, 0
+    index = plan.index
+    assert index is not None
+    index_fetch = getattr(view, "index_fetch")  # noqa: B009  (optional capability)
+    rows, examined = index_fetch(index.tree, tree, plan.ranges, plan.reverse, index.multikey, limit)
+    return rows, examined
+
+
+def _bounded(
+    view: Snapshot,
+    tree: TreeId,
+    plan: Plan,
+    accept: Accept,
+    stats: Explain,
+    want: int | None,
+    run_key: SortKey | None,
+) -> Iterator[Match]:
+    """For views without snapshots: the result must come from one consistent
+    read, so read with a limit and, if filtering left too few records (or cut
+    a run of equal sort keys), read again with four times the limit. The
+    worst case costs about twice one full read."""
+    n = None if want is None else want + (1 if run_key is not None else 0)
+    while True:
+        rows, examined = _read(view, tree, plan, n)
+        stats.keys_examined += examined
+        stats.records_examined += len(rows)
+        matches: list[Match] = []
+        for pk, raw in rows:
+            doc = decode_record(raw)
+            if accept(pk, doc):
+                matches.append((pk, raw, doc))
+        if n is None or want is None or len(rows) < n:
+            break  # read everything there is
+        if len(matches) >= want and (
+            run_key is None
+            or (len(matches) > want and run_key(matches[want - 1][2]) != run_key(matches[-1][2]))
+        ):
+            break  # enough records, and the run at the boundary is complete
+        n *= 4
+    yield from matches
 
 
 def _seek(plan: Plan, sort_fields: SortFields | None, pk: bytes) -> Plan:
@@ -528,21 +607,44 @@ def execute(
     key) comes after it; ``sort_fields`` must be set when it is given.
     """
     stats = stats if stats is not None else explain_of(plan)
-    if after is not None:
+    key = compile_sort(sort_fields) if sort_fields else None
+    if after is None:
+
+        def accept(pk: bytes, doc: dict[str, Any]) -> bool:
+            return pred(doc)
+
+    else:
+        assert key is not None, "pagination needs a sort"
         plan = _seek(plan, sort_fields, after[1])
-    source = _source(view, tree, plan, pred, stats)
-    if after is not None:
-        assert sort_fields
-        position_key = compile_sort(sort_fields)
-        source = (m for m in source if (position_key(m[2]), m[0]) > after)
+
+        def accept(pk: bytes, doc: dict[str, Any]) -> bool:
+            return pred(doc) and (key(doc), pk) > after
+
     stop = skip + limit if limit else None
-    if sort_fields and not plan.provides_sort:
-        key = compile_sort(sort_fields)
+    in_memory_sort = key is not None and not plan.provides_sort
+    regroup = (
+        key is not None
+        and not in_memory_sort
+        and plan.kind == "IXSCAN"
+        and not plan.ties_in_pk_order
+    )
+    source = _source(
+        view,
+        tree,
+        plan,
+        accept,
+        stats,
+        want=None if in_memory_sort else stop,
+        run_key=key if regroup else None,
+    )
+    if in_memory_sort:
+        assert key is not None
+        sort_key = key
 
         def order(m: Match) -> tuple[tuple[bytes, ...], bytes]:
             # Ties broken by primary key: the result must not depend on the
             # order the plan happened to read records in.
-            return key(m[2]), m[0]
+            return sort_key(m[2]), m[0]
 
         ordered = (
             heapq.nsmallest(stop, source, key=order)
@@ -551,8 +653,9 @@ def execute(
         )
         result: Iterator[Match] = iter(ordered[skip:])
     else:
-        if sort_fields and plan.kind == "IXSCAN":
-            source = _regroup(source, compile_sort(sort_fields))
+        if regroup:
+            assert key is not None
+            source = _regroup(source, key)
         result = islice(source, skip, stop)
     for match in result:
         stats.returned += 1

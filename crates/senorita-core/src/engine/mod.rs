@@ -255,8 +255,8 @@ impl Engine {
     ///
     /// Ranges are `[lo, hi)` and visited in order (reversed when `reverse`).
     /// With `dedupe`, a record reached by several entries (a multikey index)
-    /// is returned once. Returns the records and the number of index entries
-    /// examined.
+    /// is returned once. At most `limit` records are returned. Returns the
+    /// records and the number of index entries examined.
     pub fn index_fetch(
         &self,
         index: TreeId,
@@ -264,7 +264,9 @@ impl Engine {
         ranges: &[KeyRange],
         reverse: bool,
         dedupe: bool,
+        limit: Option<usize>,
     ) -> Result<(Rows, u64)> {
+        let limit = limit.unwrap_or(usize::MAX);
         let _r = read(&self.rw);
         let (Some(index_root), Some(primary_root)) = (self.root_of(index)?, self.root_of(primary)?)
         else {
@@ -280,7 +282,7 @@ impl Engine {
         } else {
             Box::new(ranges.iter())
         };
-        for (lo, hi) in ordered {
+        'ranges: for (lo, hi) in ordered {
             let lo = lo.as_deref().map_or(Bound::Unbounded, Bound::Included);
             let hi = hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
             for entry in index.range(lo, hi, reverse)? {
@@ -291,6 +293,9 @@ impl Engine {
                 }
                 if let Some(raw) = primary.get(&pk)? {
                     out.push((pk, raw));
+                    if out.len() >= limit {
+                        break 'ranges;
+                    }
                 }
             }
         }

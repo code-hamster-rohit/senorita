@@ -2,9 +2,9 @@
 
 > A modular, lightweight, secure NoSQL database library for Python. It **creates** local databases and **manages** them for their whole life. You can embed it in your application like SQLite or run it as a small server.
 
-**Status:** milestones **M0 and M1 are implemented**: the synchronous CRUD API for cluster, database, collection and record, on two engines. `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
+**Status:** milestones **M0, M1 and M2 are implemented**: the synchronous CRUD API for cluster, database, collection and record, on two engines, with secondary indexes, a query planner, aggregation, NDJSON import/export and a first [benchmark baseline](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
 
-> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). A scan copies its whole range, which costs memory for very large collections; real snapshots come with MVCC in M3. One write batch can touch at most `cache_size` worth of pages. There is no async API or multi-record transactions yet. M2 (indexes and the query planner) is in progress.
+> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). A scan copies its whole range, which costs memory for very large collections; real snapshots come with MVCC in M3. One write batch can touch at most `cache_size` worth of pages. There is no async API or multi-record transactions yet. Queries run in Python, so they are several times slower than SQLite today (see the benchmarks).
 
 ### Development setup
 
@@ -1080,6 +1080,8 @@ No engine is fastest at everything. B+trees win reads, LSM trees win writes, and
 ### 9.4 Targets for v1.0
 
 These are aspirational. Measure them before claiming them.
+
+> **Baseline (M2, 2026-12-12):** [docs/benchmarks.md](docs/benchmarks.md). Durable writes run at 0.4–0.6× SQLite (`synchronous=FULL`), and reads and queries at 0.09–0.3×. The gap is mostly the Python query layer, not storage: the in-memory engine is nearly as slow on reads. None of the targets below is met yet.
 
 - Point reads by `_id` through the Python API: within 2× of raw LMDB through its Python binding.
 - Durable inserts (`fsync` on commit, 16 concurrent writers): higher throughput than SQLite with `synchronous=FULL` in WAL mode.

@@ -74,8 +74,9 @@ class _View:
         ranges: list[tuple[bytes | None, bytes | None]],
         reverse: bool,
         dedupe: bool,
+        limit: int | None = None,
     ) -> tuple[list[tuple[bytes, bytes]], int]:
-        return self._core.index_fetch(index, primary, ranges, reverse, dedupe)
+        return self._core.index_fetch(index, primary, ranges, reverse, dedupe, limit)
 
 
 class BTreeEngine:

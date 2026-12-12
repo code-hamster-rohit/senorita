@@ -275,8 +275,10 @@ impl PyEngine {
             .collect())
     }
 
-    /// Index ranges plus the records they point to, in one consistent read.
-    /// Returns ([(primary key, record)], index entries examined).
+    /// Index ranges plus the records they point to (at most `limit`), in one
+    /// consistent read. Returns ([(primary key, record)], index entries examined).
+    #[pyo3(signature = (index, primary, ranges, reverse, dedupe, limit = None))]
+    #[allow(clippy::too_many_arguments)]
     fn index_fetch<'py>(
         &self,
         py: Python<'py>,
@@ -285,10 +287,11 @@ impl PyEngine {
         ranges: Vec<KeyRange>,
         reverse: bool,
         dedupe: bool,
+        limit: Option<usize>,
     ) -> PyResult<(Bound<'py, PyList>, u64)> {
         let engine = self.engine()?;
         let (rows, examined) = py
-            .detach(|| engine.index_fetch(index, primary, &ranges, reverse, dedupe))
+            .detach(|| engine.index_fetch(index, primary, &ranges, reverse, dedupe, limit))
             .map_err(to_py)?;
         Ok((bytes_list(py, rows)?, examined))
     }
