@@ -50,8 +50,9 @@ class _View:
         hi: bytes | None = None,
         *,
         reverse: bool = False,
+        limit: int | None = None,
     ) -> Iterator[tuple[bytes, bytes]]:
-        return iter(self._core.scan(tree, lo, hi, reverse))
+        return iter(self._core.scan(tree, lo, hi, reverse, limit))
 
     def count(self, tree: TreeId) -> int:
         return self._core.count(tree)

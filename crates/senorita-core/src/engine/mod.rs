@@ -214,14 +214,15 @@ impl Engine {
         }
     }
 
-    /// Entries with `lo <= key < hi` (each bound optional), copied out in one
-    /// consistent read.
+    /// Entries with `lo <= key < hi` (each bound optional), at most `limit` of
+    /// them, copied out in one consistent read.
     pub fn scan(
         &self,
         tree: TreeId,
         lo: Option<&[u8]>,
         hi: Option<&[u8]>,
         reverse: bool,
+        limit: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let _r = read(&self.rw);
         let Some(root) = self.root_of(tree)? else {
@@ -230,7 +231,9 @@ impl Engine {
         let tree = self.tree(root)?;
         let lo = lo.map_or(Bound::Unbounded, Bound::Included);
         let hi = hi.map_or(Bound::Unbounded, Bound::Excluded);
-        tree.range(lo, hi, reverse)?.collect()
+        tree.range(lo, hi, reverse)?
+            .take(limit.unwrap_or(usize::MAX))
+            .collect()
     }
 
     pub fn count(&self, tree: TreeId) -> Result<u64> {

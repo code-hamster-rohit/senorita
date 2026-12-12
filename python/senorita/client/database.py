@@ -68,6 +68,8 @@ class Database:
                 return False
             batch = WriteBatch()
             batch.drop_tree(meta["tree"])
+            for index in meta.get("indexes", []):
+                batch.drop_tree(index["tree"])
             _catalog.delete_coll(batch, self._name, name)
             cluster._apply(batch)
             return True

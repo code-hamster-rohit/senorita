@@ -41,7 +41,7 @@ fn put(tree: TreeId, key: &str, value: &str) -> Op {
 
 fn keys(engine: &Engine, tree: TreeId) -> Vec<String> {
     engine
-        .scan(tree, None, None, false)
+        .scan(tree, None, None, false, None)
         .unwrap()
         .into_iter()
         .map(|(k, _)| String::from_utf8(k).unwrap())
@@ -71,7 +71,13 @@ fn scan_bounds_and_direction() {
     engine.apply(&ops).unwrap();
     let scan = |lo: Option<&str>, hi: Option<&str>, reverse| -> Vec<String> {
         engine
-            .scan(1, lo.map(str::as_bytes), hi.map(str::as_bytes), reverse)
+            .scan(
+                1,
+                lo.map(str::as_bytes),
+                hi.map(str::as_bytes),
+                reverse,
+                None,
+            )
             .unwrap()
             .into_iter()
             .map(|(k, _)| String::from_utf8(k).unwrap())
@@ -80,6 +86,32 @@ fn scan_bounds_and_direction() {
     assert_eq!(scan(Some("b"), Some("d"), false), ["b", "c"]); // lo inclusive, hi exclusive
     assert_eq!(scan(Some("b"), None, true), ["d", "c", "b"]);
     assert_eq!(scan(None, Some("b"), false), ["a"]);
+}
+
+#[test]
+fn scan_limit() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    let ops: Vec<Op> = (0..50).map(|i| put(1, &format!("k{i:02}"), "v")).collect();
+    engine.apply(&ops).unwrap();
+    let first = engine.scan(1, None, None, false, Some(3)).unwrap();
+    assert_eq!(first.len(), 3);
+    assert_eq!(first[2].0, b"k02");
+    let last = engine.scan(1, None, None, true, Some(2)).unwrap();
+    assert_eq!(last[0].0, b"k49");
+    assert_eq!(
+        engine
+            .scan(1, Some(b"k48"), None, false, Some(10))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        engine
+            .scan(1, None, None, false, Some(0))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -276,7 +308,7 @@ fn random_batches_and_crashes_match_a_model() {
             }
             for tree in 0..4 {
                 let got: BTreeMap<_, _> = engine
-                    .scan(tree, None, None, false)
+                    .scan(tree, None, None, false, None)
                     .unwrap()
                     .into_iter()
                     .collect();

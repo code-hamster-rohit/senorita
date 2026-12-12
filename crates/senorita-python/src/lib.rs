@@ -162,8 +162,8 @@ impl PyEngine {
         Ok(value.map(|v| PyBytes::new(py, &v)))
     }
 
-    /// Entries with lo <= key < hi, as a list of (key, value) tuples.
-    #[pyo3(signature = (tree, lo = None, hi = None, reverse = false))]
+    /// Entries with lo <= key < hi (at most `limit`), as a list of (key, value) tuples.
+    #[pyo3(signature = (tree, lo = None, hi = None, reverse = false, limit = None))]
     fn scan<'py>(
         &self,
         py: Python<'py>,
@@ -171,10 +171,11 @@ impl PyEngine {
         lo: Option<&[u8]>,
         hi: Option<&[u8]>,
         reverse: bool,
+        limit: Option<usize>,
     ) -> PyResult<Bound<'py, PyList>> {
         let engine = self.engine()?;
         let rows = py
-            .detach(|| engine.scan(tree, lo, hi, reverse))
+            .detach(|| engine.scan(tree, lo, hi, reverse, limit))
             .map_err(to_py)?;
         bytes_list(py, rows)
     }
