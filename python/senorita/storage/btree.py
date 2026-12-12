@@ -9,10 +9,11 @@ Layout of a cluster directory::
 Every ``apply`` is one durable, atomic WAL transaction. Reads never see a
 half-applied batch.
 
-M1 snapshot semantics: ``scan`` copies its whole range in one consistent read,
+The engine keeps versions of every key (MVCC, M3), but this module still
+offers the M1/M2 semantics until the storage interface moves to snapshots and
+``commit`` (M3 step 2): ``scan`` copies its whole range in one consistent read,
 so a cursor never sees writes made after it started, at the cost of memory for
-large scans. ``get`` and ``count`` read the latest committed state. True
-snapshots without copying arrive with MVCC in M3.
+large scans. ``get`` and ``count`` read the latest committed state.
 """
 
 from __future__ import annotations
@@ -120,7 +121,8 @@ class BTreeEngine:
                 ops.append((_DELETE, op.tree, op.key, None))
             else:
                 ops.append((_DROP, op.tree, None, None))
-        return self._core.apply(ops)
+        # Blind commit: the cluster write lock serialises writers until M3 step 3.
+        return self._core.commit(ops, None)
 
     def checkpoint(self) -> None:
         self._core.checkpoint()

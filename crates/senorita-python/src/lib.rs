@@ -148,6 +148,8 @@ fn to_py(e: Error) -> PyErr {
              or split the batch"
                 .to_string(),
         ),
+        Error::WriteConflict(m) => ("WriteConflict", m.clone()),
+        Error::SnapshotTooOld(_) => ("InvalidOperation", e.to_string()),
         Error::Io(io) => match io.kind() {
             ErrorKind::WouldBlock => ("ClusterLockedError", io.to_string()),
             ErrorKind::StorageFull => ("DiskFullError", io.to_string()),
@@ -231,19 +233,25 @@ impl PyEngine {
             .is_none()
     }
 
+    // Reads take `ts`: read as of that timestamp (from `snapshot()`), or as
+    // of the newest visible commit when None.
+
+    #[pyo3(signature = (tree, key, ts = None))]
     fn get<'py>(
         &self,
         py: Python<'py>,
         tree: u64,
         key: &[u8],
+        ts: Option<u64>,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let engine = self.engine()?;
-        let value = py.detach(|| engine.get(tree, key)).map_err(to_py)?;
+        let value = py.detach(|| engine.get(tree, key, ts)).map_err(to_py)?;
         Ok(value.map(|v| PyBytes::new(py, &v)))
     }
 
     /// Entries with lo <= key < hi (at most `limit`), as a list of (key, value) tuples.
-    #[pyo3(signature = (tree, lo = None, hi = None, reverse = false, limit = None))]
+    #[pyo3(signature = (tree, lo = None, hi = None, reverse = false, limit = None, ts = None))]
+    #[allow(clippy::too_many_arguments)]
     fn scan<'py>(
         &self,
         py: Python<'py>,
@@ -252,32 +260,37 @@ impl PyEngine {
         hi: Option<&[u8]>,
         reverse: bool,
         limit: Option<usize>,
+        ts: Option<u64>,
     ) -> PyResult<Bound<'py, PyList>> {
         let engine = self.engine()?;
         let rows = py
-            .detach(|| engine.scan(tree, lo, hi, reverse, limit))
+            .detach(|| engine.scan(tree, lo, hi, reverse, limit, ts))
             .map_err(to_py)?;
         bytes_list(py, rows)
     }
 
-    /// Several point reads in one consistent read; missing keys give None.
+    /// Several point reads at one timestamp; missing keys give None.
+    #[pyo3(signature = (tree, keys, ts = None))]
     fn get_many<'py>(
         &self,
         py: Python<'py>,
         tree: u64,
         keys: Vec<Vec<u8>>,
+        ts: Option<u64>,
     ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
         let engine = self.engine()?;
-        let values = py.detach(|| engine.get_many(tree, &keys)).map_err(to_py)?;
+        let values = py
+            .detach(|| engine.get_many(tree, &keys, ts))
+            .map_err(to_py)?;
         Ok(values
             .into_iter()
             .map(|v| v.map(|v| PyBytes::new(py, &v)))
             .collect())
     }
 
-    /// Index ranges plus the records they point to (at most `limit`), in one
-    /// consistent read. Returns ([(primary key, record)], index entries examined).
-    #[pyo3(signature = (index, primary, ranges, reverse, dedupe, limit = None))]
+    /// Index ranges plus the records they point to (at most `limit`), at one
+    /// timestamp. Returns ([(primary key, record)], index entries examined).
+    #[pyo3(signature = (index, primary, ranges, reverse, dedupe, limit = None, ts = None))]
     #[allow(clippy::too_many_arguments)]
     fn index_fetch<'py>(
         &self,
@@ -288,22 +301,41 @@ impl PyEngine {
         reverse: bool,
         dedupe: bool,
         limit: Option<usize>,
+        ts: Option<u64>,
     ) -> PyResult<(Bound<'py, PyList>, u64)> {
         let engine = self.engine()?;
         let (rows, examined) = py
-            .detach(|| engine.index_fetch(index, primary, &ranges, reverse, dedupe, limit))
+            .detach(|| engine.index_fetch(index, primary, &ranges, reverse, dedupe, limit, ts))
             .map_err(to_py)?;
         Ok((bytes_list(py, rows)?, examined))
     }
 
-    fn count(&self, py: Python<'_>, tree: u64) -> PyResult<u64> {
+    #[pyo3(signature = (tree, ts = None))]
+    fn count(&self, py: Python<'_>, tree: u64, ts: Option<u64>) -> PyResult<u64> {
         let engine = self.engine()?;
-        py.detach(|| engine.count(tree)).map_err(to_py)
+        py.detach(|| engine.count(tree, ts)).map_err(to_py)
     }
 
-    /// Apply a batch atomically. Each op is (0, tree, key, value) for put,
-    /// (1, tree, key, None) for delete or (2, tree, None, None) for drop.
-    fn apply(&self, py: Python<'_>, ops: Vec<RawOp>) -> PyResult<u64> {
+    /// Register a snapshot at the newest visible commit: returns
+    /// (snapshot id, timestamp). Vacuum keeps what it reads until `release`.
+    fn snapshot(&self) -> PyResult<(u64, u64)> {
+        let snapshot = self.engine()?.snapshot();
+        Ok((snapshot.id, snapshot.ts))
+    }
+
+    /// Release a snapshot; False if it was not registered. Works after close.
+    fn release(&self, snapshot_id: u64) -> bool {
+        self.engine()
+            .is_ok_and(|engine| engine.release(snapshot_id))
+    }
+
+    /// Commit a batch atomically and durably; returns its commit timestamp.
+    /// Each op is (0, tree, key, value) for put, (1, tree, key, None) for
+    /// delete or (2, tree, None, None) for drop. With `read_ts` (the batch's
+    /// snapshot), raises WriteConflict if a later commit wrote one of its
+    /// keys; None skips that check.
+    #[pyo3(signature = (ops, read_ts = None))]
+    fn commit(&self, py: Python<'_>, ops: Vec<RawOp>, read_ts: Option<u64>) -> PyResult<u64> {
         let engine = self.engine()?;
         let ops = ops
             .into_iter()
@@ -316,7 +348,21 @@ impl PyEngine {
                 ))),
             })
             .collect::<PyResult<Vec<_>>>()?;
-        py.detach(|| engine.apply(&ops)).map_err(to_py)
+        py.detach(|| engine.commit(&ops, read_ts)).map_err(to_py)
+    }
+
+    /// Remove versions no snapshot can read, looking at about `budget` of
+    /// them; call again until "finished" is True for a whole pass.
+    #[pyo3(signature = (budget = 10_000))]
+    fn vacuum<'py>(&self, py: Python<'py>, budget: usize) -> PyResult<Bound<'py, PyDict>> {
+        let engine = self.engine()?;
+        let report = py.detach(|| engine.vacuum(budget)).map_err(to_py)?;
+        let out = PyDict::new(py);
+        out.set_item("examined", report.examined)?;
+        out.set_item("removed", report.removed)?;
+        out.set_item("trees_freed", report.trees_freed)?;
+        out.set_item("finished", report.finished)?;
+        Ok(out)
     }
 
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
@@ -351,6 +397,10 @@ impl PyEngine {
         out.set_item("cache_evictions", s.cache.evictions)?;
         out.set_item("recovered_records", s.recovery.records)?;
         out.set_item("recovered_torn_bytes", s.recovery.trailing_garbage)?;
+        out.set_item("last_ts", s.last_ts)?;
+        out.set_item("visible_ts", s.visible_ts)?;
+        out.set_item("snapshots", s.snapshots)?;
+        out.set_item("oldest_snapshot_ts", s.oldest_snapshot_ts)?;
         Ok(out)
     }
 

@@ -28,6 +28,23 @@ use node::{InternalEntry, LEAF_CELL_FIXED, LeafEntry, NODE_HEADER, Node, SLOT, V
 /// A path from the root: each internal page and the pointer index taken.
 type Path = Vec<(PageId, usize)>;
 
+/// A value as its leaf stores it: inline bytes, or the start of an overflow
+/// chain that is read only when asked ([`BTree::read_raw`]). Lets callers
+/// skip entries without paying for their large values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawValue(Value);
+
+impl RawValue {
+    /// The bytes, when they sit in the leaf (no overflow chain).
+    #[must_use]
+    pub fn inline(&self) -> Option<&[u8]> {
+        match &self.0 {
+            Value::Inline(data) => Some(data),
+            Value::Overflow { .. } => None,
+        }
+    }
+}
+
 /// Shape of a tree, from [`BTree::check`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TreeStats {
@@ -169,11 +186,17 @@ impl BTree {
         Ok(page.id())
     }
 
-    fn read_value(&self, value: &Value) -> Result<Vec<u8>> {
+    fn read_value(&self, value: Value) -> Result<Vec<u8>> {
         match value {
-            Value::Inline(data) => Ok(data.clone()),
-            Value::Overflow { len, first } => overflow::read_chain(&self.pager, *first, *len),
+            Value::Inline(data) => Ok(data),
+            Value::Overflow { len, first } => overflow::read_chain(&self.pager, first, len),
         }
+    }
+
+    /// The bytes of a value from [`BTree::range_raw`], reading its overflow
+    /// chain if it has one.
+    pub fn read_raw(&self, value: RawValue) -> Result<Vec<u8>> {
+        self.read_value(value.0)
     }
 
     /// Walk from the root to the leaf that holds (or would hold) `key`.
@@ -218,17 +241,31 @@ impl BTree {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let _r = self.read_lock();
         let (_, _, leaf) = self.descend(key)?;
-        let Node::Leaf { entries, .. } = leaf else {
+        let Node::Leaf { mut entries, .. } = leaf else {
             unreachable!("descend ends at a leaf")
         };
         match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
-            Ok(i) => Ok(Some(self.read_value(&entries[i].1)?)),
+            Ok(i) => Ok(Some(self.read_value(entries.swap_remove(i).1)?)),
             Err(_) => Ok(None),
         }
     }
 
     /// Iterate over keys in `[lo, hi]` (per the bounds), ascending or descending.
     pub fn range(&self, lo: Bound<&[u8]>, hi: Bound<&[u8]>, reverse: bool) -> Result<Range<'_>> {
+        Ok(Range(self.walk(lo, hi, reverse)?))
+    }
+
+    /// Like [`BTree::range`], but values come unread: see [`RawValue`].
+    pub fn range_raw(
+        &self,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        reverse: bool,
+    ) -> Result<RawRange<'_>> {
+        Ok(RawRange(self.walk(lo, hi, reverse)?))
+    }
+
+    fn walk(&self, lo: Bound<&[u8]>, hi: Bound<&[u8]>, reverse: bool) -> Result<Walk<'_>> {
         let guard = self.read_lock();
         let start = if reverse { &hi } else { &lo };
         let (_, leaf) = match start {
@@ -259,7 +296,7 @@ impl BTree {
                 Bound::Unbounded => 0,
             }
         };
-        Ok(Range {
+        Ok(Walk {
             tree: self,
             _guard: guard,
             entries,
@@ -716,7 +753,40 @@ impl BTree {
 
 /// An iterator over a key range. Holds the tree's read lock until dropped,
 /// so writers wait; keep iterations short or collect what you need.
-pub struct Range<'a> {
+pub struct Range<'a>(Walk<'a>);
+
+impl Iterator for Range<'_> {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = match self.0.next_entry()? {
+            Ok((key, value)) => self.0.tree.read_value(value).map(|value| (key, value)),
+            Err(e) => Err(e),
+        };
+        if item.is_err() {
+            self.0.done = true;
+        }
+        Some(item)
+    }
+}
+
+/// Like [`Range`], but yields values unread ([`RawValue`]).
+pub struct RawRange<'a>(Walk<'a>);
+
+impl Iterator for RawRange<'_> {
+    type Item = Result<(Vec<u8>, RawValue)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(
+            self.0
+                .next_entry()?
+                .map(|(key, value)| (key, RawValue(value))),
+        )
+    }
+}
+
+/// The leaf walk behind [`Range`] and [`RawRange`].
+struct Walk<'a> {
     tree: &'a BTree,
     _guard: RwLockReadGuard<'a, ()>,
     entries: Vec<LeafEntry>,
@@ -729,7 +799,7 @@ pub struct Range<'a> {
     done: bool,
 }
 
-impl Range<'_> {
+impl Walk<'_> {
     fn load_leaf(&mut self, id: PageId) -> Result<()> {
         let Node::Leaf {
             entries,
@@ -748,7 +818,9 @@ impl Range<'_> {
         Ok(())
     }
 
-    fn step(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    /// The next entry in range. Each entry is visited once, so it is moved
+    /// out of the decoded leaf rather than copied.
+    fn step(&mut self) -> Result<Option<LeafEntry>> {
         loop {
             let entry = if self.reverse {
                 if self.pos == 0 {
@@ -759,7 +831,7 @@ impl Range<'_> {
                     continue;
                 }
                 self.pos -= 1;
-                &self.entries[self.pos]
+                &mut self.entries[self.pos]
             } else {
                 if self.pos == self.entries.len() {
                     if self.next == 0 {
@@ -769,7 +841,7 @@ impl Range<'_> {
                     continue;
                 }
                 self.pos += 1;
-                &self.entries[self.pos - 1]
+                &mut self.entries[self.pos - 1]
             };
             let key = entry.0.as_slice();
             let past_end = if self.reverse {
@@ -788,16 +860,13 @@ impl Range<'_> {
             if past_end {
                 return Ok(None);
             }
-            let value = self.tree.read_value(&entry.1)?;
-            return Ok(Some((entry.0.clone(), value)));
+            let key = std::mem::take(&mut entry.0);
+            let value = std::mem::replace(&mut entry.1, Value::Inline(Vec::new()));
+            return Ok(Some((key, value)));
         }
     }
-}
 
-impl Iterator for Range<'_> {
-    type Item = Result<(Vec<u8>, Vec<u8>)>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    fn next_entry(&mut self) -> Option<Result<LeafEntry>> {
         if self.done {
             return None;
         }

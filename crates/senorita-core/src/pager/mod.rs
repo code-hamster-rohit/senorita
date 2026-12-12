@@ -30,8 +30,10 @@ use page::{MAX_PAGE_SIZE, MIN_PAGE_SIZE};
 pub use pool::PoolStats;
 use pool::{Load, Pool};
 
-/// Version of the on-disk page and meta format.
-pub const FORMAT_VERSION: u32 = 1;
+/// Version of the on-disk format. Version 2 (M3): every B+tree holds
+/// multi-version keys, and root slot 1 holds the last commit timestamp.
+/// Files of any other version are refused.
+pub const FORMAT_VERSION: u32 = 2;
 const MAGIC: &[u8; 8] = b"SENORITA";
 /// Number of root page slots in the meta page (catalog, free-space map...).
 pub const ROOT_SLOTS: usize = 8;
@@ -158,6 +160,13 @@ impl Meta {
         if version > FORMAT_VERSION {
             return Err(Error::Format(format!(
                 "written by a newer Senorita (format version {version}; this build reads up to {FORMAT_VERSION})"
+            )));
+        }
+        if version < FORMAT_VERSION {
+            return Err(Error::Format(format!(
+                "written by an older Senorita build (format version {version}; this build reads \
+                 only version {FORMAT_VERSION}). Export the data with the build that wrote it \
+                 (NDJSON), then import it into a new cluster with this one"
             )));
         }
         if page::verify(buf, slot).is_err()

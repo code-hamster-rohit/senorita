@@ -121,9 +121,9 @@ def test_engine_errors_map_to_senorita_exceptions(tmp_path: Path) -> None:
         cluster["a"]["b"].insert_one({"_id": "k" * 5000})  # key over the page limit
 
 
-def test_core_engine_directly(tmp_path: Path) -> None:
-    engine = _core.BTreeEngine(
-        str(tmp_path / "raw"),
+def raw_engine(path: Path) -> _core.BTreeEngine:
+    return _core.BTreeEngine(
+        str(path),
         create=True,
         page_size=4096,
         cache_pages=64,
@@ -131,16 +131,70 @@ def test_core_engine_directly(tmp_path: Path) -> None:
         checkpoint_wal_size=1 << 21,
         owner="test",
     )
-    engine.apply([(0, 7, b"b", b"2"), (0, 7, b"a", b"1")])
+
+
+def test_core_engine_directly(tmp_path: Path) -> None:
+    engine = raw_engine(tmp_path / "raw")
+    assert engine.commit([(0, 7, b"b", b"2"), (0, 7, b"a", b"1")]) == 1
     assert engine.scan(7) == [(b"a", b"1"), (b"b", b"2")]
     assert engine.scan(7, b"b", None, True) == [(b"b", b"2")]
     assert engine.get(7, b"a") == b"1"
     assert engine.count(7) == 2
     with pytest.raises(ValueError, match="malformed"):
-        engine.apply([(9, 7, None, None)])
+        engine.commit([(9, 7, None, None)])
     engine.close()
     with pytest.raises(senorita.InvalidOperation):
         engine.get(7, b"a")
+
+
+def test_core_engine_snapshots_conflicts_and_vacuum(tmp_path: Path) -> None:
+    engine = raw_engine(tmp_path / "raw")
+    engine.commit([(0, 7, b"a", b"1"), (0, 7, b"b", b"1")])
+    snap, ts = engine.snapshot()
+    engine.commit([(0, 7, b"a", b"2"), (1, 7, b"b", None)], read_ts=ts)
+    # The snapshot still reads the old state.
+    assert engine.scan(7, ts=ts) == [(b"a", b"1"), (b"b", b"1")]
+    assert engine.get(7, b"a", ts) == b"1"
+    assert engine.get_many(7, [b"a", b"b"], ts) == [b"1", b"1"]
+    assert engine.count(7, ts) == 2
+    assert engine.scan(7) == [(b"a", b"2")]
+    # First committer wins: another batch built on the same snapshot loses.
+    with pytest.raises(senorita.WriteConflict, match="retry") as conflict:
+        engine.commit([(0, 7, b"a", b"3")], read_ts=ts)
+    assert conflict.value.retryable
+    stats = engine.stats()
+    assert (stats["snapshots"], stats["oldest_snapshot_ts"]) == (1, ts)
+    assert stats["last_ts"] == stats["visible_ts"] == ts + 1
+
+    assert engine.release(snap)
+    assert not engine.release(snap)
+    report = engine.vacuum()
+    # The old "a", and both versions of the deleted "b".
+    assert (report["removed"], report["finished"]) == (3, True)
+    with pytest.raises(senorita.InvalidOperation, match="too old"):
+        engine.get(7, b"a", ts)
+    with pytest.raises(senorita.ValidationError, match="future"):
+        engine.get(7, b"a", ts + 5)
+    assert engine.scan(7) == [(b"a", b"2")]
+    engine.close()
+    assert not engine.release(snap)
+
+
+def test_clusters_written_by_older_builds_are_refused(tmp_path: Path) -> None:
+    """Format 1 (M1 and M2 builds) stored plain keys; this build reads only format 2."""
+    path = tmp_path / "c"
+    open_disk(path, create=True).close()
+    page_size = DISK_CONFIG.page_size
+    with (path / "data.sdb").open("r+b") as f:
+        for slot in range(2):  # both meta pages
+            f.seek(slot * page_size)
+            page = bytearray(f.read(page_size))
+            page[40:44] = (1).to_bytes(4, "little")  # body offset 8: format version
+            page[0:4] = _core.crc32c(bytes(page[4:])).to_bytes(4, "little")
+            f.seek(slot * page_size)
+            f.write(page)
+    with pytest.raises(senorita.IncompatibleFormatError, match=r"older Senorita build.*Export"):
+        open_disk(path)
 
 
 WORKER = Path(__file__).with_name("crash_worker.py")

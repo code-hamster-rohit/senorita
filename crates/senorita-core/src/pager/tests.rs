@@ -129,22 +129,39 @@ fn not_a_senorita_file() {
     ));
 }
 
-#[test]
-fn newer_format_version_is_refused() {
-    let vfs = MemVfs::new();
-    Pager::create(&vfs, db(), opts(8)).unwrap();
-    // Bump the version in both meta pages (and re-seal them).
+/// Rewrite the format version in both meta pages (and re-seal them).
+fn set_format_version(vfs: &MemVfs, version: u32) {
     for slot in 0..2u64 {
         let file = vfs.open(db(), OpenMode::Open).unwrap();
         let mut buf = vec![0u8; PS];
         file.read_exact_at(&mut buf, slot * PS as u64).unwrap();
-        page::write_u32(&mut buf, HEADER_SIZE + M_VERSION, FORMAT_VERSION + 1);
+        page::write_u32(&mut buf, HEADER_SIZE + M_VERSION, version);
         page::seal(&mut buf, slot);
         file.write_all_at(&buf, slot * PS as u64).unwrap();
     }
+}
+
+#[test]
+fn newer_format_version_is_refused() {
+    let vfs = MemVfs::new();
+    Pager::create(&vfs, db(), opts(8)).unwrap();
+    set_format_version(&vfs, FORMAT_VERSION + 1);
     let err = Pager::open(&vfs, db(), opts(8)).unwrap_err();
     assert!(
         matches!(&err, Error::Format(m) if m.contains("newer")),
+        "{err}"
+    );
+}
+
+#[test]
+fn older_format_version_is_refused() {
+    // Format 1 (M1/M2) stored plain keys; this build reads only versioned ones.
+    let vfs = MemVfs::new();
+    Pager::create(&vfs, db(), opts(8)).unwrap();
+    set_format_version(&vfs, 1);
+    let err = Pager::open(&vfs, db(), opts(8)).unwrap_err();
+    assert!(
+        matches!(&err, Error::Format(m) if m.contains("older") && m.contains("Export")),
         "{err}"
     );
 }

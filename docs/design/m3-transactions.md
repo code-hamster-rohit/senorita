@@ -1,6 +1,6 @@
 # M3 design: MVCC, transactions, group commit and async
 
-**Status:** design, not implemented yet. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding.
+**Status:** step 1 (Rust MVCC) is implemented; steps 2–6 are to do. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
 
 ## 1. Goals and exit criteria
 
@@ -77,11 +77,26 @@ All engine reads gain a `ts` argument and return only the newest non-tombstone v
 
 `read_ts = None` means a blind write with no validation. Only internal maintenance (vacuum, cleanup) may use it.
 
+**As built (step 1):**
+
+- **Trees count too.** Validation also fails if a tree the batch touches was created or dropped after `read_ts`, so a write can never bring back a tree dropped concurrently. A drop doesn't conflict with concurrent writes into the tree: it removes them as well, as if it had run second.
+- **No-op writes write nothing.** Deleting a key that has no value, or dropping a tree that doesn't exist, adds no version. Such ops are still validated. The memory engine must match.
+- **Timestamps are checked.** Reads and commits at a timestamp newer than `visible_ts` are refused. So are timestamps older than the vacuum horizon, which is the largest `oldest` any vacuum has used, or `visible_ts` at open, since snapshots don't survive a restart. They fail with `SnapshotTooOld`, which Python receives as `InvalidOperation`.
+- **An empty batch** commits nothing and returns `visible_ts`.
+- **Readers still share a structure latch** with commits, because the B+tree changes pages in place and has no page-level latching. A commit or vacuum holds it exclusively while it changes pages; step 5 must keep the wait for `fsync` outside it.
+
 ### 4.5 Vacuum
 
 - **What it removes:** the engine keeps a registry of active snapshots (`id → ts`). With `oldest = min(active ts)` (or `visible_ts` when none are active), for each user key it keeps every version newer than `oldest` and the newest version at or before `oldest`, and deletes the rest. If that kept version is a tombstone with nothing newer, it deletes every version of the key.
 - **Dropped trees:** once the directory tombstone is older than or equal to `oldest`, the tree is freed with `BTree::destroy`.
 - **How it runs:** incrementally, with a budget per call and a resume cursor. It's triggered by a background thread every N commits and also at checkpoint. Its writes go through the normal commit path, so they're logged and crash-safe.
+
+**As built (step 1):**
+
+- **Called explicitly for now.** `Engine::vacuum(budget)` is called explicitly; the background trigger comes in step 4. Each call is one WAL transaction that pins at most half the cache's pages.
+- **Dropped trees are emptied in chunks** with ordinary B+tree deletes, not with one `BTree::destroy`, so a big tree never has to fit in the cache. A tree's directory version is deleted in the same transaction that frees its last page.
+- **Tombstone order.** When every directory version of a tree is garbage, the newest one, a tombstone that hides the older ones, is deleted last.
+- **Possible refinement:** keep only the versions that some registered snapshot actually reads, instead of every version newer than `oldest`. One old snapshot would then no longer pin all later history.
 
 ### 4.6 Format version
 
@@ -150,9 +165,9 @@ class StorageEngine(Protocol):
 ### 7.2 Transactions (`client/transaction.py`)
 
 ```python
-with cluster.transaction() as txn:          # snapshot taken here
+with cluster.transaction() as txn:  # snapshot taken here
     txn["bank"]["accounts"].update_one(...)  # buffered privately
-    txn["bank"]["accounts"].find_one(...)    # sees its own writes
+    txn["bank"]["accounts"].find_one(...)  # sees its own writes
 # exiting commits (raises WriteConflict on conflict); an exception rolls back
 
 cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jittered backoff
@@ -216,7 +231,7 @@ Each step ends green (tests, lint, clippy on three platforms, Python 3.14 and 3.
 3. **Transactions:** `Transaction`, `TxnView`, the context binding, `run_transaction`, implicit retries, removal of `_write_lock`, unique and online-build semantics, the anomaly tests.
 4. **Streaming cursors:** snapshot lifetimes, `max_txn_duration`, delete `_bounded` and `streaming`, background vacuum, metrics.
 5. **Group commit in the btree engine** (section 5), crash and concurrency tests, the new benchmarks.
-6. **The async API,** the shared async suite, and README updates (status, limits, sections 8.6–8.8).
+6. **The async API,** the shared async suite, and README updates (status, limits, sections 8.6–8.8, and the error model's `IncompatibleFormatError` line, since older formats are refused too).
 
 ## 10. Risks
 

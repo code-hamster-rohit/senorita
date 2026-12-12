@@ -1,33 +1,50 @@
-//! The `btree` storage engine: numbered trees on a durable store.
-//!
-//! This is what Python's `StorageEngine` interface talks to (readme 8.2):
-//! ordered byte keys in numbered trees, atomic write batches and reads.
+//! The `btree` storage engine: numbered trees of multi-version keys on a
+//! durable store (readme 8.2 and 8.6; design in `docs/design/m3-transactions.md`).
 //!
 //! * A **directory tree** (root slot 0) maps each tree number to the root page
-//!   of its B+tree. Trees appear on their first write and are freed on drop.
-//! * [`Engine::apply`] runs a whole batch in one WAL transaction: all of it
-//!   is committed, or none of it.
-//! * An engine-wide read/write lock means readers never see a half-applied
-//!   batch. Range reads copy their whole range while holding the read side,
-//!   so they are consistent; true snapshots without copying need MVCC (M3).
+//!   of its B+tree. Trees appear on their first write. The directory is
+//!   versioned like every other tree, so a tree created after a snapshot, or
+//!   dropped before it, is invisible to that snapshot. A dropped tree keeps
+//!   its pages until vacuum frees them.
+//! * **Every key is versioned** ([`crate::mvcc`]). Reads take a timestamp and
+//!   see the newest version at or before it, so a reader sees one moment of
+//!   the database however long it reads.
+//! * [`Engine::commit`] checks a batch against the commits made since its
+//!   snapshot (first committer wins), gives it the next commit timestamp and
+//!   writes it as new versions in one WAL transaction: all of it, or none.
+//! * The last commit timestamp lives in pager root slot 1. Every WAL commit
+//!   record carries the root slots, so recovery restores it.
+//! * [`Engine::snapshot`] registers a read timestamp; [`Engine::vacuum`]
+//!   removes only versions that no registered snapshot can read.
+//! * A **structure latch** keeps readers off pages while a commit or vacuum
+//!   changes them. Commits still `fsync` while holding it; group commit (M3
+//!   step 5) moves that wait outside.
 //! * The cluster directory is locked with an OS lock for as long as the
 //!   engine is open.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::btree::BTree;
 use crate::error::{Error, Result};
-use crate::pager::{Lsn, PageId, PoolStats};
+use crate::mvcc::{self, SUFFIX_LEN, VersionedTree};
+use crate::pager::{Lsn, PageId, Pager, PoolStats};
 use crate::store::{DATA_FILE, Recovery, Store, StoreOptions};
 use crate::vfs::{Vfs, VfsLock};
 
+pub use crate::mvcc::Ts;
+pub use vacuum::VacuumReport;
+
 #[cfg(test)]
 mod tests;
+mod vacuum;
 
 pub type TreeId = u64;
+pub type SnapshotId = u64;
 /// A key range `[lo, hi)`; `None` means unbounded.
 pub type KeyRange = (Option<Vec<u8>>, Option<Vec<u8>>);
 /// Key/value pairs read from a tree.
@@ -36,6 +53,8 @@ pub const LOCK_FILE: &str = "LOCK";
 /// Optional configuration file a cluster directory may hold (Python reads it).
 pub const CONFIG_FILE: &str = "senorita.toml";
 const DIRECTORY_SLOT: usize = 0;
+/// Root slot holding the last commit timestamp (a number, not a page id).
+const TIMESTAMP_SLOT: usize = 1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct EngineOptions {
@@ -70,24 +89,108 @@ pub enum Op {
     },
 }
 
+impl Op {
+    #[must_use]
+    pub fn tree(&self) -> TreeId {
+        match self {
+            Self::Put { tree, .. } | Self::Delete { tree, .. } | Self::DropTree { tree } => *tree,
+        }
+    }
+}
+
+/// A registered read timestamp. Vacuum keeps every version a read at `ts`
+/// needs until the snapshot is released ([`Engine::release`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub id: SnapshotId,
+    pub ts: Ts,
+}
+
 /// Numbers for observability and tests.
 #[derive(Clone, Copy, Debug)]
 pub struct EngineStats {
     pub page_size: usize,
     pub page_count: u64,
     pub free_pages: u64,
+    /// Trees that exist at `visible_ts`.
     pub trees: u64,
     pub wal_lsn: Lsn,
     pub checkpoint_lsn: Lsn,
     pub wal_segments: usize,
     pub cache: PoolStats,
     pub recovery: Recovery,
+    /// Timestamp of the newest commit.
+    pub last_ts: Ts,
+    /// Newest timestamp whose commit, and every earlier one, is durable:
+    /// what new snapshots read.
+    pub visible_ts: Ts,
+    /// Registered snapshots.
+    pub snapshots: usize,
+    /// Timestamp of the oldest registered snapshot.
+    pub oldest_snapshot_ts: Option<Ts>,
 }
+
+/// The registered snapshots: what vacuum must keep readable.
+#[derive(Debug, Default)]
+struct Registry {
+    next_id: SnapshotId,
+    by_id: HashMap<SnapshotId, Ts>,
+    /// Snapshot count per timestamp, for the oldest one.
+    by_ts: BTreeMap<Ts, usize>,
+}
+
+impl Registry {
+    fn register(&mut self, ts: Ts) -> SnapshotId {
+        self.next_id += 1;
+        self.by_id.insert(self.next_id, ts);
+        *self.by_ts.entry(ts).or_default() += 1;
+        self.next_id
+    }
+
+    fn release(&mut self, id: SnapshotId) -> bool {
+        let Some(ts) = self.by_id.remove(&id) else {
+            return false;
+        };
+        if let Some(count) = self.by_ts.get_mut(&ts) {
+            *count -= 1;
+            if *count == 0 {
+                self.by_ts.remove(&ts);
+            }
+        }
+        true
+    }
+
+    fn oldest(&self) -> Option<Ts> {
+        self.by_ts.keys().next().copied()
+    }
+}
+
+/// The newest directory version of a tree: when it was committed (0 if the
+/// tree never existed) and the tree's root page (`None` once dropped).
+#[derive(Clone, Copy, Debug)]
+struct DirEntry {
+    ts: Ts,
+    root: Option<PageId>,
+}
+
+const NO_TREE: DirEntry = DirEntry { ts: 0, root: None };
 
 pub struct Engine {
     store: Store,
-    rw: RwLock<()>,
-    roots: Mutex<HashMap<TreeId, PageId>>,
+    /// Structure latch: reads share it; commits, vacuum and checkpoints hold
+    /// it alone while they change pages.
+    latch: RwLock<()>,
+    /// Newest directory version per tree, filled on first use.
+    directory_cache: Mutex<HashMap<TreeId, DirEntry>>,
+    last_ts: AtomicU64,
+    visible_ts: AtomicU64,
+    /// Reads and commits must use timestamps at or after this one: vacuum
+    /// may have removed versions an older timestamp would need.
+    horizon: AtomicU64,
+    snapshots: Mutex<Registry>,
+    vacuum_cursor: Mutex<Option<vacuum::Cursor>>,
+    /// Longest stored key (escaped key plus version suffix) a tree takes.
+    max_stored_key: usize,
     options: EngineOptions,
     recovery: Recovery,
     dir: PathBuf,
@@ -123,6 +226,26 @@ fn parse_root(value: &[u8], tree: TreeId) -> Result<PageId> {
         Error::Corruption(format!("directory entry for tree {tree} is not a page id"))
     })?;
     Ok(PageId::from_le_bytes(bytes))
+}
+
+/// The directory key of a tree: its number, big-endian, so trees sort by number.
+fn dir_key(tree: TreeId) -> [u8; 8] {
+    tree.to_be_bytes()
+}
+
+/// The tree number behind an escaped directory key.
+fn tree_number(escaped: &[u8]) -> Result<TreeId> {
+    let key: [u8; 8] = mvcc::unescape(escaped)?
+        .try_into()
+        .map_err(|_| Error::Corruption("directory key is not a tree number".into()))?;
+    Ok(TreeId::from_be_bytes(key))
+}
+
+fn conflict(what: &str, ts: Ts, read_ts: Ts) -> Error {
+    Error::WriteConflict(format!(
+        "{what} by a commit at timestamp {ts}, after this batch's snapshot at {read_ts}; \
+         retry on a new snapshot"
+    ))
 }
 
 impl Engine {
@@ -168,17 +291,29 @@ impl Engine {
             let store = Store::create(Arc::clone(&vfs), dir, options.store)?;
             {
                 let txn = store.begin()?;
-                let directory = BTree::create(Arc::clone(txn.pager()))?;
+                let directory = VersionedTree::create(Arc::clone(txn.pager()))?;
                 txn.pager().set_root(DIRECTORY_SLOT, directory.root());
                 txn.commit()?;
             }
             store.checkpoint()?;
             (store, Recovery::default())
         };
+        let pager = store.pager();
+        let max_stored_key =
+            BTree::open(Arc::clone(pager), pager.root(DIRECTORY_SLOT))?.max_key_len();
+        // Every recovered commit is durable. Snapshots do not survive a
+        // restart, so no read may go back before this point.
+        let last = pager.root(TIMESTAMP_SLOT);
         Ok(Self {
             store,
-            rw: RwLock::new(()),
-            roots: Mutex::new(HashMap::new()),
+            latch: RwLock::new(()),
+            directory_cache: Mutex::new(HashMap::new()),
+            last_ts: AtomicU64::new(last),
+            visible_ts: AtomicU64::new(last),
+            horizon: AtomicU64::new(last),
+            snapshots: Mutex::new(Registry::default()),
+            vacuum_cursor: Mutex::new(None),
+            max_stored_key,
             options,
             recovery,
             dir: dir.to_path_buf(),
@@ -186,40 +321,134 @@ impl Engine {
         })
     }
 
-    fn directory(&self) -> Result<BTree> {
-        BTree::open(
-            Arc::clone(self.store.pager()),
-            self.store.pager().root(DIRECTORY_SLOT),
-        )
+    // --- timestamps and snapshots ----------------------------------------------------
+
+    /// Timestamp of the newest commit.
+    #[must_use]
+    pub fn last_ts(&self) -> Ts {
+        self.last_ts.load(Ordering::Acquire)
     }
 
-    /// Root page of `tree`, if it exists. Caller holds `rw`.
-    fn root_of(&self, tree: TreeId) -> Result<Option<PageId>> {
-        if let Some(&root) = lock(&self.roots).get(&tree) {
-            return Ok(Some(root));
+    /// Newest timestamp whose commit, and every earlier one, is durable.
+    #[must_use]
+    pub fn visible_ts(&self) -> Ts {
+        self.visible_ts.load(Ordering::Acquire)
+    }
+
+    /// Register a snapshot at the newest visible timestamp. Vacuum keeps what
+    /// it reads until [`Engine::release`].
+    pub fn snapshot(&self) -> Snapshot {
+        let mut registry = lock(&self.snapshots);
+        // Read under the registry lock: vacuum computes its horizon under it
+        // too, so it never passes a snapshot being registered.
+        let ts = self.visible_ts();
+        Snapshot {
+            id: registry.register(ts),
+            ts,
         }
-        let Some(value) = self.directory()?.get(&tree.to_be_bytes())? else {
-            return Ok(None);
+    }
+
+    /// Release a snapshot. Returns `false` if it was not registered (already
+    /// released, for instance).
+    pub fn release(&self, id: SnapshotId) -> bool {
+        lock(&self.snapshots).release(id)
+    }
+
+    /// Check that `ts` can be read at. Call with the latch held.
+    fn check_ts(&self, ts: Ts) -> Result<()> {
+        let visible = self.visible_ts();
+        if ts > visible {
+            return Err(Error::InvalidArgument(format!(
+                "timestamp {ts} is in the future: the newest visible commit is {visible}"
+            )));
+        }
+        let horizon = self.horizon.load(Ordering::Acquire);
+        if ts < horizon {
+            return Err(Error::SnapshotTooOld(format!(
+                "timestamp {ts} is older than {horizon}, the oldest one still readable: vacuum \
+                 may have removed versions it needs. Register snapshots with snapshot() and \
+                 release them when done"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The timestamp a read uses: `ts`, or the newest visible one when
+    /// `None`. Call with the latch held.
+    fn read_ts(&self, ts: Option<Ts>) -> Result<Ts> {
+        match ts {
+            Some(ts) => {
+                self.check_ts(ts)?;
+                Ok(ts)
+            }
+            None => Ok(self.visible_ts()),
+        }
+    }
+
+    // --- trees -------------------------------------------------------------------------
+
+    fn directory(&self) -> Result<VersionedTree> {
+        let pager = self.store.pager();
+        VersionedTree::open(Arc::clone(pager), pager.root(DIRECTORY_SLOT))
+    }
+
+    fn tree(&self, root: PageId) -> Result<VersionedTree> {
+        VersionedTree::open(Arc::clone(self.store.pager()), root)
+    }
+
+    /// The newest directory version of `tree`, whatever its timestamp.
+    /// Caller holds the latch.
+    fn newest_dir(&self, tree: TreeId) -> Result<DirEntry> {
+        if let Some(&entry) = lock(&self.directory_cache).get(&tree) {
+            return Ok(entry);
+        }
+        let directory = self.directory()?;
+        let entry = match directory.newest(&dir_key(tree))? {
+            None => NO_TREE,
+            Some((version, _)) if version.tombstone => DirEntry {
+                ts: version.ts,
+                root: None,
+            },
+            Some((version, value)) => DirEntry {
+                ts: version.ts,
+                root: Some(parse_root(&directory.payload(value)?, tree)?),
+            },
         };
-        let root = parse_root(&value, tree)?;
-        lock(&self.roots).insert(tree, root);
-        Ok(Some(root))
+        lock(&self.directory_cache).insert(tree, entry);
+        Ok(entry)
     }
 
-    fn tree(&self, root: PageId) -> Result<BTree> {
-        BTree::open(Arc::clone(self.store.pager()), root)
+    /// Root page of `tree` as of `ts`, if it existed then. Caller holds the latch.
+    fn root_at(&self, tree: TreeId, ts: Ts) -> Result<Option<PageId>> {
+        let newest = self.newest_dir(tree)?;
+        if newest.ts <= ts {
+            return Ok(newest.root);
+        }
+        // Created or dropped after `ts`: ask the directory about that moment.
+        self.directory()?
+            .get(&dir_key(tree), ts)?
+            .map(|value| parse_root(&value, tree))
+            .transpose()
     }
 
-    pub fn get(&self, tree: TreeId, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let _r = read(&self.rw);
-        match self.root_of(tree)? {
-            Some(root) => self.tree(root)?.get(key),
+    // --- reads ---------------------------------------------------------------------------
+    //
+    // Every read takes `ts`: read as of that timestamp, or as of the newest
+    // visible commit when `None`. Explicit timestamps should come from
+    // registered snapshots ([`Engine::snapshot`]): vacuum may clean up what
+    // older timestamps need.
+
+    pub fn get(&self, tree: TreeId, key: &[u8], ts: Option<Ts>) -> Result<Option<Vec<u8>>> {
+        let _r = read(&self.latch);
+        let ts = self.read_ts(ts)?;
+        match self.root_at(tree, ts)? {
+            Some(root) => self.tree(root)?.get(key, ts),
             None => Ok(None),
         }
     }
 
-    /// Entries with `lo <= key < hi` (each bound optional), at most `limit` of
-    /// them, copied out in one consistent read.
+    /// Entries with `lo <= key < hi` (each bound optional), at most `limit`
+    /// of them.
     pub fn scan(
         &self,
         tree: TreeId,
@@ -227,36 +456,43 @@ impl Engine {
         hi: Option<&[u8]>,
         reverse: bool,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let _r = read(&self.rw);
-        let Some(root) = self.root_of(tree)? else {
+        ts: Option<Ts>,
+    ) -> Result<Rows> {
+        let _r = read(&self.latch);
+        let ts = self.read_ts(ts)?;
+        let Some(root) = self.root_at(tree, ts)? else {
             return Ok(Vec::new());
         };
         let tree = self.tree(root)?;
-        let lo = lo.map_or(Bound::Unbounded, Bound::Included);
-        let hi = hi.map_or(Bound::Unbounded, Bound::Excluded);
-        tree.range(lo, hi, reverse)?
+        tree.scan(lo, hi, reverse, ts)?
             .take(limit.unwrap_or(usize::MAX))
             .collect()
     }
 
-    /// Several point reads in one consistent read.
-    pub fn get_many(&self, tree: TreeId, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
-        let _r = read(&self.rw);
-        let Some(root) = self.root_of(tree)? else {
+    /// Several point reads at one timestamp.
+    pub fn get_many(
+        &self,
+        tree: TreeId,
+        keys: &[Vec<u8>],
+        ts: Option<Ts>,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        let _r = read(&self.latch);
+        let ts = self.read_ts(ts)?;
+        let Some(root) = self.root_at(tree, ts)? else {
             return Ok(vec![None; keys.len()]);
         };
         let tree = self.tree(root)?;
-        keys.iter().map(|key| tree.get(key)).collect()
+        keys.iter().map(|key| tree.get(key, ts)).collect()
     }
 
     /// Read index entries in `ranges` and fetch the record each one points
-    /// to, all in one consistent read. Index values are primary keys.
+    /// to, all at one timestamp. Index values are primary keys.
     ///
     /// Ranges are `[lo, hi)` and visited in order (reversed when `reverse`).
     /// With `dedupe`, a record reached by several entries (a multikey index)
     /// is returned once. At most `limit` records are returned. Returns the
     /// records and the number of index entries examined.
+    #[allow(clippy::too_many_arguments)]
     pub fn index_fetch(
         &self,
         index: TreeId,
@@ -265,16 +501,19 @@ impl Engine {
         reverse: bool,
         dedupe: bool,
         limit: Option<usize>,
+        ts: Option<Ts>,
     ) -> Result<(Rows, u64)> {
         let limit = limit.unwrap_or(usize::MAX);
-        let _r = read(&self.rw);
-        let (Some(index_root), Some(primary_root)) = (self.root_of(index)?, self.root_of(primary)?)
+        let _r = read(&self.latch);
+        let ts = self.read_ts(ts)?;
+        let (Some(index_root), Some(primary_root)) =
+            (self.root_at(index, ts)?, self.root_at(primary, ts)?)
         else {
             return Ok((Vec::new(), 0));
         };
         let index = self.tree(index_root)?;
         let primary = self.tree(primary_root)?;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut out = Vec::new();
         let mut examined = 0u64;
         let ordered: Box<dyn Iterator<Item = &KeyRange>> = if reverse {
@@ -283,15 +522,13 @@ impl Engine {
             Box::new(ranges.iter())
         };
         'ranges: for (lo, hi) in ordered {
-            let lo = lo.as_deref().map_or(Bound::Unbounded, Bound::Included);
-            let hi = hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-            for entry in index.range(lo, hi, reverse)? {
+            for entry in index.scan(lo.as_deref(), hi.as_deref(), reverse, ts)? {
                 let (_, pk) = entry?;
                 examined += 1;
                 if dedupe && !seen.insert(pk.clone()) {
                     continue;
                 }
-                if let Some(raw) = primary.get(&pk)? {
+                if let Some(raw) = primary.get(&pk, ts)? {
                     out.push((pk, raw));
                     if out.len() >= limit {
                         break 'ranges;
@@ -302,110 +539,296 @@ impl Engine {
         Ok((out, examined))
     }
 
-    pub fn count(&self, tree: TreeId) -> Result<u64> {
-        let _r = read(&self.rw);
-        match self.root_of(tree)? {
-            Some(root) => self.tree(root)?.count(),
+    /// Number of keys in `tree`. Walks every version, reading no values.
+    pub fn count(&self, tree: TreeId, ts: Option<Ts>) -> Result<u64> {
+        let _r = read(&self.latch);
+        let ts = self.read_ts(ts)?;
+        match self.root_at(tree, ts)? {
+            Some(root) => self.tree(root)?.count(ts),
             None => Ok(0),
         }
     }
 
-    /// Apply a batch atomically and durably. Returns its LSN.
-    pub fn apply(&self, ops: &[Op]) -> Result<Lsn> {
-        let _w = write(&self.rw);
+    // --- writes ------------------------------------------------------------------------
+
+    /// Commit a batch atomically and durably as new versions; returns its
+    /// commit timestamp.
+    ///
+    /// With `read_ts` (the timestamp of the snapshot the batch was built
+    /// from), the batch fails with [`Error::WriteConflict`] if a commit after
+    /// `read_ts` wrote any key it writes, or created or dropped any tree it
+    /// touches: first committer wins. `None` writes blindly, without that
+    /// check; only internal maintenance should do that.
+    ///
+    /// A delete of a key that has no value writes nothing, and so does a drop
+    /// of a tree that does not exist. An empty batch commits nothing and
+    /// returns the newest visible timestamp.
+    pub fn commit(&self, ops: &[Op], read_ts: Option<Ts>) -> Result<Ts> {
+        let _w = write(&self.latch);
+        if let Some(read_ts) = read_ts {
+            self.check_ts(read_ts)?;
+        }
+        if ops.is_empty() {
+            return Ok(self.visible_ts());
+        }
+        self.check_keys(ops)?;
+        if let Some(read_ts) = read_ts {
+            self.validate(ops, read_ts)?;
+        }
+        let commit_ts = self.last_ts() + 1;
         let txn = self.store.begin()?;
-        let directory = self.directory()?;
-        // Root changes made by this batch; they reach the cache only on commit.
-        let mut overlay: HashMap<TreeId, Option<PageId>> = HashMap::new();
-        let current =
-            |tree: TreeId, overlay: &HashMap<TreeId, Option<PageId>>| match overlay.get(&tree) {
-                Some(root) => Ok(*root),
-                None => self.root_of(tree),
+        let created = self.apply_versions(txn.pager(), ops, commit_ts)?;
+        txn.pager().set_root(TIMESTAMP_SLOT, commit_ts);
+        txn.commit()?;
+        {
+            let mut cache = lock(&self.directory_cache);
+            for (tree, root) in created {
+                cache.insert(
+                    tree,
+                    DirEntry {
+                        ts: commit_ts,
+                        root,
+                    },
+                );
+            }
+        }
+        self.last_ts.store(commit_ts, Ordering::Release);
+        self.visible_ts.store(commit_ts, Ordering::Release);
+        self.maybe_checkpoint()?;
+        Ok(commit_ts)
+    }
+
+    /// Refuse keys too long for a page, before anything is written.
+    fn check_keys(&self, ops: &[Op]) -> Result<()> {
+        for op in ops {
+            if let Op::Put { key, .. } = op
+                && mvcc::stored_len(key) > self.max_stored_key
+            {
+                let max = self.max_stored_key - SUFFIX_LEN - 2;
+                return Err(Error::InvalidArgument(format!(
+                    "key of {} bytes exceeds the maximum of {max} bytes for this page size \
+                     (each zero byte counts twice)",
+                    key.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// First committer wins: fail if a commit after `read_ts` wrote a key the
+    /// batch writes, or created or dropped a tree it touches. Caller holds
+    /// the latch alone, so no commit can slip in between.
+    fn validate(&self, ops: &[Op], read_ts: Ts) -> Result<()> {
+        let mut trees: HashMap<TreeId, Option<VersionedTree>> = HashMap::new();
+        let mut keys: HashSet<(TreeId, &[u8])> = HashSet::new();
+        for op in ops {
+            let tree = op.tree();
+            let versions = match trees.entry(tree) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(first) => {
+                    let entry = self.newest_dir(tree)?;
+                    if entry.ts > read_ts {
+                        let what = format!("tree {tree} was created or dropped");
+                        return Err(conflict(&what, entry.ts, read_ts));
+                    }
+                    first.insert(entry.root.map(|root| self.tree(root)).transpose()?)
+                }
             };
+            let (Op::Put { key, .. } | Op::Delete { key, .. }) = op else {
+                continue;
+            };
+            if !keys.insert((tree, key.as_slice())) {
+                continue;
+            }
+            if let Some(versions) = versions
+                && let Some((newest, _)) = versions.newest(key)?
+                && newest.ts > read_ts
+            {
+                let what = format!("a key this batch writes in tree {tree} was written");
+                return Err(conflict(&what, newest.ts, read_ts));
+            }
+        }
+        Ok(())
+    }
+
+    /// Write `ops` as versions committed at `commit_ts`, inside the open
+    /// store transaction. Returns the trees whose directory entry changed,
+    /// with their new root (`None`: dropped).
+    fn apply_versions(
+        &self,
+        pager: &Arc<Pager>,
+        ops: &[Op],
+        commit_ts: Ts,
+    ) -> Result<HashMap<TreeId, Option<PageId>>> {
+        /// A directory change made by this batch.
+        struct Change {
+            root: Option<PageId>,
+            /// The tree was created by this batch, so nobody else can see it.
+            created: bool,
+        }
+        let directory = self.directory()?;
+        let mut changes: HashMap<TreeId, Change> = HashMap::new();
+        let current = |tree: TreeId, changes: &HashMap<TreeId, Change>| match changes.get(&tree) {
+            Some(change) => Ok(change.root),
+            None => self.newest_dir(tree).map(|entry| entry.root),
+        };
         for op in ops {
             match op {
                 Op::Put { tree, key, value } => {
-                    let root = match current(*tree, &overlay)? {
+                    let root = match current(*tree, &changes)? {
                         Some(root) => root,
                         None => {
-                            let created = BTree::create(Arc::clone(txn.pager()))?;
-                            directory.insert(&tree.to_be_bytes(), &root_value(created.root()))?;
-                            overlay.insert(*tree, Some(created.root()));
+                            let created = VersionedTree::create(Arc::clone(pager))?;
+                            directory.put(
+                                &dir_key(*tree),
+                                commit_ts,
+                                &root_value(created.root()),
+                            )?;
+                            changes.insert(
+                                *tree,
+                                Change {
+                                    root: Some(created.root()),
+                                    created: true,
+                                },
+                            );
                             created.root()
                         }
                     };
-                    self.tree(root)?.insert(key, value)?;
+                    self.tree(root)?.put(key, commit_ts, value)?;
                 }
                 Op::Delete { tree, key } => {
-                    if let Some(root) = current(*tree, &overlay)? {
-                        self.tree(root)?.delete(key)?;
+                    if let Some(root) = current(*tree, &changes)? {
+                        let versions = self.tree(root)?;
+                        if versions
+                            .newest(key)?
+                            .is_some_and(|(newest, _)| !newest.tombstone)
+                        {
+                            versions.put_tombstone(key, commit_ts)?;
+                        }
                     }
                 }
                 Op::DropTree { tree } => {
-                    if let Some(root) = current(*tree, &overlay)? {
-                        self.tree(root)?.destroy()?;
-                        directory.delete(&tree.to_be_bytes())?;
-                        overlay.insert(*tree, None);
+                    if let Some(root) = current(*tree, &changes)? {
+                        // Older snapshots may still read a tree that existed
+                        // before this batch: vacuum frees it later. One this
+                        // batch created is invisible to everyone: free it now.
+                        if changes.get(tree).is_some_and(|change| change.created) {
+                            self.tree(root)?.into_btree().destroy()?;
+                        }
+                        directory.put_tombstone(&dir_key(*tree), commit_ts)?;
+                        changes.insert(
+                            *tree,
+                            Change {
+                                root: None,
+                                created: false,
+                            },
+                        );
                     }
                 }
             }
         }
-        let lsn = txn.commit()?;
-        {
-            let mut roots = lock(&self.roots);
-            for (tree, root) in overlay {
-                match root {
-                    Some(root) => roots.insert(tree, root),
-                    None => roots.remove(&tree),
-                };
-            }
-        }
+        Ok(changes
+            .into_iter()
+            .map(|(tree, change)| (tree, change.root))
+            .collect())
+    }
+
+    fn maybe_checkpoint(&self) -> Result<()> {
         let pager = self.store.pager();
         if self.store.wal().next_lsn() - pager.checkpoint_lsn() >= self.options.checkpoint_wal_size
         {
             self.store.checkpoint()?;
         }
-        Ok(lsn)
+        Ok(())
     }
 
     pub fn checkpoint(&self) -> Result<()> {
-        let _w = write(&self.rw);
+        let _w = write(&self.latch);
         self.store.checkpoint()
     }
 
-    /// Verify every tree; returns the number of entries per tree.
+    // --- integrity and statistics ----------------------------------------------------
+
+    /// Verify every tree, including every version of every key and dropped
+    /// trees that vacuum has not freed yet. Returns the trees that exist at
+    /// the newest visible timestamp, with their number of keys.
     pub fn check(&self) -> Result<Vec<(TreeId, u64)>> {
-        let _r = read(&self.rw);
+        let _r = read(&self.latch);
+        let last = self.last_ts();
+        let visible = self.visible_ts();
         let directory = self.directory()?;
-        directory.check()?;
+        directory.btree().check()?;
+        let mut roots = HashSet::new();
         let mut out = Vec::new();
-        for entry in directory.iter()? {
-            let (key, value) = entry?;
-            let tree = TreeId::from_be_bytes(
-                key.as_slice()
-                    .try_into()
-                    .map_err(|_| Error::Corruption("directory key is not a tree number".into()))?,
-            );
-            let stats = self.tree(parse_root(&value, tree)?)?.check()?;
-            out.push((tree, stats.entries));
+        for group in directory.groups(Bound::Unbounded)? {
+            let group = group?;
+            let tree = tree_number(&group.escaped)?;
+            // The version visible at `visible`: the first one at or before it.
+            let mut visible_root: Option<Option<PageId>> = None;
+            for stored in group.versions {
+                let ts = stored.version.ts;
+                check_version_ts(ts, last, || format!("the directory entry of tree {tree}"))?;
+                let root = if stored.version.tombstone {
+                    None
+                } else {
+                    let root = parse_root(&directory.payload(stored.value)?, tree)?;
+                    if !roots.insert(root) {
+                        return Err(Error::Corruption(format!(
+                            "two directory entries share root page {root}"
+                        )));
+                    }
+                    self.check_tree(root, last)?;
+                    Some(root)
+                };
+                if visible_root.is_none() && ts <= visible {
+                    visible_root = Some(root);
+                }
+            }
+            if let Some(Some(root)) = visible_root {
+                out.push((tree, self.tree(root)?.count(visible)?));
+            }
         }
         Ok(out)
     }
 
+    fn check_tree(&self, root: PageId, last: Ts) -> Result<()> {
+        let tree = self.tree(root)?;
+        tree.btree().check()?;
+        for group in tree.groups(Bound::Unbounded)? {
+            let group = group?;
+            mvcc::unescape(&group.escaped)?;
+            for stored in &group.versions {
+                check_version_ts(stored.version.ts, last, || {
+                    format!("a version in the tree rooted at page {root}")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn stats(&self) -> EngineStats {
-        let _r = read(&self.rw);
+        let _r = read(&self.latch);
         let pager = self.store.pager();
+        let visible = self.visible_ts();
+        let (snapshots, oldest_snapshot_ts) = {
+            let registry = lock(&self.snapshots);
+            (registry.by_id.len(), registry.oldest())
+        };
         EngineStats {
             page_size: pager.page_size(),
             page_count: pager.page_count(),
             free_pages: pager.free_count(),
-            trees: self.directory().and_then(|d| d.count()).unwrap_or(0),
+            trees: self.directory().and_then(|d| d.count(visible)).unwrap_or(0),
             wal_lsn: self.store.wal().next_lsn(),
             checkpoint_lsn: pager.checkpoint_lsn(),
             wal_segments: self.store.wal().segment_count(),
             cache: pager.stats(),
             recovery: self.recovery,
+            last_ts: self.last_ts(),
+            visible_ts: visible,
+            snapshots,
+            oldest_snapshot_ts,
         }
     }
 
@@ -420,4 +843,15 @@ impl Engine {
     pub fn close(self) -> Result<()> {
         self.checkpoint()
     }
+}
+
+/// A version must carry a commit timestamp that was actually handed out.
+fn check_version_ts(ts: Ts, last: Ts, what: impl FnOnce() -> String) -> Result<()> {
+    if ts == 0 || ts > last {
+        return Err(Error::Corruption(format!(
+            "{} has commit timestamp {ts}, but the last commit is {last}",
+            what()
+        )));
+    }
+    Ok(())
 }

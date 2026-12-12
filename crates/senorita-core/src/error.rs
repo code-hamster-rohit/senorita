@@ -17,6 +17,13 @@ pub enum Error {
     InvalidArgument(String),
     /// Every buffer-pool frame is pinned, so no page can be loaded.
     PoolExhausted,
+    /// Another commit wrote a key of this batch after the batch's snapshot
+    /// was taken (first committer wins). Retryable: run the work again on a
+    /// new snapshot.
+    WriteConflict(String),
+    /// A read or commit used a timestamp that vacuum may already have
+    /// cleaned up: its snapshot was released, or never registered.
+    SnapshotTooOld(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -32,6 +39,8 @@ impl fmt::Display for Error {
                 f,
                 "buffer pool exhausted: every frame is pinned; increase cache_size"
             ),
+            Self::WriteConflict(msg) => write!(f, "write conflict: {msg}"),
+            Self::SnapshotTooOld(msg) => write!(f, "snapshot too old: {msg}"),
         }
     }
 }
