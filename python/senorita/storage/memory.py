@@ -57,9 +57,10 @@ class _Tree:
 
 
 class _View:
-    """Read access to a mapping of trees."""
+    """Read access to a mapping of trees (a true snapshot, so reads may stream)."""
 
     __slots__ = ("_trees",)
+    streaming = True
 
     def __init__(self, trees: dict[TreeId, _Tree]) -> None:
         self._trees = trees

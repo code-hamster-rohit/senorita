@@ -20,14 +20,13 @@ from ..errors import (
 )
 from ..ids import uuid7
 from ..keys import encode_key
-from ..query import Literal, compile_filter, compile_sort, compile_update, normalize_sort
+from ..query import Literal, Predicate, compile_filter, compile_update, normalize_sort
 from ..query.filter import is_operator_dict
 from ..query.paths import resolve, split_path
 from ..query.shape import compile_projection
 from ..query.update import _set
 from ..storage import Snapshot, TreeId, WriteBatch
-from . import _catalog, _indexes
-from ._scan import id_keys, select
+from . import _catalog, _indexes, _planner
 from .cursor import Cursor
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
 
@@ -140,9 +139,14 @@ class Collection:
         sort: Any = None,
         skip: int = 0,
         limit: int = 0,
+        hint: str | None = None,
     ) -> Cursor:
-        """Return a lazy cursor over matching records (``limit=0`` means no limit)."""
-        return Cursor(self, filter, projection, sort, skip, limit)
+        """Return a lazy cursor over matching records (``limit=0`` means no limit).
+
+        ``hint`` forces a plan: an index name, ``"_id_"`` or ``"$natural"``.
+        Without ``sort`` the order is unspecified.
+        """
+        return Cursor(self, filter, projection, sort, skip, limit, hint)
 
     def find_one(
         self, filter: Filter = None, projection: Projection = None, *, sort: Any = None
@@ -272,13 +276,11 @@ class Collection:
         if filter is None:
             raise ValidationError("delete needs a filter; use {} to match every record")
         pred = compile_filter(filter, naive=self._naive)
-        keys = id_keys(filter, self._naive)
-        sort_key = compile_sort(normalize_sort(sort)) if sort is not None else None
         cluster = self._db.cluster
         with cluster._write_lock:
             view = cluster._writer_view()
             tree = self._tree(view)
-            matches = select(view, tree, pred, keys, sort_key, None if many else 1)
+            matches = self._matches(view, filter, pred, sort, None if many else 1)
             if matches:
                 batch = WriteBatch()
                 writer, _ = self._index_writer(view, batch)
@@ -465,6 +467,17 @@ class Collection:
         meta = self._meta(view)
         return None if meta is None else int(meta["tree"])
 
+    def _matches(
+        self, view: Snapshot, filter: Filter, pred: Predicate, sort: Any, limit: int | None
+    ) -> list[_planner.Match]:
+        """Matching records for a write, chosen by the planner."""
+        meta = self._meta(view)
+        if meta is None:
+            return []
+        sort_fields = normalize_sort(sort) if sort is not None else None
+        plan = _planner.plan_query(filter, _indexes.specs_of(meta), sort_fields, self._naive)
+        return list(_planner.execute(view, int(meta["tree"]), plan, pred, sort_fields, 0, limit))
+
     def _index_writer(
         self, view: Snapshot, batch: WriteBatch
     ) -> tuple[_indexes.IndexWriter, Callable[[], dict[str, Any] | None]]:
@@ -510,13 +523,11 @@ class Collection:
         if filter is None:
             raise ValidationError("update needs a filter; use {} to match every record")
         pred = compile_filter(filter, naive=self._naive)
-        keys = id_keys(filter, self._naive)
-        sort_key = compile_sort(normalize_sort(sort)) if sort is not None else None
         cluster = self._db.cluster
         with cluster._write_lock:
             view = cluster._writer_view()
             tree = self._tree(view)
-            matches = select(view, tree, pred, keys, sort_key, None if many else 1)
+            matches = self._matches(view, filter, pred, sort, None if many else 1)
             batch = WriteBatch()
             writer, finished_meta = self._index_writer(view, batch)
             modified = 0

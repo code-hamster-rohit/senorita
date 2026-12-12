@@ -4,7 +4,7 @@
 
 **Status:** milestones **M0 and M1 are implemented**: the synchronous CRUD API for cluster, database, collection and record, on two engines. `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
 
-> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). A scan copies its whole range, which costs memory for very large collections; real snapshots come with MVCC in M3. One write batch can touch at most `cache_size` worth of pages. There are no secondary indexes, async API or multi-record transactions yet.
+> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). A scan copies its whole range, which costs memory for very large collections; real snapshots come with MVCC in M3. One write batch can touch at most `cache_size` worth of pages. There is no async API or multi-record transactions yet. M2 (indexes and the query planner) is in progress.
 
 ### Development setup
 
@@ -789,6 +789,12 @@ Rules that keep it correct:
 - **Statistics:** keep per-index cardinality and a small histogram of key distribution, refreshed in the background, for the planner.
 
 ### 8.10 Query engine
+
+> **Status (M2):** the rule-based planner is implemented (`python/senorita/client/_planner.py`). Plans: `IDHACK` (`_id` points), `IXSCAN` (index ranges, then fetch) and `COLLSCAN` (with a range when the filter bounds `_id`). Every fetched record is checked against the whole filter again, so a plan can only be slower, never wrong. `cursor.explain()` reports the plan and the work done; `hint()` forces a plan (`"$natural"` = full scan).
+>
+> **Result order:** with `sort()`, results are identical whatever plan runs: ties are always ordered by `_id`. Without `sort()`, order is unspecified (`_id` order for full scans, index order otherwise).
+>
+> **Engine difference until MVCC (M3):** the memory engine streams and stops early at a `limit`. The btree engine reads a query's candidates in one consistent engine call (`index_fetch`, `get_many`, or one range scan), then filters, sorts and limits in memory.
 
 **Pipeline:** parse → validate → normalise → plan → execute.
 

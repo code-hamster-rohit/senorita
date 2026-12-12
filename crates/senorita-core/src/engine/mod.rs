@@ -28,6 +28,10 @@ use crate::vfs::{Vfs, VfsLock};
 mod tests;
 
 pub type TreeId = u64;
+/// A key range `[lo, hi)`; `None` means unbounded.
+pub type KeyRange = (Option<Vec<u8>>, Option<Vec<u8>>);
+/// Key/value pairs read from a tree.
+pub type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 pub const LOCK_FILE: &str = "LOCK";
 /// Optional configuration file a cluster directory may hold (Python reads it).
 pub const CONFIG_FILE: &str = "senorita.toml";
@@ -234,6 +238,63 @@ impl Engine {
         tree.range(lo, hi, reverse)?
             .take(limit.unwrap_or(usize::MAX))
             .collect()
+    }
+
+    /// Several point reads in one consistent read.
+    pub fn get_many(&self, tree: TreeId, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        let _r = read(&self.rw);
+        let Some(root) = self.root_of(tree)? else {
+            return Ok(vec![None; keys.len()]);
+        };
+        let tree = self.tree(root)?;
+        keys.iter().map(|key| tree.get(key)).collect()
+    }
+
+    /// Read index entries in `ranges` and fetch the record each one points
+    /// to, all in one consistent read. Index values are primary keys.
+    ///
+    /// Ranges are `[lo, hi)` and visited in order (reversed when `reverse`).
+    /// With `dedupe`, a record reached by several entries (a multikey index)
+    /// is returned once. Returns the records and the number of index entries
+    /// examined.
+    pub fn index_fetch(
+        &self,
+        index: TreeId,
+        primary: TreeId,
+        ranges: &[KeyRange],
+        reverse: bool,
+        dedupe: bool,
+    ) -> Result<(Rows, u64)> {
+        let _r = read(&self.rw);
+        let (Some(index_root), Some(primary_root)) = (self.root_of(index)?, self.root_of(primary)?)
+        else {
+            return Ok((Vec::new(), 0));
+        };
+        let index = self.tree(index_root)?;
+        let primary = self.tree(primary_root)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut examined = 0u64;
+        let ordered: Box<dyn Iterator<Item = &KeyRange>> = if reverse {
+            Box::new(ranges.iter().rev())
+        } else {
+            Box::new(ranges.iter())
+        };
+        for (lo, hi) in ordered {
+            let lo = lo.as_deref().map_or(Bound::Unbounded, Bound::Included);
+            let hi = hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+            for entry in index.range(lo, hi, reverse)? {
+                let (_, pk) = entry?;
+                examined += 1;
+                if dedupe && !seen.insert(pk.clone()) {
+                    continue;
+                }
+                if let Some(raw) = primary.get(&pk)? {
+                    out.push((pk, raw));
+                }
+            }
+        }
+        Ok((out, examined))
     }
 
     pub fn count(&self, tree: TreeId) -> Result<u64> {

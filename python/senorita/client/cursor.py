@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import heapq
 from collections.abc import Iterator, Mapping, Sequence
-from itertools import islice
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
 from ..errors import InvalidOperation, ValidationError
-from ..query import compile_filter, compile_projection, compile_sort, normalize_sort
-from ._scan import id_keys, iter_matches
+from ..query import compile_filter, compile_projection, normalize_sort
+from . import _indexes
+from ._planner import Explain, Plan, execute, explain_of, plan_query
 
 if TYPE_CHECKING:
     from .collection import Collection
@@ -41,12 +40,14 @@ class Cursor:
         sort: Any,
         skip: int,
         limit: int,
+        hint: str | None = None,
     ) -> None:
         self._collection = collection
-        naive = collection.database.cluster.config.naive_datetime
-        self._pred = compile_filter(filter, naive=naive)
-        self._keys = id_keys(filter, naive)
+        self._naive = collection.database.cluster.config.naive_datetime
+        self._filter = filter
+        self._pred = compile_filter(filter, naive=self._naive)
         self._project = compile_projection(projection)
+        self._hint = hint
         self._sort: list[tuple[tuple[str, ...], int]] | None = None
         self._skip = _count_arg("skip", skip)
         self._limit = _count_arg("limit", limit)
@@ -74,6 +75,38 @@ class Cursor:
         self._check_not_started()
         self._limit = _count_arg("limit", count)
         return self
+
+    def hint(self, index: str) -> Self:
+        """Force a plan: an index name, ``"_id_"`` or ``"$natural"`` (full scan)."""
+        self._check_not_started()
+        self._hint = index
+        return self
+
+    def explain(self) -> Explain:
+        """Run the query and report the plan and the work it did.
+
+        Does not consume this cursor.
+        """
+        snapshot = self._collection.database.cluster._snapshot()
+        planned = self._plan(snapshot)
+        if planned is None:
+            return Explain("EOF", None, {}, False, False)  # the collection does not exist
+        plan, tree = planned
+        stats = explain_of(plan, self._sort)
+        for _ in execute(
+            snapshot, tree, plan, self._pred, self._sort, self._skip, self._limit, stats
+        ):
+            pass
+        return stats
+
+    def _plan(self, snapshot: Any) -> tuple[Plan, int] | None:
+        meta = self._collection._meta(snapshot)
+        if meta is None:
+            return None
+        plan = plan_query(
+            self._filter, _indexes.specs_of(meta), self._sort, self._naive, self._hint
+        )
+        return plan, int(meta["tree"])
 
     def __iter__(self) -> Self:
         return self
@@ -105,25 +138,15 @@ class Cursor:
         self.close()
 
     def _execute(self) -> Iterator[dict[str, Any]]:
-        coll = self._collection
-        snapshot = coll.database.cluster._snapshot()
-        tree = coll._tree(snapshot)
-        if tree is None:
+        snapshot = self._collection.database.cluster._snapshot()
+        planned = self._plan(snapshot)
+        if planned is None:
             return
-        docs: Iterator[dict[str, Any]] = (
-            doc for _, _, doc in iter_matches(snapshot, tree, self._pred, self._keys)
-        )
-        skip, limit = self._skip, self._limit
-        if self._sort is not None:
-            key = compile_sort(self._sort)
-            ordered = (
-                heapq.nsmallest(skip + limit, docs, key=key) if limit else sorted(docs, key=key)
-            )
-            docs = iter(ordered[skip:])
-        else:
-            docs = islice(docs, skip, skip + limit if limit else None)
+        plan, tree = planned
         project = self._project
-        for doc in docs:
+        for _, _, doc in execute(
+            snapshot, tree, plan, self._pred, self._sort, self._skip, self._limit
+        ):
             yield project(doc) if project is not None else doc
 
     def __repr__(self) -> str:

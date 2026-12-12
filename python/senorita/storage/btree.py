@@ -33,9 +33,16 @@ _PUT, _DELETE, _DROP = 0, 1, 2
 
 
 class _View:
-    """Read access for ``snapshot()`` and ``writer_view()``."""
+    """Read access for ``snapshot()`` and ``writer_view()``.
+
+    ``streaming = False``: the engine has no snapshots yet (MVCC is M3), so a
+    query must read its whole range in one call to stay consistent. The
+    planner then uses ``get_many`` and ``index_fetch``, which each read under
+    one engine lock.
+    """
 
     __slots__ = ("_core",)
+    streaming = False
 
     def __init__(self, core: _core.BTreeEngine) -> None:
         self._core = core
@@ -56,6 +63,19 @@ class _View:
 
     def count(self, tree: TreeId) -> int:
         return self._core.count(tree)
+
+    def get_many(self, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
+        return self._core.get_many(tree, keys)
+
+    def index_fetch(
+        self,
+        index: TreeId,
+        primary: TreeId,
+        ranges: list[tuple[bytes | None, bytes | None]],
+        reverse: bool,
+        dedupe: bool,
+    ) -> tuple[list[tuple[bytes, bytes]], int]:
+        return self._core.index_fetch(index, primary, ranges, reverse, dedupe)
 
 
 class BTreeEngine:

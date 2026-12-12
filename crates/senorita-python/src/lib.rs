@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use senorita_core::Error;
-use senorita_core::engine::{Engine, EngineOptions, Op};
+use senorita_core::engine::{Engine, EngineOptions, KeyRange, Op};
 use senorita_core::pager::PagerOptions;
 use senorita_core::store::StoreOptions;
 use senorita_core::vfs::OsVfs;
@@ -178,6 +178,39 @@ impl PyEngine {
             .detach(|| engine.scan(tree, lo, hi, reverse, limit))
             .map_err(to_py)?;
         bytes_list(py, rows)
+    }
+
+    /// Several point reads in one consistent read; missing keys give None.
+    fn get_many<'py>(
+        &self,
+        py: Python<'py>,
+        tree: u64,
+        keys: Vec<Vec<u8>>,
+    ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
+        let engine = self.engine()?;
+        let values = py.detach(|| engine.get_many(tree, &keys)).map_err(to_py)?;
+        Ok(values
+            .into_iter()
+            .map(|v| v.map(|v| PyBytes::new(py, &v)))
+            .collect())
+    }
+
+    /// Index ranges plus the records they point to, in one consistent read.
+    /// Returns ([(primary key, record)], index entries examined).
+    fn index_fetch<'py>(
+        &self,
+        py: Python<'py>,
+        index: u64,
+        primary: u64,
+        ranges: Vec<KeyRange>,
+        reverse: bool,
+        dedupe: bool,
+    ) -> PyResult<(Bound<'py, PyList>, u64)> {
+        let engine = self.engine()?;
+        let (rows, examined) = py
+            .detach(|| engine.index_fetch(index, primary, &ranges, reverse, dedupe))
+            .map_err(to_py)?;
+        Ok((bytes_list(py, rows)?, examined))
     }
 
     fn count(&self, py: Python<'_>, tree: u64) -> PyResult<u64> {
