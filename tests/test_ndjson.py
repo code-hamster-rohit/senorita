@@ -1,0 +1,182 @@
+"""Extended JSON and NDJSON export/import (both engines)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import math
+import uuid
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+from hypothesis import given
+
+import senorita
+from senorita import ejson
+
+from .test_codec import records
+
+# --- extended JSON ----------------------------------------------------------------
+
+
+@given(records)
+def test_any_record_survives_a_round_trip(record: dict[str, Any]) -> None:
+    assert ejson.loads(ejson.dumps(record)) == record
+
+
+def test_special_types() -> None:
+    record = {
+        "when": dt.datetime(2026, 12, 10, 15, 30, tzinfo=dt.timezone(dt.timedelta(hours=5))),
+        "day": dt.date(2026, 1, 2),
+        "price": Decimal("12.50"),
+        "raw": b"\x00\xff",
+        "id": uuid.UUID(int=5),
+        "big": -(2**80),
+        "safe": 2**53 - 1,
+        "inf": float("-inf"),
+        "nested": [{"t": (1, 2)}],
+    }
+    text = ejson.dumps(record)
+    assert '"$date":"2026-12-10T10:30:00.000000Z"' in text  # converted to UTC
+    assert '"safe":9007199254740991' in text
+    back = ejson.loads(text)
+    assert back["when"] == record["when"] and back["when"].tzinfo == dt.UTC
+    assert str(back["price"]) == "12.50"
+    assert back["big"] == -(2**80) and back["inf"] == float("-inf")
+    assert back["nested"] == [{"t": [1, 2]}]
+    assert math.isnan(ejson.loads(ejson.dumps({"x": float("nan")}))["x"])
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ("not json", "invalid JSON"),
+        ("[1, 2]", "JSON object"),
+        ('{"a": NaN}', "bare NaN"),
+        ('{"a": {"$date": "2026-01-01T00:00:00"}}', "\\$date"),
+        ('{"a": {"$decimal": "twelve"}}', "\\$decimal"),
+        ('{"a": {"$binary": "!!"}}', "\\$binary"),
+        ('{"a": {"$uuid": "nope"}}', "\\$uuid"),
+        ('{"a": {"$float": "inf"}}', "\\$float"),
+        ('{"a": {"$bogus": "x"}}', "unknown extended JSON type"),
+        ('{"a": {"$date": 5}}', "\\$date"),
+    ],
+)
+def test_invalid_lines(line: str, message: str) -> None:
+    with pytest.raises(senorita.ValidationError, match=message):
+        ejson.loads(line)
+
+
+@pytest.mark.parametrize("year", [1, 999, 9999])
+def test_early_and_late_years(year: int) -> None:
+    record = {
+        "at": dt.datetime(year, 1, 2, 3, 4, 5, 6, tzinfo=dt.UTC),
+        "day": dt.date(year, 12, 31),
+    }
+    text = ejson.dumps(record)
+    assert f'"{year:04d}-01-02T03:04:05.000006Z"' in text
+    assert ejson.loads(text) == record
+
+
+def test_unsupported_type_on_export() -> None:
+    with pytest.raises(senorita.ValidationError):
+        ejson.dumps({"x": {1, 2}})
+
+
+# --- export / import ----------------------------------------------------------------
+
+
+def sample(n: int) -> list[dict[str, Any]]:
+    return [
+        {
+            "_id": i,
+            "name": f"señor {i}",
+            "price": Decimal(i) / 4,
+            "at": dt.datetime(2026, 1, 1, tzinfo=dt.UTC) + dt.timedelta(minutes=i),
+            "tags": ["x", "y"][: i % 3],
+        }
+        for i in range(n)
+    ]
+
+
+def test_round_trip_through_a_file(cluster: senorita.Cluster, tmp_path: Path) -> None:
+    source = cluster["db"]["source"]
+    source.insert_many(sample(2500))  # more than one export chunk
+    path = tmp_path / "out.ndjson"
+    assert source.export_ndjson(path) == 2500
+    assert not (tmp_path / "out.ndjson.partial").exists()
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2500 and '"_id":0' in lines[0]
+
+    target = cluster["db"]["target"]
+    target.create_index("name", unique=True)  # imports maintain indexes
+    assert target.import_ndjson(path, batch_size=700) == senorita.ImportResult(2500, 0, 2500)
+    assert target.find(sort="_id").to_list() == source.find(sort="_id").to_list()
+    assert target.find({"name": "señor 7"}).explain().winning_index == "name_1"
+
+
+def test_filtered_export_and_missing_collection(cluster: senorita.Cluster) -> None:
+    coll = cluster["db"]["c"]
+    coll.insert_many(sample(20))
+    out = io.StringIO()
+    assert coll.export_ndjson(out, {"tags": "y"}) == 6
+    assert cluster["db"]["none"].export_ndjson(io.StringIO()) == 0
+
+
+def test_interrupted_export_leaves_no_file(
+    cluster: senorita.Cluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coll = cluster["db"]["c"]
+    coll.insert_many(sample(50))
+    calls = 0
+    real = ejson.dumps
+
+    def failing(record: Any) -> str:
+        nonlocal calls
+        calls += 1
+        if calls > 10:
+            raise OSError("disk full")
+        return real(record)
+
+    monkeypatch.setattr(ejson, "dumps", failing)
+    path = tmp_path / "out.ndjson"
+    with pytest.raises(OSError, match="disk full"):
+        coll.export_ndjson(path)
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith("out")]  # nor .partial
+
+
+def test_bad_line_reports_its_number_and_resumes(cluster: senorita.Cluster) -> None:
+    lines = [ejson.dumps(r) for r in sample(10)]
+    lines.insert(6, "{broken")
+    text = "\n".join(lines) + "\n"
+    coll = cluster["db"]["c"]
+    with pytest.raises(senorita.ValidationError, match="line 7") as info:
+        coll.import_ndjson(io.StringIO(text), batch_size=4)
+    assert "resume with start_line=7" in "\n".join(info.value.__notes__)
+    assert coll.count() == 6  # everything before the bad line
+    result = coll.import_ndjson(io.StringIO(text), start_line=8)
+    assert result.inserted == 4 and coll.count() == 10
+
+
+def test_duplicate_batch_is_rejected_whole_and_replace_mode(cluster: senorita.Cluster) -> None:
+    coll = cluster["db"]["c"]
+    coll.insert_one({"_id": 5, "name": "old"})
+    text = "\n".join(ejson.dumps(r) for r in sample(8)) + "\n"
+    with pytest.raises(senorita.DuplicateKeyError) as info:
+        coll.import_ndjson(io.StringIO(text), batch_size=4)
+    assert "4 records were imported before line 5" in "\n".join(info.value.__notes__)
+    assert coll.count() == 5  # first batch (ids 0-3) plus the old record
+    result = coll.import_ndjson(io.StringIO(text), mode="replace", start_line=5)
+    assert (result.inserted, result.replaced) == (3, 1)
+    assert coll.find_one({"_id": 5})["name"] == "señor 5"  # type: ignore[index]
+
+
+def test_blank_lines_records_without_id_and_options(cluster: senorita.Cluster) -> None:
+    coll = cluster["db"]["c"]
+    text = '\n{"a": 1}\n   \n{"a": 2}\n'
+    assert coll.import_ndjson(io.StringIO(text), mode="replace").inserted == 2
+    for bad in ({"mode": "merge"}, {"batch_size": 0}, {"start_line": 0}):
+        with pytest.raises(senorita.ValidationError):
+            coll.import_ndjson(io.StringIO(text), **bad)

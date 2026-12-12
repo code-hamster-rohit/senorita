@@ -1,12 +1,15 @@
-"""Filter compilation (readme section 8.10, M0 subset).
+"""Filter compilation (readme section 8.10).
 
 A filter dict is validated and compiled once into a predicate, then run on each
-record. Supported in M0:
+record. Supported:
 
 * comparison: ``$eq $ne $gt $gte $lt $lte $in $nin``
 * logical: ``$and $or $nor $not``
 * element: ``$exists $type``
 * array: ``$all $size $elemMatch``
+* text: ``$regex`` (with ``$options``), or a compiled ``re.Pattern`` as the value.
+  Matching runs in linear time on Rust's regex engine, so no pattern can freeze
+  a query (no ReDoS); backreferences and look-around are not supported.
 
 Comparisons use type bracketing: ``{"age": {"$gt": 5}}`` only matches numbers.
 """
@@ -14,6 +17,7 @@ Comparisons use type bracketing: ``{"age": {"$gt": 5}}`` only matches numbers.
 from __future__ import annotations
 
 import datetime as _dt
+import re
 import uuid
 from collections.abc import Callable, Mapping
 from decimal import Decimal
@@ -31,7 +35,6 @@ Predicate = Callable[[Mapping[str, Any]], bool]
 _MAX_FILTER_DEPTH = 100
 _MAX_IN_VALUES = 100_000
 _LATER = {
-    "$regex": "M2 (with a linear-time regex engine)",
     "$text": "a later milestone (full-text search)",
     "$near": "a later milestone (geospatial)",
     "$expr": "M2",
@@ -151,9 +154,28 @@ class _Compiler:
     def field(self, parts: tuple[str, ...], cond: Any, depth: int) -> Predicate:
         if isinstance(cond, Literal):
             return self.eq(parts, cond.value)
+        if isinstance(cond, re.Pattern):
+            return self.regex(parts, compile_regex(cond))
         if is_operator_dict(cond):
-            return _all_of([self.operator(parts, op, arg, depth) for op, arg in cond.items()])
+            preds = []
+            if "$regex" in cond:
+                preds.append(self.regex(parts, compile_regex(cond["$regex"], cond.get("$options"))))
+            elif "$options" in cond:
+                raise ValidationError("$options needs a $regex next to it")
+            preds += [
+                self.operator(parts, op, arg, depth)
+                for op, arg in cond.items()
+                if op not in ("$regex", "$options")
+            ]
+            return _all_of(preds)
         return self.eq(parts, cond)
+
+    def regex(self, parts: tuple[str, ...], pattern: Any) -> Predicate:
+        """Strings (and string elements of arrays) the pattern matches anywhere."""
+        is_match = pattern.is_match
+        return lambda doc: any(
+            isinstance(c, str) and is_match(c) for c in candidates(resolve(doc, parts))
+        )
 
     def operator(self, parts: tuple[str, ...], op: str, arg: Any, depth: int) -> Predicate:
         if isinstance(arg, Literal):
@@ -273,3 +295,32 @@ class _Compiler:
         return lambda doc: any(
             isinstance(v, list) and any(element_ok(e) for e in v) for v in resolve(doc, parts)
         )
+
+
+_PY_FLAGS = {re.IGNORECASE: "i", re.MULTILINE: "m", re.DOTALL: "s", re.VERBOSE: "x"}
+
+
+def compile_regex(pattern: Any, options: Any = None) -> Any:
+    """A linear-time ``senorita._core.Regex`` from a string or an ``re.Pattern``."""
+    from .._core import Regex
+
+    if isinstance(pattern, re.Pattern):
+        if options is not None:
+            raise ValidationError("$options cannot be combined with a compiled re.Pattern")
+        flags = pattern.flags & ~re.UNICODE  # str patterns always carry UNICODE
+        letters = "".join(letter for flag, letter in _PY_FLAGS.items() if flags & flag)
+        if flags & ~sum(_PY_FLAGS):
+            raise ValidationError(
+                f"unsupported re flags in {pattern!r}; use IGNORECASE, MULTILINE, DOTALL, VERBOSE"
+            )
+        source = pattern.pattern
+        if not isinstance(source, str):
+            raise ValidationError("bytes patterns are not supported; use a str pattern")
+        return Regex(source, letters)
+    if not isinstance(pattern, str):
+        raise ValidationError(f"$regex needs a string pattern, got {pattern!r}")
+    if options is None:
+        options = ""
+    if not isinstance(options, str):
+        raise ValidationError(f"$options must be a string such as 'i', got {options!r}")
+    return Regex(pattern, options)

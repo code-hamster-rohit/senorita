@@ -13,6 +13,7 @@ from __future__ import annotations
 import threading
 from bisect import bisect_left, insort
 from collections.abc import Iterator
+from itertools import islice
 
 from ..errors import InvalidOperation
 from .base import Delete, Put, Snapshot, TreeId, WriteBatch
@@ -56,9 +57,10 @@ class _Tree:
 
 
 class _View:
-    """Read access to a mapping of trees."""
+    """Read access to a mapping of trees (a true snapshot, so reads may stream)."""
 
     __slots__ = ("_trees",)
+    streaming = True
 
     def __init__(self, trees: dict[TreeId, _Tree]) -> None:
         self._trees = trees
@@ -74,11 +76,12 @@ class _View:
         hi: bytes | None = None,
         *,
         reverse: bool = False,
+        limit: int | None = None,
     ) -> Iterator[tuple[bytes, bytes]]:
         t = self._trees.get(tree)
         if t is None:
             return iter(())
-        return t.scan(lo, hi, reverse)
+        return islice(t.scan(lo, hi, reverse), limit)
 
     def count(self, tree: TreeId) -> int:
         t = self._trees.get(tree)

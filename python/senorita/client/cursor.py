@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import heapq
 from collections.abc import Iterator, Mapping, Sequence
-from itertools import islice
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
 from ..errors import InvalidOperation, ValidationError
 from ..query import compile_filter, compile_projection, compile_sort, normalize_sort
-from ._scan import id_keys, iter_matches
+from . import _indexes, _paging
+from ._planner import Explain, Plan, SortFields, execute, explain_of, plan_query
 
 if TYPE_CHECKING:
     from .collection import Collection
@@ -27,10 +26,12 @@ def _count_arg(name: str, value: object) -> int:
 class Cursor:
     """Iterates over matching records.
 
-    The query is validated when the cursor is created. It runs on first
-    iteration, against a consistent snapshot: writes made after that are not
-    visible to this cursor. ``sort``, ``skip`` and ``limit`` can be chained
-    before iteration starts.
+    The query is validated when the cursor is created and runs on first
+    iteration. ``sort``, ``skip``, ``limit``, ``hint`` and ``after`` can be
+    chained before iteration starts.
+
+    Pagination: after reading a page, ``last_token`` marks its end; pass it to
+    ``find(..., after=token)`` (same filter and sort) for the next page.
     """
 
     def __init__(
@@ -41,13 +42,18 @@ class Cursor:
         sort: Any,
         skip: int,
         limit: int,
+        hint: str | None = None,
+        after: str | None = None,
     ) -> None:
         self._collection = collection
-        naive = collection.database.cluster.config.naive_datetime
-        self._pred = compile_filter(filter, naive=naive)
-        self._keys = id_keys(filter, naive)
+        self._naive = collection.database.cluster.config.naive_datetime
+        self._filter = filter
+        self._pred = compile_filter(filter, naive=self._naive)
         self._project = compile_projection(projection)
-        self._sort: list[tuple[tuple[str, ...], int]] | None = None
+        self._hint = hint
+        self._after = after
+        self._last: _paging.Position | None = None
+        self._sort: SortFields | None = None
         self._skip = _count_arg("skip", skip)
         self._limit = _count_arg("limit", limit)
         self._iter: Iterator[dict[str, Any]] | None = None
@@ -74,6 +80,84 @@ class Cursor:
         self._check_not_started()
         self._limit = _count_arg("limit", count)
         return self
+
+    def hint(self, index: str) -> Self:
+        """Force a plan: an index name, ``"_id_"`` or ``"$natural"`` (full scan)."""
+        self._check_not_started()
+        self._hint = index
+        return self
+
+    def after(self, token: str) -> Self:
+        """Continue after the position a previous page's ``last_token`` marks.
+
+        Use the same filter and sort as that page. Without a sort, pages go in
+        ``_id`` order.
+        """
+        self._check_not_started()
+        self._after = token
+        return self
+
+    @property
+    def last_token(self) -> str | None:
+        """Token for the next page: the position of the last record returned.
+
+        ``None`` until a record has been returned. Needs a defined order: a
+        ``sort``, or a cursor created with ``after``.
+        """
+        order = self._order()
+        if order is None:
+            raise InvalidOperation("pagination needs a defined order: pass sort=..., e.g. '_id'")
+        if self._last is None:
+            return None
+        return _paging.make_token(order, self._last)
+
+    def _order(self) -> SortFields | None:
+        """The effective sort: pages without an explicit sort go in ``_id`` order."""
+        if self._sort is not None:
+            return self._sort
+        if self._after is not None:
+            return [(("_id",), 1)]
+        return None
+
+    def _position(self) -> _paging.Position | None:
+        if self._after is None:
+            return None
+        return _paging.read_token(self._after, self._order())
+
+    def explain(self) -> Explain:
+        """Run the query and report the plan and the work it did.
+
+        Does not consume this cursor.
+        """
+        snapshot = self._collection.database.cluster._snapshot()
+        planned = self._plan(snapshot)
+        if planned is None:
+            return Explain("EOF", None, {}, False, False)  # the collection does not exist
+        plan, tree = planned
+        order = self._order()
+        stats = explain_of(plan, order)
+        for _ in execute(
+            snapshot,
+            tree,
+            plan,
+            self._pred,
+            order,
+            self._skip,
+            self._limit,
+            stats,
+            self._position(),
+        ):
+            pass
+        return stats
+
+    def _plan(self, snapshot: Any) -> tuple[Plan, int] | None:
+        meta = self._collection._meta(snapshot)
+        if meta is None:
+            return None
+        plan = plan_query(
+            self._filter, _indexes.specs_of(meta), self._order(), self._naive, self._hint
+        )
+        return plan, int(meta["tree"])
 
     def __iter__(self) -> Self:
         return self
@@ -105,25 +189,20 @@ class Cursor:
         self.close()
 
     def _execute(self) -> Iterator[dict[str, Any]]:
-        coll = self._collection
-        snapshot = coll.database.cluster._snapshot()
-        tree = coll._tree(snapshot)
-        if tree is None:
+        snapshot = self._collection.database.cluster._snapshot()
+        position = self._position()  # validate the token before reading anything
+        planned = self._plan(snapshot)
+        if planned is None:
             return
-        docs: Iterator[dict[str, Any]] = (
-            doc for _, _, doc in iter_matches(snapshot, tree, self._pred, self._keys)
-        )
-        skip, limit = self._skip, self._limit
-        if self._sort is not None:
-            key = compile_sort(self._sort)
-            ordered = (
-                heapq.nsmallest(skip + limit, docs, key=key) if limit else sorted(docs, key=key)
-            )
-            docs = iter(ordered[skip:])
-        else:
-            docs = islice(docs, skip, skip + limit if limit else None)
+        plan, tree = planned
+        order = self._order()
+        position_key = compile_sort(order) if order is not None else None
         project = self._project
-        for doc in docs:
+        for pk, _, doc in execute(
+            snapshot, tree, plan, self._pred, order, self._skip, self._limit, None, position
+        ):
+            if position_key is not None:
+                self._last = (position_key(doc), pk)
             yield project(doc) if project is not None else doc
 
     def __repr__(self) -> str:

@@ -72,7 +72,10 @@ class WriteBatch:
 
 @runtime_checkable
 class Snapshot(Protocol):
-    """A read view. ``lo`` is inclusive and ``hi`` exclusive; ``None`` means unbounded."""
+    """A read view. ``lo`` is inclusive and ``hi`` exclusive; ``None`` means unbounded.
+
+    ``limit`` caps how many entries ``scan`` returns (``None``: all).
+    """
 
     def get(self, tree: TreeId, key: bytes) -> bytes | None: ...
 
@@ -83,6 +86,7 @@ class Snapshot(Protocol):
         hi: bytes | None = None,
         *,
         reverse: bool = False,
+        limit: int | None = None,
     ) -> Iterator[tuple[bytes, bytes]]: ...
 
     def count(self, tree: TreeId) -> int: ...

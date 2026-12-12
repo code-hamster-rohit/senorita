@@ -41,7 +41,7 @@ fn put(tree: TreeId, key: &str, value: &str) -> Op {
 
 fn keys(engine: &Engine, tree: TreeId) -> Vec<String> {
     engine
-        .scan(tree, None, None, false)
+        .scan(tree, None, None, false, None)
         .unwrap()
         .into_iter()
         .map(|(k, _)| String::from_utf8(k).unwrap())
@@ -71,7 +71,13 @@ fn scan_bounds_and_direction() {
     engine.apply(&ops).unwrap();
     let scan = |lo: Option<&str>, hi: Option<&str>, reverse| -> Vec<String> {
         engine
-            .scan(1, lo.map(str::as_bytes), hi.map(str::as_bytes), reverse)
+            .scan(
+                1,
+                lo.map(str::as_bytes),
+                hi.map(str::as_bytes),
+                reverse,
+                None,
+            )
             .unwrap()
             .into_iter()
             .map(|(k, _)| String::from_utf8(k).unwrap())
@@ -80,6 +86,116 @@ fn scan_bounds_and_direction() {
     assert_eq!(scan(Some("b"), Some("d"), false), ["b", "c"]); // lo inclusive, hi exclusive
     assert_eq!(scan(Some("b"), None, true), ["d", "c", "b"]);
     assert_eq!(scan(None, Some("b"), false), ["a"]);
+}
+
+#[test]
+fn scan_limit() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    let ops: Vec<Op> = (0..50).map(|i| put(1, &format!("k{i:02}"), "v")).collect();
+    engine.apply(&ops).unwrap();
+    let first = engine.scan(1, None, None, false, Some(3)).unwrap();
+    assert_eq!(first.len(), 3);
+    assert_eq!(first[2].0, b"k02");
+    let last = engine.scan(1, None, None, true, Some(2)).unwrap();
+    assert_eq!(last[0].0, b"k49");
+    assert_eq!(
+        engine
+            .scan(1, Some(b"k48"), None, false, Some(10))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        engine
+            .scan(1, None, None, false, Some(0))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn get_many_and_index_fetch() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    // Primary tree 1, and index tree 2 whose values are primary keys.
+    let mut ops = vec![
+        put(1, "a", "rec-a"),
+        put(1, "b", "rec-b"),
+        put(1, "c", "rec-c"),
+    ];
+    for (entry, pk) in [
+        ("x|a", "a"),
+        ("x|b", "b"),
+        ("y|a", "a"),
+        ("y|c", "c"),
+        ("z|gone", "gone"),
+    ] {
+        ops.push(put(2, entry, pk));
+    }
+    engine.apply(&ops).unwrap();
+
+    let got = engine
+        .get_many(1, &[b"b".to_vec(), b"zzz".to_vec(), b"a".to_vec()])
+        .unwrap();
+    assert_eq!(
+        got,
+        [Some(b"rec-b".to_vec()), None, Some(b"rec-a".to_vec())]
+    );
+    assert_eq!(engine.get_many(9, &[b"a".to_vec()]).unwrap(), [None]);
+
+    let range = |lo: &str, hi: &str| (Some(lo.as_bytes().to_vec()), Some(hi.as_bytes().to_vec()));
+    let pks = |rows: Vec<(Vec<u8>, Vec<u8>)>| -> Vec<String> {
+        rows.into_iter()
+            .map(|(pk, _)| String::from_utf8(pk).unwrap())
+            .collect()
+    };
+    let (rows, examined) = engine
+        .index_fetch(
+            2,
+            1,
+            &[range("x", "y"), range("y", "z")],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        (pks(rows), examined),
+        (vec!["a".into(), "b".into(), "a".into(), "c".into()], 4)
+    );
+    let (rows, _) = engine
+        .index_fetch(2, 1, &[range("x", "y"), range("y", "z")], false, true, None)
+        .unwrap();
+    assert_eq!(pks(rows), ["a", "b", "c"]); // deduplicated
+    let (rows, _) = engine
+        .index_fetch(2, 1, &[range("x", "y"), range("y", "z")], true, false, None)
+        .unwrap();
+    assert_eq!(pks(rows), ["c", "a", "b", "a"]); // ranges and entries reversed
+    let (rows, examined) = engine
+        .index_fetch(2, 1, &[range("z", "{")], false, false, None)
+        .unwrap();
+    assert_eq!((rows.len(), examined), (0, 1)); // the dangling entry is skipped
+    assert_eq!(
+        engine
+            .index_fetch(7, 1, &[(None, None)], false, false, None)
+            .unwrap()
+            .0
+            .len(),
+        0
+    );
+    // The limit counts returned records, after de-duplication.
+    let (rows, _) = engine
+        .index_fetch(
+            2,
+            1,
+            &[range("x", "y"), range("y", "z")],
+            false,
+            true,
+            Some(2),
+        )
+        .unwrap();
+    assert_eq!(pks(rows), ["a", "b"]);
 }
 
 #[test]
@@ -276,7 +392,7 @@ fn random_batches_and_crashes_match_a_model() {
             }
             for tree in 0..4 {
                 let got: BTreeMap<_, _> = engine
-                    .scan(tree, None, None, false)
+                    .scan(tree, None, None, false, None)
                     .unwrap()
                     .into_iter()
                     .collect();

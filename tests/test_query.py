@@ -84,7 +84,7 @@ def test_operators(spec: Any, expected: list[int]) -> None:
         ({"a": {"$gt": 1, "b": 2}}, "cannot mix"),
         ({"a": {"$bogus": 1}}, "unknown operator"),
         ({"$where": "this.a > 1"}, "never runs code"),
-        ({"a": {"$regex": "x"}}, "M2"),
+        ({"a": {"$text": "x"}}, "full-text"),
         ({"$or": []}, "non-empty list"),
         ({"a": {"$in": 5}}, "needs a list"),
         ({"a": {"$size": -1}}, "non-negative"),

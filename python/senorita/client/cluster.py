@@ -122,6 +122,7 @@ class Cluster:
         self._engine = engine
         self._config = config
         self._write_lock = threading.RLock()
+        self._drop_unfinished_indexes()
 
     # --- public API -------------------------------------------------------------
 
@@ -166,6 +167,8 @@ class Cluster:
             batch = WriteBatch()
             for meta in _catalog.list_colls(view, name):
                 batch.drop_tree(meta["tree"])
+                for index in meta.get("indexes", []):
+                    batch.drop_tree(index["tree"])
                 _catalog.delete_coll(batch, name, meta["name"])
             _catalog.delete_db(batch, name)
             self._apply(batch)
@@ -220,6 +223,23 @@ class Cluster:
         return f"<Cluster engine={self._engine.name} {state}>"
 
     # --- internals used by Database, Collection and Cursor ------------------------
+
+    def _drop_unfinished_indexes(self) -> None:
+        """Remove indexes whose build was interrupted (crash or kill)."""
+        with self._write_lock:
+            view = self._writer_view()
+            batch = WriteBatch()
+            for db in _catalog.list_dbs(view):
+                for meta in _catalog.list_colls(view, db):
+                    indexes = meta.get("indexes", [])
+                    unfinished = [i for i in indexes if i.get("state", "ready") != "ready"]
+                    if not unfinished:
+                        continue
+                    for index in unfinished:
+                        batch.drop_tree(index["tree"])
+                    kept = [i for i in indexes if i.get("state", "ready") == "ready"]
+                    _catalog.put_coll(batch, db, meta["name"], {**meta, "indexes": kept})
+            self._apply(batch)
 
     def _check_open(self) -> None:
         if self._engine.closed:

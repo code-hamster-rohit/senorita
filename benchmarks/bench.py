@@ -1,0 +1,389 @@
+"""Senorita benchmark harness (readme section 9.3).
+
+Runs the same workloads on:
+
+* ``senorita-btree``  the durable on-disk engine (fsync on every commit)
+* ``senorita-memory`` the in-memory engine (the Python query layer alone)
+* ``sqlite``          stdlib sqlite3, records stored as JSON text, secondary
+                      indexes as expression indexes on json_extract(...);
+                      WAL mode with synchronous=FULL, i.e. fsync on every
+                      commit, matching Senorita's durability
+
+Usage::
+
+    python benchmarks/bench.py                 # default size
+    python benchmarks/bench.py --size 50000 --json results.json
+    python benchmarks/bench.py --quick         # tiny run (smoke test)
+
+Every result reports throughput and p50/p99 latency per operation. Run on an
+idle machine, on a local (not cloud-synced) disk; results vary with hardware,
+OS and file system, so always publish them together with the environment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import random
+import sqlite3
+import statistics
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+import senorita
+
+CITIES = ["Pune", "Goa", "Delhi", "Mumbai", "Chennai", "Kolkata", "Jaipur", "Agra"]
+
+
+def make_record(i: int, rng: random.Random) -> dict[str, Any]:
+    return {
+        "_id": i,
+        "name": f"user{i:08d}",
+        "age": rng.randint(18, 90),
+        "city": rng.choice(CITIES),
+        "score": round(rng.random() * 1000, 3),
+        "tags": rng.sample(["a", "b", "c", "d", "e"], rng.randint(0, 3)),
+        "bio": "x" * rng.randint(20, 200),
+    }
+
+
+# --- systems under test -----------------------------------------------------------------
+
+
+class System(Protocol):
+    name: str
+
+    def bulk_insert(self, records: list[dict[str, Any]]) -> None: ...
+    def insert_one(self, record: dict[str, Any]) -> None: ...
+    def create_indexes(self) -> None: ...
+    def get(self, rid: int) -> Any: ...
+    def increment(self, rid: int) -> None: ...
+    def by_city(self, city: str) -> int: ...
+    def age_range(self, low: int) -> int: ...
+    def scan_filter(self, threshold: float) -> int: ...
+    def group_by_city(self) -> int: ...
+    def close(self) -> None: ...
+
+
+class SenoritaSystem:
+    def __init__(self, name: str, cluster: senorita.Cluster) -> None:
+        self.name = name
+        self.cluster = cluster
+        self.coll = cluster["bench"]["people"]
+
+    def bulk_insert(self, records: list[dict[str, Any]]) -> None:
+        self.coll.insert_many(records)
+
+    def insert_one(self, record: dict[str, Any]) -> None:
+        self.coll.insert_one(record)
+
+    def create_indexes(self) -> None:
+        self.coll.create_index("city")
+        self.coll.create_index("age")
+
+    def get(self, rid: int) -> Any:
+        return self.coll.find_one({"_id": rid})
+
+    def increment(self, rid: int) -> None:
+        self.coll.update_one({"_id": rid}, {"$inc": {"age": 1}})
+
+    def by_city(self, city: str) -> int:
+        return len(self.coll.find({"city": city}).to_list())
+
+    def age_range(self, low: int) -> int:
+        return len(self.coll.find({"age": {"$gte": low}}, sort=[("age", 1)], limit=50).to_list())
+
+    def scan_filter(self, threshold: float) -> int:
+        return len(self.coll.find({"score": {"$gt": threshold}}).to_list())
+
+    def group_by_city(self) -> int:
+        out = self.coll.aggregate(
+            [{"$group": {"_id": "$city", "n": {"$count": {}}, "avg": {"$avg": "$score"}}}]
+        ).to_list()
+        return len(out)
+
+    def close(self) -> None:
+        self.cluster.close()
+
+
+class SqliteSystem:
+    name = "sqlite"
+
+    def __init__(self, path: Path) -> None:
+        self.db = sqlite3.connect(path, isolation_level=None)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")  # fsync every commit
+        self.db.execute("CREATE TABLE people (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+
+    def bulk_insert(self, records: list[dict[str, Any]]) -> None:
+        with self._txn():
+            self.db.executemany(
+                "INSERT INTO people (id, body) VALUES (?, ?)",
+                [(r["_id"], json.dumps(r)) for r in records],
+            )
+
+    def insert_one(self, record: dict[str, Any]) -> None:
+        with self._txn():
+            self.db.execute(
+                "INSERT INTO people (id, body) VALUES (?, ?)", (record["_id"], json.dumps(record))
+            )
+
+    @contextmanager
+    def _txn(self) -> Iterator[None]:
+        self.db.execute("BEGIN")
+        try:
+            yield
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+
+    def create_indexes(self) -> None:
+        self.db.execute("CREATE INDEX people_city ON people (json_extract(body, '$.city'))")
+        self.db.execute("CREATE INDEX people_age ON people (json_extract(body, '$.age'))")
+
+    def get(self, rid: int) -> Any:
+        row = self.db.execute("SELECT body FROM people WHERE id = ?", (rid,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def increment(self, rid: int) -> None:
+        with self._txn():
+            self.db.execute(
+                "UPDATE people SET body = json_set(body, '$.age', json_extract(body, '$.age') + 1) "
+                "WHERE id = ?",
+                (rid,),
+            )
+
+    def by_city(self, city: str) -> int:
+        rows = self.db.execute(
+            "SELECT body FROM people WHERE json_extract(body, '$.city') = ?", (city,)
+        ).fetchall()
+        return len([json.loads(r[0]) for r in rows])
+
+    def age_range(self, low: int) -> int:
+        rows = self.db.execute(
+            "SELECT body FROM people WHERE json_extract(body, '$.age') >= ? "
+            "ORDER BY json_extract(body, '$.age'), id LIMIT 50",
+            (low,),
+        ).fetchall()
+        return len([json.loads(r[0]) for r in rows])
+
+    def scan_filter(self, threshold: float) -> int:
+        rows = self.db.execute(
+            "SELECT body FROM people WHERE json_extract(body, '$.score') > ?", (threshold,)
+        ).fetchall()
+        return len([json.loads(r[0]) for r in rows])
+
+    def group_by_city(self) -> int:
+        rows = self.db.execute(
+            "SELECT json_extract(body, '$.city'), count(*), avg(json_extract(body, '$.score')) "
+            "FROM people GROUP BY 1"
+        ).fetchall()
+        return len(rows)
+
+    def close(self) -> None:
+        self.db.close()
+
+
+# --- measurement --------------------------------------------------------------------------
+
+
+@dataclass
+class Result:
+    system: str
+    workload: str
+    run: int
+    ops: int
+    seconds: float
+    ops_per_sec: float
+    p50_us: float
+    p99_us: float
+
+
+@dataclass
+class Report:
+    environment: dict[str, Any]
+    settings: dict[str, Any]
+    results: list[Result] = field(default_factory=list)
+
+
+def measure(
+    system: str, workload: str, calls: list[Callable[[], Any]], per_op: int = 1, run: int = 0
+) -> Result:
+    """Time each call; ``per_op`` records per call (for throughput of batches)."""
+    latencies: list[float] = []
+    start = time.perf_counter()
+    for call in calls:
+        t0 = time.perf_counter_ns()
+        call()
+        latencies.append((time.perf_counter_ns() - t0) / 1000)
+    seconds = time.perf_counter() - start
+    ops = len(calls) * per_op
+    latencies.sort()
+    p99 = latencies[min(len(latencies) - 1, int(len(latencies) * 0.99))]
+    return Result(
+        system=system,
+        workload=workload,
+        run=run,
+        ops=ops,
+        seconds=round(seconds, 4),
+        ops_per_sec=round(ops / seconds, 1) if seconds else float("inf"),
+        p50_us=round(statistics.median(latencies), 1),
+        p99_us=round(p99, 1),
+    )
+
+
+def run_workloads(
+    sut: System, size: int, durable_ops: int, queries: int, seed: int
+) -> list[Result]:
+    rng = random.Random(seed)
+    records = [make_record(i, rng) for i in range(size)]
+    batches = [records[i : i + 1000] for i in range(0, size, 1000)]
+    results = [
+        measure(
+            sut.name,
+            "bulk insert (1000/txn)",
+            [lambda b=b: sut.bulk_insert(b) for b in batches],
+            1000,
+        )
+    ]
+    extra = [make_record(size + i, rng) for i in range(durable_ops)]
+    results.append(
+        measure(sut.name, "single insert (durable)", [lambda r=r: sut.insert_one(r) for r in extra])
+    )
+    sut.create_indexes()
+    ids = [rng.randrange(size) for _ in range(queries)]
+    results.append(measure(sut.name, "point read by _id", [lambda i=i: sut.get(i) for i in ids]))
+    upd = [rng.randrange(size) for _ in range(durable_ops)]
+    results.append(
+        measure(sut.name, "update by _id (durable)", [lambda i=i: sut.increment(i) for i in upd])
+    )
+    few = max(10, queries // 20)
+    cities = [rng.choice(CITIES) for _ in range(few)]
+    results.append(
+        measure(
+            sut.name, "indexed equality (~1/8 rows)", [lambda c=c: sut.by_city(c) for c in cities]
+        )
+    )
+    lows = [rng.randint(18, 90) for _ in range(queries // 4)]
+    results.append(
+        measure(
+            sut.name,
+            "indexed range, sorted, limit 50",
+            [lambda x=x: sut.age_range(x) for x in lows],
+        )
+    )
+    scans = [rng.random() * 1000 for _ in range(max(3, few // 4))]
+    results.append(
+        measure(sut.name, "full scan + filter", [lambda t=t: sut.scan_filter(t) for t in scans])
+    )
+    results.append(
+        measure(
+            sut.name, "group by (aggregate)", [sut.group_by_city for _ in range(max(3, few // 4))]
+        )
+    )
+    return results
+
+
+def environment(directory: Path) -> dict[str, Any]:
+    return {
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "processor": platform.processor() or "unknown",
+        "cpu_count": os.cpu_count(),
+        "python": sys.version.split()[0],
+        "senorita": senorita.__version__,
+        "sqlite": sqlite3.sqlite_version,
+        "data_directory": str(directory),
+        "date": time.strftime("%Y-%m-%d"),
+    }
+
+
+def main(argv: list[str] | None = None) -> Report:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--size", type=int, default=20_000, help="records loaded")
+    parser.add_argument("--durable-ops", type=int, default=500, help="single durable writes")
+    parser.add_argument("--queries", type=int, default=2_000, help="point reads")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--repeat", type=int, default=1, help="runs, each on fresh data")
+    parser.add_argument("--quick", action="store_true", help="tiny sizes (smoke test)")
+    parser.add_argument("--json", type=Path, help="write raw results here")
+    parser.add_argument("--dir", type=Path, help="where to put data (default: a temp dir)")
+    args = parser.parse_args(argv)
+    if args.quick:
+        args.size, args.durable_ops, args.queries = 2_000, 20, 100
+
+    report = Report(
+        environment=environment(args.dir or Path(tempfile.gettempdir())),
+        settings={
+            "size": args.size,
+            "durable_ops": args.durable_ops,
+            "queries": args.queries,
+            "seed": args.seed,
+            "repeat": args.repeat,
+            "senorita_durability": "fsync on every commit (WAL, group commit)",
+            "sqlite_durability": "journal_mode=WAL, synchronous=FULL",
+        },
+    )
+    for run in range(args.repeat):
+        with tempfile.TemporaryDirectory(dir=args.dir) as tmp:
+            base = Path(tmp)
+            systems: list[Callable[[], System]] = [
+                lambda base=base: SenoritaSystem(
+                    "senorita-btree", senorita.open(base / "senorita", create=True)
+                ),
+                lambda: SenoritaSystem("senorita-memory", senorita.open()),
+                lambda base=base: SqliteSystem(base / "sqlite.db"),
+            ]
+            for factory in systems:
+                sut = factory()
+                try:
+                    for result in run_workloads(
+                        sut, args.size, args.durable_ops, args.queries, args.seed
+                    ):
+                        result.run = run
+                        report.results.append(result)
+                finally:
+                    sut.close()
+
+    print(format_table(report))
+    if args.json:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps({**asdict(report)}, indent=2), encoding="utf-8")
+    return report
+
+
+def format_table(report: Report) -> str:
+    """Median ops/s per workload; with several runs, also the min-max range."""
+    systems = list(dict.fromkeys(r.system for r in report.results))
+    workloads = list(dict.fromkeys(r.workload for r in report.results))
+    runs: dict[tuple[str, str], list[Result]] = {}
+    for r in report.results:
+        runs.setdefault((r.system, r.workload), []).append(r)
+    header = "| Workload | " + " | ".join(f"{s} ops/s (p50 µs)" for s in systems) + " |"
+    lines = [header, "|---|" + "---|" * len(systems)]
+    for w in workloads:
+        cells = []
+        for s in systems:
+            rs = runs.get((s, w), [])
+            if not rs:
+                cells.append("-")
+                continue
+            ops = sorted(r.ops_per_sec for r in rs)
+            p50 = statistics.median(r.p50_us for r in rs)
+            spread = f" [{ops[0]:,.0f}-{ops[-1]:,.0f}]" if len(rs) > 1 else ""
+            cells.append(f"{statistics.median(ops):,.0f}{spread} ({p50:,.0f})")
+        lines.append(f"| {w} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    main()

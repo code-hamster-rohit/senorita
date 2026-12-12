@@ -2,9 +2,9 @@
 
 > A modular, lightweight, secure NoSQL database library for Python. It **creates** local databases and **manages** them for their whole life. You can embed it in your application like SQLite or run it as a small server.
 
-**Status:** milestones **M0 and M1 are implemented**: the synchronous CRUD API for cluster, database, collection and record, on two engines. `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
+**Status:** milestones **M0, M1 and M2 are implemented**: the synchronous CRUD API for cluster, database, collection and record, on two engines, with secondary indexes, a query planner, aggregation, NDJSON import/export and a first [benchmark baseline](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
 
-> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). A scan copies its whole range, which costs memory for very large collections; real snapshots come with MVCC in M3. One write batch can touch at most `cache_size` worth of pages. There are no secondary indexes, async API or multi-record transactions yet.
+> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). A scan copies its whole range, which costs memory for very large collections; real snapshots come with MVCC in M3. One write batch can touch at most `cache_size` worth of pages. There is no async API or multi-record transactions yet. Queries run in Python, so they are several times slower than SQLite today (see the benchmarks).
 
 ### Development setup
 
@@ -790,6 +790,14 @@ Rules that keep it correct:
 
 ### 8.10 Query engine
 
+> **Status (M2):** the rule-based planner is implemented (`python/senorita/client/_planner.py`). Plans: `IDHACK` (`_id` points), `IXSCAN` (index ranges, then fetch) and `COLLSCAN` (with a range when the filter bounds `_id`). Every fetched record is checked against the whole filter again, so a plan can only be slower, never wrong. `cursor.explain()` reports the plan and the work done; `hint()` forces a plan (`"$natural"` = full scan).
+>
+> **Result order:** with `sort()`, results are identical whatever plan runs: ties are always ordered by `_id`. Without `sort()`, order is unspecified (`_id` order for full scans, index order otherwise).
+>
+> **`$regex`** (and compiled `re.Pattern` values) runs on Rust's `regex` crate: linear-time matching, so no pattern can freeze a query. Backreferences and look-around are refused with a clear error. **Keyset pagination:** `cursor.last_token` → `find(..., after=token)`. Pages in `_id` order seek straight to the next page; other orders skip up to the token for now. Tokens carry the last record's sort values in readable form: don't hand them to untrusted clients if those values are sensitive.
+>
+> **Engine difference until MVCC (M3):** the memory engine streams and stops early at a `limit`. The btree engine reads a query's candidates in one consistent engine call (`index_fetch`, `get_many`, or one range scan), then filters, sorts and limits in memory.
+
 **Pipeline:** parse → validate → normalise → plan → execute.
 
 1. **Parse and validate** the filter dict into a typed AST. Reject unknown operators, values of the wrong type, and too much nesting. A `$` key in a value position is an error unless the query is explicitly marked as trusted (see operator injection in section 8.12).
@@ -806,6 +814,8 @@ Rules that keep it correct:
 **Safety limits:** `max_time` per query (cancels cleanly), memory per sort or group, maximum `$in` list length, maximum regex length. Regex uses Rust's `regex` crate, which guarantees linear-time matching, so a malicious pattern cannot freeze the server (no ReDoS).
 
 ### 8.11 Aggregation
+
+> **Status (M2):** `collection.aggregate([...])` is implemented in Python (`python/senorita/query/aggregate.py`, `expr.py`). Stages: `$match $project $addFields/$set $unset $group $sort $limit $skip $unwind $count $lookup` (equality form). Accumulators: `$sum $avg $min $max $push $addToSet $first $last $count`. Expressions: field paths, `$$ROOT`, `$literal`, arithmetic, `$concat $toLower $toUpper`, `$cond $ifNull`, comparisons, `$and $or $not`, `$size $arrayElemAt $in`. A leading `$match`/`$sort`/`$skip`/`$limit` run as one `find()` and use indexes. `$group` holds up to 1,000,000 groups in memory; the Rust operators, parallel scans and spilling to disk described below come later.
 
 - Each pipeline stage compiles into executor operators. `$match`, `$sort` and `$limit` at the start of a pipeline are pushed down into index scans.
 - `$group` uses hash aggregation and spills partitions to disk above the memory limit. The accumulators `$sum $avg $min $max $count $push $addToSet $first $last` are written in Rust.
@@ -946,6 +956,8 @@ Pages, WAL records, temp spill files, backups
 
 ### 8.14 Backups, restore and data movement
 
+> **Status (M2):** NDJSON import and export are implemented: `collection.export_ndjson(path_or_file, filter=None)` and `collection.import_ndjson(path_or_file, batch_size=1000, mode="insert" | "replace", start_line=1)`, with the extended JSON in `senorita.ejson` (`$date`, `$dateOnly`, `$decimal`, `$binary`, `$uuid`, `$bigint`, `$float`). Exports stream in `_id` order with constant memory and are written to `<path>.partial`, then renamed, so a failed export never leaves a truncated file. Imports go in atomic batches; an error names the line and the `start_line` that resumes. An export running alongside writes sees each record exactly once but is not a point-in-time copy; that is what the backups below are for. The CLI commands come with M6.
+
 | Kind | How it works | Use it for |
 |---|---|---|
 | **Online physical backup** | Pin a snapshot, copy the data files page by page through the buffer pool, and copy the WAL from the checkpoint up to the snapshot. Writes continue throughout. | Fast full backups and restores |
@@ -1068,6 +1080,8 @@ No engine is fastest at everything. B+trees win reads, LSM trees win writes, and
 ### 9.4 Targets for v1.0
 
 These are aspirational. Measure them before claiming them.
+
+> **Baseline (M2, 2026-12-12):** [docs/benchmarks.md](docs/benchmarks.md). Durable writes run at 0.4–0.6× SQLite (`synchronous=FULL`), and reads and queries at 0.09–0.3×. The gap is mostly the Python query layer, not storage: the in-memory engine is nearly as slow on reads. None of the targets below is met yet.
 
 - Point reads by `_id` through the Python API: within 2× of raw LMDB through its Python binding.
 - Durable inserts (`fsync` on commit, 16 concurrent writers): higher throughput than SQLite with `synchronous=FULL` in WAL mode.

@@ -6,7 +6,7 @@ atomic write batch as the data they describe (readme section 7.2).
 Keys (tuple encodings, so they sort like tuples)::
 
     ("db", <db>)              -> {"name", "created"}
-    ("coll", <db>, <coll>)    -> {"name", "tree", "created", "options"}
+    ("coll", <db>, <coll>)    -> {"name", "tree", "created", "options", "indexes"}
     ("meta", "next_tree")     -> {"value"}
 """
 
@@ -80,4 +80,4 @@ def allocate_tree(view: Snapshot, batch: WriteBatch) -> TreeId:
 
 
 def new_collection_meta(tree: TreeId) -> dict[str, Any]:
-    return {"tree": tree, "created": _now(), "options": {}}
+    return {"tree": tree, "created": _now(), "options": {}, "indexes": []}
