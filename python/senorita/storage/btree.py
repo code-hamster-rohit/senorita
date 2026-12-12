@@ -6,13 +6,13 @@ Layout of a cluster directory::
     <dir>/wal/*.wal    write-ahead log
     <dir>/LOCK         held (OS lock) while a process has the cluster open
 
-Every ``apply`` is one durable, atomic WAL transaction. Reads never see a
-half-applied batch.
+The engine keeps versions of every key (MVCC). A snapshot registers its
+timestamp with the engine, and every read through it sees the database as of
+that timestamp. Every commit is one durable, atomic WAL transaction.
 
-M1 snapshot semantics: ``scan`` copies its whole range in one consistent read,
-so a cursor never sees writes made after it started, at the cost of memory for
-large scans. ``get`` and ``count`` read the latest committed state. True
-snapshots without copying arrive with MVCC in M3.
+Until M3 step 4, snapshots report ``streaming = False``: the planner still
+reads each query in one engine call (``get_many``, ``index_fetch`` or one
+range scan) and filters in memory.
 """
 
 from __future__ import annotations
@@ -21,10 +21,11 @@ import os
 import socket
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from .. import _core
 from ..config import Config
+from ..errors import InvalidOperation
 from .base import Delete, Put, TreeId, WriteBatch
 
 __all__ = ["BTreeEngine"]
@@ -32,23 +33,25 @@ __all__ = ["BTreeEngine"]
 _PUT, _DELETE, _DROP = 0, 1, 2
 
 
-class _View:
-    """Read access for ``snapshot()`` and ``writer_view()``.
+class _Snapshot:
+    """A snapshot registered with the engine: reads see the state as of ``ts``."""
 
-    ``streaming = False``: the engine has no snapshots yet (MVCC is M3), so a
-    query must read its whole range in one call to stay consistent. The
-    planner then uses ``get_many`` and ``index_fetch``, which each read under
-    one engine lock.
-    """
-
-    __slots__ = ("_core",)
+    __slots__ = ("_core", "_id", "_released", "ts")
     streaming = False
 
     def __init__(self, core: _core.BTreeEngine) -> None:
+        self._released = True  # until registered: __del__ must not release
         self._core = core
+        self._id, self.ts = core.snapshot()
+        self._released = False
+
+    def _live(self) -> _core.BTreeEngine:
+        if self._released:
+            raise InvalidOperation("the snapshot was released")
+        return self._core
 
     def get(self, tree: TreeId, key: bytes) -> bytes | None:
-        return self._core.get(tree, key)
+        return self._live().get(tree, key, self.ts)
 
     def scan(
         self,
@@ -59,13 +62,13 @@ class _View:
         reverse: bool = False,
         limit: int | None = None,
     ) -> Iterator[tuple[bytes, bytes]]:
-        return iter(self._core.scan(tree, lo, hi, reverse, limit))
+        return iter(self._live().scan(tree, lo, hi, reverse, limit, self.ts))
 
     def count(self, tree: TreeId) -> int:
-        return self._core.count(tree)
+        return self._live().count(tree, self.ts)
 
     def get_many(self, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
-        return self._core.get_many(tree, keys)
+        return self._live().get_many(tree, keys, self.ts)
 
     def index_fetch(
         self,
@@ -76,7 +79,22 @@ class _View:
         dedupe: bool,
         limit: int | None = None,
     ) -> tuple[list[tuple[bytes, bytes]], int]:
-        return self._core.index_fetch(index, primary, ranges, reverse, dedupe, limit)
+        return self._live().index_fetch(index, primary, ranges, reverse, dedupe, limit, self.ts)
+
+    def release(self) -> None:
+        if not self._released:
+            self._released = True
+            self._core.release(self._id)
+
+    def __del__(self) -> None:
+        # Garbage-collected without release(): release it now.
+        self.release()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
 
 
 class BTreeEngine:
@@ -98,20 +116,13 @@ class BTreeEngine:
     def closed(self) -> bool:
         return self._core.closed
 
-    def snapshot(self) -> _View:
-        return self._view()
-
-    def writer_view(self) -> _View:
-        return self._view()
-
-    def _view(self) -> _View:
+    def snapshot(self) -> _Snapshot:
         if self._core.closed:
-            from ..errors import InvalidOperation
-
             raise InvalidOperation("storage engine is closed")
-        return _View(self._core)
+        return _Snapshot(self._core)
 
-    def apply(self, batch: WriteBatch, *, sync: bool = True) -> int:
+    def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool = True) -> int:
+        """Commit durably (``sync=False`` is not supported yet: every commit syncs)."""
         ops: list[tuple[int, int, bytes | None, bytes | None]] = []
         for op in batch:
             if isinstance(op, Put):
@@ -120,7 +131,15 @@ class BTreeEngine:
                 ops.append((_DELETE, op.tree, op.key, None))
             else:
                 ops.append((_DROP, op.tree, None, None))
-        return self._core.apply(ops)
+        return self._core.commit(ops, read_ts)
+
+    def vacuum(self) -> None:
+        """Vacuum until a whole pass has run: a pass may already be under way,
+        so finish it, then run one more."""
+        passes = 0
+        while passes < 2:
+            if self._core.vacuum()["finished"]:
+                passes += 1
 
     def checkpoint(self) -> None:
         self._core.checkpoint()

@@ -39,31 +39,32 @@ class Database:
         return self.collection(name)
 
     def exists(self) -> bool:
-        return _catalog.get_db(self._cluster._snapshot(), self._name) is not None
+        with self._cluster._snapshot() as snapshot:
+            return _catalog.get_db(snapshot, self._name) is not None
 
     def list_collections(self) -> list[str]:
-        return [m["name"] for m in _catalog.list_colls(self._cluster._snapshot(), self._name)]
+        with self._cluster._snapshot() as snapshot:
+            return [m["name"] for m in _catalog.list_colls(snapshot, self._name)]
 
     def create_collection(self, name: str, *, exist_ok: bool = False) -> Collection:
         coll = self.collection(name)
         cluster = self._cluster
-        with cluster._write_lock:
-            view = cluster._writer_view()
+        with cluster._writing() as view:
             if _catalog.get_coll(view, self._name, name) is not None:
                 if exist_ok:
                     return coll
                 raise AlreadyExistsError(f"collection {self._name}.{name} already exists")
             batch = WriteBatch()
             cluster._ensure_collection(view, batch, self._name, name)
-            cluster._apply(batch)
+            cluster._commit(batch, view)
         return coll
 
     def drop_collection(self, name: str) -> bool:
         """Drop a collection and its records. Returns False if it did not exist."""
         validate_collection_name(name)
         cluster = self._cluster
-        with cluster._write_lock:
-            meta = _catalog.get_coll(cluster._writer_view(), self._name, name)
+        with cluster._writing() as view:
+            meta = _catalog.get_coll(view, self._name, name)
             if meta is None:
                 return False
             batch = WriteBatch()
@@ -71,7 +72,7 @@ class Database:
             for index in meta.get("indexes", []):
                 batch.drop_tree(index["tree"])
             _catalog.delete_coll(batch, self._name, name)
-            cluster._apply(batch)
+            cluster._commit(batch, view)
             return True
 
     def drop(self) -> bool:
@@ -81,8 +82,7 @@ class Database:
         """Rename this database. Returns a handle with the new name."""
         validate_database_name(new_name)
         cluster = self._cluster
-        with cluster._write_lock:
-            view = cluster._writer_view()
+        with cluster._writing() as view:
             meta = _catalog.get_db(view, self._name)
             if meta is None:
                 raise DatabaseNotFound(f"database {self._name!r} does not exist")
@@ -94,14 +94,13 @@ class Database:
                 _catalog.put_coll(batch, new_name, coll["name"], coll)
             _catalog.delete_db(batch, self._name)
             _catalog.put_db(batch, new_name, meta)
-            cluster._apply(batch)
+            cluster._commit(batch, view)
         return Database(cluster, new_name)
 
     def _rename_collection(self, old: str, new: str) -> Collection:
         validate_collection_name(new)
         cluster = self._cluster
-        with cluster._write_lock:
-            view = cluster._writer_view()
+        with cluster._writing() as view:
             meta = _catalog.get_coll(view, self._name, old)
             if meta is None:
                 raise CollectionNotFound(f"collection {self._name}.{old} does not exist")
@@ -110,17 +109,17 @@ class Database:
             batch = WriteBatch()
             _catalog.delete_coll(batch, self._name, old)
             _catalog.put_coll(batch, self._name, new, meta)
-            cluster._apply(batch)
+            cluster._commit(batch, view)
         return Collection(self, new)
 
     def stats(self) -> dict[str, Any]:
-        snapshot = self._cluster._snapshot()
-        colls = _catalog.list_colls(snapshot, self._name)
-        return {
-            "name": self._name,
-            "collections": len(colls),
-            "records": sum(snapshot.count(m["tree"]) for m in colls),
-        }
+        with self._cluster._snapshot() as snapshot:
+            colls = _catalog.list_colls(snapshot, self._name)
+            return {
+                "name": self._name,
+                "collections": len(colls),
+                "records": sum(snapshot.count(m["tree"]) for m in colls),
+            }
 
     def __eq__(self, other: object) -> bool:
         return (

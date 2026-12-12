@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::pager::PagerOptions;
@@ -39,28 +40,92 @@ fn put(tree: TreeId, key: &str, value: &str) -> Op {
     }
 }
 
-fn keys(engine: &Engine, tree: TreeId) -> Vec<String> {
+fn del(tree: TreeId, key: &str) -> Op {
+    Op::Delete {
+        tree,
+        key: key.as_bytes().to_vec(),
+    }
+}
+
+/// Commit without a conflict check.
+fn commit(engine: &Engine, ops: &[Op]) -> Ts {
+    engine.commit(ops, None).unwrap()
+}
+
+fn keys_at(engine: &Engine, tree: TreeId, ts: Option<Ts>) -> Vec<String> {
     engine
-        .scan(tree, None, None, false, None)
+        .scan(tree, None, None, false, None, ts)
         .unwrap()
         .into_iter()
         .map(|(k, _)| String::from_utf8(k).unwrap())
         .collect()
 }
 
+fn keys(engine: &Engine, tree: TreeId) -> Vec<String> {
+    keys_at(engine, tree, None)
+}
+
+fn get(engine: &Engine, tree: TreeId, key: &str, ts: Option<Ts>) -> Option<String> {
+    engine
+        .get(tree, key.as_bytes(), ts)
+        .unwrap()
+        .map(|v| String::from_utf8(v).unwrap())
+}
+
+/// Every stored version: of each tree the directory points to, and of the
+/// directory itself.
+fn stored_versions(engine: &Engine) -> u64 {
+    let directory = engine.directory().unwrap();
+    let mut total = directory.btree().check().unwrap().entries;
+    for group in directory.groups(Bound::Unbounded).unwrap() {
+        for stored in group.unwrap().versions {
+            if !stored.version.tombstone {
+                let root = parse_root(&directory.payload(stored.value).unwrap(), 0).unwrap();
+                total += engine.tree(root).unwrap().btree().check().unwrap().entries;
+            }
+        }
+    }
+    total
+}
+
+/// Finish the pass in progress, if any, then run a whole pass over every
+/// tree. Returns the sum of the reports.
+fn vacuum_all(engine: &Engine) -> VacuumReport {
+    let mut total = VacuumReport::default();
+    let fresh = lock(&engine.vacuum_cursor).is_none();
+    for _ in 0..if fresh { 1 } else { 2 } {
+        loop {
+            let report = engine.vacuum(1000).unwrap();
+            total.examined += report.examined;
+            total.removed += report.removed;
+            total.trees_freed += report.trees_freed;
+            if report.finished {
+                break;
+            }
+        }
+    }
+    total
+}
+
 #[test]
 fn trees_appear_on_first_write() {
     let vfs = MemVfs::new();
     let engine = open(&vfs, true).unwrap();
-    assert_eq!(engine.get(0, b"a").unwrap(), None);
-    assert_eq!(engine.count(5).unwrap(), 0);
-    engine
-        .apply(&[put(0, "a", "1"), put(5, "b", "2"), put(5, "a", "3")])
-        .unwrap();
-    assert_eq!(engine.get(0, b"a").unwrap().unwrap(), b"1");
+    assert_eq!(engine.get(0, b"a", None).unwrap(), None);
+    assert_eq!(engine.count(5, None).unwrap(), 0);
+    assert_eq!(engine.last_ts(), 0);
+    let ts = commit(
+        &engine,
+        &[put(0, "a", "1"), put(5, "b", "2"), put(5, "a", "3")],
+    );
+    assert_eq!(ts, 1);
+    assert_eq!(get(&engine, 0, "a", None).unwrap(), "1");
     assert_eq!(keys(&engine, 5), ["a", "b"]);
-    assert_eq!(engine.count(5).unwrap(), 2);
+    assert_eq!(engine.count(5, None).unwrap(), 2);
     assert_eq!(engine.stats().trees, 2);
+    // Timestamps count commits.
+    assert_eq!(commit(&engine, &[put(0, "a", "4")]), 2);
+    assert_eq!((engine.last_ts(), engine.visible_ts()), (2, 2));
 }
 
 #[test]
@@ -68,7 +133,7 @@ fn scan_bounds_and_direction() {
     let vfs = MemVfs::new();
     let engine = open(&vfs, true).unwrap();
     let ops: Vec<Op> = ["a", "b", "c", "d"].iter().map(|k| put(1, k, k)).collect();
-    engine.apply(&ops).unwrap();
+    commit(&engine, &ops);
     let scan = |lo: Option<&str>, hi: Option<&str>, reverse| -> Vec<String> {
         engine
             .scan(
@@ -76,6 +141,7 @@ fn scan_bounds_and_direction() {
                 lo.map(str::as_bytes),
                 hi.map(str::as_bytes),
                 reverse,
+                None,
                 None,
             )
             .unwrap()
@@ -93,22 +159,25 @@ fn scan_limit() {
     let vfs = MemVfs::new();
     let engine = open(&vfs, true).unwrap();
     let ops: Vec<Op> = (0..50).map(|i| put(1, &format!("k{i:02}"), "v")).collect();
-    engine.apply(&ops).unwrap();
-    let first = engine.scan(1, None, None, false, Some(3)).unwrap();
+    commit(&engine, &ops);
+    // Old versions and deleted keys do not count towards the limit.
+    commit(&engine, &[put(1, "k00", "w"), del(1, "k01")]);
+    let first = engine.scan(1, None, None, false, Some(3), None).unwrap();
     assert_eq!(first.len(), 3);
-    assert_eq!(first[2].0, b"k02");
-    let last = engine.scan(1, None, None, true, Some(2)).unwrap();
+    assert_eq!(first[0], (b"k00".to_vec(), b"w".to_vec()));
+    assert_eq!(first[2].0, b"k03");
+    let last = engine.scan(1, None, None, true, Some(2), None).unwrap();
     assert_eq!(last[0].0, b"k49");
     assert_eq!(
         engine
-            .scan(1, Some(b"k48"), None, false, Some(10))
+            .scan(1, Some(b"k48"), None, false, Some(10), None)
             .unwrap()
             .len(),
         2
     );
     assert!(
         engine
-            .scan(1, None, None, false, Some(0))
+            .scan(1, None, None, false, Some(0), None)
             .unwrap()
             .is_empty()
     );
@@ -133,16 +202,16 @@ fn get_many_and_index_fetch() {
     ] {
         ops.push(put(2, entry, pk));
     }
-    engine.apply(&ops).unwrap();
+    commit(&engine, &ops);
 
     let got = engine
-        .get_many(1, &[b"b".to_vec(), b"zzz".to_vec(), b"a".to_vec()])
+        .get_many(1, &[b"b".to_vec(), b"zzz".to_vec(), b"a".to_vec()], None)
         .unwrap();
     assert_eq!(
         got,
         [Some(b"rec-b".to_vec()), None, Some(b"rec-a".to_vec())]
     );
-    assert_eq!(engine.get_many(9, &[b"a".to_vec()]).unwrap(), [None]);
+    assert_eq!(engine.get_many(9, &[b"a".to_vec()], None).unwrap(), [None]);
 
     let range = |lo: &str, hi: &str| (Some(lo.as_bytes().to_vec()), Some(hi.as_bytes().to_vec()));
     let pks = |rows: Vec<(Vec<u8>, Vec<u8>)>| -> Vec<String> {
@@ -150,113 +219,108 @@ fn get_many_and_index_fetch() {
             .map(|(pk, _)| String::from_utf8(pk).unwrap())
             .collect()
     };
-    let (rows, examined) = engine
-        .index_fetch(
-            2,
-            1,
-            &[range("x", "y"), range("y", "z")],
-            false,
-            false,
-            None,
-        )
-        .unwrap();
+    let fetch = |ranges: &[KeyRange], reverse, dedupe, limit| {
+        engine
+            .index_fetch(2, 1, ranges, reverse, dedupe, limit, None)
+            .unwrap()
+    };
+    let both = [range("x", "y"), range("y", "z")];
+    let (rows, examined) = fetch(&both, false, false, None);
     assert_eq!(
         (pks(rows), examined),
         (vec!["a".into(), "b".into(), "a".into(), "c".into()], 4)
     );
-    let (rows, _) = engine
-        .index_fetch(2, 1, &[range("x", "y"), range("y", "z")], false, true, None)
-        .unwrap();
-    assert_eq!(pks(rows), ["a", "b", "c"]); // deduplicated
-    let (rows, _) = engine
-        .index_fetch(2, 1, &[range("x", "y"), range("y", "z")], true, false, None)
-        .unwrap();
-    assert_eq!(pks(rows), ["c", "a", "b", "a"]); // ranges and entries reversed
-    let (rows, examined) = engine
-        .index_fetch(2, 1, &[range("z", "{")], false, false, None)
-        .unwrap();
+    assert_eq!(pks(fetch(&both, false, true, None).0), ["a", "b", "c"]); // deduplicated
+    // Ranges and entries reversed.
+    assert_eq!(pks(fetch(&both, true, false, None).0), ["c", "a", "b", "a"]);
+    let (rows, examined) = fetch(&[range("z", "{")], false, false, None);
     assert_eq!((rows.len(), examined), (0, 1)); // the dangling entry is skipped
     assert_eq!(
         engine
-            .index_fetch(7, 1, &[(None, None)], false, false, None)
+            .index_fetch(7, 1, &[(None, None)], false, false, None, None)
             .unwrap()
             .0
             .len(),
         0
     );
     // The limit counts returned records, after de-duplication.
-    let (rows, _) = engine
-        .index_fetch(
-            2,
-            1,
-            &[range("x", "y"), range("y", "z")],
-            false,
-            true,
-            Some(2),
-        )
-        .unwrap();
-    assert_eq!(pks(rows), ["a", "b"]);
+    assert_eq!(pks(fetch(&both, false, true, Some(2)).0), ["a", "b"]);
 }
 
 #[test]
 fn delete_and_drop_tree() {
     let vfs = MemVfs::new();
     let engine = open(&vfs, true).unwrap();
-    engine
-        .apply(&[put(1, "a", "1"), put(1, "b", "2"), put(2, "x", "y")])
-        .unwrap();
-    engine
-        .apply(&[
-            Op::Delete {
-                tree: 1,
-                key: b"a".to_vec(),
-            },
-            Op::Delete {
-                tree: 9,
-                key: b"missing tree".to_vec(),
-            },
+    commit(
+        &engine,
+        &[put(1, "a", "1"), put(1, "b", "2"), put(2, "x", "y")],
+    );
+    commit(
+        &engine,
+        &[
+            del(1, "a"),
+            del(9, "missing tree"),
             Op::DropTree { tree: 2 },
             Op::DropTree { tree: 99 },
-        ])
-        .unwrap();
+        ],
+    );
     assert_eq!(keys(&engine, 1), ["b"]);
-    assert_eq!(engine.count(2).unwrap(), 0);
+    assert_eq!(engine.count(2, None).unwrap(), 0);
     assert_eq!(engine.stats().trees, 1);
     // A dropped tree can be written again, as a fresh tree.
-    engine.apply(&[put(2, "new", "1")]).unwrap();
+    commit(&engine, &[put(2, "new", "1")]);
     assert_eq!(keys(&engine, 2), ["new"]);
+    engine.check().unwrap();
 }
 
 #[test]
 fn a_failing_batch_changes_nothing() {
     let vfs = MemVfs::new();
     let engine = open(&vfs, true).unwrap();
-    engine.apply(&[put(1, "keep", "1")]).unwrap();
+    commit(&engine, &[put(1, "keep", "1")]);
+    let before = (engine.last_ts(), engine.stats().page_count);
+
+    // Refused before anything is written: a key too long for a page.
     let huge_key = Op::Put {
         tree: 1,
         key: vec![b'k'; 100_000],
         value: vec![],
     };
     let err = engine
-        .apply(&[
-            put(1, "a", "1"),
-            put(7, "new tree", "x"),
-            Op::DropTree { tree: 1 },
-            huge_key,
-        ])
+        .commit(&[put(1, "a", "1"), put(7, "new tree", "x"), huge_key], None)
         .unwrap_err();
-    assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+    assert!(
+        matches!(&err, Error::InvalidArgument(m) if m.contains("key")),
+        "{err}"
+    );
+
+    // Fails halfway: more pages than the cache holds (one overflow page per
+    // value). Everything done so far is rolled back.
+    let mut ops = vec![put(7, "new tree", "x"), Op::DropTree { tree: 1 }];
+    ops.extend((0..600).map(|i| Op::Put {
+        tree: 3,
+        key: format!("{i:04}").into_bytes(),
+        value: vec![b'v'; 3000],
+    }));
+    let err = engine.commit(&ops, None).unwrap_err();
+    assert!(matches!(err, Error::PoolExhausted), "{err}");
+
     assert_eq!(keys(&engine, 1), ["keep"]);
-    assert_eq!(engine.count(7).unwrap(), 0);
+    assert_eq!(engine.count(7, None).unwrap(), 0);
+    assert_eq!(engine.count(3, None).unwrap(), 0);
     assert_eq!(engine.stats().trees, 1);
+    assert_eq!((engine.last_ts(), engine.stats().page_count), before);
     engine.check().unwrap();
+    // The engine keeps working, and timestamps carry on from the last commit.
+    assert_eq!(commit(&engine, &[put(1, "next", "2")]), before.0 + 1);
 }
 
 #[test]
 fn reopen_after_close_and_after_crash() {
     let vfs = MemVfs::new();
     let engine = open(&vfs, true).unwrap();
-    engine.apply(&[put(1, "closed", "cleanly")]).unwrap();
+    commit(&engine, &[put(1, "closed", "cleanly")]);
+    commit(&engine, &[put(1, "second", "commit")]);
     engine.close().unwrap();
     let engine = open(&vfs, false).unwrap();
     assert_eq!(
@@ -264,12 +328,19 @@ fn reopen_after_close_and_after_crash() {
         0,
         "close checkpointed everything"
     );
-    engine.apply(&[put(1, "after", "crash")]).unwrap();
+    assert_eq!((engine.last_ts(), engine.visible_ts()), (2, 2));
+    assert_eq!(commit(&engine, &[put(1, "after", "crash")]), 3);
     drop(engine); // no checkpoint
     vfs.crash(Crash::LoseUnsynced);
     let engine = open(&vfs, false).unwrap();
     assert_eq!(engine.recovery().records, 1);
-    assert_eq!(keys(&engine, 1), ["after", "closed"]);
+    // The last timestamp came back with the WAL record of commit 3.
+    assert_eq!(engine.last_ts(), 3);
+    assert_eq!(keys(&engine, 1), ["after", "closed", "second"]);
+    // Snapshots do not survive a restart: old timestamps are not readable.
+    let err = engine.get(1, b"closed", Some(2)).unwrap_err();
+    assert!(matches!(err, Error::SnapshotTooOld(_)), "{err}");
+    assert_eq!(commit(&engine, &[put(1, "more", "!")]), 4);
 }
 
 #[test]
@@ -311,13 +382,398 @@ fn automatic_checkpoints_keep_the_wal_small() {
     let vfs = MemVfs::new();
     let engine = open(&vfs, true).unwrap();
     for i in 0..400 {
-        engine
-            .apply(&[put(1, &format!("k{i:04}"), &"v".repeat(500))])
-            .unwrap();
+        commit(&engine, &[put(1, &format!("k{i:04}"), &"v".repeat(500))]);
     }
     let stats = engine.stats();
     assert!(stats.checkpoint_lsn > 0, "{stats:?}");
     assert!(stats.wal_lsn - stats.checkpoint_lsn < 256 * 1024 + 64 * 1024);
+}
+
+#[test]
+fn keys_with_zero_bytes_keep_their_order_and_long_keys_are_refused() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    let keys: Vec<Vec<u8>> = [
+        &b""[..],
+        b"\x00",
+        b"\x00\x00",
+        b"\x00\x01",
+        b"a",
+        b"a\x00",
+        b"b",
+    ]
+    .iter()
+    .map(|k| k.to_vec())
+    .collect();
+    let ops: Vec<Op> = keys
+        .iter()
+        .rev()
+        .map(|key| Op::Put {
+            tree: 1,
+            key: key.clone(),
+            value: key.clone(),
+        })
+        .collect();
+    commit(&engine, &ops);
+    let rows = engine.scan(1, None, None, false, None, None).unwrap();
+    assert_eq!(
+        rows.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+        keys
+    );
+    assert!(rows.iter().all(|(k, v)| k == v));
+    let range = engine
+        .scan(1, Some(b"\x00"), Some(b"a"), false, None, None)
+        .unwrap();
+    assert_eq!(range.len(), 3); // "\0", "\0\0", "\0\x01"
+    assert_eq!(
+        engine.get(1, b"\x00", None).unwrap(),
+        Some(b"\x00".to_vec())
+    );
+
+    // The limit: escaped key plus version suffix must fit a quarter page.
+    let max = engine.max_stored_key - SUFFIX_LEN - 2;
+    let long = |key: Vec<u8>| Op::Put {
+        tree: 1,
+        key,
+        value: b"v".to_vec(),
+    };
+    commit(&engine, &[long(vec![b'k'; max])]);
+    for key in [vec![b'k'; max + 1], vec![0; max / 2 + 1]] {
+        let err = engine.commit(&[long(key)], None).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+    }
+    engine.check().unwrap();
+}
+
+#[test]
+fn snapshots_read_one_moment() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    commit(
+        &engine,
+        &[
+            put(1, "a", "a1"),
+            put(1, "b", "b1"),
+            put(2, "x|a", "a"),
+            put(2, "y|b", "b"),
+            put(4, "gone", "soon"),
+        ],
+    );
+    let snap = engine.snapshot();
+    assert_eq!(snap.ts, 1);
+    commit(
+        &engine,
+        &[
+            put(1, "a", "a2"),
+            del(1, "b"),
+            put(1, "c", "c2"),
+            del(2, "y|b"),
+            put(2, "z|c", "c"),
+            Op::DropTree { tree: 4 },
+            put(5, "new", "tree"),
+        ],
+    );
+    let then = Some(snap.ts);
+    assert_eq!(keys_at(&engine, 1, then), ["a", "b"]);
+    assert_eq!(get(&engine, 1, "a", then).unwrap(), "a1");
+    assert_eq!(keys(&engine, 1), ["a", "c"]);
+    assert_eq!(get(&engine, 1, "a", None).unwrap(), "a2");
+    let back: Vec<_> = engine
+        .scan(1, None, None, true, None, then)
+        .unwrap()
+        .into_iter()
+        .map(|(k, v)| (String::from_utf8(k).unwrap(), String::from_utf8(v).unwrap()))
+        .collect();
+    assert_eq!(back, [("b".into(), "b1".into()), ("a".into(), "a1".into())]);
+    assert_eq!(engine.count(1, then).unwrap(), 2);
+    assert_eq!(
+        engine
+            .get_many(1, &[b"b".to_vec(), b"c".to_vec()], then)
+            .unwrap(),
+        [Some(b"b1".to_vec()), None]
+    );
+    let (rows, _) = engine
+        .index_fetch(2, 1, &[(None, None)], false, false, None, then)
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (b"a".to_vec(), b"a1".to_vec()),
+            (b"b".to_vec(), b"b1".to_vec())
+        ]
+    );
+    // Trees dropped after the snapshot are still there for it; trees
+    // created after it are not.
+    assert_eq!(keys_at(&engine, 4, then), ["gone"]);
+    assert_eq!(keys(&engine, 4), Vec::<String>::new());
+    assert_eq!(keys_at(&engine, 5, then), Vec::<String>::new());
+    assert_eq!(keys(&engine, 5), ["new"]);
+    // Timestamp 0 sees the empty database.
+    assert_eq!(keys_at(&engine, 1, Some(0)), Vec::<String>::new());
+
+    let stats = engine.stats();
+    assert_eq!((stats.snapshots, stats.oldest_snapshot_ts), (1, Some(1)));
+    assert!(engine.release(snap.id));
+    assert!(!engine.release(snap.id)); // idempotent
+    assert_eq!(engine.stats().snapshots, 0);
+
+    let err = engine.get(1, b"a", Some(99)).unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidArgument(m) if m.contains("future")),
+        "{err}"
+    );
+    engine.check().unwrap();
+}
+
+#[test]
+fn first_committer_wins() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    commit(
+        &engine,
+        &[put(1, "a", "0"), put(1, "b", "0"), put(2, "x", "0")],
+    );
+    let is_conflict = |r: Result<Ts>| matches!(r, Err(Error::WriteConflict(_)));
+
+    // Two batches from one snapshot write the same key: the second loses
+    // and changes nothing.
+    let s = engine.snapshot().ts;
+    engine.commit(&[put(1, "a", "first")], Some(s)).unwrap();
+    let last = engine.last_ts();
+    assert!(is_conflict(
+        engine.commit(&[put(1, "c", "x"), put(1, "a", "second")], Some(s))
+    ));
+    assert_eq!(engine.last_ts(), last);
+    assert_eq!(get(&engine, 1, "a", None).unwrap(), "first");
+    assert_eq!(get(&engine, 1, "c", None), None);
+    // A delete conflicts like a put, and disjoint keys never conflict.
+    assert!(is_conflict(engine.commit(&[del(1, "a")], Some(s))));
+    engine.commit(&[put(1, "b", "fine")], Some(s)).unwrap();
+    // A batch built after the winner committed goes through.
+    let s2 = engine.snapshot().ts;
+    engine.commit(&[put(1, "a", "third")], Some(s2)).unwrap();
+
+    // Writing into a tree dropped since the snapshot conflicts: the write
+    // would bring the tree back.
+    let s = engine.visible_ts();
+    engine.commit(&[Op::DropTree { tree: 2 }], Some(s)).unwrap();
+    assert!(is_conflict(engine.commit(&[put(2, "y", "1")], Some(s))));
+    // Dropping a tree written to since the snapshot does not: the drop
+    // removes that write too, exactly as if it had run second.
+    let s = engine.visible_ts();
+    engine.commit(&[put(1, "d", "1")], Some(s)).unwrap();
+    engine.commit(&[Op::DropTree { tree: 1 }], Some(s)).unwrap();
+    assert_eq!(keys(&engine, 1), Vec::<String>::new());
+    // Two batches creating the same tree conflict.
+    engine.commit(&[put(8, "k", "1")], Some(s)).unwrap();
+    assert!(is_conflict(engine.commit(&[put(8, "j", "1")], Some(s))));
+
+    // Deleting a missing key or dropping a missing tree writes nothing, so a
+    // later write of it from the same snapshot does not conflict.
+    let s = engine.visible_ts();
+    engine
+        .commit(&[del(8, "never"), Op::DropTree { tree: 9 }], Some(s))
+        .unwrap();
+    engine
+        .commit(&[put(8, "never", "now"), put(9, "k", "v")], Some(s))
+        .unwrap();
+    // Blind writes skip the check.
+    engine.commit(&[put(1, "a", "blind")], None).unwrap();
+    engine.check().unwrap();
+}
+
+#[test]
+fn timestamps_before_the_vacuum_horizon_are_refused() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    commit(&engine, &[put(1, "a", "1")]);
+    commit(&engine, &[put(1, "a", "2")]);
+    // Nothing registered: vacuum may clean up everything before now.
+    vacuum_all(&engine);
+    let err = engine.get(1, b"a", Some(1)).unwrap_err();
+    assert!(matches!(err, Error::SnapshotTooOld(_)), "{err}");
+    let err = engine.commit(&[put(1, "a", "3")], Some(1)).unwrap_err();
+    assert!(matches!(err, Error::SnapshotTooOld(_)), "{err}");
+    assert_eq!(get(&engine, 1, "a", Some(2)).unwrap(), "2");
+}
+
+#[test]
+fn vacuum_keeps_what_snapshots_read_and_reclaims_the_rest() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    commit(&engine, &[put(1, "k", "v1"), put(1, "gone", "x")]);
+    commit(&engine, &[put(1, "k", "v2")]);
+    let snap = engine.snapshot();
+    commit(&engine, &[put(1, "k", "v3")]);
+    commit(&engine, &[put(1, "k", "v4")]);
+    commit(&engine, &[del(1, "gone")]);
+    // The snapshot reads v2 and x: only v1 is unreadable. Everything newer
+    // than the oldest snapshot stays (design doc 4.5).
+    assert_eq!(vacuum_all(&engine).removed, 1);
+    assert_eq!(get(&engine, 1, "k", Some(snap.ts)).unwrap(), "v2");
+    assert_eq!(get(&engine, 1, "gone", Some(snap.ts)).unwrap(), "x");
+    assert_eq!(get(&engine, 1, "k", None).unwrap(), "v4");
+    assert_eq!(get(&engine, 1, "gone", None), None);
+
+    engine.release(snap.id);
+    // v2 and v3, and both versions of "gone": its newest is a tombstone.
+    assert_eq!(vacuum_all(&engine).removed, 4);
+    assert_eq!(get(&engine, 1, "k", None).unwrap(), "v4");
+    assert_eq!(get(&engine, 1, "gone", None), None);
+    // One directory version, one version of "k".
+    assert_eq!(stored_versions(&engine), 2);
+    assert_eq!(vacuum_all(&engine).removed, 0);
+    engine.check().unwrap();
+}
+
+#[test]
+fn dropped_trees_stay_readable_for_older_snapshots_until_vacuum_frees_them() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    let big: Vec<Op> = (0..2000)
+        .map(|i| put(3, &format!("key{i:05}"), &"x".repeat(100)))
+        .collect();
+    commit(&engine, &big);
+    commit(&engine, &[put(1, "other", "tree")]);
+    let pages_with_tree = engine.stats().page_count;
+    let snap = engine.snapshot();
+    commit(&engine, &[Op::DropTree { tree: 3 }]);
+    // Recreated after the drop: a separate tree as far as anyone can see.
+    commit(&engine, &[put(3, "fresh", "start")]);
+    assert_eq!(vacuum_all(&engine).trees_freed, 0);
+    assert_eq!(engine.count(3, Some(snap.ts)).unwrap(), 2000);
+    assert_eq!(keys(&engine, 3), ["fresh"]);
+
+    engine.release(snap.id);
+    // A small budget: freeing the old tree takes several calls.
+    let mut calls = 0;
+    let mut freed = 0;
+    loop {
+        calls += 1;
+        let report = engine.vacuum(300).unwrap();
+        freed += report.trees_freed;
+        engine.check().unwrap();
+        if report.finished {
+            break;
+        }
+    }
+    assert!(calls > 3, "{calls}");
+    assert_eq!(freed, 1);
+    assert_eq!(keys(&engine, 3), ["fresh"]);
+    assert_eq!(keys(&engine, 1), ["other"]);
+    let stats = engine.stats();
+    assert!(
+        stats.free_pages * 2 > pages_with_tree,
+        "{stats:?} {pages_with_tree}"
+    );
+    // The freed pages are reused rather than growing the file.
+    commit(&engine, &big);
+    assert!(engine.stats().page_count <= pages_with_tree + 10);
+    engine.check().unwrap();
+}
+
+#[test]
+fn space_stays_bounded_under_updates_with_vacuum() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    let mut sizes = Vec::new();
+    for round in 0..40 {
+        let ops: Vec<Op> = (0..100)
+            .map(|i| put(1, &format!("k{i:03}"), &format!("{round:0200}")))
+            .collect();
+        commit(&engine, &ops);
+        vacuum_all(&engine);
+        sizes.push(engine.stats().page_count - engine.stats().free_pages);
+    }
+    // Without vacuum, 40 rounds would need about 40 times the pages.
+    assert!(sizes[39] <= 2 * sizes[4], "{sizes:?}");
+    assert_eq!(stored_versions(&engine), 1 + 100);
+}
+
+#[test]
+fn concurrent_transfers_keep_every_snapshot_consistent() {
+    const ACCOUNTS: u64 = 16;
+    let vfs = MemVfs::new();
+    let engine = Arc::new(open(&vfs, true).unwrap());
+    let account = |i: u64| Op::Put {
+        tree: 1,
+        key: i.to_be_bytes().to_vec(),
+        value: 100u64.to_le_bytes().to_vec(),
+    };
+    commit(&engine, &(0..ACCOUNTS).map(account).collect::<Vec<_>>());
+    let balance = |raw: &[u8]| u64::from_le_bytes(raw.try_into().unwrap());
+    let conflicts = Arc::new(AtomicU64::new(0));
+
+    std::thread::scope(|s| {
+        for writer in 0..3u64 {
+            let engine = Arc::clone(&engine);
+            let conflicts = Arc::clone(&conflicts);
+            s.spawn(move || {
+                let mut rng = Rng(writer + 100);
+                for _ in 0..150 {
+                    let from = rng.next() % ACCOUNTS;
+                    let to = (from + 1 + rng.next() % (ACCOUNTS - 1)) % ACCOUNTS;
+                    loop {
+                        let snap = engine.snapshot();
+                        let keys = [from.to_be_bytes().to_vec(), to.to_be_bytes().to_vec()];
+                        let got = engine.get_many(1, &keys, Some(snap.ts)).unwrap();
+                        let (a, b) = (
+                            balance(got[0].as_ref().unwrap()),
+                            balance(got[1].as_ref().unwrap()),
+                        );
+                        let amount = (rng.next() % 10).min(a);
+                        let ops = [
+                            Op::Put {
+                                tree: 1,
+                                key: keys[0].clone(),
+                                value: (a - amount).to_le_bytes().to_vec(),
+                            },
+                            Op::Put {
+                                tree: 1,
+                                key: keys[1].clone(),
+                                value: (b + amount).to_le_bytes().to_vec(),
+                            },
+                        ];
+                        let result = engine.commit(&ops, Some(snap.ts));
+                        engine.release(snap.id);
+                        match result {
+                            Ok(_) => break,
+                            Err(Error::WriteConflict(_)) => {
+                                conflicts.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                }
+            });
+        }
+        for _ in 0..3 {
+            let engine = Arc::clone(&engine);
+            s.spawn(move || {
+                for _ in 0..300 {
+                    let snap = engine.snapshot();
+                    let rows = engine
+                        .scan(1, None, None, false, None, Some(snap.ts))
+                        .unwrap();
+                    assert_eq!(rows.len() as u64, ACCOUNTS);
+                    let total: u64 = rows.iter().map(|(_, v)| balance(v)).sum();
+                    assert_eq!(total, ACCOUNTS * 100, "a snapshot saw half a transfer");
+                    engine.release(snap.id);
+                }
+            });
+        }
+        let engine = Arc::clone(&engine);
+        s.spawn(move || {
+            for _ in 0..100 {
+                engine.vacuum(64).unwrap();
+            }
+        });
+    });
+    let rows = engine.scan(1, None, None, false, None, None).unwrap();
+    let total: u64 = rows.iter().map(|(_, v)| balance(v)).sum();
+    assert_eq!(total, ACCOUNTS * 100);
+    assert_eq!(engine.last_ts(), 1 + 3 * 150);
+    engine.check().unwrap();
 }
 
 /// splitmix64
@@ -333,72 +789,192 @@ impl Rng {
     }
 }
 
+type Trees = BTreeMap<TreeId, BTreeMap<Vec<u8>, Vec<u8>>>;
+
+/// The engine's semantics in plain maps: contents after every commit, and
+/// what first-committer-wins validation looks at.
+#[derive(Default)]
+struct Model {
+    /// `history[ts]`: every tree after commit `ts` (`history[0]` is empty).
+    history: Vec<Trees>,
+    /// Timestamp of the newest version of each key in its tree's current
+    /// incarnation.
+    key_ts: HashMap<(TreeId, Vec<u8>), Ts>,
+    /// Timestamp of each tree's newest creation or drop.
+    dir_ts: HashMap<TreeId, Ts>,
+}
+
+impl Model {
+    fn new() -> Self {
+        Self {
+            history: vec![Trees::new()],
+            ..Self::default()
+        }
+    }
+
+    fn now(&self) -> &Trees {
+        self.history.last().unwrap()
+    }
+
+    fn conflicts(&self, ops: &[Op], read_ts: Ts) -> bool {
+        ops.iter().any(|op| {
+            let tree = op.tree();
+            let key_ts = match op {
+                Op::Put { key, .. } | Op::Delete { key, .. } => {
+                    self.key_ts.get(&(tree, key.clone())).copied()
+                }
+                Op::DropTree { .. } => None,
+            };
+            self.dir_ts.get(&tree).copied().unwrap_or(0) > read_ts || key_ts.unwrap_or(0) > read_ts
+        })
+    }
+
+    fn apply(&mut self, ops: &[Op]) {
+        let ts = self.history.len() as Ts;
+        let mut trees = self.now().clone();
+        for op in ops {
+            match op {
+                Op::Put { tree, key, value } => {
+                    if !trees.contains_key(tree) {
+                        trees.insert(*tree, BTreeMap::new());
+                        self.dir_ts.insert(*tree, ts);
+                    }
+                    trees
+                        .get_mut(tree)
+                        .unwrap()
+                        .insert(key.clone(), value.clone());
+                    self.key_ts.insert((*tree, key.clone()), ts);
+                }
+                Op::Delete { tree, key } => {
+                    if trees.get_mut(tree).is_some_and(|t| t.remove(key).is_some()) {
+                        self.key_ts.insert((*tree, key.clone()), ts);
+                    }
+                }
+                Op::DropTree { tree } => {
+                    if trees.remove(tree).is_some() {
+                        self.dir_ts.insert(*tree, ts);
+                        self.key_ts.retain(|(t, _), _| t != tree);
+                    }
+                }
+            }
+        }
+        self.history.push(trees);
+    }
+}
+
+fn assert_reads_match(engine: &Engine, want: &Trees, ts: Option<Ts>, context: &str) {
+    for tree in 0..4 {
+        let empty = BTreeMap::new();
+        let want = want.get(&tree).unwrap_or(&empty);
+        let got: BTreeMap<_, _> = engine
+            .scan(tree, None, None, false, None, ts)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(&got, want, "{context} tree {tree}");
+        let mut back = engine.scan(tree, None, None, true, None, ts).unwrap();
+        back.reverse();
+        assert!(
+            back.into_iter().eq(want.clone()),
+            "{context} tree {tree}: reverse"
+        );
+        assert_eq!(engine.count(tree, ts).unwrap(), want.len() as u64);
+    }
+}
+
 #[test]
-fn random_batches_and_crashes_match_a_model() {
+fn random_batches_snapshots_vacuum_and_crashes_match_a_model() {
     let seeds: u64 = std::env::var("SENORITA_TEST_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
+    let mut conflicts = 0;
     for seed in 0..seeds {
         let mut rng = Rng(seed);
         let vfs = MemVfs::new();
         let mut engine = open(&vfs, true).unwrap();
-        let mut model: BTreeMap<TreeId, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
-        for step in 0..120 {
-            if rng.next().is_multiple_of(12) {
-                drop(engine);
-                vfs.crash(Crash::Random(rng.next()));
-                engine = open(&vfs, false).unwrap();
-                engine.check().unwrap();
-            } else {
-                let mut ops = Vec::new();
-                let mut next = model.clone();
-                for _ in 0..rng.next() % 12 + 1 {
-                    let tree = rng.next() % 4;
-                    let key = format!("{:03}", rng.next() % 200).into_bytes();
-                    match rng.next() % 10 {
-                        0 => {
-                            ops.push(Op::DropTree { tree });
-                            next.remove(&tree);
-                        }
-                        1..=3 => {
-                            ops.push(Op::Delete {
-                                tree,
-                                key: key.clone(),
-                            });
-                            if let Some(t) = next.get_mut(&tree) {
-                                t.remove(&key);
+        let mut model = Model::new();
+        let mut snapshots: Vec<Snapshot> = Vec::new();
+        for step in 0..150 {
+            let context = format!("seed {seed} step {step}");
+            match rng.next() % 20 {
+                0 => {
+                    drop(engine);
+                    vfs.crash(Crash::Random(rng.next()));
+                    engine = open(&vfs, false).unwrap();
+                    engine.check().unwrap();
+                    // Every acknowledged commit survives; snapshots do not.
+                    assert_eq!(engine.last_ts(), model.history.len() as Ts - 1, "{context}");
+                    snapshots.clear();
+                }
+                1 | 2 => snapshots.push(engine.snapshot()),
+                3 if !snapshots.is_empty() => {
+                    let i = usize::try_from(rng.next()).unwrap() % snapshots.len();
+                    assert!(engine.release(snapshots.swap_remove(i).id));
+                }
+                4 => {
+                    let budget = usize::try_from(rng.next() % 400).unwrap() + 1;
+                    engine.vacuum(budget).unwrap();
+                }
+                _ => {
+                    let mut ops = Vec::new();
+                    for _ in 0..rng.next() % 12 + 1 {
+                        let tree = rng.next() % 4;
+                        let key = format!("{:03}", rng.next() % 200).into_bytes();
+                        match rng.next() % 10 {
+                            0 => ops.push(Op::DropTree { tree }),
+                            1..=3 => ops.push(Op::Delete { tree, key }),
+                            _ => {
+                                let len = if rng.next().is_multiple_of(30) {
+                                    9000
+                                } else {
+                                    rng.next() % 100
+                                };
+                                let value =
+                                    vec![(rng.next() % 256) as u8; usize::try_from(len).unwrap()];
+                                ops.push(Op::Put { tree, key, value });
                             }
                         }
-                        _ => {
-                            let len = if rng.next().is_multiple_of(30) {
-                                9000
-                            } else {
-                                rng.next() % 100
-                            };
-                            let value =
-                                vec![(rng.next() % 256) as u8; usize::try_from(len).unwrap()];
-                            ops.push(Op::Put {
-                                tree,
-                                key: key.clone(),
-                                value: value.clone(),
-                            });
-                            next.entry(tree).or_default().insert(key, value);
+                    }
+                    // Build half of the batches on a registered snapshot,
+                    // which may be stale: the model predicts the conflicts.
+                    let read_ts = if rng.next().is_multiple_of(2) && !snapshots.is_empty() {
+                        let i = usize::try_from(rng.next()).unwrap() % snapshots.len();
+                        Some(snapshots[i].ts)
+                    } else {
+                        None
+                    };
+                    let expect_conflict = read_ts.is_some_and(|ts| model.conflicts(&ops, ts));
+                    match engine.commit(&ops, read_ts) {
+                        Ok(ts) => {
+                            assert!(!expect_conflict, "{context}: missed a conflict");
+                            model.apply(&ops);
+                            assert_eq!(ts, model.history.len() as Ts - 1, "{context}");
                         }
+                        Err(Error::WriteConflict(_)) => {
+                            assert!(expect_conflict, "{context}: false conflict");
+                            conflicts += 1;
+                        }
+                        Err(e) => panic!("{context}: {e}"),
                     }
                 }
-                engine.apply(&ops).unwrap();
-                model = next;
             }
-            for tree in 0..4 {
-                let got: BTreeMap<_, _> = engine
-                    .scan(tree, None, None, false, None)
-                    .unwrap()
-                    .into_iter()
-                    .collect();
-                let want = model.get(&tree).cloned().unwrap_or_default();
-                assert_eq!(got, want, "seed {seed} step {step} tree {tree}");
+            assert_reads_match(&engine, model.now(), None, &context);
+            for snap in &snapshots {
+                let then = &model.history[usize::try_from(snap.ts).unwrap()];
+                assert_reads_match(&engine, then, Some(snap.ts), &context);
             }
         }
+        // With no snapshot left, a full vacuum leaves one version per live
+        // key and per live tree.
+        for snap in snapshots.drain(..) {
+            engine.release(snap.id);
+        }
+        vacuum_all(&engine);
+        let live: usize = model.now().values().map(|t| t.len() + 1).sum();
+        assert_eq!(stored_versions(&engine), live as u64, "seed {seed}");
+        assert_reads_match(&engine, model.now(), None, &format!("seed {seed} end"));
+        engine.check().unwrap();
     }
+    assert!(seeds < 4 || conflicts > 0, "no conflict was exercised");
 }

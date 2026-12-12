@@ -9,7 +9,9 @@
 //! * One tree-level lock: many readers or one writer. Range iterators hold the
 //!   read side until dropped. Fine-grained latching can replace it later.
 //!
-//! Nodes are decoded into memory, changed and re-encoded. That is simple and
+//! Lookups search nodes in place: a descent binary-searches each internal
+//! node's slot array and copies nothing until it reaches the cells it needs.
+//! Writes decode a node, change it and re-encode it, which is simple and
 //! robust; in-place slot edits are a later optimisation.
 
 use std::ops::Bound;
@@ -27,6 +29,23 @@ use node::{InternalEntry, LEAF_CELL_FIXED, LeafEntry, NODE_HEADER, Node, SLOT, V
 
 /// A path from the root: each internal page and the pointer index taken.
 type Path = Vec<(PageId, usize)>;
+
+/// A value as its leaf stores it: inline bytes, or the start of an overflow
+/// chain that is read only when asked ([`BTree::read_raw`]). Lets callers
+/// skip entries without paying for their large values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawValue(Value);
+
+impl RawValue {
+    /// The bytes, when they sit in the leaf (no overflow chain).
+    #[must_use]
+    pub fn inline(&self) -> Option<&[u8]> {
+        match &self.0 {
+            Value::Inline(data) => Some(data),
+            Value::Overflow { .. } => None,
+        }
+    }
+}
 
 /// Shape of a tree, from [`BTree::check`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,11 +77,6 @@ fn set_pointer(node: &mut Node, index: usize, child: PageId) {
             None => *rightmost = child,
         }
     }
-}
-
-/// Index of the child pointer to follow for `key`.
-fn child_index(entries: &[InternalEntry], key: &[u8]) -> usize {
-    entries.partition_point(|(k, _)| k.as_slice() <= key)
 }
 
 /// Split point so that the left part holds about half of the bytes.
@@ -169,66 +183,132 @@ impl BTree {
         Ok(page.id())
     }
 
-    fn read_value(&self, value: &Value) -> Result<Vec<u8>> {
+    fn read_value(&self, value: Value) -> Result<Vec<u8>> {
         match value {
-            Value::Inline(data) => Ok(data.clone()),
-            Value::Overflow { len, first } => overflow::read_chain(&self.pager, *first, *len),
+            Value::Inline(data) => Ok(data),
+            Value::Overflow { len, first } => overflow::read_chain(&self.pager, first, len),
         }
+    }
+
+    /// The bytes of a value from [`BTree::range_raw`], reading its overflow
+    /// chain if it has one.
+    pub fn read_raw(&self, value: RawValue) -> Result<Vec<u8>> {
+        self.read_value(value.0)
+    }
+
+    /// Walk from the root to the leaf that holds (or would hold) `key`, or
+    /// to the leftmost or rightmost leaf when `key` is `None`. Internal nodes
+    /// are searched in place, never decoded. Records the path when given one.
+    fn descend_to(
+        &self,
+        key: Option<&[u8]>,
+        rightmost: bool,
+        mut path: Option<&mut Path>,
+    ) -> Result<PageId> {
+        let mut id = self.root;
+        for _ in 0..=64 {
+            let page = self.pager.read(id)?;
+            match page.page_type() {
+                PageType::BTreeLeaf => return Ok(id),
+                PageType::BTreeInternal => {
+                    let cells = node::Cells::new(page.body(), id)?;
+                    let (index, child) = match key {
+                        Some(key) => cells.child_for(key)?,
+                        None if rightmost || cells.len() == 0 => (cells.len(), cells.link()),
+                        None => (0, cells.internal(0)?.1),
+                    };
+                    if let Some(path) = path.as_deref_mut() {
+                        path.push((id, index));
+                    }
+                    id = child;
+                }
+                other => {
+                    return Err(Error::Corruption(format!(
+                        "B+tree page {id}: expected a B+tree page, found {other:?}"
+                    )));
+                }
+            }
+        }
+        Err(Error::Corruption("B+tree is deeper than 64 levels".into()))
     }
 
     /// Walk from the root to the leaf that holds (or would hold) `key`.
     fn descend(&self, key: &[u8]) -> Result<(Path, PageId, Node)> {
         let mut path = Path::new();
-        let mut id = self.root;
-        loop {
-            match self.load(id)? {
-                Node::Internal { entries, rightmost } => {
-                    let index = child_index(&entries, key);
-                    path.push((id, index));
-                    id = pointer(&entries, rightmost, index);
-                }
-                leaf @ Node::Leaf { .. } => return Ok((path, id, leaf)),
-            }
-            if path.len() > 64 {
-                return Err(Error::Corruption("B+tree is deeper than 64 levels".into()));
-            }
-        }
+        let id = self.descend_to(Some(key), false, Some(&mut path))?;
+        Ok((path, id, self.load(id)?))
     }
 
     /// The leftmost or rightmost leaf.
     fn edge_leaf(&self, leftmost: bool) -> Result<(PageId, Node)> {
-        let mut id = self.root;
-        for _ in 0..64 {
-            match self.load(id)? {
-                Node::Internal { entries, rightmost } => {
-                    id = if leftmost {
-                        pointer(&entries, rightmost, 0)
-                    } else {
-                        rightmost
-                    };
-                }
-                leaf @ Node::Leaf { .. } => return Ok((id, leaf)),
-            }
-        }
-        Err(Error::Corruption("B+tree is deeper than 64 levels".into()))
+        let id = self.descend_to(None, !leftmost, None)?;
+        Ok((id, self.load(id)?))
     }
 
     // --- reads ---------------------------------------------------------------------
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let _r = self.read_lock();
-        let (_, _, leaf) = self.descend(key)?;
-        let Node::Leaf { entries, .. } = leaf else {
-            unreachable!("descend ends at a leaf")
+        let id = self.descend_to(Some(key), false, None)?;
+        let value = {
+            let page = self.pager.read(id)?;
+            let cells = node::Cells::new(page.body(), id)?;
+            match cells.search(key)? {
+                Ok(i) => cells.leaf_entry(i)?.1,
+                Err(_) => return Ok(None),
+            }
         };
-        match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
-            Ok(i) => Ok(Some(self.read_value(&entries[i].1)?)),
-            Err(_) => Ok(None),
+        Ok(Some(self.read_value(value)?))
+    }
+
+    /// The first entry with `from <= key <= to`, its value unread. Reads only
+    /// the cells it needs: the fast path for point reads of versioned keys.
+    pub fn first_in(&self, from: &[u8], to: &[u8]) -> Result<Option<(Vec<u8>, RawValue)>> {
+        let _r = self.read_lock();
+        let mut id = self.descend_to(Some(from), false, None)?;
+        let mut position = None;
+        // `from` may sort after every key of its leaf: then the candidate is
+        // the first key of a following leaf. Bounded, in case links loop.
+        for _ in 0..self.pager.page_count() {
+            let page = self.pager.read(id)?;
+            if page.page_type() != PageType::BTreeLeaf {
+                return Err(Error::Corruption(format!(
+                    "leaf sibling link points at non-leaf page {id}"
+                )));
+            }
+            let cells = node::Cells::new(page.body(), id)?;
+            let at = match position {
+                Some(at) => at,
+                None => cells.search(from)?.unwrap_or_else(|at| at),
+            };
+            if at < cells.len() {
+                let (key, value) = cells.leaf_entry(at)?;
+                return Ok((key.as_slice() <= to).then_some((key, RawValue(value))));
+            }
+            match cells.link() {
+                0 => return Ok(None),
+                next => (id, position) = (next, Some(0)),
+            }
         }
+        Err(Error::Corruption("leaf chain loops".into()))
     }
 
     /// Iterate over keys in `[lo, hi]` (per the bounds), ascending or descending.
     pub fn range(&self, lo: Bound<&[u8]>, hi: Bound<&[u8]>, reverse: bool) -> Result<Range<'_>> {
+        Ok(Range(self.walk(lo, hi, reverse)?))
+    }
+
+    /// Like [`BTree::range`], but values come unread: see [`RawValue`].
+    pub fn range_raw(
+        &self,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        reverse: bool,
+    ) -> Result<RawRange<'_>> {
+        Ok(RawRange(self.walk(lo, hi, reverse)?))
+    }
+
+    fn walk(&self, lo: Bound<&[u8]>, hi: Bound<&[u8]>, reverse: bool) -> Result<Walk<'_>> {
         let guard = self.read_lock();
         let start = if reverse { &hi } else { &lo };
         let (_, leaf) = match start {
@@ -259,7 +339,7 @@ impl BTree {
                 Bound::Unbounded => 0,
             }
         };
-        Ok(Range {
+        Ok(Walk {
             tree: self,
             _guard: guard,
             entries,
@@ -716,7 +796,40 @@ impl BTree {
 
 /// An iterator over a key range. Holds the tree's read lock until dropped,
 /// so writers wait; keep iterations short or collect what you need.
-pub struct Range<'a> {
+pub struct Range<'a>(Walk<'a>);
+
+impl Iterator for Range<'_> {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = match self.0.next_entry()? {
+            Ok((key, value)) => self.0.tree.read_value(value).map(|value| (key, value)),
+            Err(e) => Err(e),
+        };
+        if item.is_err() {
+            self.0.done = true;
+        }
+        Some(item)
+    }
+}
+
+/// Like [`Range`], but yields values unread ([`RawValue`]).
+pub struct RawRange<'a>(Walk<'a>);
+
+impl Iterator for RawRange<'_> {
+    type Item = Result<(Vec<u8>, RawValue)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(
+            self.0
+                .next_entry()?
+                .map(|(key, value)| (key, RawValue(value))),
+        )
+    }
+}
+
+/// The leaf walk behind [`Range`] and [`RawRange`].
+struct Walk<'a> {
     tree: &'a BTree,
     _guard: RwLockReadGuard<'a, ()>,
     entries: Vec<LeafEntry>,
@@ -729,7 +842,7 @@ pub struct Range<'a> {
     done: bool,
 }
 
-impl Range<'_> {
+impl Walk<'_> {
     fn load_leaf(&mut self, id: PageId) -> Result<()> {
         let Node::Leaf {
             entries,
@@ -748,7 +861,9 @@ impl Range<'_> {
         Ok(())
     }
 
-    fn step(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    /// The next entry in range. Each entry is visited once, so it is moved
+    /// out of the decoded leaf rather than copied.
+    fn step(&mut self) -> Result<Option<LeafEntry>> {
         loop {
             let entry = if self.reverse {
                 if self.pos == 0 {
@@ -759,7 +874,7 @@ impl Range<'_> {
                     continue;
                 }
                 self.pos -= 1;
-                &self.entries[self.pos]
+                &mut self.entries[self.pos]
             } else {
                 if self.pos == self.entries.len() {
                     if self.next == 0 {
@@ -769,7 +884,7 @@ impl Range<'_> {
                     continue;
                 }
                 self.pos += 1;
-                &self.entries[self.pos - 1]
+                &mut self.entries[self.pos - 1]
             };
             let key = entry.0.as_slice();
             let past_end = if self.reverse {
@@ -788,16 +903,13 @@ impl Range<'_> {
             if past_end {
                 return Ok(None);
             }
-            let value = self.tree.read_value(&entry.1)?;
-            return Ok(Some((entry.0.clone(), value)));
+            let key = std::mem::take(&mut entry.0);
+            let value = std::mem::replace(&mut entry.1, Value::Inline(Vec::new()));
+            return Ok(Some((key, value)));
         }
     }
-}
 
-impl Iterator for Range<'_> {
-    type Item = Result<(Vec<u8>, Vec<u8>)>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    fn next_entry(&mut self) -> Option<Result<LeafEntry>> {
         if self.done {
             return None;
         }

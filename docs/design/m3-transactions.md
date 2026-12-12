@@ -1,0 +1,262 @@
+# M3 design: MVCC, transactions, group commit and async
+
+**Status:** steps 1 (Rust MVCC) and 2 (storage interface v2) are implemented; steps 3–6 are to do. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
+
+## 1. Goals and exit criteria
+
+From readme section 13 (M3):
+
+- **Snapshot isolation.** A reader sees the database exactly as it was at one moment. Readers never block writers, writers never block readers, and nobody ever sees a half-applied write.
+- **Multi-record transactions** with optimistic concurrency control (first committer wins). This means `cluster.transaction()`, `run_transaction(fn)` with automatic retry, and single-record operations that never surface `WriteConflict`.
+- **Concurrent writers with group commit,** so durable throughput grows with the number of writers.
+- **The async API,** with cancellation safety and backpressure.
+- **Exit criteria:** concurrent model tests and stress tests show no anomalies; the async suite is clean under asyncio debug mode.
+
+**Out of scope:** `serializable` isolation (tier "Later"; write skew stays possible and is documented), replication, and spilling large write sets to disk.
+
+## 2. What M3 removes
+
+These M1/M2 compromises all exist because the btree engine has no snapshots:
+
+| Today | After M3 |
+|---|---|
+| An engine-wide `RwLock`: readers wait while a batch applies | MVCC: readers read their snapshot timestamp and never wait |
+| `scan` copies its whole range in one call to stay consistent | Cursors stream in chunks at one snapshot timestamp |
+| `_bounded` in `client/_planner.py` re-reads 4× when filtering leaves too few rows | Plain chunked streaming with early stop |
+| `Cluster._write_lock` serializes **all** writes, including their read phase | Writers run concurrently; only the commit itself is serialized |
+| Index builds block writes to the collection | Online builds, made correct by OCC on index keys (section 7.4) |
+
+## 3. The key decision: MVCC lives in the Rust engine
+
+The versioning goes **inside the btree engine**, as versioned keys. The Python layer only gains "read at timestamp T" and "commit with conflict check".
+
+The alternative, versioning in Python on top of the engine, was rejected. Every read would pay per-record Python work, and the M2 benchmark shows the Python layer is already the bottleneck (`docs/benchmarks.md`).
+
+The memory engine gets the same semantics in Python. Its copy-on-write snapshots already give isolation (section 6).
+
+## 4. Btree engine storage format (format version 2)
+
+### 4.1 Versioned keys
+
+Every tree, including the directory tree, stores versions:
+
+```
+stored key   = escape(user_key) + be64(u64::MAX - commit_ts)
+stored value = u8 kind (0 = value, 1 = tombstone) + value bytes
+escape(k)    = k with 0x00 -> 0x00 0xFF, then terminator 0x00 0x01
+```
+
+- **Why escape:** escaping makes stored keys prefix-free, whatever the caller passes. The version suffix then never interferes with ordering between user keys, and `[lo, hi)` ranges on user keys map to ranges on stored keys. Python's keys are already prefix-free, but the engine must not depend on that.
+- **Newest version first:** the inverted timestamp orders a key's versions newest first, so a point read is a single seek to `escape(key) + be64(MAX - read_ts)`. The first entry at or after that position, if it belongs to the same user key, is the newest version visible at `read_ts`.
+- **Deletes and drops:** a delete writes a tombstone version. `DropTree` writes a tombstone for the tree's directory entry. The tree's pages are freed only by vacuum (section 4.5), because older snapshots may still read the tree.
+
+### 4.2 Timestamps
+
+- **Counter:** `commit_ts` comes from one u64 counter, incremented per commit.
+- **Persistence:** `last_ts` is stored in **pager root slot 1** (slot 0 is the directory, `DIRECTORY_SLOT`). Root slots belong to the pager's meta state, which every WAL commit record already logs (`MetaState`), so recovery restores `last_ts` with no extra record.
+- **Visibility:** `visible_ts` is the newest timestamp whose commit and every earlier commit are **durable**. New snapshots read at `visible_ts` (section 5.2).
+
+### 4.3 Reads at a timestamp
+
+All engine reads gain a `ts` argument and return only the newest non-tombstone version at or before it:
+
+- **Point reads:** `get(tree, key, ts)` and `get_many(tree, keys, ts)` are each one seek per key.
+- **Range scans:** `scan(tree, lo, hi, reverse, limit, ts)` walks stored entries in the range, groups them by user key and emits each key's visible version. In reverse scans, a key's versions arrive oldest first, so collect the group and then decide.
+- **Index lookups:** `index_fetch(index, primary, ranges, reverse, dedupe, limit, ts)` reads index entries and primary records at the same `ts`. One consistent call is no longer required, because every call at the same `ts` sees the same state.
+- **Counting:** `count(tree, ts)` is a visible-key walk, O(n). Cached counts can come later.
+- **Directory lookups** (tree number → root page) are versioned too. A tree created after `ts`, or dropped before it, is invisible at `ts`.
+
+### 4.4 Commit with conflict detection
+
+`commit(ops, read_ts) -> commit_ts` runs under the store's writer mutex, which is held for validation and apply only (section 5):
+
+1. **Validate (first committer wins):** for every user key the batch writes, including index and catalog keys, find its newest version of **any** timestamp. Pending, not-yet-visible commits count. If that timestamp is greater than `read_ts`, raise `WriteConflict` (a retryable error).
+2. Assign `commit_ts = last_ts + 1`.
+3. Apply the ops as new versions inside one pager batch (`Store::begin`), and set root slot 1 to `commit_ts`.
+4. Append the WAL commit record, without waiting for `fsync`; see section 5.
+
+`read_ts = None` means a blind write with no validation. Only internal maintenance (vacuum, cleanup) may use it.
+
+**As built (step 1):**
+
+- **Trees count too.** Validation also fails if a tree the batch touches was created or dropped after `read_ts`, so a write can never bring back a tree dropped concurrently. A drop doesn't conflict with concurrent writes into the tree: it removes them as well, as if it had run second.
+- **No-op writes write nothing.** Deleting a key that has no value, or dropping a tree that doesn't exist, adds no version. Such ops are still validated. The memory engine must match.
+- **Timestamps are checked.** Reads and commits at a timestamp newer than `visible_ts` are refused. So are timestamps older than the vacuum horizon, which is the largest `oldest` any vacuum has used, or `visible_ts` at open, since snapshots don't survive a restart. They fail with `SnapshotTooOld`, which Python receives as `InvalidOperation`.
+- **An empty batch** commits nothing and returns `visible_ts`.
+- **Readers still share a structure latch** with commits, because the B+tree changes pages in place and has no page-level latching. A commit or vacuum holds it exclusively while it changes pages; step 5 must keep the wait for `fsync` outside it.
+
+### 4.5 Vacuum
+
+- **What it removes:** the engine keeps a registry of active snapshots (`id → ts`). With `oldest = min(active ts)` (or `visible_ts` when none are active), for each user key it keeps every version newer than `oldest` and the newest version at or before `oldest`, and deletes the rest. If that kept version is a tombstone with nothing newer, it deletes every version of the key.
+- **Dropped trees:** once the directory tombstone is older than or equal to `oldest`, the tree is freed with `BTree::destroy`.
+- **How it runs:** incrementally, with a budget per call and a resume cursor. It's triggered by a background thread every N commits and also at checkpoint. Its writes go through the normal commit path, so they're logged and crash-safe.
+
+**As built (step 1):**
+
+- **Called explicitly for now.** `Engine::vacuum(budget)` is called explicitly; the background trigger comes in step 4. Each call is one WAL transaction that pins at most half the cache's pages.
+- **Dropped trees are emptied in chunks** with ordinary B+tree deletes, not with one `BTree::destroy`, so a big tree never has to fit in the cache. A tree's directory version is deleted in the same transaction that frees its last page.
+- **Tombstone order.** When every directory version of a tree is garbage, the newest one, a tombstone that hides the older ones, is deleted last.
+- **Possible refinement:** keep only the versions that some registered snapshot actually reads, instead of every version newer than `oldest`. One old snapshot would then no longer pin all later history.
+
+### 4.6 Format version
+
+- **Bump** `FORMAT_VERSION` in `pager/mod.rs` from 1 to 2.
+- **Refuse older files too:** the pager currently refuses only *newer* versions. It must also refuse older ones, with an `IncompatibleFormatError` explaining that clusters created by M1/M2 builds aren't readable: export with the old build, then import with the new one.
+- **No migration tool:** there's no released version yet, so none is needed.
+
+## 5. Group commit for concurrent writers
+
+Today `Engine::apply` holds the engine `RwLock` through the WAL `fsync`. The new sequence:
+
+```
+lock writer mutex
+  validate -> assign commit_ts -> apply versions to pages -> wal.append (no fsync)
+  record (commit_ts, lsn) in the pending list
+unlock writer mutex
+wal.sync(lsn_end)                  # group commit: one fsync covers many writers
+mark commit_ts durable; advance visible_ts over the longest durable prefix
+return commit_ts                   # the caller learns of success only now
+```
+
+### 5.1 Why releasing the mutex before `fsync` is safe
+
+- **Readers can't see it early.** They read at `visible_ts`, so they ignore versions of commits that aren't durable yet, even though those versions already sit in pages.
+- **Pages can't reach disk early.** The pager's write-ahead rule (`LogSync::flush_to`) still guarantees that a page holding a version is written only after the WAL is durable past it.
+- **A crash before `fsync`** loses only commits that were never acknowledged or made visible. Recovery replays the durable WAL prefix and restores `last_ts`.
+
+### 5.2 Visibility order
+
+`visible_ts` advances only over a contiguous durable prefix of commit timestamps. If commit 7 becomes durable before commit 6, it stays invisible until 6 is durable too, so snapshots are always a prefix of history.
+
+### 5.3 Failed `fsync`
+
+The WAL becomes unusable (M1 behavior). Every pending commit fails with an `Io` error and none becomes visible. The process must reopen the cluster and recover.
+
+### 5.4 Pager batches
+
+`WriteTxn` currently holds the store writer mutex for the whole transaction. With OCC, the engine builds the batch only at commit time, inside the mutex: Python buffers writes privately. So `begin → apply → end_batch(Some(lsn))` still happens entirely inside the mutex, and only the wait for `fsync` moves outside it.
+
+## 6. Memory engine
+
+The memory engine is the semantic reference, so it must match the btree engine exactly:
+
+- **Snapshots:** keep the existing copy-on-write snapshots (`storage/memory.py`) and add a `ts` to each.
+- **Conflict detection:** keep, per tree, `last_commit_ts[key]`. `commit(batch, read_ts)` validates against it under the engine lock, then applies and bumps the counter. With no durability, a commit is visible immediately.
+- **Cost:** a write after a snapshot copies the touched tree (O(n)). That's acceptable for an engine meant for tests and caches, and it's documented.
+
+**As built (step 2):**
+
+- **Trees are persistent B+trees** (`storage/_pmap.py`), not copy-on-write trees. The cost bullet above was wrong: every write takes a snapshot, so whole-tree copies made every write O(n). Single inserts on 20k records were 21× slower. A write now copies only its root-to-leaf path (O(log n)), and a snapshot copies the small table of tree roots. Nodes a commit creates are edited in place for the rest of that commit, so a bulk insert copies each path at most once. Single writes still cost about 15 µs more than before M3 (a snapshot, path copying, validation); bulk inserts are faster.
+- **Conflict bookkeeping:** `key_ts` holds, per tree, the commit timestamp of each key in the tree's current incarnation. `tree_ts` holds the timestamp of each tree's newest creation or drop.
+- **Deletions are forgotten.** Deleted keys and dropped trees go into a queue. Their entries are forgotten once no registered snapshot predates them, so a long-running cache doesn't grow. This happens automatically every 1024 deletions and on `vacuum()`. Afterwards, batches built on older snapshots are refused with `InvalidOperation`, as on btree.
+- **Releasing never takes the lock.** A garbage collection can release a snapshot while the engine lock is held, so a release only appends to a deque, and the registry is tidied under the lock later.
+
+## 7. Python layer
+
+### 7.1 Storage interface, version 2 (`storage/base.py`)
+
+```python
+class Snapshot(Protocol):
+    ts: int
+    def get(...); def scan(..., limit=None); def count(...)   # as today, at self.ts
+    def release(self) -> None                                  # idempotent; context manager too
+
+class StorageEngine(Protocol):
+    def snapshot(self) -> Snapshot        # registers it (vacuum keeps what it can see)
+    def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool = True) -> int
+    def checkpoint(self) -> None; def close(self) -> None; closed: bool
+```
+
+`writer_view()` and `apply()` go away. Every current caller moves to a snapshot plus `commit`: the collection write paths, `Cluster._drop_unfinished_indexes`, and index builds. The btree view's `get_many` and `index_fetch` stay as optional capabilities, now with `ts`. Its `streaming = False` flag goes away, so the planner can delete `_bounded`.
+
+**As built (step 2):**
+
+- **`vacuum()` joined the interface.** On btree it runs a whole pass; on memory it forgets deletions.
+- **Snapshots release themselves** when garbage-collected (`__del__`, cheaper than `weakref.finalize`). Reading a released snapshot raises `InvalidOperation` on both engines.
+- **Validation costs one B+tree lookup per written key.** Descents used to decode every internal node on the way down, about 10 µs per lookup at 20k records, which made bulk inserts 15% slower. Descents now binary-search internal nodes in place, and point reads read only the cells they need (`btree::node::Cells`, `BTree::first_in`). Bulk inserts became 2.5× faster than before M3, and `find_one` 20% faster.
+- **The cluster keeps its write lock until step 3.** `Cluster._writing()` gives each write path the lock plus a fresh snapshot. `Cluster._commit(batch, view)` commits with the snapshot's timestamp, so validation already runs on every write.
+- **The btree snapshot keeps `streaming = False` until step 4**, as planned.
+- `tests/test_engine.py` runs every engine test on both engines. That includes a model test that predicts every conflict; one-off runs used up to 300 seeds.
+
+### 7.2 Transactions (`client/transaction.py`)
+
+```python
+with cluster.transaction() as txn:  # snapshot taken here
+    txn["bank"]["accounts"].update_one(...)  # buffered privately
+    txn["bank"]["accounts"].find_one(...)  # sees its own writes
+# exiting commits (raises WriteConflict on conflict); an exception rolls back
+
+cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jittered backoff
+```
+
+- **`Transaction` holds a snapshot plus a write set:** per tree, a sorted mapping from key to value, or `None` for deleted.
+- **`TxnView`** implements `Snapshot` over both, merging `get` and `scan`. It sets `streaming = True` and offers no `index_fetch`, so the planner uses its generic lazy path.
+- **Collections and databases are bound to a context:** either the cluster (an implicit transaction per operation) or an explicit `Transaction`. The write paths in `client/collection.py` (`_insert`, `_modify`, `_delete`, index maintenance, catalog changes) all read via `ctx.view()` and stage via `ctx.stage(batch)`, replacing `_writer_view()`, `_apply()` and `_write_lock`.
+- **Implicit single-operation transactions** retry `WriteConflict` internally (bounded, for example 10 attempts with backoff). The README promises single-record operations never surface conflicts; after the bound, raise `WriteConflict` rather than spin forever.
+- **Transactions are confined to one thread or task:** using one from two at once raises `InvalidOperation` (readme section 8.7).
+- **Limits:**
+  - `max_txn_duration` (default 60 s): an expired transaction raises `TransactionExpired` and releases its snapshot;
+  - `max_write_set` (default 64 MiB): exceeding it raises `TransactionTooLarge`. The pager cache bound from M1 still applies at commit time.
+
+### 7.3 Cursors and snapshot lifetime
+
+- **Cursors stream:** a cursor takes a snapshot on first iteration and releases it when exhausted, closed or garbage-collected (`weakref.finalize`).
+- **Forgotten cursors:** a cursor that's never finished pins old versions. `max_txn_duration` bounds that too, and the oldest snapshot's age becomes a metric (`cluster.stats()`).
+
+### 7.4 What OCC gives for free
+
+- **Unique indexes across concurrent transactions:** two transactions inserting the same unique value both write the same index key. The second to commit gets `WriteConflict`, retries, then sees the first one's record and raises `DuplicateKeyError`.
+- **Online index builds:**
+  - **Writers maintain both** `ready` and `building` indexes.
+  - **The builder** fills chunks, each its own transaction, from snapshots.
+  - **Stale entries are impossible:** if a writer changes a record after the builder read it, the writer deletes or replaces that record's old index entries, which are exactly the keys the builder is about to write. That's a write-write conflict on those keys, and the builder's chunk retries.
+  - **Records inserted after the builder's snapshot** are indexed by the writer.
+- **Catalog changes conflict naturally:** they're tree writes too. Two transactions creating the same collection conflict, and so do concurrent tree allocations (the `next_tree` counter). The cost is a retry; that's acceptable.
+
+### 7.5 Async (`client/aio.py`)
+
+- **The API:** `senorita.open_async(...)` returns an `AsyncCluster`, with async versions of database, collection, cursor and transaction, mirroring the sync API one to one.
+- **Off the event loop:** each call runs the sync implementation on a dedicated `ThreadPoolExecutor`. The engine releases the GIL, so work runs in parallel. Async cursors fetch batches and prefetch the next one.
+- **Cancellation:** cancelled before commit means rollback. Once commit has started, it's wrapped in `asyncio.shield`, so it finishes and the cancellation is delivered afterwards.
+- **Backpressure:** a semaphore (`max_concurrent_ops`, default 1024) makes excess callers wait.
+- **Keeping sync and async in step:** generate or test both surfaces from one shared test suite, so they can't drift apart.
+
+## 8. Testing plan
+
+**Rust (`senorita-core`):**
+- Versioned reads compared against a model (a `BTreeMap` of key → versions) under random commits, deletes, drops and reads at random past timestamps.
+- Conflict detection: overlapping write sets conflict, disjoint ones don't, and pending commits count.
+- Vacuum safety: for every active snapshot, every read is identical before and after vacuum.
+- Crash tests extended: a commit is never visible before it's durable; `last_ts` and `visible_ts` survive recovery; visibility is always a durable prefix (section 5.2).
+- Group commit: N threads committing concurrently, all durable before returning, with fewer `fsync` calls than commits.
+
+**Python (both engines):**
+- The whole existing suite must pass unchanged, except where it relies on writer_view.
+- **Anomaly tests:** no lost updates under concurrent `$inc` (implicit transactions); read-your-writes; no dirty reads; no non-repeatable reads within a transaction. Write skew is shown possible, with a test that documents the README's warning.
+- **A Hypothesis stateful model** of interleaved transactions (begin, read, write, commit, rollback) against a reference implementation of snapshot isolation.
+- Stress: many threads mixing transactions and single-record writes, ending with index exactness (the M2 invariant) and `cluster.check()`.
+- Async: the shared suite under asyncio debug mode with a slow-callback threshold; cancellation at every await point.
+- Benchmarks: add concurrent-writer workloads and re-run the baseline.
+
+## 9. Step plan
+
+Each step ends green (tests, lint, clippy on three platforms, Python 3.14 and 3.15 locally), with a check-in before the next.
+
+1. **Rust MVCC:** versioned keys, snapshot registry, reads at `ts`, `commit(ops, read_ts)` with validation, `last_ts` in root slot 1, format version 2, vacuum. The engine stays single-writer and `fsync`s inside the lock for now.
+2. **Storage interface v2 and the memory engine,** with both engines passing a shared engine-level test suite. Python callers move off `writer_view` and `apply`.
+3. **Transactions:** `Transaction`, `TxnView`, the context binding, `run_transaction`, implicit retries, removal of `_write_lock`, unique and online-build semantics, the anomaly tests.
+4. **Streaming cursors:** snapshot lifetimes, `max_txn_duration`, delete `_bounded` and `streaming`, background vacuum, metrics.
+5. **Group commit in the btree engine** (section 5), crash and concurrency tests, the new benchmarks.
+6. **The async API,** the shared async suite, and README updates: status, limits, sections 8.6–8.8, the storage interface in section 8.2 (now `snapshot`/`commit`/`vacuum`), and the error model's `IncompatibleFormatError` line, since older formats are refused too.
+
+## 10. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Vacuum deletes a version a snapshot still needs | Registry-driven `oldest`; property test comparing reads before and after vacuum for every active snapshot |
+| Visibility before durability | `visible_ts` advances only over a durable contiguous prefix; crash test asserts it |
+| Forgotten cursors pin history forever | `weakref.finalize`, `max_txn_duration`, oldest-snapshot metric |
+| Hot keys (catalog counter, multikey flag) cause retry storms | Implicit retries with jittered backoff; measure in the stress test; move such counters out of shared keys if needed |
+| Conflicts surface in unexpected places | Every conflict is `WriteConflict` (retryable); `run_transaction` documents what to retry |
+| Reverse scans over versions get subtle | Model test covers reverse scans at random timestamps |
+| A long M3 branch | One commit per step, each step green and reviewable on its own |
