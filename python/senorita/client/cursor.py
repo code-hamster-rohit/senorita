@@ -129,26 +129,26 @@ class Cursor:
 
         Does not consume this cursor.
         """
-        snapshot = self._collection.database.cluster._snapshot()
-        planned = self._plan(snapshot)
-        if planned is None:
-            return Explain("EOF", None, {}, False, False)  # the collection does not exist
-        plan, tree = planned
-        order = self._order()
-        stats = explain_of(plan, order)
-        for _ in execute(
-            snapshot,
-            tree,
-            plan,
-            self._pred,
-            order,
-            self._skip,
-            self._limit,
-            stats,
-            self._position(),
-        ):
-            pass
-        return stats
+        with self._collection.database.cluster._snapshot() as snapshot:
+            planned = self._plan(snapshot)
+            if planned is None:
+                return Explain("EOF", None, {}, False, False)  # the collection does not exist
+            plan, tree = planned
+            order = self._order()
+            stats = explain_of(plan, order)
+            for _ in execute(
+                snapshot,
+                tree,
+                plan,
+                self._pred,
+                order,
+                self._skip,
+                self._limit,
+                stats,
+                self._position(),
+            ):
+                pass
+            return stats
 
     def _plan(self, snapshot: Any) -> tuple[Plan, int] | None:
         meta = self._collection._meta(snapshot)
@@ -189,21 +189,23 @@ class Cursor:
         self.close()
 
     def _execute(self) -> Iterator[dict[str, Any]]:
-        snapshot = self._collection.database.cluster._snapshot()
-        position = self._position()  # validate the token before reading anything
-        planned = self._plan(snapshot)
-        if planned is None:
-            return
-        plan, tree = planned
-        order = self._order()
-        position_key = compile_sort(order) if order is not None else None
-        project = self._project
-        for pk, _, doc in execute(
-            snapshot, tree, plan, self._pred, order, self._skip, self._limit, None, position
-        ):
-            if position_key is not None:
-                self._last = (position_key(doc), pk)
-            yield project(doc) if project is not None else doc
+        # The snapshot is released when the iteration ends, the cursor is
+        # closed, or the generator is garbage-collected.
+        with self._collection.database.cluster._snapshot() as snapshot:
+            position = self._position()  # validate the token before reading anything
+            planned = self._plan(snapshot)
+            if planned is None:
+                return
+            plan, tree = planned
+            order = self._order()
+            position_key = compile_sort(order) if order is not None else None
+            project = self._project
+            for pk, _, doc in execute(
+                snapshot, tree, plan, self._pred, order, self._skip, self._limit, None, position
+            ):
+                if position_key is not None:
+                    self._last = (position_key(doc), pk)
+                yield project(doc) if project is not None else doc
 
     def __repr__(self) -> str:
         return f"<Cursor on {self._collection.full_name}>"

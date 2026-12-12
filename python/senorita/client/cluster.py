@@ -113,9 +113,9 @@ def open_cluster(
 class Cluster:
     """A Senorita instance: owns the storage engine, the catalog and the write lock.
 
-    Thread-safe: share one ``Cluster`` between threads. Writes are serialised by
-    one lock (M0 has a single writer; concurrent MVCC transactions arrive in M3).
-    Reads run without the lock on snapshots.
+    Thread-safe: share one ``Cluster`` between threads. Reads run on engine
+    snapshots, without any lock. Writes are still serialised by one lock; M3
+    step 3 replaces it with optimistic transactions.
     """
 
     def __init__(self, engine: StorageEngine, config: Config) -> None:
@@ -142,26 +142,25 @@ class Cluster:
         return self.database(name)
 
     def list_databases(self) -> list[str]:
-        return _catalog.list_dbs(self._snapshot())
+        with self._snapshot() as snapshot:
+            return _catalog.list_dbs(snapshot)
 
     def create_database(self, name: str, *, exist_ok: bool = False) -> Database:
         db = self.database(name)
-        with self._write_lock:
-            view = self._writer_view()
+        with self._writing() as view:
             if _catalog.get_db(view, name) is not None:
                 if exist_ok:
                     return db
                 raise AlreadyExistsError(f"database {name!r} already exists")
             batch = WriteBatch()
             _catalog.put_db(batch, name)
-            self._apply(batch)
+            self._commit(batch, view)
         return db
 
     def drop_database(self, name: str) -> bool:
         """Drop a database and all its collections. Returns False if it did not exist."""
         validate_database_name(name)
-        with self._write_lock:
-            view = self._writer_view()
+        with self._writing() as view:
             if _catalog.get_db(view, name) is None:
                 return False
             batch = WriteBatch()
@@ -171,17 +170,17 @@ class Cluster:
                     batch.drop_tree(index["tree"])
                 _catalog.delete_coll(batch, name, meta["name"])
             _catalog.delete_db(batch, name)
-            self._apply(batch)
+            self._commit(batch, view)
             return True
 
     def stats(self) -> dict[str, Any]:
-        snapshot = self._snapshot()
-        databases = _catalog.list_dbs(snapshot)
-        collections = records = 0
-        for db in databases:
-            for meta in _catalog.list_colls(snapshot, db):
-                collections += 1
-                records += snapshot.count(meta["tree"])
+        with self._snapshot() as snapshot:
+            databases = _catalog.list_dbs(snapshot)
+            collections = records = 0
+            for db in databases:
+                for meta in _catalog.list_colls(snapshot, db):
+                    collections += 1
+                    records += snapshot.count(meta["tree"])
         return {
             "engine": self._engine.name,
             "databases": len(databases),
@@ -226,8 +225,7 @@ class Cluster:
 
     def _drop_unfinished_indexes(self) -> None:
         """Remove indexes whose build was interrupted (crash or kill)."""
-        with self._write_lock:
-            view = self._writer_view()
+        with self._writing() as view:
             batch = WriteBatch()
             for db in _catalog.list_dbs(view):
                 for meta in _catalog.list_colls(view, db):
@@ -239,24 +237,30 @@ class Cluster:
                         batch.drop_tree(index["tree"])
                     kept = [i for i in indexes if i.get("state", "ready") == "ready"]
                     _catalog.put_coll(batch, db, meta["name"], {**meta, "indexes": kept})
-            self._apply(batch)
+            self._commit(batch, view)
 
     def _check_open(self) -> None:
         if self._engine.closed:
             raise InvalidOperation("cluster is closed")
 
     def _snapshot(self) -> Snapshot:
+        """A snapshot of the newest state. Release it when done (``with``)."""
         self._check_open()
         return self._engine.snapshot()
 
-    def _writer_view(self) -> Snapshot:
-        """Newest state; call only while holding ``_write_lock``."""
-        self._check_open()
-        return self._engine.writer_view()
+    def _writing(self) -> _Writing:
+        """Hold the write lock, and a snapshot of the newest state to build a batch from.
 
-    def _apply(self, batch: WriteBatch) -> None:
+        The lock serialises writers until M3 step 3, so a batch built from this
+        snapshot cannot conflict. It is still committed with the snapshot's
+        timestamp (``_commit``), so the engine checks it all the same.
+        """
+        return _Writing(self)
+
+    def _commit(self, batch: WriteBatch, view: Snapshot) -> None:
+        """Commit ``batch``, built from ``view``, unless it is empty."""
         if len(batch):
-            self._engine.apply(batch)
+            self._engine.commit(batch, view.ts)
 
     def _ensure_collection(self, view: Snapshot, batch: WriteBatch, db: str, coll: str) -> TreeId:
         """Tree of ``db.coll``; adds catalog entries to ``batch`` when it does not exist yet."""
@@ -268,3 +272,32 @@ class Cluster:
         tree = _catalog.allocate_tree(view, batch)
         _catalog.put_coll(batch, db, coll, _catalog.new_collection_meta(tree))
         return tree
+
+
+class _Writing:
+    """``with cluster._writing() as view``: the write lock, plus a snapshot.
+
+    A class rather than a ``@contextmanager`` generator: every write uses it,
+    and this is several times cheaper.
+    """
+
+    __slots__ = ("_cluster", "_view")
+
+    def __init__(self, cluster: Cluster) -> None:
+        self._cluster = cluster
+
+    def __enter__(self) -> Snapshot:
+        lock = self._cluster._write_lock
+        lock.acquire()
+        try:
+            self._view = self._cluster._snapshot()
+        except BaseException:
+            lock.release()
+            raise
+        return self._view
+
+    def __exit__(self, *exc: object) -> None:
+        try:
+            self._view.release()
+        finally:
+            self._cluster._write_lock.release()

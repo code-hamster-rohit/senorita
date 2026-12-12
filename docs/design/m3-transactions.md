@@ -1,6 +1,6 @@
 # M3 design: MVCC, transactions, group commit and async
 
-**Status:** step 1 (Rust MVCC) is implemented; steps 2–6 are to do. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
+**Status:** steps 1 (Rust MVCC) and 2 (storage interface v2) are implemented; steps 3–6 are to do. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
 
 ## 1. Goals and exit criteria
 
@@ -144,6 +144,13 @@ The memory engine is the semantic reference, so it must match the btree engine e
 - **Conflict detection:** keep, per tree, `last_commit_ts[key]`. `commit(batch, read_ts)` validates against it under the engine lock, then applies and bumps the counter. With no durability, a commit is visible immediately.
 - **Cost:** a write after a snapshot copies the touched tree (O(n)). That's acceptable for an engine meant for tests and caches, and it's documented.
 
+**As built (step 2):**
+
+- **Trees are persistent B+trees** (`storage/_pmap.py`), not copy-on-write trees. The cost bullet above was wrong: every write takes a snapshot, so whole-tree copies made every write O(n). Single inserts on 20k records were 21× slower. A write now copies only its root-to-leaf path (O(log n)), and a snapshot copies the small table of tree roots. Nodes a commit creates are edited in place for the rest of that commit, so a bulk insert copies each path at most once. Single writes still cost about 15 µs more than before M3 (a snapshot, path copying, validation); bulk inserts are faster.
+- **Conflict bookkeeping:** `key_ts` holds, per tree, the commit timestamp of each key in the tree's current incarnation. `tree_ts` holds the timestamp of each tree's newest creation or drop.
+- **Deletions are forgotten.** Deleted keys and dropped trees go into a queue. Their entries are forgotten once no registered snapshot predates them, so a long-running cache doesn't grow. This happens automatically every 1024 deletions and on `vacuum()`. Afterwards, batches built on older snapshots are refused with `InvalidOperation`, as on btree.
+- **Releasing never takes the lock.** A garbage collection can release a snapshot while the engine lock is held, so a release only appends to a deque, and the registry is tidied under the lock later.
+
 ## 7. Python layer
 
 ### 7.1 Storage interface, version 2 (`storage/base.py`)
@@ -161,6 +168,15 @@ class StorageEngine(Protocol):
 ```
 
 `writer_view()` and `apply()` go away. Every current caller moves to a snapshot plus `commit`: the collection write paths, `Cluster._drop_unfinished_indexes`, and index builds. The btree view's `get_many` and `index_fetch` stay as optional capabilities, now with `ts`. Its `streaming = False` flag goes away, so the planner can delete `_bounded`.
+
+**As built (step 2):**
+
+- **`vacuum()` joined the interface.** On btree it runs a whole pass; on memory it forgets deletions.
+- **Snapshots release themselves** when garbage-collected (`__del__`, cheaper than `weakref.finalize`). Reading a released snapshot raises `InvalidOperation` on both engines.
+- **Validation costs one B+tree lookup per written key.** Descents used to decode every internal node on the way down, about 10 µs per lookup at 20k records, which made bulk inserts 15% slower. Descents now binary-search internal nodes in place, and point reads read only the cells they need (`btree::node::Cells`, `BTree::first_in`). Bulk inserts became 2.5× faster than before M3, and `find_one` 20% faster.
+- **The cluster keeps its write lock until step 3.** `Cluster._writing()` gives each write path the lock plus a fresh snapshot. `Cluster._commit(batch, view)` commits with the snapshot's timestamp, so validation already runs on every write.
+- **The btree snapshot keeps `streaming = False` until step 4**, as planned.
+- `tests/test_engine.py` runs every engine test on both engines. That includes a model test that predicts every conflict; one-off runs used up to 300 seeds.
 
 ### 7.2 Transactions (`client/transaction.py`)
 
@@ -231,7 +247,7 @@ Each step ends green (tests, lint, clippy on three platforms, Python 3.14 and 3.
 3. **Transactions:** `Transaction`, `TxnView`, the context binding, `run_transaction`, implicit retries, removal of `_write_lock`, unique and online-build semantics, the anomaly tests.
 4. **Streaming cursors:** snapshot lifetimes, `max_txn_duration`, delete `_bounded` and `streaming`, background vacuum, metrics.
 5. **Group commit in the btree engine** (section 5), crash and concurrency tests, the new benchmarks.
-6. **The async API,** the shared async suite, and README updates (status, limits, sections 8.6–8.8, and the error model's `IncompatibleFormatError` line, since older formats are refused too).
+6. **The async API,** the shared async suite, and README updates: status, limits, sections 8.6–8.8, the storage interface in section 8.2 (now `snapshot`/`commit`/`vacuum`), and the error model's `IncompatibleFormatError` line, since older formats are refused too.
 
 ## 10. Risks
 

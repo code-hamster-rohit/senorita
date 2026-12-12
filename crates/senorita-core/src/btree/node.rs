@@ -172,64 +172,21 @@ impl Node {
     /// Decode and sanity-check a node. Every offset is bounds-checked, so a
     /// damaged page yields `Corruption`, never a panic.
     pub(crate) fn decode(kind: PageType, body: &[u8], id: PageId) -> Result<Self> {
-        let count = read_u16(body, 0);
-        let cells_start = read_u16(body, 2);
-        if NODE_HEADER + count * SLOT > cells_start.min(body.len()) && count > 0 {
-            return Err(corrupt(id, "slot array overlaps the cells"));
-        }
-        let cell = |i: usize| -> Result<usize> {
-            let at = read_u16(body, NODE_HEADER + i * SLOT);
-            if at < NODE_HEADER + count * SLOT || at >= body.len() {
-                return Err(corrupt(id, "cell offset out of bounds"));
-            }
-            Ok(at)
-        };
-        let slice = |at: usize, len: usize| -> Result<&[u8]> {
-            body.get(at..at + len)
-                .ok_or_else(|| corrupt(id, "cell runs past the end of the page"))
-        };
+        let cells = Cells::new(body, id)?;
         let node = match kind {
-            PageType::BTreeLeaf => {
-                let mut entries = Vec::with_capacity(count);
-                for i in 0..count {
-                    let at = cell(i)?;
-                    let head = slice(at, LEAF_CELL_FIXED)?;
-                    let key_len = read_u16(head, 0);
-                    let flags = head[2];
-                    let value_len = u32::from_le_bytes([head[3], head[4], head[5], head[6]]);
-                    let key = slice(at + LEAF_CELL_FIXED, key_len)?.to_vec();
-                    let value_at = at + LEAF_CELL_FIXED + key_len;
-                    let value = if flags & FLAG_OVERFLOW == 0 {
-                        Value::Inline(slice(value_at, value_len as usize)?.to_vec())
-                    } else {
-                        Value::Overflow {
-                            len: value_len,
-                            first: read_u64(slice(value_at, 8)?, 0),
-                        }
-                    };
-                    entries.push((key, value));
-                }
-                Self::Leaf {
-                    entries,
-                    next: read_u64(body, 8),
-                    prev: read_u64(body, 16),
-                }
-            }
-            PageType::BTreeInternal => {
-                let mut entries = Vec::with_capacity(count);
-                for i in 0..count {
-                    let at = cell(i)?;
-                    let head = slice(at, INTERNAL_CELL_FIXED)?;
-                    let key_len = read_u16(head, 0);
-                    let child = read_u64(head, 2);
-                    let key = slice(at + INTERNAL_CELL_FIXED, key_len)?.to_vec();
-                    entries.push((key, child));
-                }
-                Self::Internal {
-                    entries,
-                    rightmost: read_u64(body, 8),
-                }
-            }
+            PageType::BTreeLeaf => Self::Leaf {
+                entries: (0..cells.len())
+                    .map(|i| cells.leaf_entry(i))
+                    .collect::<Result<_>>()?,
+                next: cells.link(),
+                prev: read_u64(body, 16),
+            },
+            PageType::BTreeInternal => Self::Internal {
+                entries: (0..cells.len())
+                    .map(|i| cells.internal(i).map(|(key, child)| (key.to_vec(), child)))
+                    .collect::<Result<_>>()?,
+                rightmost: cells.link(),
+            },
             other => {
                 return Err(corrupt(
                     id,
@@ -245,5 +202,121 @@ impl Node {
             return Err(corrupt(id, "keys are not in strictly increasing order"));
         }
         Ok(node)
+    }
+}
+
+/// A node's cells, read in place: a lookup binary-searches the slot array
+/// and copies only the cell it needs, instead of decoding the whole node.
+/// Every offset is bounds-checked, like [`Node::decode`].
+pub(crate) struct Cells<'a> {
+    body: &'a [u8],
+    count: usize,
+    id: PageId,
+}
+
+impl<'a> Cells<'a> {
+    pub(crate) fn new(body: &'a [u8], id: PageId) -> Result<Self> {
+        let count = read_u16(body, 0);
+        let cells_start = read_u16(body, 2);
+        if NODE_HEADER + count * SLOT > cells_start.min(body.len()) && count > 0 {
+            return Err(corrupt(id, "slot array overlaps the cells"));
+        }
+        Ok(Self { body, count, id })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Leaf: the next leaf's id. Internal node: the rightmost child.
+    pub(crate) fn link(&self) -> PageId {
+        read_u64(self.body, 8)
+    }
+
+    fn slice(&self, at: usize, len: usize) -> Result<&'a [u8]> {
+        self.body
+            .get(at..at + len)
+            .ok_or_else(|| corrupt(self.id, "cell runs past the end of the page"))
+    }
+
+    fn cell(&self, i: usize) -> Result<usize> {
+        if i >= self.count {
+            return Err(corrupt(self.id, "cell index past the cell count"));
+        }
+        let at = read_u16(self.body, NODE_HEADER + i * SLOT);
+        if at < NODE_HEADER + self.count * SLOT || at >= self.body.len() {
+            return Err(corrupt(self.id, "cell offset out of bounds"));
+        }
+        Ok(at)
+    }
+
+    /// Key of leaf cell `i`.
+    pub(crate) fn leaf_key(&self, i: usize) -> Result<&'a [u8]> {
+        let at = self.cell(i)?;
+        let key_len = read_u16(self.slice(at, LEAF_CELL_FIXED)?, 0);
+        self.slice(at + LEAF_CELL_FIXED, key_len)
+    }
+
+    /// Leaf cell `i`, copied out.
+    pub(crate) fn leaf_entry(&self, i: usize) -> Result<LeafEntry> {
+        let at = self.cell(i)?;
+        let head = self.slice(at, LEAF_CELL_FIXED)?;
+        let key_len = read_u16(head, 0);
+        let flags = head[2];
+        let value_len = u32::from_le_bytes([head[3], head[4], head[5], head[6]]);
+        let key = self.slice(at + LEAF_CELL_FIXED, key_len)?.to_vec();
+        let value_at = at + LEAF_CELL_FIXED + key_len;
+        let value = if flags & FLAG_OVERFLOW == 0 {
+            Value::Inline(self.slice(value_at, value_len as usize)?.to_vec())
+        } else {
+            Value::Overflow {
+                len: value_len,
+                first: read_u64(self.slice(value_at, 8)?, 0),
+            }
+        };
+        Ok((key, value))
+    }
+
+    /// Key and child of internal cell `i`.
+    pub(crate) fn internal(&self, i: usize) -> Result<(&'a [u8], PageId)> {
+        let at = self.cell(i)?;
+        let head = self.slice(at, INTERNAL_CELL_FIXED)?;
+        let key = self.slice(at + INTERNAL_CELL_FIXED, read_u16(head, 0))?;
+        Ok((key, read_u64(head, 2)))
+    }
+
+    /// Internal node: the index of the child pointer to follow for `key` (the
+    /// first separator greater than `key`), and that child.
+    pub(crate) fn child_for(&self, key: &[u8]) -> Result<(usize, PageId)> {
+        let (mut lo, mut hi) = (0, self.count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.internal(mid)?.0 <= key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let child = if lo < self.count {
+            self.internal(lo)?.1
+        } else {
+            self.link()
+        };
+        Ok((lo, child))
+    }
+
+    /// Leaf: `Ok(i)` if cell `i` holds `key`, else `Err(i)`, the position
+    /// where it would go.
+    pub(crate) fn search(&self, key: &[u8]) -> Result<std::result::Result<usize, usize>> {
+        let (mut lo, mut hi) = (0, self.count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.leaf_key(mid)?.cmp(key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Ok(Ok(mid)),
+            }
+        }
+        Ok(Err(lo))
     }
 }

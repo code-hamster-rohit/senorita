@@ -1,9 +1,16 @@
-"""In-memory storage engine: for tests, caches and the M0 reference implementation.
+"""In-memory storage engine: for tests, caches and the semantic reference.
 
-Each tree is a sorted key list plus a dict. Snapshots use copy-on-write at tree
-level: taking a snapshot marks every tree as shared, and the next write to a
-shared tree copies it first, so snapshot readers never see later writes and
-never need a lock while they iterate.
+Each tree is a persistent sorted map (``_pmap``): a write copies only the
+nodes on one root-to-leaf path and shares the rest, so a snapshot is a copy
+of the small table of tree roots, and writes stay O(log n) however many
+snapshots are alive. Snapshot readers never see later writes and never need a
+lock while they iterate.
+
+Commits follow the btree engine exactly (M3 design, section 6): timestamps
+count commits; with ``read_ts``, a commit fails with ``WriteConflict`` if a
+later commit wrote one of its keys or created or dropped one of its trees;
+deleting a missing key or dropping a missing tree writes nothing. A commit is
+visible as soon as it returns.
 
 Nothing is durable: data is lost when the process exits.
 """
@@ -11,63 +18,46 @@ Nothing is durable: data is lost when the process exits.
 from __future__ import annotations
 
 import threading
-from bisect import bisect_left, insort
+from collections import deque
 from collections.abc import Iterator
 from itertools import islice
+from typing import Self
 
-from ..errors import InvalidOperation
-from .base import Delete, Put, Snapshot, TreeId, WriteBatch
+from ..errors import InvalidOperation, ValidationError, WriteConflict
+from ._pmap import SortedMap
+from .base import Delete, DropTree, Put, TreeId, WriteBatch
 
 __all__ = ["MemoryEngine"]
 
-
-class _Tree:
-    __slots__ = ("keys", "shared", "values")
-
-    def __init__(self, keys: list[bytes] | None = None, values: dict[bytes, bytes] | None = None):
-        self.keys: list[bytes] = keys if keys is not None else []
-        self.values: dict[bytes, bytes] = values if values is not None else {}
-        self.shared = False
-
-    def copy(self) -> _Tree:
-        return _Tree(list(self.keys), dict(self.values))
-
-    def put(self, key: bytes, value: bytes) -> None:
-        if key not in self.values:
-            if not self.keys or key > self.keys[-1]:
-                self.keys.append(key)  # fast path for increasing keys (UUIDv7)
-            else:
-                insort(self.keys, key)
-        self.values[key] = value
-
-    def delete(self, key: bytes) -> None:
-        if self.values.pop(key, None) is not None:
-            del self.keys[bisect_left(self.keys, key)]
-
-    def scan(
-        self, lo: bytes | None, hi: bytes | None, reverse: bool
-    ) -> Iterator[tuple[bytes, bytes]]:
-        keys, values = self.keys, self.values
-        start = 0 if lo is None else bisect_left(keys, lo)
-        stop = len(keys) if hi is None else bisect_left(keys, hi)
-        indices = range(stop - 1, start - 1, -1) if reverse else range(start, stop)
-        for i in indices:
-            key = keys[i]
-            yield key, values[key]
+#: Prune forgotten deletions once this many are pending (see ``_prune``).
+_PRUNE_AT = 1024
 
 
-class _View:
-    """Read access to a mapping of trees (a true snapshot, so reads may stream)."""
+class _Snapshot:
+    """The trees as they were at commit ``ts`` (immutable, so reads may stream)."""
 
-    __slots__ = ("_trees",)
+    __slots__ = ("_engine", "_id", "_released", "_trees", "ts")
     streaming = True
 
-    def __init__(self, trees: dict[TreeId, _Tree]) -> None:
+    def __init__(
+        self, engine: MemoryEngine, trees: dict[TreeId, SortedMap], ts: int, snapshot_id: int
+    ) -> None:
+        self._engine = engine
         self._trees = trees
+        self.ts = ts
+        self._id = snapshot_id
+        self._released = False
+
+    def _tree(self, tree: TreeId) -> SortedMap | None:
+        if self._released:
+            raise InvalidOperation("the snapshot was released")
+        if self._engine._closed:
+            raise InvalidOperation("storage engine is closed")
+        return self._trees.get(tree)
 
     def get(self, tree: TreeId, key: bytes) -> bytes | None:
-        t = self._trees.get(tree)
-        return None if t is None else t.values.get(key)
+        t = self._tree(tree)
+        return None if t is None else t.get(key)
 
     def scan(
         self,
@@ -78,14 +68,29 @@ class _View:
         reverse: bool = False,
         limit: int | None = None,
     ) -> Iterator[tuple[bytes, bytes]]:
-        t = self._trees.get(tree)
+        t = self._tree(tree)
         if t is None:
             return iter(())
         return islice(t.scan(lo, hi, reverse), limit)
 
     def count(self, tree: TreeId) -> int:
-        t = self._trees.get(tree)
-        return 0 if t is None else len(t.keys)
+        t = self._tree(tree)
+        return 0 if t is None else len(t)
+
+    def release(self) -> None:
+        if not self._released:
+            self._released = True
+            self._engine._forget(self._id)
+
+    def __del__(self) -> None:
+        # Garbage-collected without release(): release it now.
+        self.release()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
 
 
 class MemoryEngine:
@@ -93,9 +98,28 @@ class MemoryEngine:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._trees: dict[TreeId, _Tree] = {}
-        self._seq = 0
+        self._trees: dict[TreeId, SortedMap] = {}
+        self._ts = 0
         self._closed = False
+        # For conflict checks: when each key of each tree was last written
+        # (its current incarnation only), and when each tree was last created
+        # or dropped.
+        self._key_ts: dict[TreeId, dict[bytes, int]] = {}
+        self._tree_ts: dict[TreeId, int] = {}
+        # Deleted keys and dropped trees, oldest first, as (ts, tree, key or
+        # None). Their entries above matter only to snapshots older than the
+        # deletion; ``_prune`` forgets them once no snapshot is that old.
+        self._dead: deque[tuple[int, TreeId, bytes | None]] = deque()
+        self._prune_at = _PRUNE_AT
+        self._snapshots: dict[int, int] = {}  # id -> ts
+        self._next_id = 0
+        # Snapshots released since the registry was last tidied. Release can
+        # happen inside a garbage collection while this thread holds
+        # ``_lock``, so it only appends here (atomic) and never locks.
+        self._released: deque[int] = deque()
+        # Commits must not use a read_ts below this: pruning may have
+        # forgotten the conflicts such a commit would need to see.
+        self._horizon = 0
 
     @property
     def closed(self) -> bool:
@@ -105,47 +129,143 @@ class MemoryEngine:
         if self._closed:
             raise InvalidOperation("storage engine is closed")
 
-    def snapshot(self) -> Snapshot:
+    # --- snapshots ----------------------------------------------------------------------
+
+    def snapshot(self) -> _Snapshot:
         with self._lock:
             self._check_open()
-            for tree in self._trees.values():
-                tree.shared = True
-            return _View(dict(self._trees))
+            self._tidy_registry()
+            self._next_id += 1
+            self._snapshots[self._next_id] = self._ts
+            return _Snapshot(self, dict(self._trees), self._ts, self._next_id)
 
-    def writer_view(self) -> Snapshot:
-        self._check_open()
-        return _View(self._trees)
+    def _forget(self, snapshot_id: int) -> None:
+        self._released.append(snapshot_id)
 
-    def apply(self, batch: WriteBatch, *, sync: bool = True) -> int:
+    def _tidy_registry(self) -> None:
+        """Drop released snapshots from the registry. Call with ``_lock`` held."""
+        while self._released:
+            self._snapshots.pop(self._released.popleft(), None)
+
+    # --- commits ------------------------------------------------------------------------
+
+    def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool = True) -> int:
         # Validate first, so a bad op cannot leave the batch half-applied.
         for op in batch:
-            if isinstance(op, Put) and not (
-                isinstance(op.key, bytes) and isinstance(op.value, bytes)
-            ):
-                raise TypeError("keys and values must be bytes")
+            if isinstance(op, Put):
+                if not (isinstance(op.key, bytes) and isinstance(op.value, bytes)):
+                    raise TypeError("keys and values must be bytes")
+            elif isinstance(op, Delete) and not isinstance(op.key, bytes):
+                raise TypeError("keys must be bytes")
         with self._lock:
             self._check_open()
+            if read_ts is not None:
+                self._check_read_ts(read_ts)
+            if not len(batch):
+                return self._ts
+            if read_ts is not None:
+                self._validate(batch, read_ts)
+            ts = self._ts + 1
+            owner = object()  # this commit may edit the nodes it creates in place
             for op in batch:
                 if isinstance(op, Put):
-                    self._writable(op.tree, create=True).put(op.key, op.value)  # type: ignore[union-attr]
+                    self._put(op, ts, owner)
                 elif isinstance(op, Delete):
-                    tree = self._writable(op.tree, create=False)
-                    if tree is not None:
-                        tree.delete(op.key)
+                    self._delete(op, ts, owner)
                 else:
-                    self._trees.pop(op.tree, None)
-            self._seq += 1
-            return self._seq
+                    self._drop(op, ts)
+            self._ts = ts
+            if len(self._dead) >= self._prune_at:
+                self._prune()
+                # A long-lived snapshot can keep entries alive: wait for the
+                # backlog to double before trying again.
+                self._prune_at = max(_PRUNE_AT, 2 * len(self._dead))
+            return ts
 
-    def _writable(self, tree_id: TreeId, *, create: bool) -> _Tree | None:
-        tree = self._trees.get(tree_id)
+    def _check_read_ts(self, read_ts: int) -> None:
+        if read_ts > self._ts:
+            raise ValidationError(
+                f"timestamp {read_ts} is in the future: the newest commit is {self._ts}"
+            )
+        if read_ts < self._horizon:
+            raise InvalidOperation(
+                f"snapshot too old: timestamp {read_ts} is older than {self._horizon}, the "
+                "oldest one still checked for conflicts. Keep the snapshot registered until "
+                "the batch built from it is committed"
+            )
+
+    def _validate(self, batch: WriteBatch, read_ts: int) -> None:
+        """First committer wins (same rules as the btree engine)."""
+        for op in batch:
+            tree_ts = self._tree_ts.get(op.tree, 0)
+            if tree_ts > read_ts:
+                raise WriteConflict(
+                    f"tree {op.tree} was created or dropped by a commit at timestamp {tree_ts}, "
+                    f"after this batch's snapshot at {read_ts}; retry on a new snapshot"
+                )
+            if isinstance(op, DropTree):
+                continue
+            key_ts = self._key_ts.get(op.tree, {}).get(op.key, 0)
+            if key_ts > read_ts:
+                raise WriteConflict(
+                    f"a key this batch writes in tree {op.tree} was written by a commit at "
+                    f"timestamp {key_ts}, after this batch's snapshot at {read_ts}; retry on a "
+                    "new snapshot"
+                )
+
+    def _put(self, op: Put, ts: int, owner: object) -> None:
+        tree = self._trees.get(op.tree)
         if tree is None:
-            if not create:
-                return None
-            tree = self._trees[tree_id] = _Tree()
-        elif tree.shared:
-            tree = self._trees[tree_id] = tree.copy()  # snapshots keep the old object
-        return tree
+            tree = SortedMap()
+            self._tree_ts[op.tree] = ts
+            self._key_ts[op.tree] = {}
+        self._trees[op.tree] = tree.set(op.key, op.value, owner)
+        self._key_ts[op.tree][op.key] = ts
+
+    def _delete(self, op: Delete, ts: int, owner: object) -> None:
+        tree = self._trees.get(op.tree)
+        if tree is None:
+            return  # no such tree: nothing written
+        tree, removed = tree.delete(op.key, owner)
+        if not removed:
+            return  # no such key: nothing written
+        self._trees[op.tree] = tree
+        self._key_ts[op.tree][op.key] = ts
+        self._dead.append((ts, op.tree, op.key))
+
+    def _drop(self, op: DropTree, ts: int) -> None:
+        if self._trees.pop(op.tree, None) is None:
+            return  # no such tree: nothing written
+        self._tree_ts[op.tree] = ts
+        del self._key_ts[op.tree]
+        self._dead.append((ts, op.tree, None))
+
+    # --- vacuum -------------------------------------------------------------------------
+
+    def vacuum(self) -> None:
+        with self._lock:
+            self._check_open()
+            self._prune()
+
+    def _prune(self) -> None:
+        """Forget deletions that no registered snapshot predates: a commit
+        from such a snapshot could not conflict with them. Call with ``_lock``
+        held."""
+        self._tidy_registry()
+        oldest = min(self._snapshots.values(), default=self._ts)
+        self._horizon = max(self._horizon, oldest)
+        dead = self._dead
+        while dead and dead[0][0] <= oldest:
+            ts, tree, key = dead.popleft()
+            if key is None:
+                if tree not in self._trees and self._tree_ts.get(tree) == ts:
+                    del self._tree_ts[tree]
+                continue
+            keys = self._key_ts.get(tree)  # present exactly while the tree exists
+            if keys is not None and keys.get(key) == ts and self._trees[tree].get(key) is None:
+                del keys[key]
+
+    # --- lifecycle ----------------------------------------------------------------------
 
     def checkpoint(self) -> None:
         self._check_open()

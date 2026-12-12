@@ -425,8 +425,8 @@ def _scan_chunks(
 ) -> Iterator[tuple[bytes, bytes]]:
     """Scan in growing chunks, so a ``limit`` stops early without reading everything.
 
-    Views without snapshots (``streaming = False``) are read in one call
-    instead: separate chunks could otherwise see a write half applied.
+    Views with ``streaming = False`` (the btree engine until M3 step 4) are
+    read in one call instead.
     """
     if not getattr(view, "streaming", True):
         yield from view.scan(tree, lo, hi, reverse=reverse)
@@ -534,10 +534,11 @@ def _bounded(
     want: int | None,
     run_key: SortKey | None,
 ) -> Iterator[Match]:
-    """For views without snapshots: the result must come from one consistent
-    read, so read with a limit and, if filtering left too few records (or cut
-    a run of equal sort keys), read again with four times the limit. The
-    worst case costs about twice one full read."""
+    """For views with ``streaming = False``: read the result in one engine
+    call with a limit and, if filtering left too few records (or cut a run of
+    equal sort keys), read again with four times the limit. The worst case
+    costs about twice one full read. Goes away in M3 step 4, when the btree
+    engine streams from its snapshots."""
     n = None if want is None else want + (1 if run_key is not None else 0)
     while True:
         rows, examined = _read(view, tree, plan, n)

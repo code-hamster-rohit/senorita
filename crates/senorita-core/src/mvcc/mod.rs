@@ -226,10 +226,7 @@ impl VersionedTree {
     fn first_version(&self, escaped: &[u8], ts: Ts) -> Result<Option<(Vec<u8>, RawValue)>> {
         let from = version_key(escaped, ts);
         let to = version_key(escaped, 0);
-        self.tree
-            .range_raw(Bound::Included(&from), Bound::Included(&to), false)?
-            .next()
-            .transpose()
+        self.tree.first_in(&from, &to)
     }
 
     /// The value of `key` as of `ts`: its newest version committed at or

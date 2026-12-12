@@ -267,7 +267,7 @@ def test_crash_during_build_is_cleaned_up_on_open(tmp_path: Path) -> None:
         )
         batch.put(half.tree, b"stale", b"entry")
         _catalog.put_coll(batch, "db", "c", {**meta, "indexes": [*meta["indexes"], half.to_meta()]})
-        cluster._apply(batch)
+        cluster._commit(batch, snap)
     with senorita.open(path, config=DISK_CONFIG) as cluster:
         coll = cluster["db"]["c"]
         assert [i["name"] for i in coll.list_indexes()] == ["_id_", "n_1"]

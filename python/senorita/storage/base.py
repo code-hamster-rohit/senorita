@@ -1,15 +1,28 @@
-"""Storage engine interface (readme section 8.2).
+"""Storage engine interface, version 2 (readme section 8.2; M3 design section 7.1).
 
 Everything above the engine (records, indexes, the catalog) is expressed as
-ordered byte keys in numbered trees. Any engine that offers ordered reads and
-atomic write batches can plug in: ``memory`` today, ``btree`` in M1, ``lsm`` later.
+ordered byte keys in numbered trees. An engine offers two things:
+
+* **Snapshots:** read views of the database as of one commit timestamp
+  (``ts``). Later commits are never visible through a snapshot. Release a
+  snapshot when done, or use it as a context manager: the engine keeps what
+  a snapshot can read until it is released (or garbage-collected).
+* **Commits:** a batch is applied atomically, all or nothing. With
+  ``read_ts``, the timestamp of the snapshot the batch was built from, the
+  commit fails with :class:`~senorita.errors.WriteConflict` if a commit after
+  ``read_ts`` wrote one of the batch's keys, or created or dropped one of its
+  trees: the first committer wins. Deleting a missing key or dropping a
+  missing tree writes nothing.
+
+``memory`` and ``btree`` implement it today, ``lsm`` later. Both pass one
+shared test suite (``tests/test_engine.py``), so they cannot drift apart.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Protocol, Self, runtime_checkable
 
 __all__ = [
     "Delete",
@@ -72,10 +85,15 @@ class WriteBatch:
 
 @runtime_checkable
 class Snapshot(Protocol):
-    """A read view. ``lo`` is inclusive and ``hi`` exclusive; ``None`` means unbounded.
+    """The database as of commit timestamp ``ts``.
 
-    ``limit`` caps how many entries ``scan`` returns (``None``: all).
+    In ``scan``, ``lo`` is inclusive and ``hi`` exclusive; ``None`` means
+    unbounded, and ``limit`` caps how many entries are returned (``None``:
+    all). Reading a released snapshot raises ``InvalidOperation``.
     """
+
+    @property
+    def ts(self) -> int: ...
 
     def get(self, tree: TreeId, key: bytes) -> bytes | None: ...
 
@@ -91,25 +109,40 @@ class Snapshot(Protocol):
 
     def count(self, tree: TreeId) -> int: ...
 
+    def release(self) -> None:
+        """Let the engine forget this snapshot. Idempotent."""
+        ...
+
+    def __enter__(self) -> Self: ...
+
+    def __exit__(self, *exc: object) -> None: ...
+
 
 @runtime_checkable
 class StorageEngine(Protocol):
     name: str
 
     def snapshot(self) -> Snapshot:
-        """A stable, consistent view: later writes are never visible through it."""
+        """Register a snapshot of the newest committed state."""
         ...
 
-    def writer_view(self) -> Snapshot:
-        """A view of the newest state for the single writer.
+    def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool = True) -> int:
+        """Apply ``batch`` atomically and return its commit timestamp.
 
-        Valid only while the caller holds the cluster write lock, and not stable
-        across :meth:`apply`: collect what you need, then apply.
+        ``read_ts`` is the timestamp of the snapshot the batch was built from:
+        a later commit that wrote one of its keys, or created or dropped one
+        of its trees, makes it fail with ``WriteConflict``. ``None`` skips
+        that check. An empty batch commits nothing and returns the newest
+        timestamp.
         """
         ...
 
-    def apply(self, batch: WriteBatch, *, sync: bool = True) -> int:
-        """Apply the batch atomically; return its sequence number."""
+    def vacuum(self) -> None:
+        """Forget what no registered snapshot can read any more.
+
+        Afterwards, commits whose ``read_ts`` is older than the oldest
+        registered snapshot are refused with ``InvalidOperation``.
+        """
         ...
 
     def checkpoint(self) -> None: ...

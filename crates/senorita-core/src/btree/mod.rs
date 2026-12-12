@@ -9,7 +9,9 @@
 //! * One tree-level lock: many readers or one writer. Range iterators hold the
 //!   read side until dropped. Fine-grained latching can replace it later.
 //!
-//! Nodes are decoded into memory, changed and re-encoded. That is simple and
+//! Lookups search nodes in place: a descent binary-searches each internal
+//! node's slot array and copies nothing until it reaches the cells it needs.
+//! Writes decode a node, change it and re-encode it, which is simple and
 //! robust; in-place slot edits are a later optimisation.
 
 use std::ops::Bound;
@@ -75,11 +77,6 @@ fn set_pointer(node: &mut Node, index: usize, child: PageId) {
             None => *rightmost = child,
         }
     }
-}
-
-/// Index of the child pointer to follow for `key`.
-fn child_index(entries: &[InternalEntry], key: &[u8]) -> usize {
-    entries.partition_point(|(k, _)| k.as_slice() <= key)
 }
 
 /// Split point so that the left part holds about half of the bytes.
@@ -199,55 +196,101 @@ impl BTree {
         self.read_value(value.0)
     }
 
+    /// Walk from the root to the leaf that holds (or would hold) `key`, or
+    /// to the leftmost or rightmost leaf when `key` is `None`. Internal nodes
+    /// are searched in place, never decoded. Records the path when given one.
+    fn descend_to(
+        &self,
+        key: Option<&[u8]>,
+        rightmost: bool,
+        mut path: Option<&mut Path>,
+    ) -> Result<PageId> {
+        let mut id = self.root;
+        for _ in 0..=64 {
+            let page = self.pager.read(id)?;
+            match page.page_type() {
+                PageType::BTreeLeaf => return Ok(id),
+                PageType::BTreeInternal => {
+                    let cells = node::Cells::new(page.body(), id)?;
+                    let (index, child) = match key {
+                        Some(key) => cells.child_for(key)?,
+                        None if rightmost || cells.len() == 0 => (cells.len(), cells.link()),
+                        None => (0, cells.internal(0)?.1),
+                    };
+                    if let Some(path) = path.as_deref_mut() {
+                        path.push((id, index));
+                    }
+                    id = child;
+                }
+                other => {
+                    return Err(Error::Corruption(format!(
+                        "B+tree page {id}: expected a B+tree page, found {other:?}"
+                    )));
+                }
+            }
+        }
+        Err(Error::Corruption("B+tree is deeper than 64 levels".into()))
+    }
+
     /// Walk from the root to the leaf that holds (or would hold) `key`.
     fn descend(&self, key: &[u8]) -> Result<(Path, PageId, Node)> {
         let mut path = Path::new();
-        let mut id = self.root;
-        loop {
-            match self.load(id)? {
-                Node::Internal { entries, rightmost } => {
-                    let index = child_index(&entries, key);
-                    path.push((id, index));
-                    id = pointer(&entries, rightmost, index);
-                }
-                leaf @ Node::Leaf { .. } => return Ok((path, id, leaf)),
-            }
-            if path.len() > 64 {
-                return Err(Error::Corruption("B+tree is deeper than 64 levels".into()));
-            }
-        }
+        let id = self.descend_to(Some(key), false, Some(&mut path))?;
+        Ok((path, id, self.load(id)?))
     }
 
     /// The leftmost or rightmost leaf.
     fn edge_leaf(&self, leftmost: bool) -> Result<(PageId, Node)> {
-        let mut id = self.root;
-        for _ in 0..64 {
-            match self.load(id)? {
-                Node::Internal { entries, rightmost } => {
-                    id = if leftmost {
-                        pointer(&entries, rightmost, 0)
-                    } else {
-                        rightmost
-                    };
-                }
-                leaf @ Node::Leaf { .. } => return Ok((id, leaf)),
-            }
-        }
-        Err(Error::Corruption("B+tree is deeper than 64 levels".into()))
+        let id = self.descend_to(None, !leftmost, None)?;
+        Ok((id, self.load(id)?))
     }
 
     // --- reads ---------------------------------------------------------------------
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let _r = self.read_lock();
-        let (_, _, leaf) = self.descend(key)?;
-        let Node::Leaf { mut entries, .. } = leaf else {
-            unreachable!("descend ends at a leaf")
+        let id = self.descend_to(Some(key), false, None)?;
+        let value = {
+            let page = self.pager.read(id)?;
+            let cells = node::Cells::new(page.body(), id)?;
+            match cells.search(key)? {
+                Ok(i) => cells.leaf_entry(i)?.1,
+                Err(_) => return Ok(None),
+            }
         };
-        match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
-            Ok(i) => Ok(Some(self.read_value(entries.swap_remove(i).1)?)),
-            Err(_) => Ok(None),
+        Ok(Some(self.read_value(value)?))
+    }
+
+    /// The first entry with `from <= key <= to`, its value unread. Reads only
+    /// the cells it needs: the fast path for point reads of versioned keys.
+    pub fn first_in(&self, from: &[u8], to: &[u8]) -> Result<Option<(Vec<u8>, RawValue)>> {
+        let _r = self.read_lock();
+        let mut id = self.descend_to(Some(from), false, None)?;
+        let mut position = None;
+        // `from` may sort after every key of its leaf: then the candidate is
+        // the first key of a following leaf. Bounded, in case links loop.
+        for _ in 0..self.pager.page_count() {
+            let page = self.pager.read(id)?;
+            if page.page_type() != PageType::BTreeLeaf {
+                return Err(Error::Corruption(format!(
+                    "leaf sibling link points at non-leaf page {id}"
+                )));
+            }
+            let cells = node::Cells::new(page.body(), id)?;
+            let at = match position {
+                Some(at) => at,
+                None => cells.search(from)?.unwrap_or_else(|at| at),
+            };
+            if at < cells.len() {
+                let (key, value) = cells.leaf_entry(at)?;
+                return Ok((key.as_slice() <= to).then_some((key, RawValue(value))));
+            }
+            match cells.link() {
+                0 => return Ok(None),
+                next => (id, position) = (next, Some(0)),
+            }
         }
+        Err(Error::Corruption("leaf chain loops".into()))
     }
 
     /// Iterate over keys in `[lo, hi]` (per the bounds), ascending or descending.
