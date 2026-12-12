@@ -38,6 +38,104 @@ fn crc32c(py: Python<'_>, data: Cow<'_, [u8]>, crc: u32) -> u32 {
     }
 }
 
+/// Longest pattern `Regex` accepts, in bytes.
+const MAX_PATTERN_LEN: usize = 4096;
+/// Memory a compiled pattern may use.
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+/// A regular expression that always matches in linear time (no ReDoS).
+///
+/// Rust's `regex` syntax: no backreferences and no look-around, which is what
+/// makes linear time possible. Flags: `i` (ignore case), `m` (multi-line),
+/// `s` (dot matches newline), `x` (ignore whitespace and allow comments).
+#[pyclass(frozen, name = "Regex", module = "senorita._core")]
+struct PyRegex {
+    inner: regex::Regex,
+    pattern: String,
+    flags: String,
+}
+
+#[pymethods]
+impl PyRegex {
+    #[new]
+    #[pyo3(signature = (pattern, flags = ""))]
+    fn new(pattern: &str, flags: &str) -> PyResult<Self> {
+        if pattern.len() > MAX_PATTERN_LEN {
+            return Err(senorita_error(
+                "ResourceLimitExceeded",
+                format!("regex pattern longer than {MAX_PATTERN_LEN} bytes"),
+            ));
+        }
+        let mut builder = regex::RegexBuilder::new(pattern);
+        builder.size_limit(REGEX_SIZE_LIMIT);
+        for flag in flags.chars() {
+            match flag {
+                'i' => builder.case_insensitive(true),
+                'm' => builder.multi_line(true),
+                's' => builder.dot_matches_new_line(true),
+                'x' => builder.ignore_whitespace(true),
+                other => {
+                    return Err(senorita_error(
+                        "ValidationError",
+                        format!("unknown regex option {other:?}; use i, m, s or x"),
+                    ));
+                }
+            };
+        }
+        let inner = builder.build().map_err(|e| {
+            let detail = match e {
+                regex::Error::CompiledTooBig(_) => "pattern too complex".to_string(),
+                other => other.to_string(),
+            };
+            senorita_error(
+                "ValidationError",
+                format!(
+                    "invalid or unsupported regex {pattern:?}: {detail}. Senorita matches in \
+                     linear time, so backreferences and look-around are not supported"
+                ),
+            )
+        })?;
+        Ok(Self {
+            inner,
+            pattern: pattern.to_owned(),
+            flags: flags.to_owned(),
+        })
+    }
+
+    /// True if the pattern matches anywhere in `text`.
+    fn is_match(&self, text: &str) -> bool {
+        self.inner.is_match(text)
+    }
+
+    #[getter]
+    fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    #[getter]
+    fn flags(&self) -> &str {
+        &self.flags
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Regex({:?}, {:?})", self.pattern, self.flags)
+    }
+}
+
+/// Build a `senorita.errors.<class>(message)` exception.
+fn senorita_error(class: &str, message: String) -> PyErr {
+    Python::attach(|py| {
+        match py
+            .import("senorita.errors")
+            .and_then(|m| m.getattr(class))
+            .and_then(|cls| cls.call1((message,)))
+        {
+            Ok(exc) => PyErr::from_value(exc),
+            Err(e) => e,
+        }
+    })
+}
+
 /// Raise the matching `senorita.errors` exception (readme section 15).
 fn to_py(e: Error) -> PyErr {
     let (class, message) = match &e {
@@ -56,29 +154,11 @@ fn to_py(e: Error) -> PyErr {
             _ => ("StorageError", e.to_string()),
         },
     };
-    Python::attach(|py| {
-        let built = py
-            .import("senorita.errors")
-            .and_then(|m| m.getattr(class))
-            .and_then(|cls| cls.call1((message.clone(),)));
-        match built {
-            Ok(exc) => PyErr::from_value(exc),
-            Err(import_error) => import_error,
-        }
-    })
+    senorita_error(class, message)
 }
 
 fn closed_error() -> PyErr {
-    Python::attach(|py| {
-        match py
-            .import("senorita.errors")
-            .and_then(|m| m.getattr("InvalidOperation"))
-            .and_then(|cls| cls.call1(("storage engine is closed",)))
-        {
-            Ok(exc) => PyErr::from_value(exc),
-            Err(e) => e,
-        }
-    })
+    senorita_error("InvalidOperation", "storage engine is closed".to_string())
 }
 
 /// An operation as Python sends it: (kind, tree, key, value).
@@ -295,5 +375,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", senorita_core::VERSION)?;
     m.add_function(wrap_pyfunction!(crc32c, m)?)?;
     m.add_class::<PyEngine>()?;
+    m.add_class::<PyRegex>()?;
     Ok(())
 }

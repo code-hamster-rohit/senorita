@@ -794,6 +794,8 @@ Rules that keep it correct:
 >
 > **Result order:** with `sort()`, results are identical whatever plan runs: ties are always ordered by `_id`. Without `sort()`, order is unspecified (`_id` order for full scans, index order otherwise).
 >
+> **`$regex`** (and compiled `re.Pattern` values) runs on Rust's `regex` crate: linear-time matching, so no pattern can freeze a query. Backreferences and look-around are refused with a clear error. **Keyset pagination:** `cursor.last_token` → `find(..., after=token)`. Pages in `_id` order seek straight to the next page; other orders skip up to the token for now. Tokens carry the last record's sort values in readable form: don't hand them to untrusted clients if those values are sensitive.
+>
 > **Engine difference until MVCC (M3):** the memory engine streams and stops early at a `limit`. The btree engine reads a query's candidates in one consistent engine call (`index_fetch`, `get_many`, or one range scan), then filters, sorts and limits in memory.
 
 **Pipeline:** parse → validate → normalise → plan → execute.

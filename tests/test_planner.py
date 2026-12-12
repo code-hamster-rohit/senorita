@@ -142,7 +142,9 @@ def _record(rng: random.Random, i: int) -> dict[str, Any]:
 
 def _condition(rng: random.Random) -> Any:
     value = rng.choice(VALUES)
-    kind = rng.randint(0, 7)
+    kind = rng.randint(0, 8)
+    if kind == 8:
+        return {"$regex": rng.choice(["^a", "b", "^$", "a|b"]), "$options": rng.choice(["", "i"])}
     if kind == 0:
         return value
     if kind == 1:

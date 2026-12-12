@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+import re
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
@@ -140,13 +141,15 @@ class Collection:
         skip: int = 0,
         limit: int = 0,
         hint: str | None = None,
+        after: str | None = None,
     ) -> Cursor:
         """Return a lazy cursor over matching records (``limit=0`` means no limit).
 
         ``hint`` forces a plan: an index name, ``"_id_"`` or ``"$natural"``.
-        Without ``sort`` the order is unspecified.
+        ``after`` continues from a previous page's ``cursor.last_token``.
+        Without ``sort`` the order is unspecified (pages go in ``_id`` order).
         """
-        return Cursor(self, filter, projection, sort, skip, limit, hint)
+        return Cursor(self, filter, projection, sort, skip, limit, hint, after)
 
     def find_one(
         self, filter: Filter = None, projection: Projection = None, *, sort: Any = None
@@ -585,6 +588,8 @@ def _upsert_seed(filter: Filter) -> dict[str, Any]:
                 continue
             if name.startswith("$"):
                 continue
+            if isinstance(cond, re.Pattern):
+                continue  # a pattern is a condition, not a value to store
             if isinstance(cond, Literal):
                 value = cond.value
             elif is_operator_dict(cond):

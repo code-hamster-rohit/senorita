@@ -23,8 +23,9 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import re
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import Any
 
@@ -159,8 +160,8 @@ def extract_bounds(spec: Mapping[str, Any] | None, naive: NaivePolicy) -> dict[s
         return out.setdefault(path, _Bounds())
 
     def equal(path: str, value: Any) -> None:
-        if _is_listy(value):
-            return  # whole-array equality cannot use per-element index entries
+        if _is_listy(value) or isinstance(value, re.Pattern):
+            return  # whole-array equality and regexes cannot use index points
         bounds(path).add_points({encode_key(value, naive): value})
         bounds(path).display.setdefault("eq", []).append(value)
 
@@ -479,6 +480,23 @@ def _source(
                 yield pk, raw, doc
 
 
+def _seek(plan: Plan, sort_fields: SortFields | None, pk: bytes) -> Plan:
+    """For pages in ``_id`` order, start the primary-tree scan right after ``pk``
+    (O(log n)) instead of reading and discarding earlier records."""
+    if plan.kind != "COLLSCAN" or not plan.provides_sort or not sort_fields:
+        return plan
+    ranges: list[tuple[bytes | None, bytes | None]] = []
+    for lo, hi in plan.ranges:
+        if plan.reverse:
+            hi = pk if hi is None else min(hi, pk)
+        else:
+            start = pk + b"\x00"  # the smallest key after pk
+            lo = start if lo is None else max(lo, start)
+        if lo is None or hi is None or lo < hi:
+            ranges.append((lo, hi))
+    return replace(plan, ranges=ranges)
+
+
 def _regroup(source: Iterator[Match], key: SortKey) -> Iterator[Match]:
     """Emit runs of equal sort keys in ``_id`` order, as a stable sort would."""
     run: list[Match] = []
@@ -502,10 +520,21 @@ def execute(
     skip: int,
     limit: int | None,
     stats: Explain | None = None,
+    after: tuple[tuple[bytes, ...], bytes] | None = None,
 ) -> Iterator[Match]:
-    """Run ``plan``; ``limit=None`` or ``0`` means no limit."""
+    """Run ``plan``; ``limit=None`` or ``0`` means no limit.
+
+    ``after`` (keyset pagination) keeps only records whose (sort key, primary
+    key) comes after it; ``sort_fields`` must be set when it is given.
+    """
     stats = stats if stats is not None else explain_of(plan)
+    if after is not None:
+        plan = _seek(plan, sort_fields, after[1])
     source = _source(view, tree, plan, pred, stats)
+    if after is not None:
+        assert sort_fields
+        position_key = compile_sort(sort_fields)
+        source = (m for m in source if (position_key(m[2]), m[0]) > after)
     stop = skip + limit if limit else None
     if sort_fields and not plan.provides_sort:
         key = compile_sort(sort_fields)
