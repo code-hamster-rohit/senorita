@@ -28,6 +28,7 @@ from ..query.shape import compile_projection
 from ..query.update import _set
 from ..storage import Snapshot, TreeId, WriteBatch
 from . import _catalog, _indexes, _planner
+from .aggregation import AggregationCursor
 from .cursor import Cursor
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
 
@@ -156,6 +157,15 @@ class Collection:
     ) -> dict[str, Any] | None:
         with self.find(filter, projection, sort=sort, limit=1) as cursor:
             return next(cursor, None)
+
+    def aggregate(
+        self, pipeline: Sequence[Mapping[str, Any]], *, hint: str | None = None
+    ) -> AggregationCursor:
+        """Run an aggregation pipeline; see ``senorita.query.aggregate``.
+
+        Leading ``$match``/``$sort``/``$skip``/``$limit`` stages use indexes.
+        """
+        return AggregationCursor(self, pipeline, hint)
 
     def count(self, filter: Filter = None) -> int:
         snapshot = self._db.cluster._snapshot()

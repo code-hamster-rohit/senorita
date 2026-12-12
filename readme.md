@@ -815,6 +815,8 @@ Rules that keep it correct:
 
 ### 8.11 Aggregation
 
+> **Status (M2):** `collection.aggregate([...])` is implemented in Python (`python/senorita/query/aggregate.py`, `expr.py`). Stages: `$match $project $addFields/$set $unset $group $sort $limit $skip $unwind $count $lookup` (equality form). Accumulators: `$sum $avg $min $max $push $addToSet $first $last $count`. Expressions: field paths, `$$ROOT`, `$literal`, arithmetic, `$concat $toLower $toUpper`, `$cond $ifNull`, comparisons, `$and $or $not`, `$size $arrayElemAt $in`. A leading `$match`/`$sort`/`$skip`/`$limit` run as one `find()` and use indexes. `$group` holds up to 1,000,000 groups in memory; the Rust operators, parallel scans and spilling to disk described below come later.
+
 - Each pipeline stage compiles into executor operators. `$match`, `$sort` and `$limit` at the start of a pipeline are pushed down into index scans.
 - `$group` uses hash aggregation and spills partitions to disk above the memory limit. The accumulators `$sum $avg $min $max $count $push $addToSet $first $last` are written in Rust.
 - `$lookup` (a join) uses an index nested-loop join when the foreign field is indexed, otherwise a hash join that builds on the smaller side.
