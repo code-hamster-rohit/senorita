@@ -55,8 +55,10 @@ def to_json(value: Any) -> Any:
     if isinstance(value, _dt.datetime):
         if value.tzinfo is None:
             value = value.replace(tzinfo=_UTC)
-        utc = value.astimezone(_UTC)
-        return {"$date": utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
+        utc = value.astimezone(_UTC).replace(tzinfo=None)
+        # isoformat() always pads the year to 4 digits; strftime("%Y") does
+        # not on every platform (year 999 would become "999-...").
+        return {"$date": utc.isoformat(timespec="microseconds") + "Z"}
     if isinstance(value, _dt.date):
         return {"$dateOnly": value.isoformat()}
     if isinstance(value, Decimal):

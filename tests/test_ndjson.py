@@ -69,6 +69,17 @@ def test_invalid_lines(line: str, message: str) -> None:
         ejson.loads(line)
 
 
+@pytest.mark.parametrize("year", [1, 999, 9999])
+def test_early_and_late_years(year: int) -> None:
+    record = {
+        "at": dt.datetime(year, 1, 2, 3, 4, 5, 6, tzinfo=dt.UTC),
+        "day": dt.date(year, 12, 31),
+    }
+    text = ejson.dumps(record)
+    assert f'"{year:04d}-01-02T03:04:05.000006Z"' in text
+    assert ejson.loads(text) == record
+
+
 def test_unsupported_type_on_export() -> None:
     with pytest.raises(senorita.ValidationError):
         ejson.dumps({"x": {1, 2}})

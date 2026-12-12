@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,12 @@ def test_harness_runs_every_workload_on_every_system(
     spec = importlib.util.spec_from_file_location("senorita_bench", BENCH)
     assert spec is not None and spec.loader is not None
     bench = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bench)
+    sys.modules[spec.name] = bench  # @dataclass needs the module registered (3.11-3.14)
+    try:
+        spec.loader.exec_module(bench)
+    except BaseException:
+        del sys.modules[spec.name]
+        raise
     out = tmp_path / "results.json"
     report = bench.main(
         [
