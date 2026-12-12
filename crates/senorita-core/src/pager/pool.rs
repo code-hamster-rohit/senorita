@@ -201,19 +201,30 @@ impl Pool {
         // Each frame can be passed over a few times (pinned, or frequency to
         // burn down); beyond that, every frame must be pinned.
         let mut budget = self.frames.len() * (usize::from(MAX_FREQ) + 2) * 2;
+        // Pinned frames passed over in a row in the main queue. Once a whole
+        // round of it is pinned, look at the small queue whatever its size.
+        let mut main_pinned_run = 0usize;
         loop {
             if budget == 0 {
                 return Err(Error::PoolExhausted);
             }
             budget -= 1;
-            let from_small = st.small.len() >= st.small_capacity || st.main.is_empty();
+            let from_small = !st.small.is_empty()
+                && (st.small.len() >= st.small_capacity
+                    || st.main.is_empty()
+                    || main_pinned_run >= st.main.len());
             if from_small {
                 let Some(index) = st.small.pop_front() else {
                     continue;
                 };
+                main_pinned_run = 0;
                 let frame = &self.frames[index];
                 if frame.pins.load(Ordering::Acquire) > 0 {
-                    st.small.push_back(index);
+                    // In use right now, so it is hot: promote it. Putting it
+                    // back into the small queue could cycle forever when every
+                    // small-queue frame is pinned (the cause of PoolExhausted
+                    // with free frames in main, seen under real parallelism).
+                    st.main.push_back(index);
                 } else if frame.freq.load(Ordering::Relaxed) > 0 {
                     frame.freq.store(0, Ordering::Relaxed);
                     st.main.push_back(index); // accessed again: promote
@@ -235,8 +246,13 @@ impl Pool {
                 };
                 let frame = &self.frames[index];
                 let freq = frame.freq.load(Ordering::Relaxed);
-                if frame.pins.load(Ordering::Acquire) > 0 || freq > 0 {
+                if frame.pins.load(Ordering::Acquire) > 0 {
+                    main_pinned_run += 1;
                     frame.freq.store(freq.saturating_sub(1), Ordering::Relaxed);
+                    st.main.push_back(index);
+                } else if freq > 0 {
+                    main_pinned_run = 0;
+                    frame.freq.store(freq - 1, Ordering::Relaxed);
                     st.main.push_back(index);
                 } else {
                     return Ok(index);

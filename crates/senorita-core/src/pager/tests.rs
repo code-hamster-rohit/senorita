@@ -312,6 +312,26 @@ fn scan_does_not_evict_the_hot_set() {
 }
 
 #[test]
+fn a_pinned_page_in_the_small_queue_does_not_exhaust_the_pool() {
+    // Regression: CI on Linux hit PoolExhausted in concurrent_readers_and_writers
+    // when every frame in S3-FIFO's small queue was pinned, although the main
+    // queue had frames to evict. This builds that state without threads.
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(10)).unwrap(); // small queue: 1 frame
+    let ids = fill(&pager, 30);
+    pager.flush().unwrap();
+    drop(pager);
+    let pager = Pager::open(&vfs, db(), opts(10)).unwrap(); // empty pool
+    let (hot, rest) = ids.split_at(10);
+    check(&pager, hot); // ten frames, all in the small queue
+    check(&pager, hot); // hits: each has frequency 1
+    check(&pager, &rest[..1]); // promotes all ten to main; rest[0] enters small
+    let held = pager.read(rest[0]).unwrap(); // the only small-queue frame, pinned
+    check(&pager, &rest[1..]); // every miss must still find a victim in main
+    drop(held);
+}
+
+#[test]
 fn pool_exhaustion_is_an_error_not_a_hang() {
     let pager = Pager::create(&MemVfs::new(), db(), opts(4)).unwrap();
     let ids = fill(&pager, 5);
