@@ -582,6 +582,50 @@ fn first_committer_wins() {
     engine.check().unwrap();
 }
 
+fn check(tree: TreeId, key: &str) -> Op {
+    Op::Check {
+        tree,
+        key: key.as_bytes().to_vec(),
+    }
+}
+
+#[test]
+fn checks_conflict_like_writes_but_write_nothing() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    commit(&engine, &[put(0, "meta", "v1"), put(1, "a", "1")]);
+    let is_conflict = |r: Result<Ts>| matches!(r, Err(Error::WriteConflict(_)));
+
+    // A batch whose writes depend on "meta" fails once "meta" changed.
+    let s = engine.snapshot().ts;
+    engine.commit(&[put(0, "meta", "v2")], Some(s)).unwrap();
+    assert!(is_conflict(
+        engine.commit(&[check(0, "meta"), put(1, "a", "2")], Some(s))
+    ));
+    assert_eq!(get(&engine, 1, "a", None).unwrap(), "1");
+
+    // Checks never conflict with each other, and write nothing.
+    let s = engine.snapshot().ts;
+    engine
+        .commit(&[check(0, "meta"), put(1, "b", "1")], Some(s))
+        .unwrap();
+    engine
+        .commit(&[check(0, "meta"), put(1, "c", "1")], Some(s))
+        .unwrap();
+    assert_eq!(get(&engine, 0, "meta", None).unwrap(), "v2");
+    // ...so a later write of the checked key from that snapshot still goes through.
+    engine.commit(&[put(0, "meta", "v3")], Some(s)).unwrap();
+
+    // A batch of checks alone commits nothing, and blind batches skip them.
+    let last = engine.last_ts();
+    assert_eq!(engine.commit(&[check(0, "meta")], Some(s)).unwrap(), last);
+    assert_eq!(engine.last_ts(), last);
+    engine
+        .commit(&[check(0, "meta"), put(1, "d", "1")], None)
+        .unwrap();
+    engine.check().unwrap();
+}
+
 #[test]
 fn timestamps_before_the_vacuum_horizon_are_refused() {
     let vfs = MemVfs::new();
@@ -820,7 +864,7 @@ impl Model {
         ops.iter().any(|op| {
             let tree = op.tree();
             let key_ts = match op {
-                Op::Put { key, .. } | Op::Delete { key, .. } => {
+                Op::Put { key, .. } | Op::Delete { key, .. } | Op::Check { key, .. } => {
                     self.key_ts.get(&(tree, key.clone())).copied()
                 }
                 Op::DropTree { .. } => None,
@@ -856,6 +900,7 @@ impl Model {
                         self.key_ts.retain(|(t, _), _| t != tree);
                     }
                 }
+                Op::Check { .. } => {}
             }
         }
         self.history.push(trees);
@@ -923,7 +968,8 @@ fn random_batches_snapshots_vacuum_and_crashes_match_a_model() {
                         let key = format!("{:03}", rng.next() % 200).into_bytes();
                         match rng.next() % 10 {
                             0 => ops.push(Op::DropTree { tree }),
-                            1..=3 => ops.push(Op::Delete { tree, key }),
+                            1..=2 => ops.push(Op::Delete { tree, key }),
+                            3 => ops.push(Op::Check { tree, key }),
                             _ => {
                                 let len = if rng.next().is_multiple_of(30) {
                                     9000
@@ -947,8 +993,10 @@ fn random_batches_snapshots_vacuum_and_crashes_match_a_model() {
                     let expect_conflict = read_ts.is_some_and(|ts| model.conflicts(&ops, ts));
                     match engine.commit(&ops, read_ts) {
                         Ok(ts) => {
-                            assert!(!expect_conflict, "{context}: missed a conflict");
-                            model.apply(&ops);
+                            if ops.iter().any(Op::writes) {
+                                assert!(!expect_conflict, "{context}: missed a conflict");
+                                model.apply(&ops);
+                            } // a batch of checks alone is not even validated
                             assert_eq!(ts, model.history.len() as Ts - 1, "{context}");
                         }
                         Err(Error::WriteConflict(_)) => {

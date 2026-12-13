@@ -22,6 +22,7 @@ from .client import (
     InsertManyResult,
     InsertOneResult,
     ReturnDocument,
+    Transaction,
     UpdateResult,
     open_cluster,
 )
@@ -50,6 +51,7 @@ __all__ = [
     "InsertOneResult",
     "Literal",
     "ReturnDocument",
+    "Transaction",
     "UpdateResult",
     "__version__",
     "ejson",

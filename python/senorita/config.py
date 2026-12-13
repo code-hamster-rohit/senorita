@@ -28,6 +28,7 @@ _SIZE_FIELDS = (
     "cache_size",
     "wal_segment_size",
     "checkpoint_wal_size",
+    "max_write_set",
 )
 _NAIVE_POLICIES = ("reject", "utc")
 _MAX_DEPTH_CAP = 500  # keeps recursive encoders well inside Python's recursion limit
@@ -84,6 +85,7 @@ _SCHEMA: dict[tuple[str, str], tuple[str, Callable[[Any], Any]]] = {
     ("storage", "cache_size"): ("cache_size", parse_size),
     ("durability", "wal_segment_size"): ("wal_segment_size", parse_size),
     ("durability", "checkpoint_wal_size"): ("checkpoint_wal_size", parse_size),
+    ("transactions", "max_write_set"): ("max_write_set", parse_size),
     ("limits", "max_record_size"): ("max_record_size", parse_size),
     ("limits", "max_nesting_depth"): ("max_nesting_depth", _parse_int),
     ("data", "naive_datetime"): ("naive_datetime", _parse_str),
@@ -102,6 +104,8 @@ class Config:
     wal_segment_size: int = 64 * 2**20
     #: Checkpoint automatically once the WAL holds this much.
     checkpoint_wal_size: int = 2**30
+    #: Bytes of writes one transaction may stage before ``TransactionTooLarge``.
+    max_write_set: int = 64 * 2**20
     max_record_size: int = 16 * 2**20
     max_nesting_depth: int = 100
     naive_datetime: Literal["reject", "utc"] = "reject"
@@ -124,6 +128,8 @@ class Config:
             raise ConfigurationError("wal_segment_size must be at least 64KiB")
         if self.checkpoint_wal_size <= 0:
             raise ConfigurationError("checkpoint_wal_size must be positive")
+        if self.max_write_set <= 0:
+            raise ConfigurationError("max_write_set must be positive")
         if self.max_record_size <= 0:
             raise ConfigurationError("max_record_size must be positive")
         if not 1 <= self.max_nesting_depth <= _MAX_DEPTH_CAP:

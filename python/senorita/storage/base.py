@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Protocol, Self, runtime_checkable
 
 __all__ = [
+    "Check",
     "Delete",
     "DropTree",
     "Put",
@@ -56,25 +57,43 @@ class DropTree:
     tree: TreeId
 
 
-WriteOp = Put | Delete | DropTree
+@dataclass(frozen=True, slots=True)
+class Check:
+    """Not a write: a key the batch's writes depend on. A commit with
+    ``read_ts`` fails with ``WriteConflict`` if the key was written after it,
+    as if the batch wrote the key, but nothing is written."""
+
+    tree: TreeId
+    key: bytes
+
+
+WriteOp = Put | Delete | DropTree | Check
 
 
 class WriteBatch:
     """An ordered list of writes that an engine applies atomically: all or nothing."""
 
-    __slots__ = ("ops",)
+    __slots__ = ("ops", "writes")
 
     def __init__(self) -> None:
         self.ops: list[WriteOp] = []
+        #: Whether the batch changes anything (holds an op other than a check).
+        self.writes = False
 
     def put(self, tree: TreeId, key: bytes, value: bytes) -> None:
         self.ops.append(Put(tree, key, value))
+        self.writes = True
 
     def delete(self, tree: TreeId, key: bytes) -> None:
         self.ops.append(Delete(tree, key))
+        self.writes = True
 
     def drop_tree(self, tree: TreeId) -> None:
         self.ops.append(DropTree(tree))
+        self.writes = True
+
+    def check(self, tree: TreeId, key: bytes) -> None:
+        self.ops.append(Check(tree, key))
 
     def __len__(self) -> int:
         return len(self.ops)
@@ -130,9 +149,10 @@ class StorageEngine(Protocol):
         """Apply ``batch`` atomically and return its commit timestamp.
 
         ``read_ts`` is the timestamp of the snapshot the batch was built from:
-        a later commit that wrote one of its keys, or created or dropped one
-        of its trees, makes it fail with ``WriteConflict``. ``None`` skips
-        that check. An empty batch commits nothing and returns the newest
+        a later commit that wrote one of its keys (written or checked), or
+        created or dropped one of its trees, makes it fail with
+        ``WriteConflict``. ``None`` skips that check. A batch without writes
+        (empty, or checks only) commits nothing and returns the newest
         timestamp.
         """
         ...

@@ -129,7 +129,7 @@ class Cursor:
 
         Does not consume this cursor.
         """
-        with self._collection.database.cluster._snapshot() as snapshot:
+        with self._collection._ctx.read() as snapshot:
             planned = self._plan(snapshot)
             if planned is None:
                 return Explain("EOF", None, {}, False, False)  # the collection does not exist
@@ -191,7 +191,7 @@ class Cursor:
     def _execute(self) -> Iterator[dict[str, Any]]:
         # The snapshot is released when the iteration ends, the cursor is
         # closed, or the generator is garbage-collected.
-        with self._collection.database.cluster._snapshot() as snapshot:
+        with self._collection._ctx.read() as snapshot:
             position = self._position()  # validate the token before reading anything
             planned = self._plan(snapshot)
             if planned is None:

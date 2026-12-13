@@ -87,14 +87,30 @@ pub enum Op {
     DropTree {
         tree: TreeId,
     },
+    /// Not a write: a key the batch's writes depend on. With a `read_ts`, the
+    /// commit fails if the key was written after it, exactly as if the batch
+    /// wrote the key, but nothing is written.
+    Check {
+        tree: TreeId,
+        key: Vec<u8>,
+    },
 }
 
 impl Op {
     #[must_use]
     pub fn tree(&self) -> TreeId {
         match self {
-            Self::Put { tree, .. } | Self::Delete { tree, .. } | Self::DropTree { tree } => *tree,
+            Self::Put { tree, .. }
+            | Self::Delete { tree, .. }
+            | Self::DropTree { tree }
+            | Self::Check { tree, .. } => *tree,
         }
+    }
+
+    /// Whether the op changes anything (every op but [`Op::Check`]).
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        !matches!(self, Self::Check { .. })
     }
 }
 
@@ -556,19 +572,20 @@ impl Engine {
     ///
     /// With `read_ts` (the timestamp of the snapshot the batch was built
     /// from), the batch fails with [`Error::WriteConflict`] if a commit after
-    /// `read_ts` wrote any key it writes, or created or dropped any tree it
-    /// touches: first committer wins. `None` writes blindly, without that
-    /// check; only internal maintenance should do that.
+    /// `read_ts` wrote any key it writes or checks ([`Op::Check`]), or created
+    /// or dropped any tree it touches: first committer wins. `None` writes
+    /// blindly, without that check; only internal maintenance should do that.
     ///
     /// A delete of a key that has no value writes nothing, and so does a drop
-    /// of a tree that does not exist. An empty batch commits nothing and
-    /// returns the newest visible timestamp.
+    /// of a tree that does not exist. A batch without writes (empty, or only
+    /// [`Op::Check`]s) commits nothing and returns the newest visible
+    /// timestamp.
     pub fn commit(&self, ops: &[Op], read_ts: Option<Ts>) -> Result<Ts> {
         let _w = write(&self.latch);
         if let Some(read_ts) = read_ts {
             self.check_ts(read_ts)?;
         }
-        if ops.is_empty() {
+        if !ops.iter().any(Op::writes) {
             return Ok(self.visible_ts());
         }
         self.check_keys(ops)?;
@@ -634,7 +651,7 @@ impl Engine {
                     first.insert(entry.root.map(|root| self.tree(root)).transpose()?)
                 }
             };
-            let (Op::Put { key, .. } | Op::Delete { key, .. }) = op else {
+            let (Op::Put { key, .. } | Op::Delete { key, .. } | Op::Check { key, .. }) = op else {
                 continue;
             };
             if !keys.insert((tree, key.as_slice())) {
@@ -725,6 +742,7 @@ impl Engine {
                         );
                     }
                 }
+                Op::Check { .. } => {} // validated, never written
             }
         }
         Ok(changes

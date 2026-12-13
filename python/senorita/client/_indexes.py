@@ -248,10 +248,14 @@ def maintain(
     batch: WriteBatch,
     meta: Mapping[str, Any] | None,
 ) -> tuple[IndexWriter, Callable[[], dict[str, Any] | None]]:
-    """An ``IndexWriter`` for the collection's ready indexes, plus a function
-    that returns updated metadata (multikey flags) to store, if any."""
+    """An ``IndexWriter`` for every index of the collection, plus a function
+    that returns updated metadata (multikey flags) to store, if any.
+
+    Indexes still being built are maintained too: an online build relies on
+    writers keeping up every record they touch (see ``Collection._build_index``).
+    """
     specs = specs_of(meta)
-    writer = IndexWriter(collection, view, batch, [s for s in specs if s.ready])
+    writer = IndexWriter(collection, view, batch, specs)
 
     def finished_meta() -> dict[str, Any] | None:
         updated = writer.updated_specs(specs)

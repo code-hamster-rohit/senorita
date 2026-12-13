@@ -1,6 +1,6 @@
 # M3 design: MVCC, transactions, group commit and async
 
-**Status:** steps 1 (Rust MVCC) and 2 (storage interface v2) are implemented; steps 3–6 are to do. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
+**Status:** steps 1–3 (Rust MVCC, storage interface v2, transactions) are implemented; steps 4–6 are to do. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
 
 ## 1. Goals and exit criteria
 
@@ -198,6 +198,18 @@ cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jitt
   - `max_txn_duration` (default 60 s): an expired transaction raises `TransactionExpired` and releases its snapshot;
   - `max_write_set` (default 64 MiB): exceeding it raises `TransactionTooLarge`. The pager cache bound from M1 still applies at commit time.
 
+**As built (step 3):**
+
+- **Single operations never surface `WriteConflict`.** The design allowed raising one after the retry bound; instead, after 4 optimistic attempts with jittered backoff, an operation runs *alone*. A gate makes new operations and explicit commits wait, so that attempt cannot conflict. Only contended hot spots are serialised.
+- **Contexts**: `AutoCommit` (the cluster's) and `Transaction` both offer `read()` and `write(op)`. `op(view, batch)` must have no effect besides its batch, because `AutoCommit` may run it again.
+- **Write sets are persistent maps** (`_pmap`), one per tree, with a deletion marker. A cursor inside a transaction freezes the write set in O(1) and doesn't see the transaction's later writes.
+- **A failed operation leaves the transaction usable.** Its batch is staged only if it succeeds: a `DuplicateKeyError` inside a transaction doesn't doom it.
+- **Index DDL is refused inside transactions** (`InvalidOperation`), since index builds run as their own chunked transactions. Collection and database DDL can be part of a transaction.
+- **`run_transaction(fn, *args, max_retries=5, **kwargs)`** calls `fn(txn, *args, **kwargs)` and retries only `WriteConflict`.
+- **Confinement**: a transaction records the thread inside an operation; a second thread entering at the same time gets `InvalidOperation`. Sequential use from different threads is allowed, which is what the async API's thread pool needs.
+- **`max_write_set`** counts every staged write, rewrites of a key included: a bound on memory, not the exact set size.
+- **`max_txn_duration`** moves to step 4, with snapshot lifetimes.
+
 ### 7.3 Cursors and snapshot lifetime
 
 - **Cursors stream:** a cursor takes a snapshot on first iteration and releases it when exhausted, closed or garbage-collected (`weakref.finalize`).
@@ -212,6 +224,12 @@ cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jitt
   - **Stale entries are impossible:** if a writer changes a record after the builder read it, the writer deletes or replaces that record's old index entries, which are exactly the keys the builder is about to write. That's a write-write conflict on those keys, and the builder's chunk retries.
   - **Records inserted after the builder's snapshot** are indexed by the writer.
 - **Catalog changes conflict naturally:** they're tree writes too. Two transactions creating the same collection conflict, and so do concurrent tree allocations (the `next_tree` counter). The cost is a retry; that's acceptable.
+
+**As built (step 3):** the online-build argument above has two gaps; a new engine op, `Check` (a key the batch depends on but doesn't write, validated like a write), closes both.
+
+- **The writer's index delete can write nothing.** Deleting an index entry the builder hasn't written yet writes nothing (step 1's rule), so there is no version to conflict with, and the builder writes a stale entry. Fix: each build chunk checks every record it indexed, so any change to one of them makes the chunk retry.
+- **A writer may not know the index exists yet.** A writer whose snapshot predates the index's registration doesn't maintain it, so the entries for its write go missing. Fix: every write to a collection checks the collection's catalog entry, so a write built on metadata that changed since its snapshot retries. Writers don't conflict with each other through it, because checks only conflict with writes.
+- **Tests:** a concurrency test (indexes built while four threads write) catches the loss of either check, failing every run without the chunk checks and about a quarter of runs without the catalog check.
 
 ### 7.5 Async (`client/aio.py`)
 

@@ -22,7 +22,7 @@ from senorita.storage.btree import BTreeEngine
 from .conftest import DISK_CONFIG
 
 Op = tuple[str, int, bytes, bytes]
-"""(kind, tree, key, value): kind is "put", "del" or "drop" (key and value unused)."""
+"""(kind, tree, key, value): kind is "put", "del", "drop" or "check"."""
 
 
 def put(tree: int, key: bytes, value: bytes) -> Op:
@@ -37,6 +37,10 @@ def drop(tree: int) -> Op:
     return ("drop", tree, b"", b"")
 
 
+def check(tree: int, key: bytes) -> Op:
+    return ("check", tree, key, b"")
+
+
 def batch(*ops: Op) -> WriteBatch:
     b = WriteBatch()
     for kind, tree, key, value in ops:
@@ -44,8 +48,10 @@ def batch(*ops: Op) -> WriteBatch:
             b.put(tree, key, value)
         elif kind == "del":
             b.delete(tree, key)
-        else:
+        elif kind == "drop":
             b.drop_tree(tree)
+        else:
+            b.check(tree, key)
     return b
 
 
@@ -172,6 +178,25 @@ def test_first_committer_wins(engine: StorageEngine) -> None:
     with engine.snapshot() as snap:
         engine.commit(batch(delete(8, b"never"), drop(9)), snap.ts)
         engine.commit(batch(put(8, b"never", b"now"), put(9, b"k", b"v")), snap.ts)
+
+
+def test_checks_conflict_like_writes_but_write_nothing(engine: StorageEngine) -> None:
+    engine.commit(batch(put(0, b"meta", b"v1"), put(1, b"a", b"1")), None)
+    # A batch whose writes depend on "meta" fails once "meta" changed.
+    with engine.snapshot() as snap:
+        engine.commit(batch(put(0, b"meta", b"v2")), snap.ts)
+        with pytest.raises(WriteConflict):
+            engine.commit(batch(check(0, b"meta"), put(1, b"a", b"2")), snap.ts)
+    assert latest(engine, 1) == [(b"a", b"1")]
+    # Checks never conflict with each other, and write nothing.
+    with engine.snapshot() as snap:
+        engine.commit(batch(check(0, b"meta"), put(1, b"b", b"1")), snap.ts)
+        engine.commit(batch(check(0, b"meta"), put(1, b"c", b"1")), snap.ts)
+        engine.commit(batch(put(0, b"meta", b"v3")), snap.ts)
+        # A batch of checks alone commits nothing.
+        last = engine.commit(WriteBatch(), None)
+        assert engine.commit(batch(check(0, b"meta")), snap.ts) == last
+    assert latest(engine, 0) == [(b"meta", b"v3")]
 
 
 def test_read_timestamps_from_the_future_are_refused(engine: StorageEngine) -> None:
@@ -312,7 +337,7 @@ class Model:
                 if key in trees.get(tree, {}):
                     del trees[tree][key]
                     self.key_ts[(tree, key)] = ts
-            elif tree in trees:
+            elif kind == "drop" and tree in trees:
                 del trees[tree]
                 self.tree_ts[tree] = ts
                 self.key_ts = {k: v for k, v in self.key_ts.items() if k[0] != tree}
@@ -327,8 +352,10 @@ def random_ops(rng: random.Random) -> list[Op]:
         roll = rng.random()
         if roll < 0.08:
             ops.append(drop(tree))
-        elif roll < 0.35:
+        elif roll < 0.3:
             ops.append(delete(tree, key))
+        elif roll < 0.4:
+            ops.append(check(tree, key))
         else:
             size = 5000 if rng.random() < 0.03 else rng.randrange(20)  # some overflow pages
             ops.append(put(tree, key, rng.randbytes(size)))
@@ -363,7 +390,9 @@ def test_random_histories_match_a_model(engine: StorageEngine, seed: int) -> Non
             # Half of the batches are built on a registered, possibly stale,
             # snapshot: the model predicts which of them conflict.
             read_ts = rng.choice(snaps).ts if snaps and rng.random() < 0.5 else None
-            expect_conflict = read_ts is not None and model.conflicts(ops, read_ts)
+            writes = any(kind != "check" for kind, *_ in ops)
+            # A batch of checks alone is not even validated.
+            expect_conflict = writes and read_ts is not None and model.conflicts(ops, read_ts)
             try:
                 ts = engine.commit(batch(*ops), read_ts)
             except WriteConflict:
@@ -371,7 +400,8 @@ def test_random_histories_match_a_model(engine: StorageEngine, seed: int) -> Non
                 conflicts += 1
             else:
                 assert not expect_conflict, f"{context}: missed a conflict"
-                model.apply(ops)
+                if writes:
+                    model.apply(ops)
                 assert ts == len(model.history) - 1, context
         with engine.snapshot() as snap:
             check_reads(snap, model.history[-1], context)

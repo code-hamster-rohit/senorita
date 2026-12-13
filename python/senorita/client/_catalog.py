@@ -71,6 +71,26 @@ def delete_coll(batch: WriteBatch, db: str, coll: str) -> None:
     batch.delete(CATALOG_TREE, tuple_key("coll", db, coll))
 
 
+def check_coll(batch: WriteBatch, db: str, coll: str) -> None:
+    """Make ``batch`` conflict with any change to the collection's metadata
+    since its snapshot (an index added, dropped or finished, a rename...), so
+    a write is never based on metadata that changed under it."""
+    batch.check(CATALOG_TREE, tuple_key("coll", db, coll))
+
+
+def drop_db(view: Snapshot, batch: WriteBatch, db: str) -> bool:
+    """Drop a database, its collections and their indexes. False if it does not exist."""
+    if get_db(view, db) is None:
+        return False
+    for meta in list_colls(view, db):
+        batch.drop_tree(meta["tree"])
+        for index in meta.get("indexes", []):
+            batch.drop_tree(index["tree"])
+        delete_coll(batch, db, meta["name"])
+    delete_db(batch, db)
+    return True
+
+
 def allocate_tree(view: Snapshot, batch: WriteBatch) -> TreeId:
     """Reserve a new tree id. Call at most once per batch (ids are never reused)."""
     raw = view.get(CATALOG_TREE, _NEXT_TREE_KEY)

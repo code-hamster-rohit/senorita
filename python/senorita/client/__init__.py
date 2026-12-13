@@ -1,4 +1,4 @@
-"""Public client objects: Cluster, Database, Collection, Cursor."""
+"""Public client objects: Cluster, Database, Collection, Cursor, Transaction."""
 
 from ._ndjson import ImportResult
 from .aggregation import AggregationCursor
@@ -7,6 +7,7 @@ from .collection import Collection
 from .cursor import Cursor
 from .database import Database
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
+from .transaction import Transaction
 
 __all__ = [
     "AggregationCursor",
@@ -20,6 +21,7 @@ __all__ = [
     "InsertManyResult",
     "InsertOneResult",
     "ReturnDocument",
+    "Transaction",
     "UpdateResult",
     "open_cluster",
 ]

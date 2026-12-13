@@ -25,7 +25,7 @@ from typing import Self
 
 from ..errors import InvalidOperation, ValidationError, WriteConflict
 from ._pmap import SortedMap
-from .base import Delete, DropTree, Put, TreeId, WriteBatch
+from .base import Check, Delete, DropTree, Put, TreeId, WriteBatch
 
 __all__ = ["MemoryEngine"]
 
@@ -40,7 +40,11 @@ class _Snapshot:
     streaming = True
 
     def __init__(
-        self, engine: MemoryEngine, trees: dict[TreeId, SortedMap], ts: int, snapshot_id: int
+        self,
+        engine: MemoryEngine,
+        trees: dict[TreeId, SortedMap[bytes]],
+        ts: int,
+        snapshot_id: int,
     ) -> None:
         self._engine = engine
         self._trees = trees
@@ -48,7 +52,7 @@ class _Snapshot:
         self._id = snapshot_id
         self._released = False
 
-    def _tree(self, tree: TreeId) -> SortedMap | None:
+    def _tree(self, tree: TreeId) -> SortedMap[bytes] | None:
         if self._released:
             raise InvalidOperation("the snapshot was released")
         if self._engine._closed:
@@ -98,7 +102,7 @@ class MemoryEngine:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._trees: dict[TreeId, SortedMap] = {}
+        self._trees: dict[TreeId, SortedMap[bytes]] = {}
         self._ts = 0
         self._closed = False
         # For conflict checks: when each key of each tree was last written
@@ -155,13 +159,13 @@ class MemoryEngine:
             if isinstance(op, Put):
                 if not (isinstance(op.key, bytes) and isinstance(op.value, bytes)):
                     raise TypeError("keys and values must be bytes")
-            elif isinstance(op, Delete) and not isinstance(op.key, bytes):
+            elif isinstance(op, (Delete, Check)) and not isinstance(op.key, bytes):
                 raise TypeError("keys must be bytes")
         with self._lock:
             self._check_open()
             if read_ts is not None:
                 self._check_read_ts(read_ts)
-            if not len(batch):
+            if not batch.writes:
                 return self._ts
             if read_ts is not None:
                 self._validate(batch, read_ts)
@@ -172,8 +176,9 @@ class MemoryEngine:
                     self._put(op, ts, owner)
                 elif isinstance(op, Delete):
                     self._delete(op, ts, owner)
-                else:
+                elif isinstance(op, DropTree):
                     self._drop(op, ts)
+                # A Check is validated above and never written.
             self._ts = ts
             if len(self._dead) >= self._prune_at:
                 self._prune()
@@ -216,7 +221,7 @@ class MemoryEngine:
     def _put(self, op: Put, ts: int, owner: object) -> None:
         tree = self._trees.get(op.tree)
         if tree is None:
-            tree = SortedMap()
+            tree = SortedMap[bytes]()
             self._tree_ts[op.tree] = ts
             self._key_ts[op.tree] = {}
         self._trees[op.tree] = tree.set(op.key, op.value, owner)

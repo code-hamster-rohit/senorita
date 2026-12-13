@@ -3,24 +3,32 @@
 from __future__ import annotations
 
 import os
-import threading
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Self, TypeVar
 
 from ..config import Config
-from ..errors import AlreadyExistsError, ConfigurationError, InvalidOperation
+from ..errors import (
+    AlreadyExistsError,
+    ConfigurationError,
+    InvalidOperation,
+    ValidationError,
+    WriteConflict,
+)
 from ..names import validate_database_name
 from ..storage import MemoryEngine, Snapshot, StorageEngine, TreeId, WriteBatch
 from . import _catalog
 from .database import Database
+from .transaction import AutoCommit, Transaction, _backoff, _Gate
 
 __all__ = ["CloudSyncWarning", "Cluster", "open_cluster"]
 
 MEMORY_PATH = ":memory:"
 DATA_FILE = "data.sdb"
 CONFIG_FILE = "senorita.toml"
+T = TypeVar("T")
 
 
 class CloudSyncWarning(UserWarning):
@@ -111,17 +119,19 @@ def open_cluster(
 
 
 class Cluster:
-    """A Senorita instance: owns the storage engine, the catalog and the write lock.
+    """A Senorita instance: owns the storage engine and the catalog.
 
     Thread-safe: share one ``Cluster`` between threads. Reads run on engine
-    snapshots, without any lock. Writes are still serialised by one lock; M3
-    step 3 replaces it with optimistic transactions.
+    snapshots and never wait. Every write is a transaction: a single
+    operation commits on its own, and ``transaction()`` groups several into
+    one atomic unit with snapshot isolation.
     """
 
     def __init__(self, engine: StorageEngine, config: Config) -> None:
         self._engine = engine
         self._config = config
-        self._write_lock = threading.RLock()
+        self._gate = _Gate()
+        self._auto = AutoCommit(self)
         self._drop_unfinished_indexes()
 
     # --- public API -------------------------------------------------------------
@@ -136,7 +146,7 @@ class Cluster:
 
     def database(self, name: str) -> Database:
         """A handle to a database. It is created on first write if it does not exist."""
-        return Database(self, validate_database_name(name))
+        return Database(self, validate_database_name(name), self._auto)
 
     def __getitem__(self, name: str) -> Database:
         return self.database(name)
@@ -147,31 +157,56 @@ class Cluster:
 
     def create_database(self, name: str, *, exist_ok: bool = False) -> Database:
         db = self.database(name)
-        with self._writing() as view:
+
+        def op(view: Snapshot, batch: WriteBatch) -> None:
             if _catalog.get_db(view, name) is not None:
                 if exist_ok:
-                    return db
+                    return
                 raise AlreadyExistsError(f"database {name!r} already exists")
-            batch = WriteBatch()
             _catalog.put_db(batch, name)
-            self._commit(batch, view)
+
+        self._auto.write(op)
         return db
 
     def drop_database(self, name: str) -> bool:
         """Drop a database and all its collections. Returns False if it did not exist."""
         validate_database_name(name)
-        with self._writing() as view:
-            if _catalog.get_db(view, name) is None:
-                return False
-            batch = WriteBatch()
-            for meta in _catalog.list_colls(view, name):
-                batch.drop_tree(meta["tree"])
-                for index in meta.get("indexes", []):
-                    batch.drop_tree(index["tree"])
-                _catalog.delete_coll(batch, name, meta["name"])
-            _catalog.delete_db(batch, name)
-            self._commit(batch, view)
-            return True
+        return self._auto.write(lambda view, batch: _catalog.drop_db(view, batch, name))
+
+    def transaction(self) -> Transaction:
+        """Begin a transaction, with snapshot isolation (readme 8.6).
+
+        ``with cluster.transaction() as txn:`` commits when the block ends and
+        rolls back if it raises. Its reads see the database as it was when it
+        began, plus its own writes. Commit raises ``WriteConflict`` if another
+        transaction wrote the same records first: ``run_transaction()``
+        retries that for you.
+        """
+        self._check_open()
+        return Transaction(self)
+
+    def run_transaction(
+        self, fn: Callable[..., T], /, *args: Any, max_retries: int = 5, **kwargs: Any
+    ) -> T:
+        """Run ``fn(txn, *args, **kwargs)`` in a transaction and commit it.
+
+        On ``WriteConflict`` the whole function runs again, in a new
+        transaction, at most ``max_retries`` more times (with a jittered
+        backoff); then the conflict is raised. Any other exception rolls back
+        and propagates at once.
+        """
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise ValidationError(f"max_retries must be a non-negative int, got {max_retries!r}")
+        attempt = 0
+        while True:
+            try:
+                with self.transaction() as txn:
+                    return fn(txn, *args, **kwargs)
+            except WriteConflict:
+                if attempt >= max_retries:
+                    raise
+            attempt += 1
+            _backoff(attempt)
 
     def stats(self) -> dict[str, Any]:
         with self._snapshot() as snapshot:
@@ -202,9 +237,8 @@ class Cluster:
 
     def close(self) -> None:
         """Close the cluster. Idempotent. Later calls raise ``InvalidOperation``."""
-        with self._write_lock:
-            if not self._engine.closed:
-                self._engine.close()
+        if not self._engine.closed:
+            self._engine.close()
 
     def __enter__(self) -> Self:
         return self
@@ -225,8 +259,8 @@ class Cluster:
 
     def _drop_unfinished_indexes(self) -> None:
         """Remove indexes whose build was interrupted (crash or kill)."""
-        with self._writing() as view:
-            batch = WriteBatch()
+
+        def op(view: Snapshot, batch: WriteBatch) -> None:
             for db in _catalog.list_dbs(view):
                 for meta in _catalog.list_colls(view, db):
                     indexes = meta.get("indexes", [])
@@ -237,7 +271,8 @@ class Cluster:
                         batch.drop_tree(index["tree"])
                     kept = [i for i in indexes if i.get("state", "ready") == "ready"]
                     _catalog.put_coll(batch, db, meta["name"], {**meta, "indexes": kept})
-            self._commit(batch, view)
+
+        self._auto.write(op)
 
     def _check_open(self) -> None:
         if self._engine.closed:
@@ -247,20 +282,6 @@ class Cluster:
         """A snapshot of the newest state. Release it when done (``with``)."""
         self._check_open()
         return self._engine.snapshot()
-
-    def _writing(self) -> _Writing:
-        """Hold the write lock, and a snapshot of the newest state to build a batch from.
-
-        The lock serialises writers until M3 step 3, so a batch built from this
-        snapshot cannot conflict. It is still committed with the snapshot's
-        timestamp (``_commit``), so the engine checks it all the same.
-        """
-        return _Writing(self)
-
-    def _commit(self, batch: WriteBatch, view: Snapshot) -> None:
-        """Commit ``batch``, built from ``view``, unless it is empty."""
-        if len(batch):
-            self._engine.commit(batch, view.ts)
 
     def _ensure_collection(self, view: Snapshot, batch: WriteBatch, db: str, coll: str) -> TreeId:
         """Tree of ``db.coll``; adds catalog entries to ``batch`` when it does not exist yet."""
@@ -272,32 +293,3 @@ class Cluster:
         tree = _catalog.allocate_tree(view, batch)
         _catalog.put_coll(batch, db, coll, _catalog.new_collection_meta(tree))
         return tree
-
-
-class _Writing:
-    """``with cluster._writing() as view``: the write lock, plus a snapshot.
-
-    A class rather than a ``@contextmanager`` generator: every write uses it,
-    and this is several times cheaper.
-    """
-
-    __slots__ = ("_cluster", "_view")
-
-    def __init__(self, cluster: Cluster) -> None:
-        self._cluster = cluster
-
-    def __enter__(self) -> Snapshot:
-        lock = self._cluster._write_lock
-        lock.acquire()
-        try:
-            self._view = self._cluster._snapshot()
-        except BaseException:
-            lock.release()
-            raise
-        return self._view
-
-    def __exit__(self, *exc: object) -> None:
-        try:
-            self._view.release()
-        finally:
-            self._cluster._write_lock.release()

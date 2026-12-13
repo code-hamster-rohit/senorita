@@ -16,8 +16,11 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from itertools import islice
+from typing import Any, Generic, TypeVar
 
 __all__ = ["SortedMap"]
+
+V = TypeVar("V")
 
 #: Entries in a leaf, or children of a branch, before the node splits.
 _MAX = 128
@@ -35,7 +38,7 @@ class _Node:
     def __init__(
         self,
         keys: list[bytes],
-        values: list[bytes] | None,
+        values: list[Any] | None,
         children: list[_Node] | None,
         owner: object,
     ) -> None:
@@ -60,7 +63,7 @@ def _empty(owner: object) -> _Node:
     return _Node([], [], None, owner)
 
 
-def _get(node: _Node, key: bytes) -> bytes | None:
+def _get(node: _Node, key: bytes) -> Any:
     while node.children is not None:
         node = node.children[bisect_right(node.keys, key)]
     keys = node.keys
@@ -88,7 +91,7 @@ def _split(node: _Node, owner: object) -> tuple[_Node, bytes]:
 
 
 def _insert(
-    node: _Node, key: bytes, value: bytes, owner: object
+    node: _Node, key: bytes, value: Any, owner: object
 ) -> tuple[_Node, _Node | None, bytes, bool]:
     """Set ``key``. Returns (the node, a new right sibling if it split, the
     separator for that sibling, whether the key is new)."""
@@ -169,7 +172,7 @@ def _next_leaf(stack: list[tuple[_Node, int]], backward: bool) -> _Node | None:
     return None
 
 
-def _forward(root: _Node, lo: bytes | None, hi: bytes | None) -> Iterator[tuple[bytes, bytes]]:
+def _forward(root: _Node, lo: bytes | None, hi: bytes | None) -> Iterator[tuple[bytes, Any]]:
     stack: list[tuple[_Node, int]] = []
     node = root
     while node.children is not None:
@@ -188,7 +191,7 @@ def _forward(root: _Node, lo: bytes | None, hi: bytes | None) -> Iterator[tuple[
         leaf, start = _next_leaf(stack, backward=False), 0
 
 
-def _backward(root: _Node, lo: bytes | None, hi: bytes | None) -> Iterator[tuple[bytes, bytes]]:
+def _backward(root: _Node, lo: bytes | None, hi: bytes | None) -> Iterator[tuple[bytes, Any]]:
     stack: list[tuple[_Node, int]] = []
     node = root
     while node.children is not None:
@@ -209,7 +212,7 @@ def _backward(root: _Node, lo: bytes | None, hi: bytes | None) -> Iterator[tuple
         stop = 0 if leaf is None else len(leaf.keys)
 
 
-class SortedMap:
+class SortedMap(Generic[V]):
     """An immutable sorted map, except to the ``owner`` that last changed it.
 
     ``set`` and ``delete`` return the changed map. With the ``owner`` token
@@ -227,22 +230,23 @@ class SortedMap:
     def __len__(self) -> int:
         return self._size
 
-    def get(self, key: bytes) -> bytes | None:
-        return _get(self._root, key)
+    def get(self, key: bytes) -> V | None:
+        value: V | None = _get(self._root, key)
+        return value
 
     def scan(
         self, lo: bytes | None = None, hi: bytes | None = None, reverse: bool = False
-    ) -> Iterator[tuple[bytes, bytes]]:
+    ) -> Iterator[tuple[bytes, V]]:
         """Entries with ``lo <= key < hi`` (``None``: unbounded), in key order."""
         return _backward(self._root, lo, hi) if reverse else _forward(self._root, lo, hi)
 
-    def set(self, key: bytes, value: bytes, owner: object) -> SortedMap:
+    def set(self, key: bytes, value: V, owner: object) -> SortedMap[V]:
         root, right, separator, added = _insert(self._root, key, value, owner)
         if right is not None:
             root = _Node([separator], None, [root, right], owner)
         return self._changed(root, self._size + added, owner)
 
-    def delete(self, key: bytes, owner: object) -> tuple[SortedMap, bool]:
+    def delete(self, key: bytes, owner: object) -> tuple[SortedMap[V], bool]:
         """Remove ``key``; returns the map and whether the key was there."""
         root, removed = _delete(self._root, key, owner)
         if not removed:
@@ -253,7 +257,7 @@ class SortedMap:
             root = root.children[0]  # a branch with one child adds nothing
         return self._changed(root, self._size - 1, owner), True
 
-    def _changed(self, root: _Node, size: int, owner: object) -> SortedMap:
-        out = self if self._owner is owner else SortedMap()
+    def _changed(self, root: _Node, size: int, owner: object) -> SortedMap[V]:
+        out: SortedMap[V] = self if self._owner is owner else SortedMap()
         out._root, out._size, out._owner = root, size, owner
         return out

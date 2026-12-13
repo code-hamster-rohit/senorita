@@ -26,11 +26,11 @@ from typing import Any, Self
 from .. import _core
 from ..config import Config
 from ..errors import InvalidOperation
-from .base import Delete, Put, TreeId, WriteBatch
+from .base import Delete, DropTree, Put, TreeId, WriteBatch
 
 __all__ = ["BTreeEngine"]
 
-_PUT, _DELETE, _DROP = 0, 1, 2
+_PUT, _DELETE, _DROP, _CHECK = 0, 1, 2, 3
 
 
 class _Snapshot:
@@ -129,8 +129,10 @@ class BTreeEngine:
                 ops.append((_PUT, op.tree, op.key, op.value))
             elif isinstance(op, Delete):
                 ops.append((_DELETE, op.tree, op.key, None))
-            else:
+            elif isinstance(op, DropTree):
                 ops.append((_DROP, op.tree, None, None))
+            else:
+                ops.append((_CHECK, op.tree, op.key, None))
         return self._core.commit(ops, read_ts)
 
     def vacuum(self) -> None:
