@@ -47,8 +47,9 @@ def _cloud_sync_root(path: Path) -> Path | None:
     candidates += [
         str(home / "Dropbox"),
         str(home / "Google Drive"),
-        str(home / "Library" / "Mobile Documents"),  # iCloud Drive
-        str(home / "Library" / "CloudStorage"),  # macOS File Provider clouds
+        str(home / "My Drive"),  # Google Drive for desktop, mirrored files
+        str(home / "iCloudDrive"),  # iCloud for Windows
+        str(home / "Box"),  # Box Drive
     ]
     resolved = path.resolve()
     for candidate in candidates:

@@ -8,11 +8,11 @@
 
 ### Development setup
 
-Needs Python 3.11+ and a Rust toolchain ([rustup](https://rustup.rs)); on Windows also the Visual Studio Build Tools with the C++ workload.
+Needs Windows, Python 3.15+, Rust 1.100+ ([rustup](https://rustup.rs)) and the Visual Studio Build Tools with the C++ workload.
 
 ```bash
 python -m venv .venv
-.venv/Scripts/activate            # Windows; on Linux/macOS: source .venv/bin/activate
+.venv/Scripts/activate
 pip install -e ".[dev]"           # compiles the Rust engine with maturin
 pytest                            # HYPOTHESIS_PROFILE=ci pytest runs 500 examples per property
 ruff check . && ruff format --check . && mypy
@@ -23,13 +23,15 @@ Keep test data out of cloud-synced folders; `senorita.open` warns (`CloudSyncWar
 
 ### Supported platforms
 
-| Operating system | Supported Python versions | Tested in CI |
-|---|---|---|
-| Linux | CPython 3.11+, and free-threaded 3.14t | 3.11, 3.12, 3.13, 3.14, 3.15, 3.14t |
-| Windows | CPython 3.11+ | 3.11, 3.12, 3.13, 3.14, 3.15 |
-| macOS | CPython 3.11+ | 3.15 |
+Senorita supports **Windows only**, on the latest Python and Rust:
 
-macOS runners on GitHub are scarce, so pull requests test macOS on Python 3.15 only. Python 3.11–3.14 on macOS are supported but not tested on every change. They passed in the first full CI run, and Linux and Windows test every version.
+| | Supported | Tested in CI |
+|---|---|---|
+| Operating system | Windows 10 and later, x86-64 | `windows-latest` |
+| Python | CPython 3.15 and later, including the free-threaded build | 3.15 and 3.15t |
+| Rust (to build from source) | 1.100 and later | latest stable |
+
+Linux and macOS were dropped on 2026-12-13, during M3. Milestones M0–M2 were also tested on them, but they are no longer built or tested there, and the engine's file layer now compiles on Windows only.
 
 ---
 
@@ -92,7 +94,7 @@ These keep the project achievable:
 - [ ] Metrics, structured logs, a slow-query log and `explain()` plans
 - [ ] Reproducible, published benchmarks against well-known engines
 - [ ] Semantic versioning, a deprecation policy and a security disclosure policy
-- [ ] Prebuilt wheels for Windows, Linux and macOS on x86_64 and arm64
+- [ ] Prebuilt wheels for Windows on x86-64 and arm64
 
 ---
 
@@ -152,7 +154,7 @@ Cluster        one Senorita instance: a data directory (embedded) or a server pr
 | | Embedded mode | Server mode |
 |---|---|---|
 | Start | `senorita.open("./data")` | `senorita serve ./data`, then `senorita.connect("senorita://host:7707")` |
-| Runs | Inside your Python process | In its own process; clients use TCP+TLS, a Unix socket or a Windows named pipe |
+| Runs | Inside your Python process | In its own process; clients use TCP+TLS or a named pipe |
 | Best for | Apps, scripts, desktop tools, tests, edge devices | Many processes or machines, network access, central security |
 | Speed | Fastest (no network hop) | Small network overhead, pipelined requests |
 | Security boundary | OS file permissions plus encryption at rest (RBAC guards the API only) | Full: TLS, authentication, RBAC, IP access list, rate limits, audit |
@@ -168,7 +170,7 @@ The API is the same in both modes. Code written against an embedded cluster work
 ### Install
 
 ```bash
-pip install senorita            # prebuilt wheels: Windows, Linux, macOS (x86_64, arm64)
+pip install senorita            # prebuilt wheels for Windows (x86-64, arm64)
 pip install "senorita[server]"  # extras for server mode (TLS, metrics endpoint)
 ```
 
@@ -454,7 +456,7 @@ Tiers: **MVP** is the first usable release, **v1.0** is industry-ready, **Later*
 | | Custom roles, role inheritance, privileges scoped to cluster, database or collection, deny by default | v1.0 |
 | | Record-level security (automatic filters per role) and field redaction | Later |
 | Network access | IP access list: CIDR allow and deny lists, IPv4 and IPv6, per-user IP restrictions, hot reload | v1.0 |
-| | TLS 1.3 by default, localhost-only default bind, Unix socket and named pipe transports | v1.0 |
+| | TLS 1.3 by default, localhost-only default bind, named pipe transport | v1.0 |
 | | Rate limiting, connection caps, maximum message size, handshake timeouts | v1.0 |
 | Data protection | Encryption at rest (AES-256-GCM or XChaCha20-Poly1305) for pages, WAL, temp files and backups | v1.0 |
 | | Envelope keys: OS keyring, passphrase, environment variable or KMS plugin; key rotation | v1.0 |
@@ -502,7 +504,7 @@ Tiers: **MVP** is the first usable release, **v1.0** is industry-ready, **Later*
 Each layer talks only to the layer directly below it, through an interface. This is what makes Senorita modular: any layer can be replaced or tested alone.
 
 ```
- [Server mode only]  transport (TCP+TLS, Unix socket, named pipe)
+ [Server mode only]  transport (TCP+TLS, named pipe)
                        -> IP access list -> rate limiter -> handshake + authentication -> session
                                                      |
                                                      v
@@ -604,7 +606,7 @@ Rules for the boundary:
 - **Release the GIL during every engine call.** Other Python threads keep running, and multiple threads can use the engine in parallel.
 - **Cross the boundary rarely.** Use batch APIs and cursors that fetch hundreds of records per call. One crossing costs roughly a microsecond, so a per-record crossing would erase the Rust advantage.
 - **Rust must not panic across the boundary.** Map every error to a typed Python exception.
-- **Build:** `maturin` produces the wheels; `cibuildwheel` or `maturin-action` builds the platform matrix. Ship stable-ABI (`abi3`) wheels plus separate free-threaded wheels (CPython 3.14t and later).
+- **Build:** `maturin` produces the wheels and `maturin-action` builds them for Windows on x86-64 and arm64. Ship stable-ABI (`abi3`) wheels plus separate free-threaded wheels (CPython 3.15t and later).
 - **Keep the pure-Python reference engine** (`senorita/storage/reference.py`). Every operation-level test runs against both engines, and their results must be identical. This is how you catch subtle bugs in the fast path.
 
 **Optional fast track.** Implement `StorageEngine` (section 8.2) on top of LMDB, a proven ordered key–value store with ACID transactions. You can then ship a working MVP and build the query, security and server layers first, and develop the native `btree` engine in parallel before swapping it in. Data written by the LMDB-backed MVP can be migrated with `senorita export` and `senorita import`.
@@ -689,7 +691,7 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 > **Status (M1):** implemented in `crates/senorita-core/src/wal/` and `store/`. Two choices differ from the first draft of this section: what a record contains (page images, below) and how recovery tells a torn tail from corruption (see Recovery).
 
 **WAL format**
-- Segments (64 MiB by default) are **preallocated**, so appends never change file metadata and `fdatasync` is enough. Each segment starts with a checksummed header that holds the LSN of its first record.
+- Segments (64 MiB by default) are **preallocated**, so appends never change the file's size and a sync has little metadata to write. Each segment starts with a checksummed header that holds the LSN of its first record.
 - Record layout: `[u32 length][u32 crc32c][u64 LSN][u8 kind][payload]`. The LSN is a byte position in the whole log, so it keeps growing across segments.
 - One WAL record holds the whole commit, so a commit is atomic.
 
@@ -699,11 +701,10 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 
 **Group commit:** the first thread that needs durability becomes the leader. It calls `fsync` once for everything appended so far, while the others wait and then return together. There is no artificial delay: batches grow automatically under load and stay at size 1 when traffic is light.
 
-**Getting `fsync` right on every OS**
-- **Linux:** call `fdatasync` on WAL segments, and `fsync` the *directory* after creating, renaming or deleting files. Without the directory sync, a new file can vanish after a power cut.
-- **macOS:** plain `fsync` does not flush the drive's cache. Use `fcntl(F_FULLFSYNC)`.
-- **Windows:** use `FlushFileBuffers`, and `MoveFileEx` with `MOVEFILE_WRITE_THROUGH` for renames.
-- **Treat a failed `fsync` as fatal.** Do not retry: after a failure, Linux may mark the dirty pages clean and drop them, so a retry can "succeed" without the data reaching disk (the PostgreSQL "fsyncgate" lesson of 2018). Stop accepting writes, restart, and recover from the WAL.
+**Getting syncs right on Windows**
+- **Sync with `FlushFileBuffers`.** It writes the file's data and metadata, and the NTFS log up to them.
+- **Directories cannot be synced.** NTFS journals creates, renames and deletes, and a later sync of a file flushes that journal. A new WAL segment is synced right after it is created, which makes its creation durable too. A rename that must be durable on its own (none is on the commit path today) uses `MoveFileEx` with `MOVEFILE_WRITE_THROUGH`.
+- **Treat a failed sync as fatal.** Do not retry: after a failure, the OS may mark the dirty pages clean and drop them, so a retry can "succeed" without the data reaching disk (the PostgreSQL "fsyncgate" lesson of 2018). Stop accepting writes, restart, and recover from the WAL.
 
 **Torn pages:** a crash in the middle of a page write leaves half-old, half-new data on disk. The page checksum detects it, and the full page images in the WAL repair it (see above).
 
@@ -754,7 +755,7 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 
 - **Metadata locks follow the hierarchy** cluster → database → collection. A write takes IX on the cluster, IX on the database and IX on the collection. A `drop_collection` takes X on that collection only, so other collections keep working.
 - **Locks are always taken in the same order**, from the top down, and every wait has a timeout (`lock_timeout`, default 5 s). Together these guarantee no deadlocks.
-- **Several processes:** the writer process holds an exclusive OS lock (`fcntl`/`flock` on POSIX, `LockFileEx` on Windows). A second writer gets `ClusterLockedError`, which names the owner's PID and host. The lock file stores a boot id, so a lock left behind by a crash or reboot can be safely broken. For several processes writing at once, use **server mode**: it is the correct design, not a workaround.
+- **Several processes:** the writer process holds an exclusive OS lock (`LockFileEx`). A second writer gets `ClusterLockedError`, which names the owner's PID and host. The lock file stores a boot id, so a lock left behind by a crash or reboot can be safely broken. For several processes writing at once, use **server mode**: it is the correct design, not a workaround.
 - **Thread safety:** `Cluster`, `Database`, `Collection` and `Cursor` factories are thread-safe and should be shared. A `Transaction` object belongs to one thread or task. Using it from two at once raises an error, so misuse is never silent.
 
 ### 8.8 Async API
@@ -883,7 +884,7 @@ deny  = ["10.13.0.0/16"]           # deny always wins over allow
 **Key hierarchy (envelope encryption):**
 
 ```
-Master key (KEK)  <- from: OS keyring (Windows DPAPI / Credential Manager, macOS Keychain, Linux Secret Service),
+Master key (KEK)  <- from: OS keyring (Windows DPAPI / Credential Manager),
                            passphrase + Argon2id KDF, environment variable, or a KMS plugin (AWS, Azure, GCP, Vault)
    |  wraps (encrypts)
    v
@@ -928,7 +929,7 @@ Pages, WAL records, temp spill files, backups
 
 ### 8.13 Server mode and wire protocol
 
-**Transports:** TCP with TLS 1.3, Unix domain sockets (Linux, macOS) and named pipes (Windows). The local transports are faster than loopback TCP and are protected by file-system permissions.
+**Transports:** TCP with TLS 1.3, and named pipes. The named pipe is faster than loopback TCP and is protected by Windows access control lists.
 
 **Framing (binary, little-endian):**
 
@@ -1054,9 +1055,9 @@ No engine is fastest at everything. B+trees win reads, LSM trees win writes, and
 | 15 | **Rate-limited background work** | Checkpoints, compaction and vacuum never cause latency spikes |
 | 16 | **Hardware-accelerated primitives** | CRC32C, AES-NI and ARMv8 crypto, SIMD UTF-8 validation (`simdutf8`), `xxh3` hashing |
 | 17 | **Better allocator and compiler flags** | `mimalloc` in the core; release builds with LTO and profile-guided optimisation (PGO) |
-| 18 | **Modern async I/O** (Later) | `io_uring` on Linux and IOCP on Windows through the Rust runtime |
-| 19 | **Free-threaded Python support** | On CPython 3.14t+, the Python layer itself scales across threads |
-| 20 | **Local transports in server mode** | Unix sockets or named pipes skip the TCP stack for same-machine clients |
+| 18 | **Modern async I/O** (Later) | IOCP, or I/O rings on recent Windows, through the Rust runtime |
+| 19 | **Free-threaded Python support** | On CPython 3.15t+, the Python layer itself scales across threads |
+| 20 | **Local transport in server mode** | Named pipes skip the TCP stack for same-machine clients |
 
 ### 9.3 Benchmark methodology
 
@@ -1116,8 +1117,8 @@ The problems this project will hit, and how to solve each one.
 | Crash in the middle of a write | The process or power dies during I/O | Redo-only WAL; atomic batches; recovery on open |
 | Torn pages | Pages are larger than what the disk writes atomically | Full page image in the WAL on the first change after a checkpoint; checksums on every page |
 | `fsync` failures | The kernel may drop dirty pages after a failed `fsync` | Treat it as fatal: stop writes, restart, recover from the WAL |
-| Disks or OSes that do not really flush | macOS `fsync` semantics, volatile drive caches | `F_FULLFSYNC` on macOS; document power-loss-protected SSDs; `senorita doctor` warns |
-| New files vanish after a power cut | The directory entry was never flushed | `fsync` the directory after create, rename and delete (POSIX); write-through renames on Windows |
+| Disks that do not really flush | Volatile drive write caches | `FlushFileBuffers`, which also asks the drive to flush its cache; document power-loss-protected SSDs; `senorita doctor` warns |
+| New files vanish after a power cut | The directory entry was never flushed | NTFS journals directory changes: sync a file after creating, renaming or deleting files (the WAL syncs each new segment), and use write-through renames |
 | Silent corruption (bit rot) | Media errors, firmware bugs | Checksums verified on every read, background scrubbing, `CorruptionError` (never silently ignored), backups |
 | An index disagrees with its data | Separate, non-atomic writes | Index entries share the record's write set and WAL record; `senorita check` verifies |
 | Two concurrent inserts break a unique index | Check-then-insert race | Uniqueness validated inside the commit sequencer |
@@ -1147,8 +1148,8 @@ The problems this project will hit, and how to solve each one.
 | Cloud-sync folders corrupt live databases | OneDrive, Dropbox and iCloud sync half-written files and take locks | Detect known sync folders and warn (or refuse with `strict_paths=True`); use `backup()` to copy into synced folders |
 | Network file systems | NFS and SMB locks and `fsync` behave unreliably | Refuse or warn on network paths; use server mode instead |
 | Long paths on Windows | The 260-character `MAX_PATH` limit | Use `\\?\` long-path prefixes internally |
-| Shipping a native extension | Many OS, CPU and Python combinations | `maturin` + `cibuildwheel`, abi3 wheels plus free-threaded wheels, a CI matrix, and the pure-Python fallback engine |
-| Python versions keep moving | New CPython every year | Support every CPython that is not end-of-life (3.11+ at the time of writing; see [Supported platforms](#supported-platforms)); test pre-releases in CI |
+| Shipping a native extension | Two CPUs (x86-64, arm64), regular and free-threaded CPython | `maturin` + `maturin-action`, abi3 wheels plus free-threaded wheels, and the pure-Python fallback engine |
+| Python versions keep moving | New CPython every year | Support only the latest CPython and newer (3.15+ at the time of writing; see [Supported platforms](#supported-platforms)); raise the minimum when a new version ships; test pre-releases in CI |
 
 ### 10.5 Security
 
@@ -1197,7 +1198,7 @@ A database earns trust through its tests. This is where the "resilient" goal is 
 4. Every checksum is valid, or the damage is reported as corruption (never silently ignored).
 5. The catalog is consistent, and the audit chain verifies.
 
-**CI matrix:** Windows, Linux and macOS × every supported CPython (plus free-threaded builds) × x86_64 and arm64. Coverage target: at least 90% of lines in the core, plus mutation-score goals for critical modules.
+**CI matrix:** Windows × the latest CPython and its free-threaded build (x86-64 today; arm64 once wheels ship). Coverage target: at least 90% of lines in the core, plus mutation-score goals for critical modules.
 
 ---
 
@@ -1263,7 +1264,7 @@ Each milestone ends with exit criteria that are proven by tests, not by opinion.
 
 | Milestone | Deliverables | Exit criteria |
 |---|---|---|
-| **M0: Foundations** | Repository, `pyproject.toml` with maturin, CI matrix, lint and type checks (`ruff`, `mypy --strict`, `clippy`, `rustfmt`), error hierarchy, config, `StorageEngine` protocol, memory engine, codec v1, the `Cluster`, `Database`, `Collection` and record API on the memory engine | CRUD passes the Hypothesis model tests on Windows, Linux and macOS |
+| **M0: Foundations** | Repository, `pyproject.toml` with maturin, CI matrix, lint and type checks (`ruff`, `mypy --strict`, `clippy`, `rustfmt`), error hierarchy, config, `StorageEngine` protocol, memory engine, codec v1, the `Cluster`, `Database`, `Collection` and record API on the memory engine | CRUD passes the Hypothesis model tests on Windows |
 | **M1: Durable embedded engine** | VFS, pager, buffer pool, B+tree, redo WAL, group commit, checkpoints, recovery, checksums, file lock, format versioning (or the LMDB fast track from section 8.1) | 10,000 random-kill crash tests with zero lost acknowledged commits; fault-injection suite green |
 | **M2: Queries and indexes** | Filter and update operators, projection, sort, limit, keyset cursors, secondary, compound and unique indexes, rule-based planner, `explain()`, core aggregation stages, NDJSON import and export | Query-semantics suite (and optional MongoDB differential tests) green; first benchmark baseline published |
 | **M3: Transactions, MVCC, async** | Snapshot isolation, OCC, commit sequencer, vacuum, metadata locks, `run_transaction`, the full async API, cancellation safety, backpressure | Concurrent model tests and stress tests show no anomalies; async suite clean in asyncio debug mode |
@@ -1325,7 +1326,7 @@ events = ["auth", "ddl", "rbac", "config", "backup"]
 
 [server]
 bind = ["127.0.0.1:7707"]
-local_socket = true              # Unix socket or Windows named pipe
+local_socket = true              # a named pipe
 tls_cert = "certs/server.pem"    # example path; there is no default certificate
 tls_key = "certs/server.key"     # example path
 tls_min_version = "1.3"

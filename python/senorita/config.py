@@ -89,7 +89,7 @@ def _parse_int(value: Any) -> int:
         raise ConfigurationError(f"expected an integer, got {value!r}")
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         raise ConfigurationError(f"expected an integer, got {value!r}") from None
 
 

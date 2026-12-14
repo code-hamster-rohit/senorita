@@ -16,11 +16,10 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from itertools import islice
-from typing import Any, Generic, TypeVar
+from typing import Any
 
 __all__ = ["SortedMap"]
 
-V = TypeVar("V")
 
 #: Entries in a leaf, or children of a branch, before the node splits.
 _MAX = 128
@@ -212,7 +211,7 @@ def _backward(root: _Node, lo: bytes | None, hi: bytes | None) -> Iterator[tuple
         stop = 0 if leaf is None else len(leaf.keys)
 
 
-class SortedMap(Generic[V]):
+class SortedMap[V]:
     """An immutable sorted map, except to the ``owner`` that last changed it.
 
     ``set`` and ``delete`` return the changed map. With the ``owner`` token

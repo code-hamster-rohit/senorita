@@ -1,20 +1,22 @@
-//! The real file system, with durability done right on each OS.
+//! The real file system (Windows), with durability done right.
+
+#[cfg(not(windows))]
+compile_error!("Senorita supports Windows only (see the readme, Supported platforms)");
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use super::{OpenMode, Vfs, VfsFile, VfsLock, locked_error};
 
 /// The operating system's file system.
 ///
-/// * Linux and other Unix: `fdatasync` / `fsync`, and `fsync` on directories.
-/// * macOS: plain `fsync` does not flush the drive's cache, so syncs use
-///   `fcntl(F_FULLFSYNC)`.
-/// * Windows: `FlushFileBuffers`. Directories cannot be synced; NTFS journals
-///   metadata, so a completed rename survives a crash.
-/// * Locks are OS file locks (`flock` / `LockFileEx`). The OS releases them when
-///   the process exits, even after a crash, so a stale lock cannot remain.
+/// * Syncs are `FlushFileBuffers`, which also writes the file's metadata and
+///   the NTFS log up to it. Directories cannot be synced: NTFS journals their
+///   changes, and a later file sync makes them durable too.
+/// * Locks are OS file locks (`LockFileEx`). Windows releases them when the
+///   process exits, even after a crash, so a stale lock cannot remain.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OsVfs;
 
@@ -30,58 +32,30 @@ struct OsFile {
     file: File,
 }
 
-#[cfg(target_vendor = "apple")]
-fn sync_file(file: &File, _data_only: bool) -> io::Result<()> {
-    rustix::fs::fcntl_fullfsync(file).map_err(io::Error::from)
-}
-
-#[cfg(not(target_vendor = "apple"))]
-fn sync_file(file: &File, data_only: bool) -> io::Result<()> {
-    if data_only {
-        file.sync_data()
-    } else {
-        file.sync_all()
-    }
-}
-
 impl VfsFile for OsFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::FileExt::read_at(&self.file, buf, offset)
-        }
-        #[cfg(windows)]
-        {
-            std::os::windows::fs::FileExt::seek_read(&self.file, buf, offset)
-        }
+        self.file.seek_read(buf, offset)
     }
 
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::FileExt::write_all_at(&self.file, buf, offset)
-        }
-        #[cfg(windows)]
-        {
-            let (mut buf, mut offset) = (buf, offset);
-            while !buf.is_empty() {
-                match std::os::windows::fs::FileExt::seek_write(&self.file, buf, offset) {
-                    Ok(0) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "failed to write the whole buffer",
-                        ));
-                    }
-                    Ok(n) => {
-                        buf = &buf[n..];
-                        offset += n as u64;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
+        let (mut buf, mut offset) = (buf, offset);
+        while !buf.is_empty() {
+            match self.file.seek_write(buf, offset) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write the whole buffer",
+                    ));
                 }
+                Ok(n) => {
+                    buf = &buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
             }
-            Ok(())
         }
+        Ok(())
     }
 
     fn size(&self) -> io::Result<u64> {
@@ -93,11 +67,11 @@ impl VfsFile for OsFile {
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        sync_file(&self.file, true)
+        self.file.sync_data()
     }
 
     fn sync_all(&self) -> io::Result<()> {
-        sync_file(&self.file, false)
+        self.file.sync_all()
     }
 }
 
@@ -168,14 +142,8 @@ impl Vfs for OsVfs {
         Ok(names)
     }
 
-    #[cfg(unix)]
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
-        File::open(dir_or_current(path))?.sync_all()
-    }
-
-    #[cfg(not(unix))]
-    fn sync_dir(&self, path: &Path) -> io::Result<()> {
-        // Windows cannot fsync a directory; NTFS journals metadata changes.
+        // Windows cannot sync a directory; see `OsVfs`.
         if dir_or_current(path).is_dir() {
             Ok(())
         } else {
@@ -196,8 +164,8 @@ impl Vfs for OsVfs {
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                // The owner text lives in a separate file: on Windows the locked
-                // file itself cannot be read by other processes.
+                // The owner text lives in a separate file: the locked file
+                // itself cannot be read by other processes.
                 let holder = fs::read_to_string(owner_path(path)).unwrap_or_default();
                 return Err(locked_error(path, &holder));
             }

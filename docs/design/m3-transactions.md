@@ -270,7 +270,7 @@ cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jitt
 
 ## 9. Step plan
 
-Each step ends green (tests, lint, clippy on three platforms, Python 3.14 and 3.15 locally), with a check-in before the next.
+Each step ends green (tests, lint, clippy, Python 3.15 on Windows), with a check-in before the next. Linux and macOS were dropped during step 4 (readme, Supported platforms).
 
 1. **Rust MVCC:** versioned keys, snapshot registry, reads at `ts`, `commit(ops, read_ts)` with validation, `last_ts` in root slot 1, format version 2, vacuum. The engine stays single-writer and `fsync`s inside the lock for now.
 2. **Storage interface v2 and the memory engine,** with both engines passing a shared engine-level test suite. Python callers move off `writer_view` and `apply`.
