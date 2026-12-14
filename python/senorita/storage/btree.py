@@ -109,6 +109,8 @@ class BTreeEngine:
             wal_segment_size=config.wal_segment_size,
             checkpoint_wal_size=config.checkpoint_wal_size,
             owner=f"pid {os.getpid()} on {socket.gethostname()}",
+            durability=config.durability,
+            sync_interval=config.sync_interval,
         )
 
     @property
@@ -120,8 +122,9 @@ class BTreeEngine:
             raise InvalidOperation("storage engine is closed")
         return _Snapshot(self._core)
 
-    def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool = True) -> int:
-        """Commit durably (``sync=False`` is not supported yet: every commit syncs)."""
+    def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool | None = None) -> int:
+        """Commit ``batch``; ``sync`` as in the storage protocol (``None``:
+        the cluster's ``durability``)."""
         ops: list[tuple[int, int, bytes | None, bytes | None]] = []
         for op in batch:
             if isinstance(op, Put):
@@ -132,7 +135,8 @@ class BTreeEngine:
                 ops.append((_DROP, op.tree, None, None))
             else:
                 ops.append((_CHECK, op.tree, op.key, None))
-        return self._core.commit(ops, read_ts)
+        durability = None if sync is None else "group" if sync else "relaxed"
+        return self._core.commit(ops, read_ts, durability)
 
     def vacuum(self) -> None:
         """Vacuum until a whole pass has run: a pass may already be under way,

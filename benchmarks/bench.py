@@ -2,12 +2,20 @@
 
 Runs the same workloads on:
 
-* ``senorita-btree``  the durable on-disk engine (fsync on every commit)
+* ``senorita-btree``  the durable on-disk engine (every commit durable when
+                      it returns; concurrent commits share syncs)
+* ``senorita-btree-relaxed`` the same engine with ``durability="relaxed"``:
+                      commits return once written and are synced every
+                      100 ms (a process crash loses nothing, a power loss
+                      up to about 100 ms)
 * ``senorita-memory`` the in-memory engine (the Python query layer alone)
 * ``sqlite``          stdlib sqlite3, records stored as JSON text, secondary
                       indexes as expression indexes on json_extract(...);
                       WAL mode with synchronous=FULL, i.e. fsync on every
-                      commit, matching Senorita's durability
+                      commit, matching Senorita's default durability
+* ``sqlite-normal``   the same with synchronous=NORMAL: in WAL mode, commits
+                      survive a process crash but not a power loss, the
+                      same trade as Senorita's relaxed mode
 
 The "concurrent inserts" workloads run single-record durable inserts from
 several threads at once: Senorita's threads share one cluster (group commit
@@ -145,10 +153,10 @@ class _SharedWriter:
 class _SqliteWriter:
     """A thread's own connection: SQLite connections are not shared."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, synchronous: str) -> None:
         # Used by one thread only, though created on another.
         self.db = sqlite3.connect(path, isolation_level=None, timeout=60, check_same_thread=False)
-        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute(f"PRAGMA synchronous={synchronous}")
 
     def insert_one(self, record: dict[str, Any]) -> None:
         self.db.execute("BEGIN IMMEDIATE")
@@ -162,13 +170,14 @@ class _SqliteWriter:
 
 
 class SqliteSystem:
-    name = "sqlite"
-
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, synchronous: str = "FULL") -> None:
+        self.name = "sqlite" if synchronous == "FULL" else f"sqlite-{synchronous.lower()}"
         self.path = path
+        self.synchronous = synchronous
         self.db = sqlite3.connect(path, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=FULL")  # fsync every commit
+        # FULL syncs every commit; NORMAL, in WAL mode, only at checkpoints.
+        self.db.execute(f"PRAGMA synchronous={synchronous}")
         self.db.execute("CREATE TABLE people (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
 
     def bulk_insert(self, records: list[dict[str, Any]]) -> None:
@@ -185,7 +194,7 @@ class SqliteSystem:
             )
 
     def writer(self) -> Writer:
-        return _SqliteWriter(self.path)
+        return _SqliteWriter(self.path, self.synchronous)
 
     @contextmanager
     def _txn(self) -> Iterator[None]:
@@ -428,8 +437,8 @@ def main(argv: list[str] | None = None) -> Report:
             "queries": args.queries,
             "seed": args.seed,
             "repeat": args.repeat,
-            "senorita_durability": "fsync on every commit (WAL, group commit)",
-            "sqlite_durability": "journal_mode=WAL, synchronous=FULL",
+            "senorita_durability": "group: durable on return, syncs shared; relaxed: 100 ms",
+            "sqlite_durability": "journal_mode=WAL, synchronous=FULL (sqlite) or NORMAL",
         },
     )
     for run in range(args.repeat):
@@ -439,8 +448,13 @@ def main(argv: list[str] | None = None) -> Report:
                 lambda base=base: SenoritaSystem(
                     "senorita-btree", senorita.open(base / "senorita", create=True)
                 ),
+                lambda base=base: SenoritaSystem(
+                    "senorita-btree-relaxed",
+                    senorita.open(base / "relaxed", create=True, durability="relaxed"),
+                ),
                 lambda: SenoritaSystem("senorita-memory", senorita.open()),
                 lambda base=base: SqliteSystem(base / "sqlite.db"),
+                lambda base=base: SqliteSystem(base / "sqlite-normal.db", "NORMAL"),
             ]
             for factory in systems:
                 sut = factory()

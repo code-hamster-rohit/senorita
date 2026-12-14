@@ -18,6 +18,8 @@ class BTreeEngine:
         wal_segment_size: int,
         checkpoint_wal_size: int,
         owner: str,
+        durability: str = "group",
+        sync_interval: float = 0.1,
     ) -> None: ...
     @property
     def closed(self) -> bool: ...
@@ -54,8 +56,10 @@ class BTreeEngine:
         self,
         ops: list[tuple[int, int, bytes | None, bytes | None]],
         read_ts: int | None = None,
+        durability: str | None = None,
     ) -> int:
-        """Commit atomically and durably; returns the commit timestamp."""
+        """Commit atomically; returns the commit timestamp. ``durability``
+        ("group" or "relaxed") overrides the engine's mode for this commit."""
     def vacuum(self, budget: int = 10_000) -> dict[str, Any]: ...
     def checkpoint(self) -> None: ...
     def check(self) -> dict[int, int]: ...

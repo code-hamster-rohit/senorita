@@ -164,7 +164,7 @@ class MemoryEngine:
 
     # --- commits ------------------------------------------------------------------------
 
-    def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool = True) -> int:
+    def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool | None = None) -> int:
         # Validate first, so a bad op cannot leave the batch half-applied.
         for op in batch:
             if isinstance(op, Put):

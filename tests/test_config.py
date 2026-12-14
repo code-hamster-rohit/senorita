@@ -74,7 +74,7 @@ def test_precedence_code_over_env_over_file(tmp_path: Path) -> None:
 
 def test_future_options_warn_but_load(tmp_path: Path) -> None:
     toml = tmp_path / "senorita.toml"
-    toml.write_text('[durability]\nmode = "group"\n', encoding="utf-8")
+    toml.write_text('[durability]\ncheckpoint_interval = "60s"\n', encoding="utf-8")
     with pytest.warns(UserWarning, match="not supported"):
         cfg = Config.load(toml)
     assert cfg == Config()
@@ -143,7 +143,20 @@ def test_cursor_idle_timeout(tmp_path: Path) -> None:
     assert Config().with_overrides(cursor_idle_timeout="500ms").cursor_idle_timeout == 0.5
 
 
-@pytest.mark.parametrize("name", ["max_txn_duration", "cursor_idle_timeout"])
+def test_durability_modes(tmp_path: Path) -> None:
+    assert (Config().durability, Config().sync_interval) == ("group", 0.1)
+    toml = tmp_path / "senorita.toml"
+    toml.write_text('[durability]\nmode = "relaxed"\nsync_interval = "250ms"\n', encoding="utf-8")
+    config = Config.load(toml)
+    assert (config.durability, config.sync_interval) == ("relaxed", 0.25)
+    assert Config.load(toml, env={"SENORITA_DURABILITY__MODE": "group"}).durability == "group"
+    with pytest.raises(ConfigurationError, match="'strict' was dropped"):
+        Config(durability="strict")  # type: ignore[arg-type]
+    with pytest.raises(ConfigurationError, match="durability must be one of"):
+        Config.load(durability="fast")
+
+
+@pytest.mark.parametrize("name", ["max_txn_duration", "cursor_idle_timeout", "sync_interval"])
 @pytest.mark.parametrize("bad", [0, -1.0, float("nan")])
 def test_durations_must_be_positive(name: str, bad: float) -> None:
     with pytest.raises(ConfigurationError, match=name):

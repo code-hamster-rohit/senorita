@@ -2,9 +2,9 @@
 
 > A modular, lightweight, secure NoSQL database library for Python. It **creates** local databases and **manages** them for their whole life. You can embed it in your application like SQLite or run it as a small server.
 
-**Status:** milestones **M0, M1 and M2 are implemented**, and **M3 is in progress** (MVCC snapshots, multi-record transactions with snapshot isolation, streaming cursors and group commit are done; the async API remains): the synchronous CRUD API for cluster, database, collection and record, on two engines, with secondary indexes, a query planner, aggregation, NDJSON import/export and a first [benchmark baseline](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
+**Status:** milestones **M0, M1 and M2 are implemented**, and **M3 is in progress** (MVCC snapshots, multi-record transactions with snapshot isolation, streaming cursors, group commit and relaxed durability are done; the async API remains): the synchronous CRUD API for cluster, database, collection and record, on two engines, with secondary indexes, a query planner, aggregation, NDJSON import/export and a first [benchmark baseline](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
 
-> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). One write batch or transaction can touch at most `cache_size` worth of pages. A transaction lives at most `max_txn_duration` (60 s by default), and a cursor expires after `cursor_idle_timeout` (10 min by default) without being read. A durable commit waits for a disk sync, which commits from other threads share (group commit), so one thread's small writes go faster batched with `insert_many` or a transaction. There is no async API yet. Queries run in Python, so they are several times slower than SQLite today (see the benchmarks).
+> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). One write batch or transaction can touch at most `cache_size` worth of pages. A transaction lives at most `max_txn_duration` (60 s by default), and a cursor expires after `cursor_idle_timeout` (10 min by default) without being read. A durable commit waits for a disk sync, which commits from other threads share (group commit), so one thread's small writes go faster batched with `insert_many` or a transaction, or with `durability="relaxed"`. There is no async API yet. Queries run in Python, so they are several times slower than SQLite today (see the benchmarks).
 
 ### Development setup
 
@@ -361,7 +361,7 @@ Tiers: **MVP** is the first usable release, **v1.0** is industry-ready, **Later*
 |---|---|---|
 | Pluggable storage engines | `memory` (tests, caches), `btree` (default, read-optimised), `lsm` (write-heavy) behind one interface | MVP (`memory`, `btree`), Later (`lsm`) |
 | Write-ahead log (WAL) | Committed data survives crashes; writes are sequential and fast | MVP |
-| Durability modes | `strict` (fsync every commit), `group` (shared fsync, the default), `relaxed` (the OS decides; for caches) | MVP |
+| Durability modes | `group` (the default: every commit is durable when it returns, and concurrent commits share one `fsync`) and `relaxed` (commits return once written, and the log is synced every `sync_interval`, 100 ms by default: a crash of the process loses nothing, a power loss about that much; for caches and logs) | MVP |
 | Automatic crash recovery | WAL replay when the cluster opens | MVP |
 | Page and record checksums | Detect torn writes and bit rot (CRC32C, hardware-accelerated) | MVP |
 | Checkpoints | Bounded WAL size and fast restarts | MVP |
@@ -701,7 +701,7 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 
 **Group commit:** the first thread that needs durability becomes the leader. It calls `fsync` once for everything appended so far, while the others wait and then return together. There is no artificial delay: batches grow automatically under load and stay at size 1 when traffic is light.
 
-> **Status (M3):** implemented. A commit appends its record while holding the engine's latch and waits for the sync after releasing it, so readers never wait for the disk, and it becomes visible once durable. Vacuum steps never wait for a sync, and eviction prefers pages whose log record is already durable. `BTreeEngine.stats()` counts `commits` and `wal_syncs`.
+> **Status (M3):** implemented. A commit appends its record while holding the engine's latch and waits for the sync after releasing it, so readers never wait for the disk, and it becomes visible once durable. Vacuum steps never wait for a sync, and eviction prefers pages whose log record is already durable. `BTreeEngine.stats()` counts `commits` and `wal_syncs`. With `durability="relaxed"`, commits return as soon as they are written, and a background thread syncs the log every `sync_interval`.
 
 **Getting syncs right on Windows**
 - **Sync with `FlushFileBuffers`.** It writes the file's data and metadata, and the NTFS log up to them.
@@ -1088,7 +1088,7 @@ These are aspirational. Measure them before claiming them.
 
 > **Baseline (M2, 2026-12-12):** [docs/benchmarks.md](docs/benchmarks.md). Durable writes run at 0.4–0.6× SQLite (`synchronous=FULL`), and reads and queries at 0.09–0.3×. The gap is mostly the Python query layer, not storage: the in-memory engine is nearly as slow on reads. None of the targets below is met yet.
 >
-> **M3 re-run (2026-12-14), after group commit:** the durable-insert target is met: with 16 writers, Senorita does 5,141 inserts/s against SQLite's 442 (11.6×). Single-threaded workloads stand at 0.16–0.59× SQLite; the other targets are not met yet.
+> **M3 re-run (2026-12-14), after group commit:** the durable-insert target is met: with 16 writers, Senorita does 5,368 inserts/s against SQLite's 546 (9.8×). Single-threaded workloads stand at 0.16–0.64× SQLite; the other targets are not met yet.
 
 - Point reads by `_id` through the Python API: within 2× of raw LMDB through its Python binding.
 - Durable inserts (`fsync` on commit, 16 concurrent writers): higher throughput than SQLite with `synchronous=FULL` in WAL mode.
@@ -1109,7 +1109,7 @@ The problems this project will hit, and how to solve each one.
 | The GIL blocks parallelism | CPython runs one thread of Python code at a time | Release the GIL for real engine work, not for microsecond reads; support free-threaded CPython; server mode for many processes |
 | Per-record Python–Rust overhead | Each crossing costs about a microsecond | Batch APIs, batched cursors, filtering in Rust |
 | Building Python dicts is expensive | Every record turns into many Python objects | Lazy decoding, projection pushdown, `raw=True` record views |
-| `fsync` caps write throughput | One flush per commit takes 0.1–10 ms | Group commit; `durability="group"` by default |
+| `fsync` caps write throughput | One flush per commit takes 0.1–10 ms | Group commit (`durability="group"`, the default); `durability="relaxed"` where losing the last ~100 ms to a power loss is acceptable |
 | Full scans evict hot data | LRU caches are not scan-resistant | CLOCK-Pro or S3-FIFO eviction; scans bypass the hot set |
 | Hot records under heavy contention | Many writers update the same record | Internal retry for single-record operators; advise sharding counters into N sub-records |
 | Deep pagination is slow | `skip(n)` reads n records first | Keyset pagination with `after=` tokens |
@@ -1295,7 +1295,8 @@ cache_size = "64MiB"             # also the most one write batch can touch
 compression = "lz4"              # "none" | "lz4" | "zstd"
 
 [durability]
-mode = "group"                   # "strict" | "group" | "relaxed"
+mode = "group"                   # "group" | "relaxed"
+sync_interval = "100ms"          # relaxed mode: how often the log is synced
 wal_segment_size = "64MiB"
 checkpoint_interval = "60s"
 checkpoint_wal_size = "1GiB"     # also checkpoint when this much WAL has accumulated

@@ -237,11 +237,15 @@ def test_killed_processes_never_lose_acknowledged_writes(tmp_path: Path) -> None
             next_id = len(ids)
 
 
+@pytest.mark.parametrize("durability", ["group", "relaxed"])
 def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes(
-    tmp_path: Path,
+    tmp_path: Path, durability: str
 ) -> None:
-    """Group commit: four threads commit at once and share log syncs. A kill
-    at a random moment must still lose no write a thread was told was durable."""
+    """Four threads commit at once: with group commit they share log syncs,
+    relaxed ones don't wait for a sync at all. A kill at a random moment must
+    lose no acknowledged write either way: a relaxed commit returns only once
+    its record is in the operating system's file cache, which outlives the
+    process (only a power loss could take it)."""
     rounds = int(os.environ.get("SENORITA_KILL_ROUNDS", "6"))
     threads = 4
     path = tmp_path / "c"
@@ -249,7 +253,7 @@ def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes
     for round_no in range(rounds):
         first = round_no * 1_000_000  # each round its own ids
         proc = subprocess.Popen(
-            [sys.executable, str(WORKER), str(path), str(first), str(threads)],
+            [sys.executable, str(WORKER), str(path), str(first), str(threads), durability],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -275,3 +279,20 @@ def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes
             assert not lost, f"round {round_no}: acknowledged writes lost: {lost[:5]}"
             # At most one write in flight per thread was durable but not printed.
             assert len(present) <= len(acked) + threads, f"round {round_no}"
+
+
+def test_relaxed_durability(tmp_path: Path) -> None:
+    path = tmp_path / "c"
+    config = DISK_CONFIG.with_overrides(durability="relaxed", sync_interval="20ms")
+    with senorita.open(path, create=True, config=config) as cluster:
+        coll = cluster["db"]["c"]
+        before = cluster._engine.stats()  # type: ignore[attr-defined]
+        for i in range(50):
+            coll.insert_one({"_id": i})
+        assert coll.count() == 50  # visible as soon as each insert returns
+        after = cluster._engine.stats()  # type: ignore[attr-defined]
+        # Commits don't wait for syncs: the background flusher syncs them.
+        commits = after["commits"] - before["commits"]
+        assert after["wal_syncs"] - before["wal_syncs"] < commits
+    with open_disk(path) as cluster:  # closing synced everything
+        assert cluster["db"]["c"].count() == 50

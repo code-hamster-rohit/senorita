@@ -21,6 +21,9 @@
 //!   the log sync after releasing it (group commit): readers never wait for
 //!   the disk, and commits that arrive meanwhile share one sync. A commit
 //!   becomes visible once it is durable.
+//! * A **relaxed** commit ([`Durability::Relaxed`]) returns, and is visible,
+//!   as soon as its WAL record is written; a background thread syncs the log
+//!   at least every [`EngineOptions::sync_interval`].
 //! * The cluster directory is locked with an OS lock for as long as the
 //!   engine is open.
 
@@ -32,6 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
 };
+use std::time::Duration;
 
 use crate::btree::BTree;
 use crate::error::{Error, Result};
@@ -43,9 +47,12 @@ use crate::vfs::{Vfs, VfsLock};
 pub use crate::mvcc::Ts;
 pub use vacuum::VacuumReport;
 
+mod flusher;
 #[cfg(test)]
 mod tests;
 mod vacuum;
+
+use flusher::Flusher;
 
 pub type TreeId = u64;
 pub type SnapshotId = u64;
@@ -65,6 +72,11 @@ pub struct EngineOptions {
     pub store: StoreOptions,
     /// Checkpoint automatically once the WAL holds this many bytes.
     pub checkpoint_wal_size: u64,
+    /// When [`Engine::commit`] returns.
+    pub durability: Durability,
+    /// How often the log is synced in the background after relaxed commits:
+    /// about the most of them a power loss can lose.
+    pub sync_interval: Duration,
 }
 
 impl Default for EngineOptions {
@@ -72,8 +84,23 @@ impl Default for EngineOptions {
         Self {
             store: StoreOptions::default(),
             checkpoint_wal_size: 1 << 30,
+            durability: Durability::Group,
+            sync_interval: Duration::from_millis(100),
         }
     }
+}
+
+/// When a commit returns (design doc section 5.7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Durability {
+    /// Once its WAL record is durable; concurrent commits share syncs.
+    #[default]
+    Group,
+    /// As soon as its WAL record is written to the operating system. The
+    /// log is synced in the background at least every
+    /// [`EngineOptions::sync_interval`]: a crash of the process loses
+    /// nothing, a power loss about the last interval of commits.
+    Relaxed,
 }
 
 /// One write in a batch.
@@ -201,6 +228,8 @@ struct DirEntry {
 const NO_TREE: DirEntry = DirEntry { ts: 0, root: None };
 
 pub struct Engine {
+    /// First, so it stops before the store and the lock go.
+    flusher: Flusher,
     store: Store,
     /// Structure latch: reads share it; commits, vacuum and checkpoints hold
     /// it alone while they change pages.
@@ -341,7 +370,9 @@ impl Engine {
         // Every recovered commit is durable. Snapshots do not survive a
         // restart, so no read may go back before this point.
         let last = pager.root(TIMESTAMP_SLOT);
+        let flusher = Flusher::start(Arc::clone(store.wal()), options.sync_interval)?;
         Ok(Self {
+            flusher,
             store,
             latch: RwLock::new(()),
             directory_cache: Mutex::new(HashMap::new()),
@@ -566,7 +597,24 @@ impl Engine {
     /// never wait for the disk. The commit becomes visible, and this returns,
     /// once it is durable. Pending (appended, not yet durable) commits count
     /// for conflicts: first committer wins.
+    ///
+    /// The engine's [`EngineOptions::durability`] decides when this returns;
+    /// [`Engine::commit_with`] chooses per commit.
     pub fn commit(&self, ops: &[Op], read_ts: Option<Ts>) -> Result<Ts> {
+        self.commit_with(ops, read_ts, self.options.durability)
+    }
+
+    /// [`Engine::commit`], returning as `durability` says. A relaxed commit
+    /// is visible at once. It also makes visible every commit before it,
+    /// durable or not, so mixing modes relaxes visibility for everyone
+    /// (never durability: a [`Durability::Group`] commit still returns only
+    /// once durable).
+    pub fn commit_with(
+        &self,
+        ops: &[Op],
+        read_ts: Option<Ts>,
+        durability: Durability,
+    ) -> Result<Ts> {
         let latch = write(&self.latch);
         if let Some(read_ts) = read_ts {
             self.check_ts(read_ts)?;
@@ -584,7 +632,13 @@ impl Engine {
             let pending = (self.last_ts(), self.store.wal().next_lsn());
             drop(latch);
             if winner > self.visible_ts() {
-                self.publish(pending.0, pending.1)?;
+                match durability {
+                    Durability::Group => self.publish(pending.0, pending.1)?,
+                    // Relaxed: visible without waiting for a sync.
+                    Durability::Relaxed => {
+                        self.visible_ts.fetch_max(pending.0, Ordering::AcqRel);
+                    }
+                }
             }
             return Err(conflict(&what, winner, read_ts));
         }
@@ -607,8 +661,18 @@ impl Engine {
         }
         self.last_ts.store(commit_ts, Ordering::Release);
         self.commits.fetch_add(1, Ordering::Relaxed);
-        drop(latch);
-        self.publish(commit_ts, end)?;
+        match durability {
+            Durability::Group => {
+                drop(latch);
+                self.publish(commit_ts, end)?;
+            }
+            Durability::Relaxed => {
+                // Visible at once; the flusher makes it durable soon.
+                self.visible_ts.fetch_max(commit_ts, Ordering::AcqRel);
+                self.flusher.wanted();
+                drop(latch);
+            }
+        }
         self.maybe_checkpoint()?;
         Ok(commit_ts)
     }

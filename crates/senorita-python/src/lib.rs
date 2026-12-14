@@ -14,7 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use senorita_core::Error;
-use senorita_core::engine::{Engine, EngineOptions, KeyRange, Op, Reader};
+use senorita_core::engine::{Durability, Engine, EngineOptions, KeyRange, Op, Reader};
 use senorita_core::pager::PagerOptions;
 use senorita_core::store::StoreOptions;
 use senorita_core::vfs::OsVfs;
@@ -210,6 +210,16 @@ fn read<T: Send>(
     py.detach(|| read(&engine.reader()))
 }
 
+fn parse_durability(name: &str) -> PyResult<Durability> {
+    match name {
+        "group" => Ok(Durability::Group),
+        "relaxed" => Ok(Durability::Relaxed),
+        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "unknown durability {other:?}; use \"group\" or \"relaxed\""
+        ))),
+    }
+}
+
 fn small_limit(limit: Option<usize>) -> bool {
     limit.is_some_and(|n| n <= SMALL_READ)
 }
@@ -225,7 +235,10 @@ fn bytes_list<'py>(py: Python<'py>, rows: Vec<(Vec<u8>, Vec<u8>)>) -> PyResult<B
 #[pymethods]
 impl PyEngine {
     #[new]
-    #[pyo3(signature = (path, *, create, page_size, cache_pages, wal_segment_size, checkpoint_wal_size, owner))]
+    #[pyo3(signature = (
+        path, *, create, page_size, cache_pages, wal_segment_size, checkpoint_wal_size, owner,
+        durability = "group", sync_interval = 0.1,
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -236,7 +249,18 @@ impl PyEngine {
         wal_segment_size: u64,
         checkpoint_wal_size: u64,
         owner: String,
+        durability: &str,
+        sync_interval: f64,
     ) -> PyResult<Self> {
+        let durability = parse_durability(durability)?;
+        let sync_interval = std::time::Duration::try_from_secs_f64(sync_interval)
+            .ok()
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "sync_interval must be a positive number of seconds, got {sync_interval}"
+                ))
+            })?;
         let options = EngineOptions {
             store: StoreOptions {
                 pager: PagerOptions {
@@ -248,6 +272,8 @@ impl PyEngine {
                 },
             },
             checkpoint_wal_size,
+            durability,
+            sync_interval,
         };
         let engine = py
             .detach(|| Engine::open(Arc::new(OsVfs::new()), &path, options, create, &owner))
@@ -362,15 +388,23 @@ impl PyEngine {
             .is_ok_and(|engine| engine.release(snapshot_id))
     }
 
-    /// Commit a batch atomically and durably; returns its commit timestamp.
-    /// Each op is (0, tree, key, value) for put, (1, tree, key, None) for
-    /// delete, (2, tree, None, None) for drop or (3, tree, key, None) for a
-    /// check (validated, never written). With `read_ts` (the batch's
-    /// snapshot), raises WriteConflict if a later commit wrote one of its
-    /// keys; None skips that check.
-    #[pyo3(signature = (ops, read_ts = None))]
-    fn commit(&self, py: Python<'_>, ops: Vec<RawOp>, read_ts: Option<u64>) -> PyResult<u64> {
+    /// Commit a batch atomically; returns its commit timestamp. Each op is
+    /// (0, tree, key, value) for put, (1, tree, key, None) for delete,
+    /// (2, tree, None, None) for drop or (3, tree, key, None) for a check
+    /// (validated, never written). With `read_ts` (the batch's snapshot),
+    /// raises WriteConflict if a later commit wrote one of its keys; None
+    /// skips that check. `durability` ("group": return once durable, or
+    /// "relaxed": once written) overrides the engine's mode for this commit.
+    #[pyo3(signature = (ops, read_ts = None, durability = None))]
+    fn commit(
+        &self,
+        py: Python<'_>,
+        ops: Vec<RawOp>,
+        read_ts: Option<u64>,
+        durability: Option<&str>,
+    ) -> PyResult<u64> {
         let engine = self.engine()?;
+        let durability = durability.map(parse_durability).transpose()?;
         let ops = ops
             .into_iter()
             .map(|(kind, tree, key, value)| match (kind, key, value) {
@@ -383,7 +417,11 @@ impl PyEngine {
                 ))),
             })
             .collect::<PyResult<Vec<_>>>()?;
-        py.detach(|| engine.commit(&ops, read_ts)).map_err(to_py)
+        py.detach(|| match durability {
+            Some(durability) => engine.commit_with(&ops, read_ts, durability),
+            None => engine.commit(&ops, read_ts),
+        })
+        .map_err(to_py)
     }
 
     /// Remove versions no snapshot can read, looking at about `budget` of

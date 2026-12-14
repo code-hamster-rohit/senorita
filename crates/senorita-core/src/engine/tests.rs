@@ -25,6 +25,7 @@ fn options() -> EngineOptions {
             },
         },
         checkpoint_wal_size: 256 * 1024,
+        ..EngineOptions::default()
     }
 }
 
@@ -1271,4 +1272,110 @@ fn crashes_during_concurrent_commits_keep_a_prefix_of_them() {
         // key, so N recovered commits hold exactly N keys.
         assert_eq!(recovered.len() as u64, engine.last_ts(), "seed {seed}");
     }
+}
+
+// --- relaxed durability ------------------------------------------------------------------
+
+/// Relaxed commits, with a short background sync interval.
+fn relaxed() -> EngineOptions {
+    EngineOptions {
+        durability: Durability::Relaxed,
+        sync_interval: std::time::Duration::from_millis(20),
+        ..options()
+    }
+}
+
+fn open_with(vfs: &MemVfs, options: EngineOptions) -> Engine {
+    Engine::open(Arc::new(vfs.clone()), dir(), options, true, "test").unwrap()
+}
+
+#[test]
+fn relaxed_commits_return_before_their_sync_and_the_flusher_syncs_them() {
+    let vfs = MemVfs::new();
+    let engine = open_with(&vfs, relaxed());
+    let wal = Arc::clone(engine.store.wal());
+    let held = HeldSyncs::new(&vfs);
+    // Returns, and is visible, although no sync can complete.
+    let ts = commit(&engine, &[put(1, "a", "1")]);
+    assert_eq!(engine.visible_ts(), ts);
+    assert_eq!(get(&engine, 1, "a", None).as_deref(), Some("1"));
+    assert!(wal.durable_lsn() < wal.next_lsn());
+    drop(held);
+    wait_until("the flusher syncs the log", || {
+        wal.durable_lsn() == wal.next_lsn()
+    });
+}
+
+#[test]
+fn a_relaxed_loser_does_not_wait_for_the_winners_sync() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap(); // durable by default
+    let base = commit(&engine, &[put(1, "a", "0")]);
+    let snapshot = engine.snapshot();
+    std::thread::scope(|s| {
+        let held = HeldSyncs::new(&vfs);
+        let engine = &engine;
+        let winner = s.spawn(move || engine.commit(&[put(1, "a", "winner")], Some(snapshot.ts)));
+        wait_until("the winner is appended", || engine.last_ts() == base + 1);
+        // The relaxed loser reports its conflict at once, and makes the
+        // winner visible without a sync.
+        let err = engine
+            .commit_with(
+                &[put(1, "a", "loser")],
+                Some(snapshot.ts),
+                Durability::Relaxed,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::WriteConflict(_)), "{err}");
+        assert_eq!(engine.visible_ts(), base + 1);
+        // The winner itself still returns only once durable.
+        assert!(!winner.is_finished());
+        drop(held);
+        assert_eq!(winner.join().unwrap().unwrap(), base + 1);
+    });
+    engine.release(snapshot.id);
+}
+
+#[test]
+fn a_power_cut_loses_only_the_unsynced_relaxed_commits() {
+    let vfs = MemVfs::new();
+    let engine = open_with(&vfs, relaxed());
+    let wal = Arc::clone(engine.store.wal());
+    for i in 0..5 {
+        commit(&engine, &[put(1, &format!("k{i}"), "v")]);
+    }
+    wait_until("the flusher syncs them", || {
+        wal.durable_lsn() == wal.next_lsn()
+    });
+    let held = HeldSyncs::new(&vfs);
+    for i in 5..10 {
+        commit(&engine, &[put(1, &format!("k{i}"), "v")]);
+    }
+    // The power goes out before the next background sync completes.
+    vfs.crash(Crash::LoseUnsynced);
+    drop(held); // the flusher's sync now fails on the dead handle, and it stops
+    drop(engine);
+    let engine = open(&vfs, false).unwrap();
+    assert_eq!(keys(&engine, 1), ["k0", "k1", "k2", "k3", "k4"]);
+    engine.check().unwrap();
+}
+
+#[test]
+fn relaxed_commits_survive_a_crash_of_the_process() {
+    // A process that dies keeps what it wrote to the operating system: here,
+    // no simulated power cut, and no background sync either.
+    let vfs = MemVfs::new();
+    let options = EngineOptions {
+        sync_interval: std::time::Duration::from_secs(3600),
+        ..relaxed()
+    };
+    let engine = open_with(&vfs, options);
+    let syncs = vfs.sync_count();
+    for i in 0..10 {
+        commit(&engine, &[put(1, &format!("k{i:02}"), "v")]);
+    }
+    assert_eq!(vfs.sync_count(), syncs, "relaxed commits wait for no sync");
+    drop(engine); // no close, so no checkpoint
+    let engine = open(&vfs, false).unwrap();
+    assert_eq!(keys(&engine, 1).len(), 10);
 }

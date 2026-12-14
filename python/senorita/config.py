@@ -30,7 +30,8 @@ _SIZE_FIELDS = (
     "checkpoint_wal_size",
     "max_write_set",
 )
-_DURATION_FIELDS = ("max_txn_duration", "cursor_idle_timeout")
+_DURATION_FIELDS = ("max_txn_duration", "cursor_idle_timeout", "sync_interval")
+_DURABILITY_MODES = ("group", "relaxed")
 _NAIVE_POLICIES = ("reject", "utc")
 _MAX_DEPTH_CAP = 500  # keeps recursive encoders well inside Python's recursion limit
 
@@ -106,6 +107,8 @@ _SCHEMA: dict[tuple[str, str], tuple[str, Callable[[Any], Any]]] = {
     ("storage", "cache_size"): ("cache_size", parse_size),
     ("durability", "wal_segment_size"): ("wal_segment_size", parse_size),
     ("durability", "checkpoint_wal_size"): ("checkpoint_wal_size", parse_size),
+    ("durability", "mode"): ("durability", _parse_str),
+    ("durability", "sync_interval"): ("sync_interval", parse_duration),
     ("transactions", "max_write_set"): ("max_write_set", parse_size),
     ("transactions", "max_txn_duration"): ("max_txn_duration", parse_duration),
     ("limits", "max_record_size"): ("max_record_size", parse_size),
@@ -127,6 +130,14 @@ class Config:
     wal_segment_size: int = 64 * 2**20
     #: Checkpoint automatically once the WAL holds this much.
     checkpoint_wal_size: int = 2**30
+    #: When a commit returns: ``"group"`` once it is durable (concurrent
+    #: commits share syncs), ``"relaxed"`` as soon as it is written, with the
+    #: log synced in the background every ``sync_interval``. Relaxed commits
+    #: survive a crash of the process; a power loss can lose about the last
+    #: ``sync_interval`` of them.
+    durability: Literal["group", "relaxed"] = "group"
+    #: Seconds between background syncs of relaxed commits.
+    sync_interval: float = 0.1
     #: Bytes of writes one transaction may stage before ``TransactionTooLarge``.
     max_write_set: int = 64 * 2**20
     #: Seconds a transaction may stay open: then it expires (``TransactionExpired``)
@@ -166,6 +177,17 @@ class Config:
             raise ConfigurationError("max_record_size must be positive")
         if not 1 <= self.max_nesting_depth <= _MAX_DEPTH_CAP:
             raise ConfigurationError(f"max_nesting_depth must be between 1 and {_MAX_DEPTH_CAP}")
+        mode: str = self.durability  # any string, if the caller ignored the type
+        if mode not in _DURABILITY_MODES:
+            hint = (
+                "; 'strict' was dropped: 'group' already makes every commit durable before "
+                "it returns"
+                if mode == "strict"
+                else ""
+            )
+            raise ConfigurationError(
+                f"durability must be one of {_DURABILITY_MODES}, got {mode!r}{hint}"
+            )
         if self.naive_datetime not in _NAIVE_POLICIES:
             raise ConfigurationError(f"naive_datetime must be one of {_NAIVE_POLICIES}")
 

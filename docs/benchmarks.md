@@ -10,11 +10,13 @@ Where Senorita stands, measured on one machine. Two runs so far: the M2 baseline
 
 | System | What it is | Durability |
 |---|---|---|
-| `senorita-btree` | Senorita's on-disk engine (Rust storage, Python query layer) | `fsync` on every commit (WAL, group commit) |
+| `senorita-btree` | Senorita's on-disk engine (Rust storage, Python query layer) | Every commit durable when it returns; concurrent commits share one `fsync` (group commit, M3) |
+| `senorita-btree-relaxed` | The same engine with `durability="relaxed"` (M3 run only) | Commits return once written; the log is synced every 100 ms |
 | `senorita-memory` | Senorita's in-memory engine: the Python query layer with no disk I/O | none (memory only) |
 | `sqlite` | Python's built-in `sqlite3`. Records are JSON text; secondary indexes are expression indexes on `json_extract(...)` | `journal_mode=WAL`, `synchronous=FULL`: `fsync` on every commit |
+| `sqlite-normal` | The same with `synchronous=NORMAL` (M3 run only) | In WAL mode, `fsync` only at checkpoints: commits survive a process crash, not a power loss |
 
-`senorita-btree` and `sqlite` use the **same durability**: every acknowledged commit is synced to disk. The `senorita-memory` column isolates the cost of Senorita's Python query layer.
+`senorita-btree` and `sqlite` use the **same durability**: every acknowledged commit is synced to disk. `senorita-btree-relaxed` and `sqlite-normal` make the same trade as each other: a crash of the process loses nothing, a power loss may lose recent commits. The `senorita-memory` column isolates the cost of Senorita's Python query layer.
 
 ## Environment
 
@@ -31,41 +33,54 @@ Where Senorita stands, measured on one machine. Two runs so far: the M2 baseline
 | Senorita settings | defaults: 16 KiB pages, 64 MiB cache |
 | Runs | 5 per date, each on fresh data |
 
-## M3 re-run (2026-12-14): group commit
+## M3 re-run (2026-12-14): group commit and relaxed durability
+
+Two more systems join this run: `senorita-btree-relaxed`, the btree engine with `durability="relaxed"` (commits return once written; the log is synced every 100 ms, so a crash of the process loses nothing and a power loss about the last 100 ms), and `sqlite-normal`, SQLite in WAL mode with `synchronous=NORMAL` (commits survive a process crash, not a power loss: the same trade).
 
 ### Concurrent durable inserts
 
-Single-record inserts, each its own durable commit, from several threads at once: 500 inserts per row, split between the threads. Senorita's threads share one cluster; SQLite's each have their own connection. Median ops/s over 5 runs, with median p50 and p99 latencies.
+Single-record inserts, each its own commit, from several threads at once: 500 inserts per row, split between the threads. Senorita's threads share one cluster; SQLite's each have their own connection. Median ops/s over 5 runs, with median p50 and p99 latencies.
 
 | Writers | senorita-btree ops/s | p50 · p99 | sqlite ops/s | p50 · p99 | btree ÷ sqlite |
 |---|---|---|---|---|---|
-| 1 | 1,893 | 450 µs · 946 µs | 3,193 | 291 µs · 580 µs | 0.59 |
-| 2 | 3,409 | 540 µs · 1.2 ms | 2,409 | 289 µs · 837 µs | 1.4 |
-| 4 | 4,437 | 833 µs · 1.6 ms | 2,129 | 297 µs · 2.1 ms | 2.1 |
-| 8 | 5,046 | 1.3 ms · 4.3 ms | 1,457 | 357 µs · 111 ms | 3.5 |
-| 16 | 5,141 | 2.4 ms · 8.7 ms | 442 | 547 µs · 656 ms | 11.6 |
+| 1 | 2,044 | 448 µs · 876 µs | 3,204 | 289 µs · 564 µs | 0.64 |
+| 2 | 3,471 | 533 µs · 973 µs | 2,583 | 288 µs · 1.1 ms | 1.3 |
+| 4 | 4,430 | 792 µs · 1.7 ms | 2,058 | 292 µs · 1.7 ms | 2.2 |
+| 8 | 5,038 | 1.3 ms · 6.9 ms | 1,390 | 347 µs · 113 ms | 3.6 |
+| 16 | 5,368 | 2.3 ms · 6.8 ms | 546 | 476 µs · 439 ms | 9.8 |
 
-### Every workload, M2 and M3
+The same in relaxed mode, against SQLite with `synchronous=NORMAL`:
 
-Median ops/s over 5 runs.
+| Writers | senorita-btree-relaxed ops/s | p50 · p99 | sqlite-normal ops/s | p50 · p99 | relaxed ÷ normal |
+|---|---|---|---|---|---|
+| 1 | 6,056 | 150 µs · 327 µs | 23,713 | 39 µs · 78 µs | 0.26 |
+| 2 | 5,458 | 315 µs · 986 µs | 10,360 | 37 µs · 1.7 ms | 0.53 |
+| 4 | 5,239 | 732 µs · 2.2 ms | 7,634 | 38 µs · 562 µs | 0.69 |
+| 8 | 5,266 | 1.3 ms · 5.0 ms | 3,323 | 51 µs · 43 ms | 1.6 |
+| 16 | 5,237 | 2.6 ms · 10 ms | 645 | 83 µs · 332 ms | 8.1 |
 
-| Workload | btree M2 | btree M3 | memory M2 | memory M3 | sqlite M3 | btree ÷ sqlite (M3) |
-|---|---|---|---|---|---|---|
-| Bulk insert (1,000 records per transaction) | 11,717 | 23,454 | 52,176 | 46,203 | 103,896 | 0.23 |
-| Single insert, durable | 1,890 | 1,893 | 17,908 | 11,307 | 3,193 | 0.59 |
-| Point read by `_id` | 7,087 | 7,880 | 10,337 | 8,518 | 49,606 | 0.16 |
-| Update by `_id`, durable (`$inc`) | 827 | 866 | 3,394 | 2,862 | 1,940 | 0.45 |
-| Indexed equality (about 2,500 matching records) | 10 | 26 | 34 | 28 | 52 | 0.50 |
-| Indexed range, sorted, limit 50 | 409 | 799 | 927 | 842 | 4,573 | 0.17 |
-| Full scan with a filter (unindexed field) | 3 | 3 | 3 | 3 | 14 | 0.21 |
-| Group by (`$group` with `$count` and `$avg`) | 4 | 4 | 4 | 4 | 12 | 0.33 |
+### Every workload
+
+Median ops/s over 5 runs; the first column is the M2 baseline, the others are this run.
+
+| Workload | btree (M2) | btree | btree relaxed | memory | sqlite | sqlite NORMAL | btree ÷ sqlite |
+|---|---|---|---|---|---|---|---|
+| Bulk insert (1,000 records per transaction) | 11,717 | 23,946 | 25,706 | 45,942 | 117,167 | 132,446 | 0.20 |
+| Single insert (one commit each) | 1,890 | 2,044 | 6,056 | 11,530 | 3,204 | 23,713 | 0.64 |
+| Point read by `_id` | 7,087 | 8,153 | 8,194 | 8,142 | 51,152 | 50,005 | 0.16 |
+| Update by `_id` (`$inc`, one commit each) | 827 | 944 | 1,682 | 2,815 | 2,114 | 5,046 | 0.45 |
+| Indexed equality (about 2,500 matching records) | 10 | 26 | 27 | 28 | 52 | 53 | 0.50 |
+| Indexed range, sorted, limit 50 | 409 | 776 | 790 | 842 | 4,686 | 4,693 | 0.17 |
+| Full scan with a filter (unindexed field) | 3 | 3 | 3 | 3 | 14 | 15 | 0.21 |
+| Group by (`$group` with `$count` and `$avg`) | 4 | 4 | 4 | 4 | 12 | 12 | 0.33 |
 
 ### What the M3 numbers say
 
-1. **Group commit scales durable writes with threads; SQLite's fall.** From 1 to 16 writers, Senorita goes from 1,893 to 5,141 inserts/s, while SQLite drops from 3,193 to 442: it lets one writer in at a time, each commit waits for its own `fsync`, and the others sleep on the lock (its p99 reaches 656 ms). At 16 writers Senorita is 11.6× faster, which meets the readme's target for this workload (section 9.4).
-2. **The ceiling is above the disk now.** Without the disk, the memory engine tops out near 11,000 inserts/s at any thread count: that is the Python layer's ceiling under the GIL. The engine alone, measured in Rust, commits 7,100 times a second from 16 threads, about four commits per sync. What limits the batch is the work done under the engine's latch, about 55 µs per commit with 16 KiB pages, most of it writing whole page images to the log.
-3. **A Windows detail cost half of that.** The first run of this benchmark showed no grouping at all: Windows serializes I/O on one file handle, so each commit's log sync held up the next commit's append. Syncing through a second handle fixed it (16 writers: 2,764 to 5,141 inserts/s).
-4. **Queries got faster, single operations a little slower.** Indexed queries run 2–2.6× faster than in M2 (in-place node searches, streaming with early stop). But each operation now runs as a transaction on its own snapshot, so a single read or write costs more Python work: the memory engine shows it, with single inserts down from 17,908 to 11,307 and point reads from 10,337 to 8,518. Moving per-operation work into Rust is meant to win that back.
+1. **Group commit scales durable writes with threads; SQLite's fall.** From 1 to 16 writers, Senorita goes from 2,044 to 5,368 inserts/s, while SQLite drops from 3,204 to 546: it lets one writer in at a time, each commit waits for its own `fsync`, and the others sleep on the lock (its p99 reaches 439 ms). At 16 writers Senorita is 9.8× faster, which meets the readme's target for this workload (section 9.4).
+2. **Relaxed mode triples a single thread's writes:** 6,056 inserts/s and 1,682 updates/s, against 2,044 and 944 when every commit waits for its sync. SQLite with `synchronous=NORMAL` is still 3.9× faster single-threaded, so the gap there is per-insert work, not the disk. From 8 writers on, both Senorita modes are ahead of `sqlite-normal`, whose writers queue on its lock.
+3. **The ceiling is above the disk now.** From 8 writers on, both modes run at about the same 5,000–5,400 inserts/s, so syncs no longer limit them. Without the disk, the memory engine tops out near 11,000 inserts/s at any thread count: that is the Python layer's ceiling under the GIL. The engine alone, measured in Rust, commits 7,100 times a second from 16 threads. What limits it is the work done under the engine's latch, about 55 µs per commit with 16 KiB pages, most of it writing whole page images to the log.
+4. **A Windows detail cost half of that.** The first run of this benchmark showed no grouping at all, and 16 writers managed only 2,764 inserts/s: Windows serializes I/O on one file handle, so each commit's log sync held up the next commit's append. Syncing through a second handle fixed it.
+5. **Queries got faster, single operations a little slower.** Indexed queries run 2–2.6× faster than in M2 (in-place node searches, streaming with early stop). But each operation now runs as a transaction on its own snapshot, so a single read or write costs more Python work: the memory engine shows it, with single inserts down from 17,908 to 11,530 and point reads from 10,337 to 8,142. Moving per-operation work into Rust is meant to win that back.
 
 ## M2 baseline (2026-12-12)
 

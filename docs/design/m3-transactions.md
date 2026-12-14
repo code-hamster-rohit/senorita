@@ -1,6 +1,6 @@
 # M3 design: MVCC, transactions, group commit and async
 
-**Status:** steps 1–5 (Rust MVCC, storage interface v2, transactions, streaming and snapshot lifetimes, group commit) are implemented; step 6 is to do. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
+**Status:** steps 1–6 (Rust MVCC, storage interface v2, transactions, streaming and snapshot lifetimes, group commit, relaxed durability) are implemented; step 7 (async) is to do. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
 
 ## 1. Goals and exit criteria
 
@@ -168,8 +168,25 @@ checkpoint if the WAL passed checkpoint_wal_size (takes the latch again)
 - **Stats:** `BTreeEngine.stats()` reports `commits` and `wal_syncs`.
 - **Tests (Rust):** the test VFS can now hold and count syncs, and it serializes I/O per handle as Windows does, so the group commit test fails (it did, when tried) if syncs ever share the append handle again. Eight concurrent commits share at most two syncs. A commit stuck in its sync is invisible to reads and new snapshots, a conflicting commit fails only once the stuck one is visible, and a disjoint commit is appended meanwhile. A failed sync fails every pending commit, and none becomes visible. Vacuum steps make no sync. Checkpoints run every 3 ms while four threads commit, on the real file system; back to back, they starved the committers, because Windows' SRW locks don't queue waiting writers fairly. Crashes during concurrent commits keep exactly a prefix of the commits. Eviction passes over unsynced pages.
 - **Tests (Python):** the process-kill test gains a variant with four writer threads in the killed process. 200 rounds lost no acknowledged write.
-- **Benchmarks** ([docs/benchmarks.md](../benchmarks.md)): durable single-record inserts from 1, 2, 4, 8 and 16 threads run at 1,893, 3,409, 4,437, 5,046 and 5,141 per second. SQLite falls from 3,193 to 442, since it lets one writer in at a time and each commit waits for its own `fsync`. At 16 writers that is 11.6× SQLite, which meets the readme's v1.0 target for this workload.
+- **Benchmarks** ([docs/benchmarks.md](../benchmarks.md)): durable single-record inserts from 1, 2, 4, 8 and 16 threads run at 2,044, 3,471, 4,430, 5,038 and 5,368 per second. SQLite falls from 3,204 to 546, since it lets one writer in at a time and each commit waits for its own `fsync`. At 16 writers that is 9.8× SQLite, which meets the readme's v1.0 target for this workload.
 - **Not in this step:** fuzzy checkpoints, and the readme's durability modes. `relaxed` (publish without waiting for the sync) is the next step.
+
+### 5.7 Relaxed durability (step 6)
+
+Group commit makes durable writes from many threads fast, but a single thread still waits for one `fsync` per commit (about 2,000 commits/s on the benchmark machine). Some workloads would rather trade a little durability for speed: caches, logs, metrics, session stores. MongoDB's default on a single server is such a trade: it acknowledges a write before syncing its journal, then syncs every 100 ms.
+
+- **Two modes,** chosen per cluster: `[durability] mode = "group"` (the default) or `"relaxed"`. The readme's third mode, `strict` (one `fsync` per commit, never shared), is dropped: with group commit every commit is already durable before it returns, so `strict` would only add cost.
+- **What `relaxed` promises.** A commit returns, and is visible, as soon as its WAL record is written to the operating system, without waiting for a sync. A background thread syncs the log at least every `[durability] sync_interval` (default `100ms`). A crash of the process loses nothing, because the record is already in Windows' file cache. A power loss or an OS crash can lose about the last `sync_interval` of acknowledged commits; recovery still yields a consistent prefix of the commits. Readers may see a commit that a power loss then erases.
+- **Engine:** `commit_with(ops, read_ts, Durability)`, where `commit()` means `Group`. A relaxed commit publishes its timestamp right after appending, without the sync. If it conflicts with a commit that isn't visible yet, it makes that commit visible without waiting for a sync. A commit that does wait for its sync still never returns before it is durable, even when relaxed commits made it visible earlier. `close()` and checkpoints sync the whole log, as before.
+- **The flusher** is one thread per engine, started when the engine opens, so a failure to start it surfaces there. It wakes every `sync_interval` and syncs only if relaxed commits were appended since its last sync; it stops when the engine is dropped. A failed sync marks the WAL failed, as any failed sync does: the next commit reports it.
+- **Python:** `Config.durability` (`"group"` or `"relaxed"`) and `Config.sync_interval`, from `[durability] mode` and `sync_interval` or `SENORITA_DURABILITY__MODE` and `SENORITA_DURABILITY__SYNC_INTERVAL`. The memory engine has nothing to sync and ignores them.
+- **Tests:** a relaxed commit returns and is visible while syncs are held. The flusher makes it durable within the interval. A simulated power cut after relaxed commits recovers a prefix of them. Dropping the engine stops the flusher. A process-kill test in relaxed mode loses no acknowledged write.
+- **Benchmarks:** add `senorita-btree` in relaxed mode, and SQLite with `synchronous=NORMAL` (in WAL mode, its commits survive a process crash but not a power loss: the same trade).
+
+**As built (step 6):** as planned, with two refinements written into the bullets above: the flusher starts with the engine, so a failure to start it surfaces at open, and a relaxed loser makes the winning commit visible rather than waiting for it. Results:
+
+- **Speed:** a single thread's relaxed inserts run at 6,056/s and its updates at 1,682/s, against 2,044 and 944 when each commit waits for its sync. From 8 writers on, both modes run at about the same 5,000–5,400 inserts/s, so the Python layer and the work under the latch, not syncs, limit them there. SQLite with `synchronous=NORMAL` does 23,713 single-threaded inserts/s, so the remaining single-thread gap is per-insert work.
+- **Tests:** four Rust tests (returns before its sync, flusher syncs it; a relaxed loser doesn't wait for the winner's sync; a power cut loses only the unsynced relaxed commits; a process crash loses none), config tests, and the four-writer process-kill test in relaxed mode: 100 rounds lost no acknowledged write.
 
 ## 6. Memory engine
 
@@ -313,7 +330,8 @@ Each step ends green (tests, lint, clippy, Python 3.15 on Windows), with a check
 3. **Transactions:** `Transaction`, `TxnView`, the context binding, `run_transaction`, implicit retries, removal of `_write_lock`, unique and online-build semantics, the anomaly tests.
 4. **Streaming cursors:** snapshot lifetimes, `max_txn_duration`, delete `_bounded` and `streaming`, background vacuum, metrics.
 5. **Group commit in the btree engine** (section 5), crash and concurrency tests, the new benchmarks.
-6. **The async API,** the shared async suite, and README updates: status, limits, sections 8.6–8.8, the storage interface in section 8.2 (now `snapshot`/`commit`/`vacuum`), and the error model's `IncompatibleFormatError` line, since older formats are refused too.
+6. **Relaxed durability** (section 5.7): the `relaxed` mode with a background flusher, its tests and benchmarks.
+7. **The async API,** the shared async suite, and README updates: status, limits, sections 8.6–8.8, the storage interface in section 8.2 (now `snapshot`/`commit`/`vacuum`), and the error model's `IncompatibleFormatError` line, since older formats are refused too.
 
 ## 10. Risks
 

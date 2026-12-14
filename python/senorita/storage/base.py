@@ -153,7 +153,7 @@ class StorageEngine(Protocol):
         """Register a snapshot of the newest committed state."""
         ...
 
-    def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool = True) -> int:
+    def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool | None = None) -> int:
         """Apply ``batch`` atomically and return its commit timestamp.
 
         ``read_ts`` is the timestamp of the snapshot the batch was built from:
@@ -162,6 +162,11 @@ class StorageEngine(Protocol):
         ``WriteConflict``. ``None`` skips that check. A batch without writes
         (empty, or checks only) commits nothing and returns the newest
         timestamp.
+
+        ``sync`` says when to return: once the commit is durable (``True``),
+        or as soon as it is written (``False``: relaxed durability). ``None``
+        follows the engine's configured mode. An engine with nothing to sync
+        ignores it.
         """
         ...
 
