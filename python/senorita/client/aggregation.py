@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
 from ..names import validate_collection_name
 from ..query.aggregate import Doc, compile_stages, split_pipeline
+from .cursor import close_generator
 
 if TYPE_CHECKING:
     from .collection import Collection
@@ -31,13 +33,14 @@ class AggregationCursor:
         self._find = collection.find(
             push.filter, sort=push.sort, skip=push.skip, limit=push.limit, hint=hint
         )
-        self._iter: Iterator[Doc] | None = None
+        self._iter: Generator[Doc] | None = None
+        self._closed = False
 
     def _lookup(self, name: str, field: str, values: list[Any]) -> list[Doc]:
         other = self._collection.database[validate_collection_name(name)]
         return other.find({field: {"$in": values}}).to_list()
 
-    def _run(self) -> Iterator[Doc]:
+    def _run(self) -> Generator[Doc]:
         docs: Iterator[Doc] = iter(self._find)
         for _, stage in self._stages:
             docs = stage(docs)
@@ -47,12 +50,32 @@ class AggregationCursor:
         return self
 
     def __next__(self) -> Doc:
+        if self._closed:
+            raise StopIteration
         if self._iter is None:
             self._iter = self._run()
         return next(self._iter)
 
     def to_list(self) -> list[Doc]:
         return list(self)
+
+    def close(self) -> None:
+        """Stop iterating and release the snapshot the pushed-down find() reads, at once."""
+        self._closed = True
+        gen, self._iter = self._iter, None
+        close_generator(gen)
+        self._find.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     def explain(self) -> dict[str, Any]:
         """The plan of the pushed-down find() and the stages that follow it."""

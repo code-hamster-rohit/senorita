@@ -146,7 +146,7 @@ def test_unknown_version() -> None:
 def test_decoder_never_crashes_on_garbage(data: bytes) -> None:
     try:
         decode_record(data)
-    except (CorruptionError, IncompatibleFormatError):
+    except CorruptionError, IncompatibleFormatError:
         pass
 
 

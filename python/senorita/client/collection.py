@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from ..codec import decode_record, encode_record
 from ..errors import (
     AlreadyExistsError,
+    CollectionNotFound,
     DuplicateKeyError,
+    InvalidOperation,
     NotFound,
     ResourceLimitExceeded,
     ValidationError,
@@ -34,6 +36,7 @@ from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocu
 
 if TYPE_CHECKING:
     from .database import Database
+    from .transaction import Context
 
 __all__ = ["Collection"]
 
@@ -118,9 +121,8 @@ class Collection:
         if not prepared:
             return []
         cluster = self._db.cluster
-        with cluster._write_lock:
-            view = cluster._writer_view()
-            batch = WriteBatch()
+
+        def op(view: Snapshot, batch: WriteBatch) -> list[Any]:
             tree = cluster._ensure_collection(view, batch, self._db.name, self._name)
             writer, finished_meta = self._index_writer(view, batch)
             for p in prepared:
@@ -128,8 +130,9 @@ class Collection:
                 batch.put(tree, p.key, p.raw)
                 writer.change(p.key, None, p.doc)
             self._store_meta(batch, finished_meta())
-            cluster._apply(batch)
-        return [p.record_id for p in prepared]
+            return [p.record_id for p in prepared]
+
+        return self._ctx.write(op)
 
     # --- read -----------------------------------------------------------------------
 
@@ -194,13 +197,13 @@ class Collection:
         )
 
     def count(self, filter: Filter = None) -> int:
-        snapshot = self._db.cluster._snapshot()
-        tree = self._tree(snapshot)
-        if tree is None:
-            compile_filter(filter)  # still report an invalid filter
-            return 0
-        if not filter:
-            return snapshot.count(tree)
+        with self._ctx.read() as view:
+            tree = self._tree(view)
+            if tree is None:
+                compile_filter(filter)  # still report an invalid filter
+                return 0
+            if not filter:
+                return view.count(tree)
         return sum(1 for _ in self.find(filter))
 
     def distinct(self, field: str, filter: Filter = None) -> list[Any]:
@@ -315,19 +318,18 @@ class Collection:
         if filter is None:
             raise ValidationError("delete needs a filter; use {} to match every record")
         pred = compile_filter(filter, naive=self._naive)
-        cluster = self._db.cluster
-        with cluster._write_lock:
-            view = cluster._writer_view()
+
+        def op(view: Snapshot, batch: WriteBatch) -> list[dict[str, Any]]:
             tree = self._tree(view)
             matches = self._matches(view, filter, pred, sort, None if many else 1)
             if matches:
-                batch = WriteBatch()
                 writer, _ = self._index_writer(view, batch)
                 for key, _, doc in matches:
                     batch.delete(tree, key)  # type: ignore[arg-type]
                     writer.change(key, doc, None)
-                cluster._apply(batch)
-        return [doc for _, _, doc in matches]
+            return [doc for _, _, doc in matches]
+
+        return self._ctx.write(op)
 
     # --- indexes ----------------------------------------------------------------------
 
@@ -335,8 +337,9 @@ class Collection:
         """Create an index and return its name.
 
         ``keys`` is ``"field"``, ``[("a", ASC), ("b", DESC)]`` or ``{"a": 1}``.
-        Existing records are indexed first; writes to the collection wait until
-        that is done. Creating an identical index again is a no-op.
+        The index is built online: existing records are indexed in chunks
+        while writes go on, and queries use it once it is complete. Creating
+        an identical index again is a no-op. Not allowed inside a transaction.
         """
         fields = _indexes.normalize_fields(keys)
         if fields == (("_id", 1),):
@@ -344,18 +347,22 @@ class Collection:
         name = _indexes.validate_name(name or _indexes.default_name(fields))
         if name == _indexes.ID_INDEX:
             raise ValidationError(f"index name {name!r} is reserved")
-        cluster = self._db.cluster
-        with cluster._write_lock:
-            self._db.create_collection(self._name, exist_ok=True)
-            view = cluster._writer_view()
+        self._no_index_changes_in_transactions()
+        auto = self._db.cluster._auto
+        self._db.create_collection(self._name, exist_ok=True)
+
+        # 1. Register the index as "building", in its own tree. From then on,
+        # every write to the collection maintains it.
+        def register(view: Snapshot, batch: WriteBatch) -> tuple[_indexes.IndexSpec, int] | None:
             meta = self._meta(view)
-            assert meta is not None
+            if meta is None:
+                raise CollectionNotFound(f"{self.full_name} was dropped")
             specs = _indexes.specs_of(meta)
             for spec in specs:
                 same = spec.fields == fields and spec.unique == unique
                 if spec.name == name:
                     if same:
-                        return name
+                        return None
                     raise AlreadyExistsError(
                         f"index {name!r} already exists on {self.full_name} with other keys"
                     )
@@ -367,9 +374,6 @@ class Collection:
                 raise ResourceLimitExceeded(
                     f"{self.full_name} already has {_indexes.MAX_INDEXES} indexes"
                 )
-
-            # 1. Register the index as "building", in its own tree.
-            batch = WriteBatch()
             spec = _indexes.IndexSpec(
                 name=name,
                 fields=fields,
@@ -378,77 +382,102 @@ class Collection:
                 state="building",
             )
             self._store_meta(batch, _indexes.with_specs(meta, [*specs, spec]))
-            cluster._apply(batch)
-            # 2. Index existing records in chunks; 3. mark it ready.
-            try:
-                multikey = self._build_index(spec, int(meta["tree"]))
-            except BaseException:
-                self._remove_index(spec.name)
-                raise
-            view = cluster._writer_view()
-            current = _indexes.specs_of(self._meta(view))
+            return spec, int(meta["tree"])
+
+        registered = auto.write(register)
+        if registered is None:
+            return name
+        spec, tree = registered
+        # 2. Index the existing records in chunks.
+        try:
+            multikey = self._build_index(spec, tree)
+        except BaseException:
+            self._remove_index(spec.name)
+            raise
+
+        # 3. Mark it ready, for queries to use.
+        def finish(view: Snapshot, batch: WriteBatch) -> None:
+            meta = self._meta(view)
+            current = _indexes.specs_of(meta)
+            if meta is None or not any(s.tree == spec.tree for s in current):
+                raise InvalidOperation(f"index {name!r} was dropped while it was being built")
             done = [
-                replace(s, state="ready", multikey=multikey) if s.name == name else s
+                replace(s, state="ready", multikey=s.multikey or multikey)
+                if s.tree == spec.tree
+                else s
                 for s in current
             ]
-            batch = WriteBatch()
-            self._store_meta(batch, _indexes.with_specs(self._meta(view) or meta, done))
-            cluster._apply(batch)
+            self._store_meta(batch, _indexes.with_specs(meta, done))
+
+        auto.write(finish)
         return name
 
     def _build_index(self, spec: _indexes.IndexSpec, tree: TreeId) -> bool:
         """Fill ``spec`` from the existing records; returns whether it is multikey.
 
-        Runs in chunks, each its own atomic batch, so a large collection never
-        exceeds the per-transaction page limit. If the process dies midway, the
-        index is still "building" and is removed when the cluster opens again.
+        Runs in chunks, each its own transaction, while other writes go on.
+        Writers maintain the index too: they index every record they write.
+        A chunk checks the records it indexed, so if a writer changed one
+        after the chunk read it, the chunk conflicts and runs again on a newer
+        snapshot. (Watching the index entries alone is not enough: removing an
+        entry the chunk has not written yet writes nothing to conflict with.)
+        If the process dies midway, the index is still "building" and is
+        removed when the cluster opens again.
         """
-        cluster = self._db.cluster
+        auto = self._db.cluster._auto
         multikey = False
         lo: bytes | None = None
-        while True:
-            view = cluster._writer_view()
+
+        def chunk(view: Snapshot, batch: WriteBatch) -> tuple[list[bytes], bool]:
+            if not any(s.tree == spec.tree for s in _indexes.specs_of(self._meta(view))):
+                raise InvalidOperation(f"index {spec.name!r} was dropped while it was being built")
+            _catalog.check_coll(batch, self._db.name, self._name)
             rows = list(view.scan(tree, lo, None, limit=_BUILD_CHUNK))
-            if not rows:
-                return multikey
-            batch = WriteBatch()
             writer = _indexes.IndexWriter(self.full_name, view, batch, [spec])
             for key, raw in rows:
                 writer.change(key, None, decode_record(raw))
-            multikey = multikey or bool(writer.became_multikey)
-            cluster._apply(batch)
-            lo = rows[-1][0] + b"\x00"  # the smallest key after the last one
+                # The entries come from this version of the record: conflict
+                # if a writer changed or deleted it since the snapshot.
+                batch.check(tree, key)
+            return [key for key, _ in rows], bool(writer.became_multikey)
+
+        while True:
+            keys, became_multikey = auto.write(chunk)
+            multikey = multikey or became_multikey
+            if len(keys) < _BUILD_CHUNK:
+                return multikey
+            lo = keys[-1] + b"\x00"  # the smallest key after the last one
 
     def _remove_index(self, name: str) -> bool:
-        cluster = self._db.cluster
-        with cluster._write_lock:
-            view = cluster._writer_view()
+        def op(view: Snapshot, batch: WriteBatch) -> bool:
             meta = self._meta(view)
             specs = _indexes.specs_of(meta)
             gone = [s for s in specs if s.name == name]
             if meta is None or not gone:
                 return False
-            batch = WriteBatch()
             batch.drop_tree(gone[0].tree)
             self._store_meta(batch, _indexes.with_specs(meta, [s for s in specs if s.name != name]))
-            cluster._apply(batch)
             return True
+
+        return self._db.cluster._auto.write(op)
 
     def drop_index(self, name: str) -> None:
         """Drop the index called ``name``."""
         if name == _indexes.ID_INDEX:
             raise ValidationError("the _id index cannot be dropped")
+        self._no_index_changes_in_transactions()
         if not self._remove_index(name):
             raise NotFound(f"index {name!r} not found on {self.full_name}")
 
     def drop_indexes(self) -> None:
         """Drop every index except the one on ``_id``."""
-        for spec in _indexes.specs_of(self._meta(self._db.cluster._snapshot())):
+        self._no_index_changes_in_transactions()
+        for spec in self._specs():
             self._remove_index(spec.name)
 
     def list_indexes(self) -> list[dict[str, Any]]:
         """Every index, starting with the built-in unique index on ``_id``."""
-        specs = _indexes.specs_of(self._meta(self._db.cluster._snapshot()))
+        specs = self._specs()
         return [
             {"name": _indexes.ID_INDEX, "key": [("_id", 1)], "unique": True, "multikey": False},
             *(s.describe() for s in specs if s.ready),
@@ -461,43 +490,56 @@ class Collection:
 
     def truncate(self) -> int:
         """Delete every record but keep the collection. Returns how many were removed."""
-        cluster = self._db.cluster
-        with cluster._write_lock:
-            view = cluster._writer_view()
+
+        def op(view: Snapshot, batch: WriteBatch) -> int:
             tree = self._tree(view)
             if tree is None:
                 return 0
-            removed = view.count(tree)
-            batch = WriteBatch()
             batch.drop_tree(tree)
             for spec in _indexes.specs_of(self._meta(view)):
                 batch.drop_tree(spec.tree)
-            cluster._apply(batch)
-            return removed
+            return view.count(tree)
+
+        return self._ctx.write(op)
 
     def rename(self, new_name: str) -> Collection:
         """Rename within the same database. Returns a handle with the new name."""
         return self._db._rename_collection(self._name, new_name)
 
     def exists(self) -> bool:
-        return self._tree(self._db.cluster._snapshot()) is not None
+        with self._ctx.read() as view:
+            return self._tree(view) is not None
 
     def stats(self) -> dict[str, Any]:
-        snapshot = self._db.cluster._snapshot()
-        tree = self._tree(snapshot)
-        if tree is None:
-            return {"name": self.full_name, "records": 0, "size_bytes": 0}
-        return {
-            "name": self.full_name,
-            "records": snapshot.count(tree),
-            "size_bytes": sum(len(raw) for _, raw in snapshot.scan(tree)),
-        }
+        with self._ctx.read() as view:
+            tree = self._tree(view)
+            if tree is None:
+                return {"name": self.full_name, "records": 0, "size_bytes": 0}
+            return {
+                "name": self.full_name,
+                "records": view.count(tree),
+                "size_bytes": sum(len(raw) for _, raw in view.scan(tree)),
+            }
 
     # --- internals --------------------------------------------------------------------
 
     @property
     def _naive(self) -> Any:
         return self._db.cluster.config.naive_datetime
+
+    @property
+    def _ctx(self) -> Context:
+        return self._db._ctx
+
+    def _no_index_changes_in_transactions(self) -> None:
+        if self._ctx.in_transaction:
+            raise InvalidOperation(
+                "indexes cannot be created or dropped inside a transaction; do it before"
+            )
+
+    def _specs(self) -> list[_indexes.IndexSpec]:
+        with self._ctx.read() as view:
+            return _indexes.specs_of(self._meta(view))
 
     def _meta(self, view: Snapshot) -> dict[str, Any] | None:
         return _catalog.get_coll(view, self._db.name, self._name)
@@ -520,7 +562,12 @@ class Collection:
     def _index_writer(
         self, view: Snapshot, batch: WriteBatch
     ) -> tuple[_indexes.IndexWriter, Callable[[], dict[str, Any] | None]]:
-        return _indexes.maintain(self.full_name, view, batch, self._meta(view))
+        meta = self._meta(view)
+        if meta is not None:
+            # The writes depend on the collection's indexes: conflict with any
+            # change to them since the snapshot (an index build starting...).
+            _catalog.check_coll(batch, self._db.name, self._name)
+        return _indexes.maintain(self.full_name, view, batch, meta)
 
     def _store_meta(self, batch: WriteBatch, meta: dict[str, Any] | None) -> None:
         if meta is not None:
@@ -563,11 +610,10 @@ class Collection:
             raise ValidationError("update needs a filter; use {} to match every record")
         pred = compile_filter(filter, naive=self._naive)
         cluster = self._db.cluster
-        with cluster._write_lock:
-            view = cluster._writer_view()
+
+        def op(view: Snapshot, batch: WriteBatch) -> _Outcome:
             tree = self._tree(view)
             matches = self._matches(view, filter, pred, sort, None if many else 1)
-            batch = WriteBatch()
             writer, finished_meta = self._index_writer(view, batch)
             modified = 0
             before = after = None
@@ -593,8 +639,9 @@ class Collection:
                 upserted_id = p.record_id
                 after = decode_record(p.raw)
             self._store_meta(batch, finished_meta())
-            cluster._apply(batch)
-        return _Outcome(len(matches), modified, upserted_id, before, after)
+            return _Outcome(len(matches), modified, upserted_id, before, after)
+
+        return self._ctx.write(op)
 
 
 _BUILD_CHUNK = 500  # records per batch while building an index

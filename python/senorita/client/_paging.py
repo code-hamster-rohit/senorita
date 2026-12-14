@@ -54,7 +54,7 @@ def read_token(token: object, sort_fields: Any) -> Position:
             and isinstance(pk, bytes)
             and all(isinstance(part, bytes) for part in key)
         )
-    except (binascii.Error, ValueError, KeyError, TypeError, SenoritaError):
+    except binascii.Error, ValueError, KeyError, TypeError, SenoritaError:
         ok = False
     if not ok:
         raise ValidationError("invalid pagination token")

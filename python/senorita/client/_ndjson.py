@@ -68,16 +68,15 @@ def _reader(source: Target) -> Iterator[IO[str]]:
 def export_ndjson(coll: Collection, target: Target, filter: Any = None) -> int:
     """Write matching records as NDJSON in ``_id`` order; returns how many."""
     pred = compile_filter(filter, naive=coll._naive)
-    cluster = coll.database.cluster
     written = 0
     with _writer(target) as out:
         lo: bytes | None = None
         while True:
-            snapshot = cluster._snapshot()
-            tree = coll._tree(snapshot)
-            if tree is None:
-                break
-            rows = list(snapshot.scan(tree, lo, None, limit=_EXPORT_CHUNK))
+            with coll._ctx.read() as snapshot:
+                tree = coll._tree(snapshot)
+                if tree is None:
+                    break
+                rows = list(snapshot.scan(tree, lo, None, limit=_EXPORT_CHUNK))
             for _, raw in rows:
                 doc = decode_record(raw)
                 if pred(doc):

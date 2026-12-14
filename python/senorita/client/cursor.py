@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+import contextlib
+from collections.abc import Generator, Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
-from ..errors import InvalidOperation, ValidationError
+from ..errors import InvalidOperation, TransactionExpired, ValidationError
 from ..query import compile_filter, compile_projection, compile_sort, normalize_sort
 from . import _indexes, _paging
 from ._planner import Explain, Plan, SortFields, execute, explain_of, plan_query
@@ -21,6 +22,18 @@ def _count_arg(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValidationError(f"{name} must be a non-negative int, got {value!r}")
     return value
+
+
+def close_generator(gen: Generator[Any] | None) -> None:
+    """Run a suspended generator's cleanup now, in this thread: a cursor's
+    releases its snapshot. Dropping the generator would leave that to when it
+    is freed, which can come later: on the free-threaded build, freeing an
+    object that another thread created may wait for that thread (the async
+    API's cursors run in pool threads and close on the event loop). A
+    generator running in another thread is left to end there."""
+    if gen is not None:
+        with contextlib.suppress(ValueError):  # "generator already executing"
+            gen.close()
 
 
 class Cursor:
@@ -56,7 +69,7 @@ class Cursor:
         self._sort: SortFields | None = None
         self._skip = _count_arg("skip", skip)
         self._limit = _count_arg("limit", limit)
-        self._iter: Iterator[dict[str, Any]] | None = None
+        self._iter: Generator[dict[str, Any]] | None = None
         self._closed = False
         if sort is not None:
             self._sort = normalize_sort(sort)
@@ -104,12 +117,16 @@ class Cursor:
         ``None`` until a record has been returned. Needs a defined order: a
         ``sort``, or a cursor created with ``after``.
         """
+        return self._token_for(self._last)
+
+    def _token_for(self, position: _paging.Position | None) -> str | None:
+        """The pagination token for ``position`` (``None``: nothing returned yet)."""
         order = self._order()
         if order is None:
             raise InvalidOperation("pagination needs a defined order: pass sort=..., e.g. '_id'")
-        if self._last is None:
+        if position is None:
             return None
-        return _paging.make_token(order, self._last)
+        return _paging.make_token(order, position)
 
     def _order(self) -> SortFields | None:
         """The effective sort: pages without an explicit sort go in ``_id`` order."""
@@ -129,26 +146,26 @@ class Cursor:
 
         Does not consume this cursor.
         """
-        snapshot = self._collection.database.cluster._snapshot()
-        planned = self._plan(snapshot)
-        if planned is None:
-            return Explain("EOF", None, {}, False, False)  # the collection does not exist
-        plan, tree = planned
-        order = self._order()
-        stats = explain_of(plan, order)
-        for _ in execute(
-            snapshot,
-            tree,
-            plan,
-            self._pred,
-            order,
-            self._skip,
-            self._limit,
-            stats,
-            self._position(),
-        ):
-            pass
-        return stats
+        with self._collection._ctx.read() as snapshot:
+            planned = self._plan(snapshot)
+            if planned is None:
+                return Explain("EOF", None, {}, False, False)  # the collection does not exist
+            plan, tree = planned
+            order = self._order()
+            stats = explain_of(plan, order)
+            for _ in execute(
+                snapshot,
+                tree,
+                plan,
+                self._pred,
+                order,
+                self._skip,
+                self._limit,
+                stats,
+                self._position(),
+            ):
+                pass
+            return stats
 
     def _plan(self, snapshot: Any) -> tuple[Plan, int] | None:
         meta = self._collection._meta(snapshot)
@@ -174,8 +191,10 @@ class Cursor:
         return list(self)
 
     def close(self) -> None:
+        """Stop iterating and release the cursor's snapshot, at once."""
         self._closed = True
-        self._iter = None
+        gen, self._iter = self._iter, None
+        close_generator(gen)
 
     def __enter__(self) -> Self:
         return self
@@ -188,22 +207,35 @@ class Cursor:
     ) -> None:
         self.close()
 
-    def _execute(self) -> Iterator[dict[str, Any]]:
-        snapshot = self._collection.database.cluster._snapshot()
-        position = self._position()  # validate the token before reading anything
-        planned = self._plan(snapshot)
-        if planned is None:
-            return
-        plan, tree = planned
-        order = self._order()
-        position_key = compile_sort(order) if order is not None else None
-        project = self._project
-        for pk, _, doc in execute(
-            snapshot, tree, plan, self._pred, order, self._skip, self._limit, None, position
-        ):
-            if position_key is not None:
-                self._last = (position_key(doc), pk)
-            yield project(doc) if project is not None else doc
+    def _execute(self) -> Generator[dict[str, Any]]:
+        # The snapshot is released when the iteration ends, the cursor is
+        # closed, or the generator is garbage-collected.
+        ctx = self._collection._ctx
+        with ctx.read() as snapshot:
+            # It expires once the cursor goes unread for cursor_idle_timeout
+            # (inside a transaction, the transaction's own limit applies).
+            cluster = self._collection.database.cluster
+            lease = None if ctx.in_transaction else cluster._cursor_lease(snapshot)
+            position = self._position()  # validate the token before reading anything
+            planned = self._plan(snapshot)
+            if planned is None:
+                return
+            plan, tree = planned
+            order = self._order()
+            position_key = compile_sort(order) if order is not None else None
+            project = self._project
+            for pk, _, doc in execute(
+                snapshot, tree, plan, self._pred, order, self._skip, self._limit, None, position
+            ):
+                if position_key is not None:
+                    self._last = (position_key(doc), pk)
+                yield project(doc) if project is not None else doc
+                if lease is not None:
+                    # Read again. An expired cursor fails at once, even when
+                    # it already holds the records that come next.
+                    if lease.expired is not None:
+                        raise TransactionExpired(lease.expired)
+                    lease.read = True
 
     def __repr__(self) -> str:
         return f"<Cursor on {self._collection.full_name}>"

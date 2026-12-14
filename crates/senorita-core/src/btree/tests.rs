@@ -334,7 +334,48 @@ fn corrupt_node_is_reported_not_panicked() {
         page.body_mut()[NODE_HEADER] = 0xFF; // first slot offset -> out of bounds
         page.body_mut()[NODE_HEADER + 1] = 0xFF;
     }
-    assert!(matches!(tree.get(b"x").unwrap_err(), Error::Corruption(_)));
+    // Point reads check the cells they visit; the search for key 0 visits cell 0.
+    let zero = 0u32.to_be_bytes();
+    assert!(matches!(tree.get(&zero).unwrap_err(), Error::Corruption(_)));
+    assert!(matches!(
+        tree.first_in(&zero, &zero).unwrap_err(),
+        Error::Corruption(_)
+    ));
+    // Range reads decode whole leaves.
+    assert!(matches!(tree.iter().err(), Some(Error::Corruption(_))));
+}
+
+#[test]
+fn first_in_finds_the_first_key_of_a_closed_range() {
+    let (_vfs, tree) = new_tree(32);
+    let mut model = BTreeMap::new();
+    for i in (0..6000u32).step_by(3) {
+        let key = i.to_be_bytes().to_vec();
+        tree.insert(&key, &[7u8; 40]).unwrap();
+        model.insert(key, ());
+    }
+    assert!(tree.check().unwrap().leaf_pages > 20); // many leaf boundaries to cross
+    let mut rng = Rng(5);
+    for _ in 0..3000 {
+        let from = u32::try_from(rng.below(6100))
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        let to = u32::try_from(rng.below(6100))
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        let want = model
+            .range(from.clone()..)
+            .next()
+            .map(|(k, ())| k.clone())
+            .filter(|k| *k <= to);
+        let got = tree.first_in(&from, &to).unwrap().map(|(key, value)| {
+            assert_eq!(tree.read_raw(value).unwrap(), [7u8; 40]);
+            key
+        });
+        assert_eq!(got, want, "{from:?}..={to:?}");
+    }
 }
 
 #[test]

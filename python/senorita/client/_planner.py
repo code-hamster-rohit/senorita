@@ -422,19 +422,14 @@ def plan_query(
 
 def _scan_chunks(
     view: Snapshot, tree: TreeId, lo: bytes | None, hi: bytes | None, reverse: bool
-) -> Iterator[tuple[bytes, bytes]]:
-    """Scan in growing chunks, so a ``limit`` stops early without reading everything.
-
-    Views without snapshots (``streaming = False``) are read in one call
-    instead: separate chunks could otherwise see a write half applied.
-    """
-    if not getattr(view, "streaming", True):
-        yield from view.scan(tree, lo, hi, reverse=reverse)
-        return
+) -> Iterator[list[tuple[bytes, bytes]]]:
+    """Scan in growing chunks, so a ``limit`` stops early without reading
+    everything. Every chunk reads the same snapshot, so they fit together."""
     size = 64
     while True:
         rows = list(view.scan(tree, lo, hi, reverse=reverse, limit=size))
-        yield from rows
+        if rows:
+            yield rows
         if len(rows) < size:
             return
         if reverse:
@@ -448,25 +443,22 @@ Accept = Callable[[bytes, dict[str, Any]], bool]
 """Whether a record (primary key, decoded record) belongs in the result."""
 
 
-def _source(
-    view: Snapshot,
-    tree: TreeId,
-    plan: Plan,
-    accept: Accept,
-    stats: Explain,
-    want: int | None = None,
-    run_key: SortKey | None = None,
-) -> Iterator[Match]:
-    """Accepted records, in the plan's read order.
+def _fetch(view: Snapshot, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
+    """Several point reads, in one engine call where the view offers ``get_many``."""
+    get_many = getattr(view, "get_many", None)
+    if get_many is not None:
+        raws: list[bytes | None] = get_many(tree, keys)
+        return raws
+    return [view.get(tree, key) for key in keys]
 
-    ``want``: how many accepted records the caller needs (``None``: all).
-    ``run_key``: the sort key, when a run of equal keys must be read whole.
-    """
+
+def _source(
+    view: Snapshot, tree: TreeId, plan: Plan, accept: Accept, stats: Explain
+) -> Iterator[Match]:
+    """Accepted records, in the plan's read order, read lazily."""
     if plan.kind == "IDHACK":
         keys = plan.keys or []
-        get_many = getattr(view, "get_many", None)
-        raws = get_many(tree, keys) if get_many else [view.get(tree, k) for k in keys]
-        for pk, raw in zip(keys, raws, strict=True):
+        for pk, raw in zip(keys, _fetch(view, tree, keys), strict=True):
             stats.keys_examined += 1
             if raw is not None:
                 stats.records_examined += 1
@@ -474,89 +466,38 @@ def _source(
                 if accept(pk, doc):
                     yield pk, raw, doc
         return
-    if not getattr(view, "streaming", True):
-        yield from _bounded(view, tree, plan, accept, stats, want, run_key)
-        return
     if plan.kind == "COLLSCAN":
         for lo, hi in plan.ranges:
-            for pk, raw in _scan_chunks(view, tree, lo, hi, plan.reverse):
-                stats.records_examined += 1
-                doc = decode_record(raw)
-                if accept(pk, doc):
-                    yield pk, raw, doc
+            for rows in _scan_chunks(view, tree, lo, hi, plan.reverse):
+                for pk, raw in rows:
+                    stats.records_examined += 1
+                    doc = decode_record(raw)
+                    if accept(pk, doc):
+                        yield pk, raw, doc
         return
     index = plan.index
     assert index is not None
     seen: set[bytes] | None = set() if index.multikey else None
     ranges = reversed(plan.ranges) if plan.reverse else plan.ranges
     for lo, hi in ranges:
-        for _, pk in _scan_chunks(view, index.tree, lo, hi, plan.reverse):
-            stats.keys_examined += 1
-            if seen is not None:
-                if pk in seen:
-                    continue
-                seen.add(pk)
-            raw = view.get(tree, pk)
-            if raw is None:
-                continue  # deleted since the index entry was read
-            stats.records_examined += 1
-            doc = decode_record(raw)
-            if accept(pk, doc):
-                yield pk, raw, doc
-
-
-def _read(
-    view: Snapshot, tree: TreeId, plan: Plan, limit: int | None
-) -> tuple[list[tuple[bytes, bytes]], int]:
-    """At most ``limit`` (primary key, record) pairs in plan order, each range
-    in one engine call; returns them and the index entries examined."""
-    if plan.kind == "COLLSCAN":
-        rows: list[tuple[bytes, bytes]] = []
-        for lo, hi in plan.ranges:
-            left = None if limit is None else limit - len(rows)
-            rows += view.scan(tree, lo, hi, reverse=plan.reverse, limit=left)
-            if limit is not None and len(rows) >= limit:
-                break
-        return rows, 0
-    index = plan.index
-    assert index is not None
-    index_fetch = getattr(view, "index_fetch")  # noqa: B009  (optional capability)
-    rows, examined = index_fetch(index.tree, tree, plan.ranges, plan.reverse, index.multikey, limit)
-    return rows, examined
-
-
-def _bounded(
-    view: Snapshot,
-    tree: TreeId,
-    plan: Plan,
-    accept: Accept,
-    stats: Explain,
-    want: int | None,
-    run_key: SortKey | None,
-) -> Iterator[Match]:
-    """For views without snapshots: the result must come from one consistent
-    read, so read with a limit and, if filtering left too few records (or cut
-    a run of equal sort keys), read again with four times the limit. The
-    worst case costs about twice one full read."""
-    n = None if want is None else want + (1 if run_key is not None else 0)
-    while True:
-        rows, examined = _read(view, tree, plan, n)
-        stats.keys_examined += examined
-        stats.records_examined += len(rows)
-        matches: list[Match] = []
-        for pk, raw in rows:
-            doc = decode_record(raw)
-            if accept(pk, doc):
-                matches.append((pk, raw, doc))
-        if n is None or want is None or len(rows) < n:
-            break  # read everything there is
-        if len(matches) >= want and (
-            run_key is None
-            or (len(matches) > want and run_key(matches[want - 1][2]) != run_key(matches[-1][2]))
-        ):
-            break  # enough records, and the run at the boundary is complete
-        n *= 4
-    yield from matches
+        for entries in _scan_chunks(view, index.tree, lo, hi, plan.reverse):
+            pks = [pk for _, pk in entries]
+            # A multikey index can list a record several times: fetch it once.
+            fresh = pks if seen is None else [pk for pk in dict.fromkeys(pks) if pk not in seen]
+            records = dict(zip(fresh, _fetch(view, tree, fresh), strict=True))
+            for pk in pks:
+                stats.keys_examined += 1
+                if seen is not None:
+                    if pk in seen:
+                        continue
+                    seen.add(pk)
+                raw = records[pk]
+                if raw is None:
+                    continue  # an index entry without its record: never in a snapshot
+                stats.records_examined += 1
+                doc = decode_record(raw)
+                if accept(pk, doc):
+                    yield pk, raw, doc
 
 
 def _seek(plan: Plan, sort_fields: SortFields | None, pk: bytes) -> Plan:
@@ -628,15 +569,7 @@ def execute(
         and plan.kind == "IXSCAN"
         and not plan.ties_in_pk_order
     )
-    source = _source(
-        view,
-        tree,
-        plan,
-        accept,
-        stats,
-        want=None if in_memory_sort else stop,
-        run_key=key if regroup else None,
-    )
+    source = _source(view, tree, plan, accept, stats)
     if in_memory_sort:
         assert key is not None
         sort_key = key

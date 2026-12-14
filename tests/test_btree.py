@@ -121,9 +121,9 @@ def test_engine_errors_map_to_senorita_exceptions(tmp_path: Path) -> None:
         cluster["a"]["b"].insert_one({"_id": "k" * 5000})  # key over the page limit
 
 
-def test_core_engine_directly(tmp_path: Path) -> None:
-    engine = _core.BTreeEngine(
-        str(tmp_path / "raw"),
+def raw_engine(path: Path) -> _core.BTreeEngine:
+    return _core.BTreeEngine(
+        str(path),
         create=True,
         page_size=4096,
         cache_pages=64,
@@ -131,16 +131,70 @@ def test_core_engine_directly(tmp_path: Path) -> None:
         checkpoint_wal_size=1 << 21,
         owner="test",
     )
-    engine.apply([(0, 7, b"b", b"2"), (0, 7, b"a", b"1")])
+
+
+def test_core_engine_directly(tmp_path: Path) -> None:
+    engine = raw_engine(tmp_path / "raw")
+    assert engine.commit([(0, 7, b"b", b"2"), (0, 7, b"a", b"1")]) == 1
     assert engine.scan(7) == [(b"a", b"1"), (b"b", b"2")]
     assert engine.scan(7, b"b", None, True) == [(b"b", b"2")]
     assert engine.get(7, b"a") == b"1"
     assert engine.count(7) == 2
     with pytest.raises(ValueError, match="malformed"):
-        engine.apply([(9, 7, None, None)])
+        engine.commit([(9, 7, None, None)])
     engine.close()
     with pytest.raises(senorita.InvalidOperation):
         engine.get(7, b"a")
+
+
+def test_core_engine_snapshots_conflicts_and_vacuum(tmp_path: Path) -> None:
+    engine = raw_engine(tmp_path / "raw")
+    engine.commit([(0, 7, b"a", b"1"), (0, 7, b"b", b"1")])
+    snap, ts = engine.snapshot()
+    engine.commit([(0, 7, b"a", b"2"), (1, 7, b"b", None)], read_ts=ts)
+    # The snapshot still reads the old state.
+    assert engine.scan(7, ts=ts) == [(b"a", b"1"), (b"b", b"1")]
+    assert engine.get(7, b"a", ts) == b"1"
+    assert engine.get_many(7, [b"a", b"b"], ts) == [b"1", b"1"]
+    assert engine.count(7, ts) == 2
+    assert engine.scan(7) == [(b"a", b"2")]
+    # First committer wins: another batch built on the same snapshot loses.
+    with pytest.raises(senorita.WriteConflict, match="retry") as conflict:
+        engine.commit([(0, 7, b"a", b"3")], read_ts=ts)
+    assert conflict.value.retryable
+    stats = engine.stats()
+    assert (stats["snapshots"], stats["oldest_snapshot_ts"]) == (1, ts)
+    assert stats["last_ts"] == stats["visible_ts"] == ts + 1
+
+    assert engine.release(snap)
+    assert not engine.release(snap)
+    report = engine.vacuum()
+    # The old "a", and both versions of the deleted "b".
+    assert (report["removed"], report["finished"]) == (3, True)
+    with pytest.raises(senorita.InvalidOperation, match="too old"):
+        engine.get(7, b"a", ts)
+    with pytest.raises(senorita.ValidationError, match="future"):
+        engine.get(7, b"a", ts + 5)
+    assert engine.scan(7) == [(b"a", b"2")]
+    engine.close()
+    assert not engine.release(snap)
+
+
+def test_clusters_written_by_older_builds_are_refused(tmp_path: Path) -> None:
+    """Format 1 (M1 and M2 builds) stored plain keys; this build reads only format 2."""
+    path = tmp_path / "c"
+    open_disk(path, create=True).close()
+    page_size = DISK_CONFIG.page_size
+    with (path / "data.sdb").open("r+b") as f:
+        for slot in range(2):  # both meta pages
+            f.seek(slot * page_size)
+            page = bytearray(f.read(page_size))
+            page[40:44] = (1).to_bytes(4, "little")  # body offset 8: format version
+            page[0:4] = _core.crc32c(bytes(page[4:])).to_bytes(4, "little")
+            f.seek(slot * page_size)
+            f.write(page)
+    with pytest.raises(senorita.IncompatibleFormatError, match=r"older Senorita build.*Export"):
+        open_disk(path)
 
 
 WORKER = Path(__file__).with_name("crash_worker.py")
@@ -181,3 +235,64 @@ def test_killed_processes_never_lose_acknowledged_writes(tmp_path: Path) -> None
             assert ids[: acked + 1] == list(range(acked + 1)), f"round {round_no}"
             assert len(ids) <= acked + 2  # at most the one write in flight
             next_id = len(ids)
+
+
+@pytest.mark.parametrize("durability", ["group", "relaxed"])
+def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes(
+    tmp_path: Path, durability: str
+) -> None:
+    """Four threads commit at once: with group commit they share log syncs,
+    relaxed ones don't wait for a sync at all. A kill at a random moment must
+    lose no acknowledged write either way: a relaxed commit returns only once
+    its record is in the operating system's file cache, which outlives the
+    process (only a power loss could take it)."""
+    rounds = int(os.environ.get("SENORITA_KILL_ROUNDS", "6"))
+    threads = 4
+    path = tmp_path / "c"
+    rng = random.Random(4321)
+    for round_no in range(rounds):
+        first = round_no * 1_000_000  # each round its own ids
+        proc = subprocess.Popen(
+            [sys.executable, str(WORKER), str(path), str(first), str(threads), durability],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdout is not None
+        acked: set[int] = set()
+        for _ in range(rng.randint(1, 160)):
+            line = proc.stdout.readline()
+            if not line:
+                break
+            acked.add(int(line))
+        proc.kill()
+        rest, err = proc.communicate(timeout=30)
+        acked.update(int(line) for line in rest.split())
+        assert acked, f"round {round_no}: the worker never wrote ({err[-500:]})"
+
+        with open_disk(path) as cluster:
+            assert cluster.check()["ok"]
+            records = cluster["crash"]["records"]
+            found = records.find({"_id": {"$gte": first}}, projection={"_id": 1})
+            present = {d["_id"] for d in found}
+            lost = sorted(acked - present)
+            assert not lost, f"round {round_no}: acknowledged writes lost: {lost[:5]}"
+            # At most one write in flight per thread was durable but not printed.
+            assert len(present) <= len(acked) + threads, f"round {round_no}"
+
+
+def test_relaxed_durability(tmp_path: Path) -> None:
+    path = tmp_path / "c"
+    config = DISK_CONFIG.with_overrides(durability="relaxed", sync_interval="20ms")
+    with senorita.open(path, create=True, config=config) as cluster:
+        coll = cluster["db"]["c"]
+        before = cluster._engine.stats()  # type: ignore[attr-defined]
+        for i in range(50):
+            coll.insert_one({"_id": i})
+        assert coll.count() == 50  # visible as soon as each insert returns
+        after = cluster._engine.stats()  # type: ignore[attr-defined]
+        # Commits don't wait for syncs: the background flusher syncs them.
+        commits = after["commits"] - before["commits"]
+        assert after["wal_syncs"] - before["wal_syncs"] < commits
+    with open_disk(path) as cluster:  # closing synced everything
+        assert cluster["db"]["c"].count() == 50

@@ -317,6 +317,7 @@ fn random_transactions_and_crashes_never_lose_committed_data() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(10);
+    let mut seeds_without_crash = 0u64;
     for seed in 0..seeds {
         let mut rng = Rng(seed);
         let vfs = MemVfs::new();
@@ -366,7 +367,9 @@ fn random_transactions_and_crashes_never_lose_committed_data() {
                 }
             }
         }
-        assert!(crashes > 0, "seed {seed} never crashed");
+        // About 1 seed in 2,000 draws no power cut in its 150 steps, so count
+        // them instead of failing; the final power cut below covers every seed.
+        seeds_without_crash += u64::from(crashes == 0);
         drop(store);
         vfs.crash(Crash::Random(seed ^ 0xFFFF));
         let (store, _) = reopen(&vfs);
@@ -374,4 +377,9 @@ fn random_transactions_and_crashes_never_lose_committed_data() {
         tree.check().unwrap();
         assert_eq!(contents(&tree), model, "seed {seed} final");
     }
+    // Most seeds must cut the power mid-run, or the test checks little.
+    assert!(
+        seeds_without_crash <= seeds / 100 + 1,
+        "{seeds_without_crash} of {seeds} seeds never crashed mid-run"
+    );
 }

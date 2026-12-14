@@ -237,6 +237,9 @@ def test_failed_build_leaves_nothing_behind(coll: senorita.Collection) -> None:
     assert_consistent(coll)
 
 
+# Ctrl-C reaches only the main thread; through the async API the build runs in
+# a pool thread, and asyncio lets a KeyboardInterrupt escape its event loop.
+@pytest.mark.sync_only
 def test_interrupted_build_is_cleaned_up(
     coll: senorita.Collection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -267,7 +270,7 @@ def test_crash_during_build_is_cleaned_up_on_open(tmp_path: Path) -> None:
         )
         batch.put(half.tree, b"stale", b"entry")
         _catalog.put_coll(batch, "db", "c", {**meta, "indexes": [*meta["indexes"], half.to_meta()]})
-        cluster._apply(batch)
+        cluster._engine.commit(batch, snap.ts)
     with senorita.open(path, config=DISK_CONFIG) as cluster:
         coll = cluster["db"]["c"]
         assert [i["name"] for i in coll.list_indexes()] == ["_id_", "n_1"]

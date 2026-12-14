@@ -41,10 +41,24 @@ def test_harness_runs_every_workload_on_every_system(
         ]
     )
     systems = {r.system for r in report.results}
-    workloads = {r.workload for r in report.results}
-    assert systems == {"senorita-btree", "senorita-memory", "sqlite"}
-    assert len(workloads) == 8
-    assert len(report.results) == 3 * 8 * 2
+    assert systems == {
+        "senorita-btree",
+        "senorita-btree-relaxed",
+        "senorita-memory",
+        "sqlite",
+        "sqlite-normal",
+    }
+    senoritas = {s for s in systems if s.startswith("senorita-")}
+    workloads = {r.workload for r in report.results if not r.workload.startswith("async: ")}
+    asyncs = {r.workload for r in report.results if r.workload.startswith("async: ")}
+    # On every system: eight single-threaded workloads, and one per concurrent
+    # thread count. On Senorita's, through the async API: three, and one per
+    # concurrent task count.
+    assert len(workloads) == 8 + len(bench.CONCURRENT_THREADS)
+    assert len(asyncs) == 3 + len(bench.CONCURRENT_TASKS)
+    assert {r.system for r in report.results if r.workload in asyncs} == senoritas
+    runs = len(systems) * len(workloads) + len(senoritas) * len(asyncs)
+    assert len(report.results) == runs * 2
     assert all(r.ops > 0 and r.ops_per_sec > 0 for r in report.results)
     assert out.exists() and '"environment"' in out.read_text(encoding="utf-8")
     assert "| Workload |" in capsys.readouterr().out

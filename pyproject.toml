@@ -1,7 +1,7 @@
 # maturin builds the Rust extension (crates/senorita-python -> senorita._core)
 # and packages it with the Python code in python/.
 [build-system]
-requires = ["maturin>=1.8,<2"]
+requires = ["maturin>=1.16,<2"]
 build-backend = "maturin"
 
 [project]
@@ -9,23 +9,26 @@ name = "senorita"
 version = "0.0.1"
 description = "A modular, lightweight, secure NoSQL database library for Python."
 readme = "readme.md"
-requires-python = ">=3.11"
+requires-python = ">=3.15"
 dependencies = []
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
     "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Rust",
     "Topic :: Database :: Database Engines/Servers",
     "Typing :: Typed",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8",
-    "hypothesis>=6.100",
-    "ruff>=0.6",
-    "mypy>=1.11",
+    "pytest>=9.2.0",
+    "hypothesis>=6.173.2",
+    "ruff>=0.17.7",
+    "mypy>=2.4.1",
 ]
 
 [tool.maturin]
@@ -37,10 +40,12 @@ features = ["pyo3/extension-module"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
+# A test that runs this long has hung: dump every thread's stack, so CI shows where.
+faulthandler_timeout = 300
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py315"
 src = ["python", "tests"]
 
 [tool.ruff.lint]
@@ -52,6 +57,6 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PT"]
 
 [tool.mypy]
 strict = true
-python_version = "3.11"
+python_version = "3.15"
 mypy_path = "python"
 packages = ["senorita"]

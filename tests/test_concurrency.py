@@ -1,11 +1,14 @@
-"""Thread safety: atomic single-record operations and snapshot reads."""
+"""Thread safety: single operations, transactions, snapshot reads and online index builds."""
 
 from __future__ import annotations
 
+import random
 import threading
 from collections.abc import Callable
 
 import senorita
+
+from .test_indexes import assert_consistent
 
 
 def run_threads(count: int, target: Callable[[int], None]) -> None:
@@ -90,3 +93,129 @@ def test_readers_never_see_half_a_batch(coll: senorita.Collection) -> None:
     run_threads(3, reader)
     writer_thread.join()
     assert coll.count() == 1 + 150 * 10
+
+
+def run_with_readers(
+    writers: int,
+    write: Callable[[int], None],
+    readers: int,
+    read: Callable[[], None],
+) -> None:
+    """Run writer threads to completion while reader threads loop; any error fails."""
+    stop = threading.Event()
+
+    def reader(_: int) -> None:
+        while not stop.is_set():
+            read()
+
+    errors: list[BaseException] = []
+
+    def guarded(target: Callable[[int], None], i: int) -> None:
+        try:
+            target(i)
+        except BaseException as exc:
+            errors.append(exc)
+
+    reader_threads = [threading.Thread(target=guarded, args=(reader, i)) for i in range(readers)]
+    for t in reader_threads:
+        t.start()
+    try:
+        run_threads(writers, write)
+    finally:
+        stop.set()
+        for t in reader_threads:
+            t.join()
+    assert not errors, errors
+
+
+def test_concurrent_transfers_keep_every_snapshot_consistent(cluster: senorita.Cluster) -> None:
+    accounts = cluster["bank"]["accounts"]
+    accounts.create_index("balance")
+    n = 6
+    accounts.insert_many([{"_id": i, "balance": 100} for i in range(n)])
+
+    def transfer(txn: senorita.Transaction, src: int, dst: int, amount: int) -> None:
+        mine = txn["bank"]["accounts"]
+        if mine.find_one({"_id": src})["balance"] >= amount:  # type: ignore[index]
+            mine.update_one({"_id": src}, {"$inc": {"balance": -amount}})
+            mine.update_one({"_id": dst}, {"$inc": {"balance": amount}})
+
+    def write(seed: int) -> None:
+        rng = random.Random(seed)
+        for _ in range(40):
+            src, dst = rng.sample(range(n), 2)
+            cluster.run_transaction(transfer, src, dst, rng.randint(1, 30), max_retries=10_000)
+
+    def read() -> None:
+        # Single reads and reads in a transaction both see whole transfers only.
+        assert sum(d["balance"] for d in accounts.find()) == n * 100
+        with cluster.transaction() as txn:
+            mine = txn["bank"]["accounts"]
+            assert sum(d["balance"] for d in mine.find({"balance": {"$gte": 0}})) == n * 100
+
+    run_with_readers(4, write, 2, read)
+    assert sum(d["balance"] for d in accounts.find()) == n * 100
+    assert_consistent(accounts)
+
+
+def test_one_unique_value_from_many_threads_is_inserted_once(cluster: senorita.Cluster) -> None:
+    users = cluster["app"]["users"]
+    users.create_index("email", unique=True)
+    wins: list[int] = []
+
+    def work(i: int) -> None:
+        try:
+            users.insert_one({"email": "same@example.com", "by": i})
+            wins.append(i)
+        except senorita.DuplicateKeyError:
+            pass
+
+    run_threads(12, work)
+    assert len(wins) == 1
+    assert users.count() == 1
+    assert_consistent(users)
+
+
+def test_indexes_are_built_online_while_writes_go_on(cluster: senorita.Cluster) -> None:
+    coll = cluster["db"]["c"]
+    coll.insert_many(
+        [{"_id": i, "n": i % 40, "tags": [i % 3], "email": f"seed-{i}"} for i in range(1500)]
+    )
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def writer(seed: int) -> None:
+        rng = random.Random(seed)
+        try:
+            while not stop.is_set():
+                key = rng.randrange(2000)
+                roll = rng.random()
+                if roll < 0.4:
+                    coll.update_one({"_id": key}, {"$set": {"n": rng.randrange(40)}})
+                elif roll < 0.6:
+                    coll.delete_one({"_id": key})
+                elif roll < 0.8:
+                    coll.update_one({"_id": key}, {"$push": {"tags": rng.randrange(5)}})
+                else:
+                    coll.insert_one({"n": rng.randrange(40), "email": f"{seed}-{rng.random()}"})
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    try:
+        coll.create_index("n")
+        coll.create_index("tags")  # multikey
+        coll.create_index("email", unique=True)
+    finally:
+        stop.set()
+        for t in threads:
+            t.join()
+    assert not errors, errors
+    assert [i["name"] for i in coll.list_indexes()] == ["_id_", "n_1", "tags_1", "email_1"]
+    assert_consistent(coll)
+    for filter in ({"n": 7}, {"tags": 4}, {"n": {"$gte": 30}}):
+        indexed = [d["_id"] for d in coll.find(filter)]
+        scanned = {d["_id"] for d in coll.find(filter).hint("$natural")}
+        assert len(indexed) == len(scanned) and set(indexed) == scanned, filter

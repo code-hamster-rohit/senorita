@@ -30,8 +30,10 @@ use page::{MAX_PAGE_SIZE, MIN_PAGE_SIZE};
 pub use pool::PoolStats;
 use pool::{Load, Pool};
 
-/// Version of the on-disk page and meta format.
-pub const FORMAT_VERSION: u32 = 1;
+/// Version of the on-disk format. Version 2 (M3): every B+tree holds
+/// multi-version keys, and root slot 1 holds the last commit timestamp.
+/// Files of any other version are refused.
+pub const FORMAT_VERSION: u32 = 2;
 const MAGIC: &[u8; 8] = b"SENORITA";
 /// Number of root page slots in the meta page (catalog, free-space map...).
 pub const ROOT_SLOTS: usize = 8;
@@ -39,9 +41,16 @@ pub const ROOT_SLOTS: usize = 8;
 pub const FIRST_DATA_PAGE: PageId = 2;
 
 /// Asked to make the WAL durable up to an LSN before a page with that LSN is
-/// written (the write-ahead rule). Step 5 connects the real WAL.
+/// written (the write-ahead rule).
 pub trait LogSync: Send + Sync {
     fn flush_to(&self, lsn: Lsn) -> io::Result<()>;
+
+    /// Everything before this LSN is durable already: a page with an older
+    /// LSN can be written without waiting for a sync. Eviction prefers such
+    /// pages. The default, for logs that never wait, is everything.
+    fn durable_lsn(&self) -> Lsn {
+        Lsn::MAX
+    }
 }
 
 /// For a pager without a WAL: nothing to wait for.
@@ -91,6 +100,11 @@ impl Disk {
             ))),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Everything before this LSN is durable in the log ([`LogSync::durable_lsn`]).
+    pub(crate) fn durable_lsn(&self) -> Lsn {
+        self.log.durable_lsn()
     }
 
     /// Enforce the write-ahead rule, stamp the checksum, write the page.
@@ -158,6 +172,13 @@ impl Meta {
         if version > FORMAT_VERSION {
             return Err(Error::Format(format!(
                 "written by a newer Senorita (format version {version}; this build reads up to {FORMAT_VERSION})"
+            )));
+        }
+        if version < FORMAT_VERSION {
+            return Err(Error::Format(format!(
+                "written by an older Senorita build (format version {version}; this build reads \
+                 only version {FORMAT_VERSION}). Export the data with the build that wrote it \
+                 (NDJSON), then import it into a new cluster with this one"
             )));
         }
         if page::verify(buf, slot).is_err()

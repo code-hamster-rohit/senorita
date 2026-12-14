@@ -1,8 +1,9 @@
 //! `senorita._core`: the compiled extension module.
 //!
 //! Only thin bindings live here; the engine itself is in `senorita-core`.
-//! Rules (readme section 8.1): release the GIL during real work, cross the
-//! boundary rarely, and never let a Rust panic reach Python.
+//! Rules (readme section 8.1): release the GIL during real work (and only
+//! then, see [`SMALL_READ`]), cross the boundary rarely, and never let a Rust
+//! panic reach Python.
 
 use std::borrow::Cow;
 use std::io::ErrorKind;
@@ -13,7 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use senorita_core::Error;
-use senorita_core::engine::{Engine, EngineOptions, KeyRange, Op};
+use senorita_core::engine::{Durability, Engine, EngineOptions, KeyRange, Op, Reader};
 use senorita_core::pager::PagerOptions;
 use senorita_core::store::StoreOptions;
 use senorita_core::vfs::OsVfs;
@@ -148,6 +149,8 @@ fn to_py(e: Error) -> PyErr {
              or split the batch"
                 .to_string(),
         ),
+        Error::WriteConflict(m) => ("WriteConflict", m.clone()),
+        Error::SnapshotTooOld(_) => ("InvalidOperation", e.to_string()),
         Error::Io(io) => match io.kind() {
             ErrorKind::WouldBlock => ("ClusterLockedError", io.to_string()),
             ErrorKind::StorageFull => ("DiskFullError", io.to_string()),
@@ -180,6 +183,47 @@ impl PyEngine {
     }
 }
 
+/// Reads of at most this many entries keep the GIL.
+///
+/// Such a read takes microseconds. Releasing the GIL for it costs more than
+/// the read (point reads run twice as fast without), and doing so over and
+/// over can starve other threads: each release wakes a thread waiting for the
+/// GIL, which restarts that thread's switch-interval timer, and if the
+/// releasing thread takes the GIL back before the woken one runs, the waiter
+/// never asks for a switch. (That stalled M3 step 3's CI on Linux for over an
+/// hour.) Holding the GIL leaves the switching to the interpreter, as for any
+/// Python code. Bigger reads, and every read that would wait for a commit,
+/// vacuum or checkpoint, still release it.
+const SMALL_READ: usize = 256;
+
+/// Run `read`: with the GIL held if `small` and the structure latch is free
+/// right now, otherwise with the GIL released.
+fn read<T: Send>(
+    py: Python<'_>,
+    engine: &Engine,
+    small: bool,
+    read: impl Fn(&Reader<'_>) -> senorita_core::Result<T> + Sync,
+) -> senorita_core::Result<T> {
+    if small && let Some(reader) = engine.try_reader() {
+        return read(&reader);
+    }
+    py.detach(|| read(&engine.reader()))
+}
+
+fn parse_durability(name: &str) -> PyResult<Durability> {
+    match name {
+        "group" => Ok(Durability::Group),
+        "relaxed" => Ok(Durability::Relaxed),
+        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "unknown durability {other:?}; use \"group\" or \"relaxed\""
+        ))),
+    }
+}
+
+fn small_limit(limit: Option<usize>) -> bool {
+    limit.is_some_and(|n| n <= SMALL_READ)
+}
+
 fn bytes_list<'py>(py: Python<'py>, rows: Vec<(Vec<u8>, Vec<u8>)>) -> PyResult<Bound<'py, PyList>> {
     let items = rows
         .into_iter()
@@ -191,7 +235,10 @@ fn bytes_list<'py>(py: Python<'py>, rows: Vec<(Vec<u8>, Vec<u8>)>) -> PyResult<B
 #[pymethods]
 impl PyEngine {
     #[new]
-    #[pyo3(signature = (path, *, create, page_size, cache_pages, wal_segment_size, checkpoint_wal_size, owner))]
+    #[pyo3(signature = (
+        path, *, create, page_size, cache_pages, wal_segment_size, checkpoint_wal_size, owner,
+        durability = "group", sync_interval = 0.1,
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -202,7 +249,18 @@ impl PyEngine {
         wal_segment_size: u64,
         checkpoint_wal_size: u64,
         owner: String,
+        durability: &str,
+        sync_interval: f64,
     ) -> PyResult<Self> {
+        let durability = parse_durability(durability)?;
+        let sync_interval = std::time::Duration::try_from_secs_f64(sync_interval)
+            .ok()
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "sync_interval must be a positive number of seconds, got {sync_interval}"
+                ))
+            })?;
         let options = EngineOptions {
             store: StoreOptions {
                 pager: PagerOptions {
@@ -214,6 +272,8 @@ impl PyEngine {
                 },
             },
             checkpoint_wal_size,
+            durability,
+            sync_interval,
         };
         let engine = py
             .detach(|| Engine::open(Arc::new(OsVfs::new()), &path, options, create, &owner))
@@ -231,19 +291,25 @@ impl PyEngine {
             .is_none()
     }
 
+    // Reads take `ts`: read as of that timestamp (from `snapshot()`), or as
+    // of the newest visible commit when None.
+
+    #[pyo3(signature = (tree, key, ts = None))]
     fn get<'py>(
         &self,
         py: Python<'py>,
         tree: u64,
         key: &[u8],
+        ts: Option<u64>,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let engine = self.engine()?;
-        let value = py.detach(|| engine.get(tree, key)).map_err(to_py)?;
+        let value = read(py, &engine, true, |r| r.get(tree, key, ts)).map_err(to_py)?;
         Ok(value.map(|v| PyBytes::new(py, &v)))
     }
 
     /// Entries with lo <= key < hi (at most `limit`), as a list of (key, value) tuples.
-    #[pyo3(signature = (tree, lo = None, hi = None, reverse = false, limit = None))]
+    #[pyo3(signature = (tree, lo = None, hi = None, reverse = false, limit = None, ts = None))]
+    #[allow(clippy::too_many_arguments)]
     fn scan<'py>(
         &self,
         py: Python<'py>,
@@ -252,32 +318,37 @@ impl PyEngine {
         hi: Option<&[u8]>,
         reverse: bool,
         limit: Option<usize>,
+        ts: Option<u64>,
     ) -> PyResult<Bound<'py, PyList>> {
         let engine = self.engine()?;
-        let rows = py
-            .detach(|| engine.scan(tree, lo, hi, reverse, limit))
-            .map_err(to_py)?;
+        let rows = read(py, &engine, small_limit(limit), |r| {
+            r.scan(tree, lo, hi, reverse, limit, ts)
+        })
+        .map_err(to_py)?;
         bytes_list(py, rows)
     }
 
-    /// Several point reads in one consistent read; missing keys give None.
+    /// Several point reads at one timestamp; missing keys give None.
+    #[pyo3(signature = (tree, keys, ts = None))]
     fn get_many<'py>(
         &self,
         py: Python<'py>,
         tree: u64,
         keys: Vec<Vec<u8>>,
+        ts: Option<u64>,
     ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
         let engine = self.engine()?;
-        let values = py.detach(|| engine.get_many(tree, &keys)).map_err(to_py)?;
+        let small = keys.len() <= SMALL_READ;
+        let values = read(py, &engine, small, |r| r.get_many(tree, &keys, ts)).map_err(to_py)?;
         Ok(values
             .into_iter()
             .map(|v| v.map(|v| PyBytes::new(py, &v)))
             .collect())
     }
 
-    /// Index ranges plus the records they point to (at most `limit`), in one
-    /// consistent read. Returns ([(primary key, record)], index entries examined).
-    #[pyo3(signature = (index, primary, ranges, reverse, dedupe, limit = None))]
+    /// Index ranges plus the records they point to (at most `limit`), at one
+    /// timestamp. Returns ([(primary key, record)], index entries examined).
+    #[pyo3(signature = (index, primary, ranges, reverse, dedupe, limit = None, ts = None))]
     #[allow(clippy::too_many_arguments)]
     fn index_fetch<'py>(
         &self,
@@ -288,35 +359,83 @@ impl PyEngine {
         reverse: bool,
         dedupe: bool,
         limit: Option<usize>,
+        ts: Option<u64>,
     ) -> PyResult<(Bound<'py, PyList>, u64)> {
         let engine = self.engine()?;
-        let (rows, examined) = py
-            .detach(|| engine.index_fetch(index, primary, &ranges, reverse, dedupe, limit))
-            .map_err(to_py)?;
+        let (rows, examined) = read(py, &engine, small_limit(limit), |r| {
+            r.index_fetch(index, primary, &ranges, reverse, dedupe, limit, ts)
+        })
+        .map_err(to_py)?;
         Ok((bytes_list(py, rows)?, examined))
     }
 
-    fn count(&self, py: Python<'_>, tree: u64) -> PyResult<u64> {
+    #[pyo3(signature = (tree, ts = None))]
+    fn count(&self, py: Python<'_>, tree: u64, ts: Option<u64>) -> PyResult<u64> {
         let engine = self.engine()?;
-        py.detach(|| engine.count(tree)).map_err(to_py)
+        py.detach(|| engine.count(tree, ts)).map_err(to_py)
     }
 
-    /// Apply a batch atomically. Each op is (0, tree, key, value) for put,
-    /// (1, tree, key, None) for delete or (2, tree, None, None) for drop.
-    fn apply(&self, py: Python<'_>, ops: Vec<RawOp>) -> PyResult<u64> {
+    /// Register a snapshot at the newest visible commit: returns
+    /// (snapshot id, timestamp). Vacuum keeps what it reads until `release`.
+    fn snapshot(&self) -> PyResult<(u64, u64)> {
+        let snapshot = self.engine()?.snapshot();
+        Ok((snapshot.id, snapshot.ts))
+    }
+
+    /// Release a snapshot; False if it was not registered. Works after close.
+    fn release(&self, snapshot_id: u64) -> bool {
+        self.engine()
+            .is_ok_and(|engine| engine.release(snapshot_id))
+    }
+
+    /// Commit a batch atomically; returns its commit timestamp. Each op is
+    /// (0, tree, key, value) for put, (1, tree, key, None) for delete,
+    /// (2, tree, None, None) for drop or (3, tree, key, None) for a check
+    /// (validated, never written). With `read_ts` (the batch's snapshot),
+    /// raises WriteConflict if a later commit wrote one of its keys; None
+    /// skips that check. `durability` ("group": return once durable, or
+    /// "relaxed": once written) overrides the engine's mode for this commit.
+    #[pyo3(signature = (ops, read_ts = None, durability = None))]
+    fn commit(
+        &self,
+        py: Python<'_>,
+        ops: Vec<RawOp>,
+        read_ts: Option<u64>,
+        durability: Option<&str>,
+    ) -> PyResult<u64> {
         let engine = self.engine()?;
+        let durability = durability.map(parse_durability).transpose()?;
         let ops = ops
             .into_iter()
             .map(|(kind, tree, key, value)| match (kind, key, value) {
                 (0, Some(key), Some(value)) => Ok(Op::Put { tree, key, value }),
                 (1, Some(key), None) => Ok(Op::Delete { tree, key }),
                 (2, None, None) => Ok(Op::DropTree { tree }),
+                (3, Some(key), None) => Ok(Op::Check { tree, key }),
                 _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "malformed operation of kind {kind}"
                 ))),
             })
             .collect::<PyResult<Vec<_>>>()?;
-        py.detach(|| engine.apply(&ops)).map_err(to_py)
+        py.detach(|| match durability {
+            Some(durability) => engine.commit_with(&ops, read_ts, durability),
+            None => engine.commit(&ops, read_ts),
+        })
+        .map_err(to_py)
+    }
+
+    /// Remove versions no snapshot can read, looking at about `budget` of
+    /// them; call again until "finished" is True for a whole pass.
+    #[pyo3(signature = (budget = 10_000))]
+    fn vacuum<'py>(&self, py: Python<'py>, budget: usize) -> PyResult<Bound<'py, PyDict>> {
+        let engine = self.engine()?;
+        let report = py.detach(|| engine.vacuum(budget)).map_err(to_py)?;
+        let out = PyDict::new(py);
+        out.set_item("examined", report.examined)?;
+        out.set_item("removed", report.removed)?;
+        out.set_item("trees_freed", report.trees_freed)?;
+        out.set_item("finished", report.finished)?;
+        Ok(out)
     }
 
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
@@ -351,6 +470,12 @@ impl PyEngine {
         out.set_item("cache_evictions", s.cache.evictions)?;
         out.set_item("recovered_records", s.recovery.records)?;
         out.set_item("recovered_torn_bytes", s.recovery.trailing_garbage)?;
+        out.set_item("last_ts", s.last_ts)?;
+        out.set_item("visible_ts", s.visible_ts)?;
+        out.set_item("snapshots", s.snapshots)?;
+        out.set_item("oldest_snapshot_ts", s.oldest_snapshot_ts)?;
+        out.set_item("commits", s.commits)?;
+        out.set_item("wal_syncs", s.wal_syncs)?;
         Ok(out)
     }
 

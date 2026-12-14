@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import inspect
 import os
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from hypothesis import HealthCheck, settings
 
 import senorita
+
+from ._async_bridge import Bridge, SyncCluster, assert_loop_never_blocked, run_in_debug_loop
 
 settings.register_profile("default", deadline=None)
 settings.register_profile(
@@ -21,15 +25,58 @@ DISK_CONFIG = senorita.Config().with_overrides(
 )
 
 
-@pytest.fixture(params=["memory", "btree"])
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers", "sync_only: run only through the sync API, not the async variants"
+    )
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> bool | None:
+    """Run ``async def`` tests in a fresh event loop in debug mode. A storage
+    engine call on the loop's thread, or a callback that blocks the loop,
+    fails the test: the async API must never block its loop."""
+    if not inspect.iscoroutinefunction(pyfuncitem.obj):
+        return None
+    names = inspect.signature(pyfuncitem.obj).parameters
+    run_in_debug_loop(pyfuncitem.obj(**{name: pyfuncitem.funcargs[name] for name in names}))
+    return True
+
+
+@pytest.fixture(params=["memory", "btree", "memory-async", "btree-async"])
 def cluster(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[senorita.Cluster]:
-    """Every test using this fixture runs on both engines."""
-    if request.param == "memory":
+    """Every test using this fixture runs on both engines, through the sync
+    API and through the async one (driven by ``tests/_async_bridge.py``), so
+    the two cannot drift apart."""
+    engine, _, api = request.param.partition("-")
+    if api:
+        if request.node.get_closest_marker("sync_only"):
+            pytest.skip("tests the sync API only")
+        with _async_cluster(engine, tmp_path) as bridged:
+            yield bridged  # type: ignore[misc]
+        return
+    if engine == "memory":
         c = senorita.open(config=senorita.Config())
     else:
         c = senorita.open(tmp_path / "cluster", create=True, config=DISK_CONFIG)
     with c:
         yield c
+
+
+@contextmanager
+def _async_cluster(engine: str, tmp_path: Path) -> Iterator[SyncCluster]:
+    """An async cluster behind the sync API, on a debug-mode loop of its own."""
+    bridge = Bridge()
+    try:
+        if engine == "memory":
+            opening = senorita.open_async(config=senorita.Config())
+        else:
+            opening = senorita.open_async(tmp_path / "cluster", create=True, config=DISK_CONFIG)
+        with SyncCluster(bridge, bridge.run(opening)) as c:
+            yield c
+    finally:
+        bridge.close()
+    assert_loop_never_blocked(bridge.slow)
 
 
 @pytest.fixture
