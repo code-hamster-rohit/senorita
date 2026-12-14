@@ -41,9 +41,16 @@ pub const ROOT_SLOTS: usize = 8;
 pub const FIRST_DATA_PAGE: PageId = 2;
 
 /// Asked to make the WAL durable up to an LSN before a page with that LSN is
-/// written (the write-ahead rule). Step 5 connects the real WAL.
+/// written (the write-ahead rule).
 pub trait LogSync: Send + Sync {
     fn flush_to(&self, lsn: Lsn) -> io::Result<()>;
+
+    /// Everything before this LSN is durable already: a page with an older
+    /// LSN can be written without waiting for a sync. Eviction prefers such
+    /// pages. The default, for logs that never wait, is everything.
+    fn durable_lsn(&self) -> Lsn {
+        Lsn::MAX
+    }
 }
 
 /// For a pager without a WAL: nothing to wait for.
@@ -93,6 +100,11 @@ impl Disk {
             ))),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Everything before this LSN is durable in the log ([`LogSync::durable_lsn`]).
+    pub(crate) fn durable_lsn(&self) -> Lsn {
+        self.log.durable_lsn()
     }
 
     /// Enforce the write-ahead rule, stamp the checksum, write the page.

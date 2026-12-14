@@ -235,3 +235,43 @@ def test_killed_processes_never_lose_acknowledged_writes(tmp_path: Path) -> None
             assert ids[: acked + 1] == list(range(acked + 1)), f"round {round_no}"
             assert len(ids) <= acked + 2  # at most the one write in flight
             next_id = len(ids)
+
+
+def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes(
+    tmp_path: Path,
+) -> None:
+    """Group commit: four threads commit at once and share log syncs. A kill
+    at a random moment must still lose no write a thread was told was durable."""
+    rounds = int(os.environ.get("SENORITA_KILL_ROUNDS", "6"))
+    threads = 4
+    path = tmp_path / "c"
+    rng = random.Random(4321)
+    for round_no in range(rounds):
+        first = round_no * 1_000_000  # each round its own ids
+        proc = subprocess.Popen(
+            [sys.executable, str(WORKER), str(path), str(first), str(threads)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdout is not None
+        acked: set[int] = set()
+        for _ in range(rng.randint(1, 160)):
+            line = proc.stdout.readline()
+            if not line:
+                break
+            acked.add(int(line))
+        proc.kill()
+        rest, err = proc.communicate(timeout=30)
+        acked.update(int(line) for line in rest.split())
+        assert acked, f"round {round_no}: the worker never wrote ({err[-500:]})"
+
+        with open_disk(path) as cluster:
+            assert cluster.check()["ok"]
+            records = cluster["crash"]["records"]
+            found = records.find({"_id": {"$gte": first}}, projection={"_id": 1})
+            present = {d["_id"] for d in found}
+            lost = sorted(acked - present)
+            assert not lost, f"round {round_no}: acknowledged writes lost: {lost[:5]}"
+            # At most one write in flight per thread was durable but not printed.
+            assert len(present) <= len(acked) + threads, f"round {round_no}"

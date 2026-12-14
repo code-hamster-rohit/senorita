@@ -17,8 +17,10 @@
 //! * [`Engine::snapshot`] registers a read timestamp; [`Engine::vacuum`]
 //!   removes only versions that no registered snapshot can read.
 //! * A **structure latch** keeps readers off pages while a commit or vacuum
-//!   changes them. Commits still `fsync` while holding it; group commit (M3
-//!   step 5) moves that wait outside.
+//!   changes them. A commit appends its WAL record under it, then waits for
+//!   the log sync after releasing it (group commit): readers never wait for
+//!   the disk, and commits that arrive meanwhile share one sync. A commit
+//!   becomes visible once it is durable.
 //! * The cluster directory is locked with an OS lock for as long as the
 //!   engine is open.
 
@@ -146,6 +148,11 @@ pub struct EngineStats {
     pub snapshots: usize,
     /// Timestamp of the oldest registered snapshot.
     pub oldest_snapshot_ts: Option<Ts>,
+    /// Commits since the engine opened.
+    pub commits: u64,
+    /// Log syncs since the engine opened. Concurrent commits share them
+    /// (group commit), so there can be far fewer than commits.
+    pub wal_syncs: u64,
 }
 
 /// The registered snapshots: what vacuum must keep readable.
@@ -205,6 +212,8 @@ pub struct Engine {
     /// Reads and commits must use timestamps at or after this one: vacuum
     /// may have removed versions an older timestamp would need.
     horizon: AtomicU64,
+    /// Commits since the engine opened.
+    commits: AtomicU64,
     snapshots: Mutex<Registry>,
     vacuum_cursor: Mutex<Option<vacuum::Cursor>>,
     /// Longest stored key (escaped key plus version suffix) a tree takes.
@@ -339,6 +348,7 @@ impl Engine {
             last_ts: AtomicU64::new(last),
             visible_ts: AtomicU64::new(last),
             horizon: AtomicU64::new(last),
+            commits: AtomicU64::new(0),
             snapshots: Mutex::new(Registry::default()),
             vacuum_cursor: Mutex::new(None),
             max_stored_key,
@@ -549,8 +559,15 @@ impl Engine {
     /// of a tree that does not exist. A batch without writes (empty, or only
     /// [`Op::Check`]s) commits nothing and returns the newest visible
     /// timestamp.
+    ///
+    /// **Group commit:** the batch is validated, applied and appended to the
+    /// WAL under the latch; the wait for the log sync comes after the latch
+    /// is released, so commits arriving meanwhile share one sync and readers
+    /// never wait for the disk. The commit becomes visible, and this returns,
+    /// once it is durable. Pending (appended, not yet durable) commits count
+    /// for conflicts: first committer wins.
     pub fn commit(&self, ops: &[Op], read_ts: Option<Ts>) -> Result<Ts> {
-        let _w = write(&self.latch);
+        let latch = write(&self.latch);
         if let Some(read_ts) = read_ts {
             self.check_ts(read_ts)?;
         }
@@ -558,14 +575,24 @@ impl Engine {
             return Ok(self.visible_ts());
         }
         self.check_keys(ops)?;
-        if let Some(read_ts) = read_ts {
-            self.validate(ops, read_ts)?;
+        if let Some(read_ts) = read_ts
+            && let Some((what, winner)) = self.validate(ops, read_ts)?
+        {
+            // The winner may still be syncing. Report the conflict once it is
+            // visible, so that a retry on a new snapshot sees it: otherwise a
+            // retry could fail again, against the same invisible commit.
+            let pending = (self.last_ts(), self.store.wal().next_lsn());
+            drop(latch);
+            if winner > self.visible_ts() {
+                self.publish(pending.0, pending.1)?;
+            }
+            return Err(conflict(&what, winner, read_ts));
         }
         let commit_ts = self.last_ts() + 1;
         let txn = self.store.begin()?;
         let created = self.apply_versions(txn.pager(), ops, commit_ts)?;
         txn.pager().set_root(TIMESTAMP_SLOT, commit_ts);
-        txn.commit()?;
+        let end = txn.append()?;
         {
             let mut cache = lock(&self.directory_cache);
             for (tree, root) in created {
@@ -579,9 +606,27 @@ impl Engine {
             }
         }
         self.last_ts.store(commit_ts, Ordering::Release);
-        self.visible_ts.store(commit_ts, Ordering::Release);
+        self.commits.fetch_add(1, Ordering::Relaxed);
+        drop(latch);
+        self.publish(commit_ts, end)?;
         self.maybe_checkpoint()?;
         Ok(commit_ts)
+    }
+
+    /// Wait until the WAL is durable up to `end`, then make every commit up
+    /// to `ts` visible. `(ts, end)` must have been read together under the
+    /// latch: a commit's record, and those of every earlier commit, end at or
+    /// before `end`.
+    ///
+    /// No list of pending commits is needed. Commit timestamps and WAL
+    /// positions are both assigned under the exclusive latch, so they rise
+    /// together, and the log becomes durable as a prefix. Once `end` is
+    /// durable, so is every commit up to `ts`, even one whose own thread has
+    /// not returned yet, so snapshots always see a durable prefix of history.
+    fn publish(&self, ts: Ts, end: Lsn) -> Result<()> {
+        self.store.wal().sync(end)?;
+        self.visible_ts.fetch_max(ts, Ordering::AcqRel);
+        Ok(())
     }
 
     /// Refuse keys too long for a page, before anything is written.
@@ -601,10 +646,12 @@ impl Engine {
         Ok(())
     }
 
-    /// First committer wins: fail if a commit after `read_ts` wrote a key the
-    /// batch writes, or created or dropped a tree it touches. Caller holds
-    /// the latch alone, so no commit can slip in between.
-    fn validate(&self, ops: &[Op], read_ts: Ts) -> Result<()> {
+    /// First committer wins: a commit after `read_ts` that wrote a key the
+    /// batch writes, or created or dropped a tree it touches, is a conflict.
+    /// Returns the first one found (what it did, and its timestamp), or
+    /// `None`. Pending commits count. Caller holds the latch alone, so no
+    /// commit can slip in between.
+    fn validate(&self, ops: &[Op], read_ts: Ts) -> Result<Option<(String, Ts)>> {
         let mut trees: HashMap<TreeId, Option<VersionedTree>> = HashMap::new();
         let mut keys: HashSet<(TreeId, &[u8])> = HashSet::new();
         for op in ops {
@@ -615,7 +662,7 @@ impl Engine {
                     let entry = self.newest_dir(tree)?;
                     if entry.ts > read_ts {
                         let what = format!("tree {tree} was created or dropped");
-                        return Err(conflict(&what, entry.ts, read_ts));
+                        return Ok(Some((what, entry.ts)));
                     }
                     first.insert(entry.root.map(|root| self.tree(root)).transpose()?)
                 }
@@ -631,10 +678,10 @@ impl Engine {
                 && newest.ts > read_ts
             {
                 let what = format!("a key this batch writes in tree {tree} was written");
-                return Err(conflict(&what, newest.ts, read_ts));
+                return Ok(Some((what, newest.ts)));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Write `ops` as versions committed at `commit_ts`, inside the open
@@ -720,10 +767,30 @@ impl Engine {
             .collect())
     }
 
+    /// Whether the WAL has grown past `checkpoint_wal_size` since the last
+    /// checkpoint. (Read without the latch, a checkpoint may run in between:
+    /// hence the saturating subtraction.)
+    fn checkpoint_due(&self) -> bool {
+        let since = self
+            .store
+            .wal()
+            .next_lsn()
+            .saturating_sub(self.store.pager().checkpoint_lsn());
+        since >= self.options.checkpoint_wal_size
+    }
+
+    /// Checkpoint if it is due. Takes the latch, so call it without.
     fn maybe_checkpoint(&self) -> Result<()> {
-        let pager = self.store.pager();
-        if self.store.wal().next_lsn() - pager.checkpoint_lsn() >= self.options.checkpoint_wal_size
-        {
+        if self.checkpoint_due() {
+            let _w = write(&self.latch);
+            self.maybe_checkpoint_locked()?;
+        }
+        Ok(())
+    }
+
+    /// Checkpoint if it is due, for a caller that holds the latch.
+    fn maybe_checkpoint_locked(&self) -> Result<()> {
+        if self.checkpoint_due() {
             self.store.checkpoint()?;
         }
         Ok(())
@@ -816,6 +883,8 @@ impl Engine {
             visible_ts: visible,
             snapshots,
             oldest_snapshot_ts,
+            commits: self.commits.load(Ordering::Relaxed),
+            wal_syncs: self.store.wal().sync_count(),
         }
     }
 

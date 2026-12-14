@@ -2,9 +2,9 @@
 
 > A modular, lightweight, secure NoSQL database library for Python. It **creates** local databases and **manages** them for their whole life. You can embed it in your application like SQLite or run it as a small server.
 
-**Status:** milestones **M0, M1 and M2 are implemented**, and **M3 is in progress** (MVCC snapshots, multi-record transactions with snapshot isolation and streaming cursors are done; group commit and the async API remain): the synchronous CRUD API for cluster, database, collection and record, on two engines, with secondary indexes, a query planner, aggregation, NDJSON import/export and a first [benchmark baseline](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
+**Status:** milestones **M0, M1 and M2 are implemented**, and **M3 is in progress** (MVCC snapshots, multi-record transactions with snapshot isolation, streaming cursors and group commit are done; the async API remains): the synchronous CRUD API for cluster, database, collection and record, on two engines, with secondary indexes, a query planner, aggregation, NDJSON import/export and a first [benchmark baseline](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
 
-> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). One write batch or transaction can touch at most `cache_size` worth of pages. A transaction lives at most `max_txn_duration` (60 s by default), and a cursor expires after `cursor_idle_timeout` (10 min by default) without being read. Each commit still waits for its own disk sync; group commit comes later in M3. There is no async API yet. Queries run in Python, so they are several times slower than SQLite today (see the benchmarks).
+> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). One write batch or transaction can touch at most `cache_size` worth of pages. A transaction lives at most `max_txn_duration` (60 s by default), and a cursor expires after `cursor_idle_timeout` (10 min by default) without being read. A durable commit waits for a disk sync, which commits from other threads share (group commit), so one thread's small writes go faster batched with `insert_many` or a transaction. There is no async API yet. Queries run in Python, so they are several times slower than SQLite today (see the benchmarks).
 
 ### Development setup
 
@@ -701,9 +701,12 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 
 **Group commit:** the first thread that needs durability becomes the leader. It calls `fsync` once for everything appended so far, while the others wait and then return together. There is no artificial delay: batches grow automatically under load and stay at size 1 when traffic is light.
 
+> **Status (M3):** implemented. A commit appends its record while holding the engine's latch and waits for the sync after releasing it, so readers never wait for the disk, and it becomes visible once durable. Vacuum steps never wait for a sync, and eviction prefers pages whose log record is already durable. `BTreeEngine.stats()` counts `commits` and `wal_syncs`.
+
 **Getting syncs right on Windows**
 - **Sync with `FlushFileBuffers`.** It writes the file's data and metadata, and the NTFS log up to them.
 - **Directories cannot be synced.** NTFS journals creates, renames and deletes, and a later sync of a file flushes that journal. A new WAL segment is synced right after it is created, which makes its creation durable too. A rename that must be durable on its own (none is on the commit path today) uses `MoveFileEx` with `MOVEFILE_WRITE_THROUGH`.
+- **Sync the WAL through a handle of its own.** Windows serializes I/O on a synchronous file handle, so a flush on the handle that appends would hold up every append behind it, and concurrent commits could never share a sync. A flush covers the whole file, whichever handle wrote to it.
 - **Treat a failed sync as fatal.** Do not retry: after a failure, the OS may mark the dirty pages clean and drop them, so a retry can "succeed" without the data reaching disk (the PostgreSQL "fsyncgate" lesson of 2018). Stop accepting writes, restart, and recover from the WAL.
 
 **Torn pages:** a crash in the middle of a page write leaves half-old, half-new data on disk. The page checksum detects it, and the full page images in the WAL repair it (see above).
@@ -1084,6 +1087,8 @@ No engine is fastest at everything. B+trees win reads, LSM trees win writes, and
 These are aspirational. Measure them before claiming them.
 
 > **Baseline (M2, 2026-12-12):** [docs/benchmarks.md](docs/benchmarks.md). Durable writes run at 0.4–0.6× SQLite (`synchronous=FULL`), and reads and queries at 0.09–0.3×. The gap is mostly the Python query layer, not storage: the in-memory engine is nearly as slow on reads. None of the targets below is met yet.
+>
+> **M3 re-run (2026-12-14), after group commit:** the durable-insert target is met: with 16 writers, Senorita does 5,141 inserts/s against SQLite's 442 (11.6×). Single-threaded workloads stand at 0.16–0.59× SQLite; the other targets are not met yet.
 
 - Point reads by `_id` through the Python API: within 2× of raw LMDB through its Python binding.
 - Durable inserts (`fsync` on commit, 16 concurrent writers): higher throughput than SQLite with `synchronous=FULL` in WAL mode.

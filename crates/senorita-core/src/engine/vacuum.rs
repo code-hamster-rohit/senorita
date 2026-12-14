@@ -51,8 +51,15 @@ impl Engine {
     /// Incremental: a call looks at about `budget` versions, and changes at
     /// most half of the cache's pages, then remembers where it stopped.
     /// [`VacuumReport::finished`] says when a pass over every tree is
-    /// complete. Each call is one WAL transaction, so a crash loses only the
-    /// call in progress.
+    /// complete.
+    ///
+    /// Each call is one WAL transaction, appended without waiting for a
+    /// sync, so vacuum never holds the latch through an `fsync`. That is safe
+    /// because it removes only what no snapshot can read: a call lost in a
+    /// crash leaves invisible garbage that a later pass removes again. The
+    /// log becomes durable as a prefix, so any later commit's sync covers the
+    /// record, and the write-ahead rule keeps its pages out of the data file
+    /// until then.
     pub fn vacuum(&self, budget: usize) -> Result<VacuumReport> {
         let _w = write(&self.latch);
         // `visible_ts` is read under the registry lock, like in `snapshot()`,
@@ -80,7 +87,7 @@ impl Engine {
         if self.store.pager().batch_len() == 0 {
             txn.rollback(); // nothing changed: no WAL record
         } else {
-            txn.commit()?;
+            txn.append()?; // no sync: see above
         }
         {
             let mut cache = lock(&self.directory_cache);
@@ -91,7 +98,7 @@ impl Engine {
         let mut report = work.report;
         report.finished = next.is_none();
         *cursor = next;
-        self.maybe_checkpoint()?;
+        self.maybe_checkpoint_locked()?;
         Ok(report)
     }
 }

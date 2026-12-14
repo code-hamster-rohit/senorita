@@ -9,6 +9,10 @@ Runs the same workloads on:
                       WAL mode with synchronous=FULL, i.e. fsync on every
                       commit, matching Senorita's durability
 
+The "concurrent inserts" workloads run single-record durable inserts from
+several threads at once: Senorita's threads share one cluster (group commit
+lets their commits share syncs), SQLite's each have their own connection.
+
 Usage::
 
     python benchmarks/bench.py                 # default size
@@ -31,6 +35,7 @@ import sqlite3
 import statistics
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -41,6 +46,8 @@ from typing import Any, Protocol
 import senorita
 
 CITIES = ["Pune", "Goa", "Delhi", "Mumbai", "Chennai", "Kolkata", "Jaipur", "Agra"]
+#: Thread counts of the concurrent insert workloads.
+CONCURRENT_THREADS = (2, 4, 8, 16)
 
 
 def make_record(i: int, rng: random.Random) -> dict[str, Any]:
@@ -58,11 +65,19 @@ def make_record(i: int, rng: random.Random) -> dict[str, Any]:
 # --- systems under test -----------------------------------------------------------------
 
 
+class Writer(Protocol):
+    """Inserts from one thread."""
+
+    def insert_one(self, record: dict[str, Any]) -> None: ...
+    def close(self) -> None: ...
+
+
 class System(Protocol):
     name: str
 
     def bulk_insert(self, records: list[dict[str, Any]]) -> None: ...
     def insert_one(self, record: dict[str, Any]) -> None: ...
+    def writer(self) -> Writer: ...
     def create_indexes(self) -> None: ...
     def get(self, rid: int) -> Any: ...
     def increment(self, rid: int) -> None: ...
@@ -84,6 +99,9 @@ class SenoritaSystem:
 
     def insert_one(self, record: dict[str, Any]) -> None:
         self.coll.insert_one(record)
+
+    def writer(self) -> Writer:
+        return _SharedWriter(self.coll)
 
     def create_indexes(self) -> None:
         self.coll.create_index("city")
@@ -114,10 +132,40 @@ class SenoritaSystem:
         self.cluster.close()
 
 
+class _SharedWriter:
+    """A thread's inserts into a shared, thread-safe collection."""
+
+    def __init__(self, coll: senorita.Collection) -> None:
+        self.insert_one = coll.insert_one
+
+    def close(self) -> None:
+        pass
+
+
+class _SqliteWriter:
+    """A thread's own connection: SQLite connections are not shared."""
+
+    def __init__(self, path: Path) -> None:
+        # Used by one thread only, though created on another.
+        self.db = sqlite3.connect(path, isolation_level=None, timeout=60, check_same_thread=False)
+        self.db.execute("PRAGMA synchronous=FULL")
+
+    def insert_one(self, record: dict[str, Any]) -> None:
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.execute(
+            "INSERT INTO people (id, body) VALUES (?, ?)", (record["_id"], json.dumps(record))
+        )
+        self.db.execute("COMMIT")
+
+    def close(self) -> None:
+        self.db.close()
+
+
 class SqliteSystem:
     name = "sqlite"
 
     def __init__(self, path: Path) -> None:
+        self.path = path
         self.db = sqlite3.connect(path, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")  # fsync every commit
@@ -135,6 +183,9 @@ class SqliteSystem:
             self.db.execute(
                 "INSERT INTO people (id, body) VALUES (?, ?)", (record["_id"], json.dumps(record))
             )
+
+    def writer(self) -> Writer:
+        return _SqliteWriter(self.path)
 
     @contextmanager
     def _txn(self) -> Iterator[None]:
@@ -226,8 +277,46 @@ def measure(
         call()
         latencies.append((time.perf_counter_ns() - t0) / 1000)
     seconds = time.perf_counter() - start
-    ops = len(calls) * per_op
-    latencies.sort()
+    return _result(system, workload, latencies, seconds, len(calls) * per_op, run)
+
+
+def measure_concurrent(sut: System, workload: str, shares: list[list[dict[str, Any]]]) -> Result:
+    """Insert each share of records from its own thread, all threads at once."""
+    writers = [sut.writer() for _ in shares]
+    latencies: list[list[float]] = [[] for _ in shares]
+    errors: list[BaseException] = []
+    start_line = threading.Barrier(len(shares) + 1)
+
+    def work(n: int) -> None:
+        start_line.wait()
+        try:
+            for record in shares[n]:
+                t0 = time.perf_counter_ns()
+                writers[n].insert_one(record)
+                latencies[n].append((time.perf_counter_ns() - t0) / 1000)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(len(shares))]
+    for thread in threads:
+        thread.start()
+    start_line.wait()
+    start = time.perf_counter()
+    for thread in threads:
+        thread.join()
+    seconds = time.perf_counter() - start
+    for writer in writers:
+        writer.close()
+    if errors:
+        raise errors[0]
+    every = [x for share in latencies for x in share]
+    return _result(sut.name, workload, every, seconds, len(every))
+
+
+def _result(
+    system: str, workload: str, latencies: list[float], seconds: float, ops: int, run: int = 0
+) -> Result:
+    latencies = sorted(latencies)
     p99 = latencies[min(len(latencies) - 1, int(len(latencies) * 0.99))]
     return Result(
         system=system,
@@ -259,6 +348,16 @@ def run_workloads(
     results.append(
         measure(sut.name, "single insert (durable)", [lambda r=r: sut.insert_one(r) for r in extra])
     )
+    next_id = size + durable_ops
+    for threads in CONCURRENT_THREADS:
+        per_thread = max(1, durable_ops // threads)
+        shares = [
+            [make_record(next_id + n * per_thread + i, rng) for i in range(per_thread)]
+            for n in range(threads)
+        ]
+        next_id += threads * per_thread
+        workload = f"concurrent inserts (durable), {threads} threads"
+        results.append(measure_concurrent(sut, workload, shares))
     sut.create_indexes()
     ids = [rng.randrange(size) for _ in range(queries)]
     results.append(measure(sut.name, "point read by _id", [lambda i=i: sut.get(i) for i in ids]))

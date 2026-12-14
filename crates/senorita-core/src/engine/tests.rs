@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::pager::PagerOptions;
-use crate::vfs::{Crash, MemVfs, OpenMode, Vfs};
+use crate::vfs::{Crash, Faults, MemVfs, OpenMode, Vfs};
 use crate::wal::WalOptions;
 
 fn dir() -> &'static Path {
@@ -1025,4 +1025,250 @@ fn random_batches_snapshots_vacuum_and_crashes_match_a_model() {
         engine.check().unwrap();
     }
     assert!(seeds < 4 || conflicts > 0, "no conflict was exercised");
+}
+
+// --- group commit ----------------------------------------------------------------------
+
+/// Wait, at most ten seconds, until `condition` holds.
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !condition() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting until {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Holds syncs until dropped. Create it inside the `thread::scope` closure:
+/// if the test fails, unwinding releases the syncs before the scope waits for
+/// the committers, so a failure reports instead of hanging.
+struct HeldSyncs<'a>(&'a MemVfs);
+
+impl<'a> HeldSyncs<'a> {
+    fn new(vfs: &'a MemVfs) -> Self {
+        vfs.hold_syncs();
+        Self(vfs)
+    }
+}
+
+impl Drop for HeldSyncs<'_> {
+    fn drop(&mut self) {
+        self.0.release_syncs();
+    }
+}
+
+#[test]
+fn concurrent_commits_share_syncs_and_appear_together() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    let base = commit(&engine, &[put(1, "base", "0")]);
+    let syncs = engine.stats().wal_syncs;
+    std::thread::scope(|s| {
+        let held = HeldSyncs::new(&vfs);
+        let engine = &engine;
+        let committers: Vec<_> = (0..8)
+            .map(|i| s.spawn(move || commit(engine, &[put(1, &format!("k{i}"), "v")])))
+            .collect();
+        // Every commit is appended while the first one's sync is held, and
+        // none is visible yet. Readers do not wait for the sync.
+        wait_until("eight commits are appended", || {
+            engine.last_ts() == base + 8
+        });
+        assert_eq!(engine.visible_ts(), base);
+        assert_eq!(keys(engine, 1), ["base"]);
+        assert!(committers.iter().all(|c| !c.is_finished()));
+        drop(held);
+        let mut stamps: Vec<Ts> = committers.into_iter().map(|c| c.join().unwrap()).collect();
+        stamps.sort_unstable();
+        assert_eq!(stamps, (base + 1..=base + 8).collect::<Vec<_>>());
+    });
+    assert_eq!(engine.visible_ts(), base + 8);
+    assert_eq!(keys(&engine, 1).len(), 9);
+    let stats = engine.stats();
+    assert_eq!(stats.commits, 9);
+    // The held sync covered at most the records appended before it started;
+    // one more sync covered all the others.
+    let used = stats.wal_syncs - syncs;
+    assert!((1..=2).contains(&used), "{used} syncs for 8 commits");
+}
+
+#[test]
+fn a_commit_is_invisible_until_durable_and_conflicts_wait_for_it() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    let base = commit(&engine, &[put(1, "a", "0")]);
+    let snapshot = engine.snapshot();
+    std::thread::scope(|s| {
+        let held = HeldSyncs::new(&vfs);
+        let engine = &engine;
+        let winner = s.spawn(move || engine.commit(&[put(1, "a", "winner")], Some(snapshot.ts)));
+        wait_until("the winner is appended", || engine.last_ts() == base + 1);
+        // Appended but not durable: reads and new snapshots don't see it.
+        assert_eq!(get(engine, 1, "a", None).as_deref(), Some("0"));
+        assert_eq!(engine.visible_ts(), base);
+        // A conflicting commit loses, but says so only once the winner is
+        // visible, so a retry on a new snapshot sees the winner.
+        let loser = s.spawn(move || {
+            let result = engine.commit(&[put(1, "a", "loser")], Some(snapshot.ts));
+            (result, engine.visible_ts())
+        });
+        // A disjoint commit is not held up by the conflict: it is appended
+        // and waits for its sync like the winner.
+        let other = s.spawn(move || engine.commit(&[put(1, "b", "other")], Some(snapshot.ts)));
+        wait_until("the disjoint commit is appended", || {
+            engine.last_ts() == base + 2
+        });
+        assert!(!loser.is_finished() && !winner.is_finished());
+        drop(held);
+        assert_eq!(winner.join().unwrap().unwrap(), base + 1);
+        let (result, visible) = loser.join().unwrap();
+        assert!(matches!(result, Err(Error::WriteConflict(_))), "{result:?}");
+        assert!(
+            visible > base,
+            "the conflict came before the winner was visible"
+        );
+        assert_eq!(other.join().unwrap().unwrap(), base + 2);
+    });
+    engine.release(snapshot.id);
+    assert_eq!(get(&engine, 1, "a", None).as_deref(), Some("winner"));
+    assert_eq!(get(&engine, 1, "b", None).as_deref(), Some("other"));
+}
+
+#[test]
+fn a_failed_sync_fails_every_pending_commit_and_shows_none() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    let base = commit(&engine, &[put(1, "kept", "0")]);
+    vfs.set_faults(Faults {
+        fail_syncs: 1,
+        ..Faults::default()
+    });
+    std::thread::scope(|s| {
+        let held = HeldSyncs::new(&vfs);
+        let engine = &engine;
+        let pending: Vec<_> = (0..3)
+            .map(|i| s.spawn(move || engine.commit(&[put(1, &format!("lost{i}"), "x")], None)))
+            .collect();
+        wait_until("three commits are appended", || {
+            engine.last_ts() == base + 3
+        });
+        drop(held);
+        for handle in pending {
+            let result = handle.join().unwrap();
+            assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+        }
+    });
+    // None became visible, and the log refuses more work until reopened.
+    assert_eq!(engine.visible_ts(), base);
+    assert_eq!(keys(&engine, 1), ["kept"]);
+    let err = engine.commit(&[put(1, "after", "x")], None).unwrap_err();
+    assert!(matches!(err, Error::Io(_)), "{err}");
+    drop(engine);
+    vfs.crash(Crash::LoseUnsynced);
+    let engine = open(&vfs, false).unwrap();
+    assert_eq!(keys(&engine, 1), ["kept"]);
+    assert_eq!(commit(&engine, &[put(1, "again", "1")]), base + 1);
+}
+
+#[test]
+fn vacuum_never_waits_for_a_sync() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    for i in 0..20 {
+        commit(&engine, &[put(1, "k", &i.to_string())]);
+    }
+    let before = (engine.stats().wal_syncs, vfs.sync_count());
+    assert!(vacuum_all(&engine).removed > 0);
+    assert_eq!((engine.stats().wal_syncs, vfs.sync_count()), before);
+    // A vacuum lost in a crash leaves only garbage, which vacuum removes again.
+    drop(engine);
+    vfs.crash(Crash::LoseUnsynced);
+    let engine = open(&vfs, false).unwrap();
+    assert_eq!(get(&engine, 1, "k", None).as_deref(), Some("19"));
+    engine.check().unwrap();
+    assert!(vacuum_all(&engine).removed > 0);
+    assert_eq!(get(&engine, 1, "k", None).as_deref(), Some("19"));
+}
+
+#[test]
+fn checkpoints_run_while_commits_sync() {
+    // The real file system: a checkpoint deletes WAL segments while other
+    // threads may be syncing outside the latch.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("cluster");
+    let vfs: Arc<dyn Vfs> = Arc::new(crate::vfs::OsVfs::new());
+    let engine = Engine::open(Arc::clone(&vfs), &path, options(), true, "test").unwrap();
+    let done = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let (engine, done) = (&engine, &done);
+            s.spawn(move || {
+                for i in 0..150 {
+                    let value = "v".repeat(300); // the WAL rotates and checkpoints often
+                    commit(engine, &[put(1, &format!("t{t}-{i:03}"), &value)]);
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        s.spawn(|| {
+            // Every few milliseconds, as a busy server might: back to back,
+            // checkpoints would keep the latch from the committers. Bounded,
+            // so a failing committer cannot leave this running.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while done.load(Ordering::SeqCst) < 4 && std::time::Instant::now() < deadline {
+                engine.checkpoint().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        });
+    });
+    let stats = engine.stats();
+    assert_eq!(stats.commits, 600);
+    assert!(stats.checkpoint_lsn > 0, "{stats:?}");
+    assert_eq!(keys(&engine, 1).len(), 600);
+    engine.check().unwrap();
+    engine.close().unwrap();
+    let engine = Engine::open(vfs, &path, options(), false, "test").unwrap();
+    assert_eq!(keys(&engine, 1).len(), 600);
+}
+
+#[test]
+fn crashes_during_concurrent_commits_keep_a_prefix_of_them() {
+    for seed in 0..24u64 {
+        let vfs = MemVfs::new();
+        let engine = open(&vfs, true).unwrap();
+        let acknowledged = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let (engine, acknowledged) = (&engine, &acknowledged);
+                s.spawn(move || {
+                    for i in 0..100_000 {
+                        let key = format!("t{t}-{i:05}");
+                        if engine.commit(&[put(1, &key, "v")], None).is_err() {
+                            return; // the power went out
+                        }
+                        lock(acknowledged).push(key);
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2 + seed % 8));
+            vfs.crash(Crash::Random(seed));
+        });
+        drop(engine);
+        let engine = open(&vfs, false).unwrap();
+        engine.check().unwrap();
+        let recovered = keys(&engine, 1);
+        // Every acknowledged commit survived...
+        let acknowledged = acknowledged.into_inner().unwrap();
+        for key in &acknowledged {
+            assert!(
+                recovered.binary_search(key).is_ok(),
+                "seed {seed}: {key} lost"
+            );
+        }
+        // ...and what survived is a prefix of the commits: each wrote one
+        // key, so N recovered commits hold exactly N keys.
+        assert_eq!(recovered.len() as u64, engine.last_ts(), "seed {seed}");
+    }
 }

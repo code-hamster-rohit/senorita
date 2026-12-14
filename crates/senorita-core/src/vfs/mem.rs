@@ -13,12 +13,21 @@
 //!   changes survives. A rename is therefore atomic: after a crash the file
 //!   has either its old name or its new one.
 //!
-//! [`Faults`] injects failed syncs, failed writes and a full disk.
+//! [`Faults`] injects failed syncs, failed writes and a full disk. File syncs
+//! are counted ([`MemVfs::sync_count`]) and can be held
+//! ([`MemVfs::hold_syncs`]), to stop a commit inside its `fsync`.
+//!
+//! As on Windows, a file handle does one I/O at a time: a sync in progress,
+//! or held, holds up that handle's reads and writes, but not another
+//! handle's. (Windows serializes I/O on a synchronous handle. The WAL syncs
+//! through a second handle for that reason, and this makes the tests notice
+//! if it stops doing so.)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Component, Path};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use super::{OpenMode, Vfs, VfsFile, VfsLock, locked_error};
 
@@ -51,6 +60,22 @@ pub enum Crash {
 #[derive(Clone, Debug, Default)]
 pub struct MemVfs {
     state: Arc<Mutex<State>>,
+    syncs: Arc<SyncGate>,
+}
+
+/// Counts file syncs, and holds them while a test wants.
+#[derive(Debug, Default)]
+struct SyncGate {
+    count: AtomicU64,
+    held: Mutex<Held>,
+    released: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Held {
+    on: bool,
+    /// Syncs waiting for the release.
+    waiting: usize,
 }
 
 #[derive(Debug, Default)]
@@ -238,6 +263,54 @@ impl MemVfs {
         self.state().faults.clone()
     }
 
+    /// File syncs (`sync_data`, `sync_all`) started so far.
+    #[must_use]
+    pub fn sync_count(&self) -> u64 {
+        self.syncs.count.load(Ordering::SeqCst)
+    }
+
+    /// Make every file sync wait until [`MemVfs::release_syncs`].
+    pub fn hold_syncs(&self) {
+        self.held().on = true;
+    }
+
+    /// Let held syncs, and later ones, go ahead.
+    pub fn release_syncs(&self) {
+        self.held().on = false;
+        self.syncs.released.notify_all();
+    }
+
+    /// Syncs waiting right now because syncs are held.
+    #[must_use]
+    pub fn held_syncs(&self) -> usize {
+        self.held().waiting
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.syncs
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Count a file sync, first waiting while syncs are held.
+    fn sync_gate(&self) {
+        let mut held = self.held();
+        if held.on {
+            held.waiting += 1;
+            while held.on {
+                held = self
+                    .syncs
+                    .released
+                    .wait(held)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            held.waiting -= 1;
+        }
+        drop(held);
+        self.syncs.count.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Simulate a power cut and restart.
     ///
     /// Unsynced changes are kept or lost according to `how`. All open file
@@ -329,10 +402,22 @@ struct MemFile {
     vfs: MemVfs,
     inode: u64,
     generation: u64,
+    /// Held for each I/O on this handle (see the module docs).
+    busy: Mutex<()>,
 }
 
 impl MemFile {
+    fn busy(&self) -> MutexGuard<'_, ()> {
+        self.busy.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One I/O on this handle: it waits for the handle's other I/O.
     fn with_inode<T>(&self, f: impl FnOnce(&mut State) -> io::Result<T>) -> io::Result<T> {
+        let _busy = self.busy();
+        self.inode_op(f)
+    }
+
+    fn inode_op<T>(&self, f: impl FnOnce(&mut State) -> io::Result<T>) -> io::Result<T> {
         let mut st = self.vfs.state();
         if st.generation != self.generation {
             return Err(io::Error::other(
@@ -396,7 +481,10 @@ impl VfsFile for MemFile {
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        self.with_inode(|st| {
+        // The handle stays busy for the whole sync, held or not.
+        let _busy = self.busy();
+        self.vfs.sync_gate();
+        self.inode_op(|st| {
             st.take_sync_fault()?;
             let inode = st.inodes.get_mut(&self.inode).expect("open inode exists");
             inode.durable.clone_from(&inode.current);
@@ -463,6 +551,7 @@ impl Vfs for MemVfs {
             vfs: self.clone(),
             inode,
             generation: st.generation,
+            busy: Mutex::new(()),
         }))
     }
 

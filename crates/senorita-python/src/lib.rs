@@ -436,6 +436,8 @@ impl PyEngine {
         out.set_item("visible_ts", s.visible_ts)?;
         out.set_item("snapshots", s.snapshots)?;
         out.set_item("oldest_snapshot_ts", s.oldest_snapshot_ts)?;
+        out.set_item("commits", s.commits)?;
+        out.set_item("wal_syncs", s.wal_syncs)?;
         Ok(out)
     }
 

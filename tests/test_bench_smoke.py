@@ -43,8 +43,9 @@ def test_harness_runs_every_workload_on_every_system(
     systems = {r.system for r in report.results}
     workloads = {r.workload for r in report.results}
     assert systems == {"senorita-btree", "senorita-memory", "sqlite"}
-    assert len(workloads) == 8
-    assert len(report.results) == 3 * 8 * 2
+    # Eight single-threaded workloads, and one per concurrent thread count.
+    assert len(workloads) == 8 + len(bench.CONCURRENT_THREADS)
+    assert len(report.results) == 3 * len(workloads) * 2
     assert all(r.ops > 0 and r.ops_per_sec > 0 for r in report.results)
     assert out.exists() and '"environment"' in out.read_text(encoding="utf-8")
     assert "| Workload |" in capsys.readouterr().out

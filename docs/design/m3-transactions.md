@@ -1,6 +1,6 @@
 # M3 design: MVCC, transactions, group commit and async
 
-**Status:** steps 1–4 (Rust MVCC, storage interface v2, transactions, streaming and snapshot lifetimes) are implemented; steps 5–6 are to do. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
+**Status:** steps 1–5 (Rust MVCC, storage interface v2, transactions, streaming and snapshot lifetimes, group commit) are implemented; step 6 is to do. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
 
 ## 1. Goals and exit criteria
 
@@ -140,6 +140,36 @@ The WAL becomes unusable (M1 behavior). Every pending commit fails with an `Io` 
 
 - **Vacuum syncs inside the latch too.** The background vacuum (step 4) runs one step every 0.5 s under write load, and each step commits a WAL transaction, `fsync` included, while holding the structure latch exclusively: every read and write pauses for it. Its sync must move outside the latch like a commit's.
 - **Small reads hold the GIL** (section 7.2). Once commits stop syncing inside the latch, a reader that evicts a page whose WAL record is not durable yet would sync while holding the GIL. Either such reads release the GIL first, or eviction prefers pages that are already durable.
+
+### 5.6 Group commit as built (step 5)
+
+Planned on 2026-12-14 from the M3 code, then built. Only the btree engine changed: the binding already released the GIL for a whole commit, so Python threads share syncs with no change to the Python layer.
+
+```
+latch, exclusive:
+  check read_ts -> validate (pending commits count) -> commit_ts = last_ts + 1
+  apply versions -> append the WAL record, no sync -> pages get its LSN
+  last_ts = commit_ts
+release the latch
+wal.sync(end of the record)          # leader/follower: one fsync for all appended so far
+visible_ts = max(visible_ts, commit_ts)
+checkpoint if the WAL passed checkpoint_wal_size (takes the latch again)
+```
+
+- **No pending list.** Commit timestamps and WAL positions are both assigned under the exclusive latch, so they rise together, and the WAL becomes durable as a prefix. A durable commit therefore implies that every earlier one is durable, and raising `visible_ts` to its timestamp keeps snapshots a durable prefix (5.2) with no bookkeeping. An earlier committer may still be on its way back: its commit is durable, only its caller doesn't know yet.
+- **Readers stop waiting for the disk.** Before, the latch was exclusive through every commit's `fsync`, so reads stalled for it. Now they wait only for the in-memory apply.
+- **A conflict with a commit that isn't visible yet is reported once it is.** The loser syncs the log (sharing the `fsync` in flight) and publishes before raising `WriteConflict`, so its retry's snapshot includes the winner, as before. Without that, `run_transaction` could spend its retries against an invisible winner.
+- **Syncs go through a second handle (found while measuring).** Windows serializes I/O on a synchronous file handle, so a `FlushFileBuffers` on the WAL's append handle held up the next append, made inside the latch, until it finished. Every commit got its own sync, and 16 threads committed no faster than one (engine alone: 3,173 commits/s, 1.0 commits per sync). Each segment now has a second handle used only for syncs; a flush covers the whole file, whichever handle wrote to it. With it, 16 threads reach 7,107 commits/s in the engine alone, with 3.8 commits per sync, and 5,745 durable inserts/s from Python, up from 2,710. The latch work left per commit, about 55 µs with 16 KiB pages and mostly the page images, now limits the batch size: smaller WAL records (logging changed bytes) are the next lever.
+- **The store:** `WriteTxn::append()` returns the record's end without syncing. `WriteTxn::commit()` keeps append-then-sync, with rollback on failure, for the store's own callers.
+- **Vacuum never syncs.** It removes only versions no snapshot can read. Losing a step in a crash is harmless: the versions come back as invisible garbage and the next pass removes them. And because the WAL is durable as a prefix, any later commit's sync covers the vacuum record. The write-ahead rule still keeps vacuum's pages off disk until their record is durable. This removes the stall every 0.5 s found in the step 4 audit (5.5).
+- **Segments are deleted only once the log is durable to its end.** Committers sync outside the latch, so a checkpoint could otherwise delete a WAL segment that a sync in flight still uses. `Wal::remove_segments_before` first syncs the whole log; the store holds its writer mutex, so nothing is appended meanwhile, and every later sync returns at once. Checkpoints still flush pages inside the exclusive latch: a stall every `checkpoint_wal_size` (1 GiB) of WAL, as before.
+- **Eviction prefers durable pages.** A dirty page whose record isn't durable can be written only after a WAL sync, so a reader evicting it would `fsync` inside the latch, with the GIL held for a small read. The S3-FIFO search passes over such frames as it does pinned ones and takes one, syncing, only when nothing else can go. Two details changed from the plan: the search reads the page LSN from the frame, since pages can change outside a batch, and a small-queue frame it passes over moves to the main queue, or the search could cycle through a small queue full of them.
+- **Failed `fsync`** stays as in 5.3: the WAL refuses everything afterwards. Appended commits stay invisible, and their pages never reach the data file, because the write-ahead rule fails too. Reopen to recover.
+- **Stats:** `BTreeEngine.stats()` reports `commits` and `wal_syncs`.
+- **Tests (Rust):** the test VFS can now hold and count syncs, and it serializes I/O per handle as Windows does, so the group commit test fails (it did, when tried) if syncs ever share the append handle again. Eight concurrent commits share at most two syncs. A commit stuck in its sync is invisible to reads and new snapshots, a conflicting commit fails only once the stuck one is visible, and a disjoint commit is appended meanwhile. A failed sync fails every pending commit, and none becomes visible. Vacuum steps make no sync. Checkpoints run every 3 ms while four threads commit, on the real file system; back to back, they starved the committers, because Windows' SRW locks don't queue waiting writers fairly. Crashes during concurrent commits keep exactly a prefix of the commits. Eviction passes over unsynced pages.
+- **Tests (Python):** the process-kill test gains a variant with four writer threads in the killed process. 200 rounds lost no acknowledged write.
+- **Benchmarks** ([docs/benchmarks.md](../benchmarks.md)): durable single-record inserts from 1, 2, 4, 8 and 16 threads run at 1,893, 3,409, 4,437, 5,046 and 5,141 per second. SQLite falls from 3,193 to 442, since it lets one writer in at a time and each commit waits for its own `fsync`. At 16 writers that is 11.6× SQLite, which meets the readme's v1.0 target for this workload.
+- **Not in this step:** fuzzy checkpoints, and the readme's durability modes. `relaxed` (publish without waiting for the sync) is the next step.
 
 ## 6. Memory engine
 

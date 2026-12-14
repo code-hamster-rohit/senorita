@@ -10,13 +10,19 @@
 //! sit behind their own `RwLock`. A frame with a non-zero pin count is never
 //! evicted. Misses do their I/O while holding the table mutex, which keeps
 //! the code simple; finer-grained loading can come later.
+//!
+//! Eviction prefers frames that can be written back at once: a dirty page
+//! whose WAL record is not durable yet would make the miss wait for a log
+//! sync (the write-ahead rule). With group commit such pages exist between a
+//! commit's append and its sync, so they are passed over like pinned frames
+//! and taken only when nothing else can go.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 
 use super::Disk;
-use super::page::PageId;
+use super::page::{self, Lsn, PageId};
 use crate::error::{Error, Result};
 
 const NO_PAGE: u64 = u64::MAX;
@@ -137,7 +143,7 @@ impl Pool {
         }
         self.counters.misses.fetch_add(1, Ordering::Relaxed);
 
-        let index = self.victim(&mut st)?;
+        let index = self.victim(&mut st, disk)?;
         let frame = &self.frames[index];
         let mut data = frame.data.write().unwrap_or_else(PoisonError::into_inner);
 
@@ -193,11 +199,39 @@ impl Pool {
         self.frames[index].pins.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// Choose an unpinned frame to reuse, removing it from the queues.
-    fn victim(&self, st: &mut State) -> Result<usize> {
+    /// Choose an unpinned frame to reuse, removing it from the queues. First
+    /// without frames that would need a WAL sync to be written back; then,
+    /// if no other frame can go, with them.
+    fn victim(&self, st: &mut State, disk: &Disk) -> Result<usize> {
         if let Some(index) = st.free_frames.pop() {
             return Ok(index);
         }
+        let durable = disk.durable_lsn();
+        if durable == Lsn::MAX {
+            return self.search(st, durable);
+        }
+        self.search(st, durable)
+            .or_else(|_| self.search(st, Lsn::MAX))
+    }
+
+    /// Whether writing the frame back would have to wait for a WAL sync: it
+    /// is dirty and its page LSN is not durable yet. A frame being written
+    /// right now (by a flush) counts as busy.
+    fn needs_sync(frame: &Frame, durable: Lsn) -> bool {
+        if durable == Lsn::MAX || !frame.dirty.load(Ordering::Acquire) {
+            return false;
+        }
+        match frame.data.try_read() {
+            Ok(data) => page::lsn(&data) >= durable,
+            Err(TryLockError::Poisoned(e)) => page::lsn(&e.into_inner()) >= durable,
+            Err(TryLockError::WouldBlock) => true,
+        }
+    }
+
+    /// The S3-FIFO search for a victim among the queues. Frames that
+    /// [`Self::needs_sync`] given `durable` are passed over like pinned ones
+    /// (`Lsn::MAX` passes over none).
+    fn search(&self, st: &mut State, durable: Lsn) -> Result<usize> {
         // Each frame can be passed over a few times (pinned, or frequency to
         // burn down); beyond that, every frame must be pinned.
         let mut budget = self.frames.len() * (usize::from(MAX_FREQ) + 2) * 2;
@@ -228,6 +262,12 @@ impl Pool {
                 } else if frame.freq.load(Ordering::Relaxed) > 0 {
                     frame.freq.store(0, Ordering::Relaxed);
                     st.main.push_back(index); // accessed again: promote
+                } else if Self::needs_sync(frame, durable) {
+                    // Just written by a commit, and it cannot go before the
+                    // log is synced: keep it, in main, like a pinned frame.
+                    // (Requeuing it here could cycle through a small queue
+                    // full of such frames and never look at main.)
+                    st.main.push_back(index);
                 } else {
                     let page = frame.page.load(Ordering::Acquire);
                     if st.ghost_set.insert(page) {
@@ -253,6 +293,9 @@ impl Pool {
                 } else if freq > 0 {
                     main_pinned_run = 0;
                     frame.freq.store(freq - 1, Ordering::Relaxed);
+                    st.main.push_back(index);
+                } else if Self::needs_sync(frame, durable) {
+                    main_pinned_run += 1; // as good as pinned, for now
                     st.main.push_back(index);
                 } else {
                     return Ok(index);

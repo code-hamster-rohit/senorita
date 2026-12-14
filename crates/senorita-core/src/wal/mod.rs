@@ -13,6 +13,8 @@
 //!
 //! * **Group commit:** [`Wal::sync`] makes one thread the leader; it syncs
 //!   once for every record appended so far, and the others wait for it.
+//!   Callers append under their own lock and sync after releasing it, so
+//!   several commits can share one sync.
 //! * **Failed `fsync` is fatal:** after one, the log refuses all work until
 //!   the process restarts and recovers (the PostgreSQL "fsyncgate" lesson).
 //! * **Recovery** reads forward from the checkpoint and stops at the first
@@ -22,6 +24,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::checksum::crc32c;
@@ -39,6 +42,13 @@ const WAL_VERSION: u32 = 1;
 
 /// Record kind for a transaction commit.
 pub const KIND_COMMIT: u8 = 1;
+
+/// The LSN just past a record that starts at `lsn` with a payload of
+/// `payload_len` bytes: sync up to it to make the record durable.
+#[must_use]
+pub fn record_end(lsn: Lsn, payload_len: usize) -> Lsn {
+    lsn + (RECORD_HEADER + payload_len) as u64
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct WalOptions {
@@ -83,7 +93,14 @@ struct Segment {
 }
 
 struct Writer {
+    /// The current segment, for appends.
     file: Arc<dyn VfsFile>,
+    /// A second handle to the same segment, for syncs. Windows serializes
+    /// I/O on a synchronous handle, so a sync through `file` would hold up the
+    /// next append (made inside the engine's latch) until it finished, and
+    /// no two commits would ever share a sync. A sync flushes the whole file,
+    /// whichever handle wrote to it.
+    sync_file: Arc<dyn VfsFile>,
     number: u64,
     offset: u64,
     next_lsn: Lsn,
@@ -104,6 +121,8 @@ pub struct Wal {
     writer: Mutex<Writer>,
     sync_state: Mutex<SyncState>,
     synced: Condvar,
+    /// Syncs that made records durable (group commits and segment changes).
+    syncs: AtomicU64,
 }
 
 impl std::fmt::Debug for Wal {
@@ -221,14 +240,16 @@ fn nonzero_bytes(file: &dyn VfsFile, from: u64, size: u64) -> Result<u64> {
 }
 
 impl Wal {
-    fn create_segment(&self, number: u64, first_lsn: Lsn) -> Result<Arc<dyn VfsFile>> {
-        create_segment(
+    /// A new segment: its append handle and its sync handle.
+    fn create_segment(&self, number: u64, first_lsn: Lsn) -> Result<SegmentHandles> {
+        let file = create_segment(
             self.vfs.as_ref(),
             &self.dir,
             &self.options,
             number,
             first_lsn,
-        )
+        )?;
+        Ok((file, sync_handle(self.vfs.as_ref(), &self.dir, number)?))
     }
 
     /// Create an empty log whose first record will get LSN `start_lsn`.
@@ -240,12 +261,14 @@ impl Wal {
     ) -> Result<Self> {
         vfs.create_dir_all(dir)?;
         let file = create_segment(vfs.as_ref(), dir, &options, 0, start_lsn)?;
+        let sync_file = sync_handle(vfs.as_ref(), dir, 0)?;
         Ok(Self::assemble(
             vfs,
             dir,
             options,
             Writer {
                 file,
+                sync_file,
                 number: 0,
                 offset: SEGMENT_HEADER as u64,
                 next_lsn: start_lsn,
@@ -270,6 +293,7 @@ impl Wal {
                 failed: None,
             }),
             synced: Condvar::new(),
+            syncs: AtomicU64::new(0),
         }
     }
 
@@ -385,6 +409,7 @@ impl Wal {
         }
         let writer = Writer {
             file: Arc::clone(file),
+            sync_file: sync_handle(vfs.as_ref(), dir, segment.number)?,
             number: segment.number,
             offset: pos,
             next_lsn: expect,
@@ -409,6 +434,14 @@ impl Wal {
     #[must_use]
     pub fn durable_lsn(&self) -> Lsn {
         lock(&self.sync_state).durable
+    }
+
+    /// Syncs that made records durable since the log was opened. With group
+    /// commit, concurrent commits share them, so there can be far fewer than
+    /// commits.
+    #[must_use]
+    pub fn sync_count(&self) -> u64 {
+        self.syncs.load(Ordering::Relaxed)
     }
 
     fn check_failed(&self) -> Result<()> {
@@ -448,15 +481,16 @@ impl Wal {
     /// Start a new segment. The old one is synced first, which is what lets
     /// recovery treat damage in a non-final segment as corruption.
     fn rotate(&self, w: &mut Writer) -> Result<()> {
-        if let Err(e) = w.file.sync_data() {
+        if let Err(e) = w.sync_file.sync_data() {
             return Err(self.mark_failed(&e));
         }
+        self.syncs.fetch_add(1, Ordering::Relaxed);
         {
             let mut s = lock(&self.sync_state);
             s.durable = s.durable.max(w.next_lsn);
         }
         let number = w.number + 1;
-        w.file = self.create_segment(number, w.next_lsn)?;
+        (w.file, w.sync_file) = self.create_segment(number, w.next_lsn)?;
         w.number = number;
         w.offset = SEGMENT_HEADER as u64;
         w.segments.push(Segment {
@@ -487,11 +521,12 @@ impl Wal {
             drop(s);
             let (file, upto) = {
                 let w = lock(&self.writer);
-                (Arc::clone(&w.file), w.next_lsn)
+                (Arc::clone(&w.sync_file), w.next_lsn)
             };
             if let Err(e) = file.sync_data() {
                 return Err(self.mark_failed(&e));
             }
+            self.syncs.fetch_add(1, Ordering::Relaxed);
             s = lock(&self.sync_state);
             s.syncing = false;
             s.durable = s.durable.max(upto);
@@ -502,14 +537,20 @@ impl Wal {
     /// Append a record and wait until it is durable.
     pub fn commit(&self, kind: u8, payload: &[u8]) -> Result<Lsn> {
         let lsn = self.append(kind, payload)?;
-        self.sync(lsn + (RECORD_HEADER + payload.len()) as u64)?;
+        self.sync(record_end(lsn, payload.len()))?;
         Ok(lsn)
     }
 
     /// After a checkpoint at `lsn`: start a fresh segment and delete every
     /// older one, none of which recovery needs any more.
+    ///
+    /// Call it while nothing can be appended (the store holds its writer
+    /// mutex). It first makes the whole log durable, which also waits out any
+    /// sync in flight; after that every sync returns at once, so none can
+    /// still be using a segment this deletes.
     pub fn remove_segments_before(&self, lsn: Lsn) -> Result<()> {
         self.check_failed()?;
+        self.sync(self.next_lsn())?;
         let mut w = lock(&self.writer);
         if lsn > w.next_lsn {
             return Err(Error::InvalidArgument(format!(
@@ -546,6 +587,16 @@ impl Wal {
     }
 }
 
+/// A segment's append handle and sync handle (see [`Writer::sync_file`]).
+type SegmentHandles = (Arc<dyn VfsFile>, Arc<dyn VfsFile>);
+
+/// A second handle to segment `number`, used only for syncs.
+fn sync_handle(vfs: &dyn Vfs, dir: &Path, number: u64) -> Result<Arc<dyn VfsFile>> {
+    Ok(Arc::from(
+        vfs.open(&segment_path(dir, number), OpenMode::Open)?,
+    ))
+}
+
 fn create_segment(
     vfs: &dyn Vfs,
     dir: &Path,
@@ -580,5 +631,9 @@ impl LogSync for WalLog {
             Error::Io(e) => e,
             other => io::Error::other(other.to_string()),
         })
+    }
+
+    fn durable_lsn(&self) -> Lsn {
+        self.0.durable_lsn()
     }
 }

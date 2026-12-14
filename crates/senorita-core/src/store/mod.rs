@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::error::{Error, Result};
 use crate::pager::{Lsn, MetaState, PageId, PageImages, Pager, PagerOptions, ROOT_SLOTS};
 use crate::vfs::Vfs;
-use crate::wal::{KIND_COMMIT, Record, Wal, WalLog, WalOptions, WalRecovery};
+use crate::wal::{KIND_COMMIT, Record, Wal, WalLog, WalOptions, WalRecovery, record_end};
 
 #[cfg(test)]
 mod tests;
@@ -122,6 +122,10 @@ impl Store {
 
     /// Write every committed page to the data file, record the checkpoint and
     /// drop the WAL segments recovery no longer needs.
+    ///
+    /// Holding the writer mutex keeps appends out meanwhile, which
+    /// [`Wal::remove_segments_before`] needs: transactions that appended
+    /// earlier may still be syncing ([`WriteTxn::append`]).
     pub fn checkpoint(&self) -> Result<()> {
         let _guard = self.writer_lock();
         let lsn = self.wal.next_lsn();
@@ -144,9 +148,38 @@ impl WriteTxn<'_> {
         &self.store.pager
     }
 
-    /// Make every change durable, atomically. On error the changes are rolled
-    /// back in memory; if the WAL's fsync failed, whether the commit reached
-    /// disk is unknown until the store is reopened and recovered.
+    /// Append the transaction's WAL record and keep its changes, without
+    /// waiting for the record to be durable. Returns the LSN just past the
+    /// record: sync the log up to it ([`Wal::sync`]) before treating the
+    /// transaction as durable. The caller may release its own locks first,
+    /// so that transactions appended meanwhile share that sync (group
+    /// commit); until then the write-ahead rule keeps the changed pages out
+    /// of the data file. On error the changes are rolled back.
+    pub fn append(mut self) -> Result<Lsn> {
+        self.done = true;
+        let pager = &self.store.pager;
+        let result = pager.batch_images().and_then(|(meta, images)| {
+            let payload = encode_commit(&meta, &images, pager.page_size())?;
+            let lsn = self.store.wal.append(KIND_COMMIT, &payload)?;
+            Ok((lsn, record_end(lsn, payload.len())))
+        });
+        match result {
+            Ok((lsn, end)) => {
+                pager.end_batch(Some(lsn));
+                Ok(end)
+            }
+            Err(e) => {
+                pager.end_batch(None);
+                Err(e)
+            }
+        }
+    }
+
+    /// Make every change durable, atomically: append, then wait for the sync
+    /// (no other transaction can share it, since this one holds the writer
+    /// mutex throughout). On error the changes are rolled back in memory; if
+    /// the WAL's fsync failed, whether the commit reached disk is unknown
+    /// until the store is reopened and recovered.
     pub fn commit(mut self) -> Result<Lsn> {
         self.done = true;
         let pager = &self.store.pager;

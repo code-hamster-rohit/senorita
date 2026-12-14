@@ -415,6 +415,61 @@ fn write_ahead_rule_is_enforced() {
     assert!(matches!(pager.flush().unwrap_err(), Error::Io(_)));
 }
 
+/// A log whose durable point the test sets; it records the syncs it is asked for.
+#[derive(Default)]
+struct DurableLog {
+    durable: AtomicU64,
+    synced_to: AtomicU64,
+}
+
+impl LogSync for Arc<DurableLog> {
+    fn flush_to(&self, lsn: Lsn) -> io::Result<()> {
+        if lsn >= self.durable.load(Ordering::SeqCst) {
+            self.synced_to.fetch_max(lsn, Ordering::SeqCst);
+            self.durable.fetch_max(lsn + 1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn durable_lsn(&self) -> Lsn {
+        self.durable.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn eviction_prefers_pages_that_need_no_log_sync() {
+    let log = Arc::new(DurableLog::default());
+    log.durable.store(100, Ordering::SeqCst);
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(8))
+        .unwrap()
+        .with_log(Box::new(Arc::clone(&log)));
+    let ids = fill(&pager, 16);
+    pager.flush().unwrap();
+    // Eight frames: four dirty pages whose WAL records are durable (LSN 50),
+    // and four whose records are not yet (LSN 200 and up).
+    for (n, &id) in ids[..8].iter().enumerate() {
+        let lsn = if n % 2 == 0 { 50 } else { 200 + n as u64 };
+        pager.write(id).unwrap().set_lsn(lsn);
+    }
+    // Four misses evict the four pages that need no sync.
+    let held: Vec<_> = ids[8..12]
+        .iter()
+        .map(|&id| pager.read(id).unwrap())
+        .collect();
+    assert_eq!(
+        log.synced_to.load(Ordering::SeqCst),
+        0,
+        "evicted a page that waits for the log"
+    );
+    // With every other frame pinned, a miss has to sync the log and take one.
+    pager.read(ids[12]).unwrap();
+    assert!(log.synced_to.load(Ordering::SeqCst) >= 200);
+    drop(held);
+    pager.flush().unwrap();
+    check(&pager, &ids);
+}
+
 #[test]
 fn concurrent_readers_and_writers() {
     let vfs = MemVfs::new();
