@@ -128,8 +128,16 @@ class Snapshot(Protocol):
 
     def count(self, tree: TreeId) -> int: ...
 
+    @property
+    def released(self) -> bool: ...
+
     def release(self) -> None:
         """Let the engine forget this snapshot. Idempotent."""
+        ...
+
+    def expire(self, message: str) -> None:
+        """Release it because it stayed open too long: reads then raise
+        ``TransactionExpired(message)``."""
         ...
 
     def __enter__(self) -> Self: ...
@@ -163,6 +171,11 @@ class StorageEngine(Protocol):
         Afterwards, commits whose ``read_ts`` is older than the oldest
         registered snapshot are refused with ``InvalidOperation``.
         """
+        ...
+
+    def vacuum_step(self, budget: int) -> bool:
+        """Some vacuum work, about ``budget`` versions' worth; resumes where
+        the last step stopped. Returns whether a whole pass is complete."""
         ...
 
     def checkpoint(self) -> None: ...

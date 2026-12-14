@@ -2,9 +2,9 @@
 
 > A modular, lightweight, secure NoSQL database library for Python. It **creates** local databases and **manages** them for their whole life. You can embed it in your application like SQLite or run it as a small server.
 
-**Status:** milestones **M0, M1 and M2 are implemented**: the synchronous CRUD API for cluster, database, collection and record, on two engines, with secondary indexes, a query planner, aggregation, NDJSON import/export and a first [benchmark baseline](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
+**Status:** milestones **M0, M1 and M2 are implemented**, and **M3 is in progress** (MVCC snapshots, multi-record transactions with snapshot isolation and streaming cursors are done; group commit and the async API remain): the synchronous CRUD API for cluster, database, collection and record, on two engines, with secondary indexes, a query planner, aggregation, NDJSON import/export and a first [benchmark baseline](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
 
-> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). A scan copies its whole range, which costs memory for very large collections; real snapshots come with MVCC in M3. One write batch can touch at most `cache_size` worth of pages. There is no async API or multi-record transactions yet. Queries run in Python, so they are several times slower than SQLite today (see the benchmarks).
+> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). One write batch or transaction can touch at most `cache_size` worth of pages. A transaction lives at most `max_txn_duration` (60 s by default), and a cursor expires after `cursor_idle_timeout` (10 min by default) without being read. Each commit still waits for its own disk sync; group commit comes later in M3. There is no async API yet. Queries run in Python, so they are several times slower than SQLite today (see the benchmarks).
 
 ### Development setup
 
@@ -738,6 +738,7 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 **Garbage collection of old versions:** keep a registry of active snapshots. A background vacuum removes versions older than the oldest active `read_ts`, except the newest one, along with tombstones. One long-running reader can therefore pin a lot of history, so:
 - report `oldest_snapshot_age` as a metric;
 - enforce `max_txn_duration` (default 60 s; the transaction is aborted with a clear error);
+- expire cursors left unread for `cursor_idle_timeout` (default 10 min, as in MongoDB). A cursor that keeps being read stays open, however long it lives;
 - cap the write-set size (`max_write_set`, default 64 MiB). Larger jobs should use `bulk_write` in chunks.
 
 **Contention without errors for simple operations:** a single-record `update_one` with operators (`$inc`, `$push`, ...) is not a user-visible transaction. If it conflicts, the engine re-reads the record and re-applies the operators internally, so users never see `WriteConflict` for single-record operations. Only explicit multi-record transactions surface it, and `run_transaction()` retries those with jittered exponential backoff.
@@ -796,7 +797,7 @@ Rules that keep it correct:
 >
 > **`$regex`** (and compiled `re.Pattern` values) runs on Rust's `regex` crate: linear-time matching, so no pattern can freeze a query. Backreferences and look-around are refused with a clear error. **Keyset pagination:** `cursor.last_token` → `find(..., after=token)`. Pages in `_id` order seek straight to the next page; other orders skip up to the token for now. Tokens carry the last record's sort values in readable form: don't hand them to untrusted clients if those values are sensitive.
 >
-> **Engine difference until MVCC (M3):** the memory engine streams and stops early at a `limit`. The btree engine reads a query's candidates in one consistent engine call (`index_fetch`, `get_many`, or one range scan), then filters, sorts and limits in memory.
+> **Streaming (M3):** every query reads one snapshot in growing chunks (64 to 4,096 entries) on both engines, so a `limit` stops early. Index scans fetch each chunk's records with one `get_many` call.
 
 **Pipeline:** parse → validate → normalise → plan → execute.
 
@@ -1131,7 +1132,7 @@ The problems this project will hit, and how to solve each one.
 | Deadlocks | Transactions wait on each other in a cycle | OCC (no record locks); metadata locks in a fixed order, with timeouts |
 | Write conflicts annoy users | Optimistic transactions abort when they collide | Automatic retry for single-record operations; `run_transaction()` with backoff for multi-record transactions |
 | Write skew under snapshot isolation | Two transactions each read what the other writes | Offer `serializable` (read-set validation); document the anomaly |
-| Long transactions bloat storage | An old snapshot pins old versions | `max_txn_duration`, an oldest-snapshot metric, warnings |
+| Long transactions bloat storage | An old snapshot pins old versions | `max_txn_duration`, `cursor_idle_timeout`, an oldest-snapshot metric, warnings |
 | Async code blocks the event loop | Disk I/O or CPU work on the loop thread | Thread pool or Rust runtime; CI runs async tests in asyncio debug mode |
 | Cancellation leaves an unknown state | A task is cancelled during commit | Roll back before commit, shield during commit; `CommitOutcomeUnknown` plus idempotency keys |
 | Several processes open the same files | Scripts, workers and notebooks all open `./data` | OS file lock with a clear `ClusterLockedError`; server mode for several writers; read-only opens |
@@ -1302,6 +1303,7 @@ lock_timeout = "5s"
 [limits]
 max_record_size = "16MiB"
 max_nesting_depth = 100
+cursor_idle_timeout = "10m"      # a cursor unread this long expires
 query_timeout = "30s"
 sort_memory_limit = "100MiB"
 max_concurrent_ops = 1024

@@ -32,7 +32,7 @@ from itertools import islice
 from types import TracebackType
 from typing import TYPE_CHECKING, Protocol, Self, TypeVar
 
-from ..errors import InvalidOperation, TransactionTooLarge, WriteConflict
+from ..errors import InvalidOperation, TransactionExpired, TransactionTooLarge, WriteConflict
 from ..names import validate_database_name
 from ..storage import Check, Delete, DropTree, Put, Snapshot, TreeId, WriteBatch
 from ..storage._pmap import SortedMap
@@ -57,6 +57,14 @@ def _backoff(attempt: int) -> None:
     """Sleep a random time that grows with ``attempt`` (full jitter), so
     transactions that conflicted do not collide again in lockstep."""
     time.sleep(random.uniform(0, min(_BACKOFF_CAP, _BACKOFF_BASE * 2**attempt)))
+
+
+def _expired_message(limit: float) -> str:
+    """The error of a transaction that stayed open longer than ``max_txn_duration``."""
+    return (
+        f"the transaction was open longer than max_txn_duration ({limit:g}s) and was "
+        "rolled back; keep transactions short, or raise the limit"
+    )
 
 
 class Context(Protocol):
@@ -178,6 +186,7 @@ class AutoCommit:
             result = op(view, batch)
             if batch.writes:
                 self._cluster._engine.commit(batch, view.ts)
+                self._cluster._commits += 1
             return result
 
 
@@ -230,7 +239,6 @@ class _TxnView:
     """A transaction's reads: its snapshot, overlaid with its own writes."""
 
     __slots__ = ("_snapshot", "_txn", "_writes")
-    streaming = True
 
     def __init__(
         self, txn: Transaction, snapshot: Snapshot, writes: dict[TreeId, _TreeWrites]
@@ -292,8 +300,15 @@ class _TxnView:
                 count += not existed
         return count
 
+    @property
+    def released(self) -> bool:
+        return not self._txn.active
+
     def release(self) -> None:
         """Nothing to do: the transaction owns the snapshot."""
+
+    def expire(self, message: str) -> None:
+        """Nothing to do: the transaction expires on its own (``max_txn_duration``)."""
 
     def __enter__(self) -> Self:
         return self
@@ -320,7 +335,8 @@ class Transaction:
 
     def __init__(self, cluster: Cluster) -> None:
         self._cluster = cluster
-        self._snapshot = cluster._snapshot()
+        self._snapshot = cluster._snapshot("transaction")
+        self._started = time.monotonic()
         self._writes: dict[TreeId, _TreeWrites] = {}
         self._checks: dict[tuple[TreeId, bytes], None] = {}
         self._size = 0
@@ -371,6 +387,7 @@ class Transaction:
                     self._cluster._engine.commit(batch, self._snapshot.ts)
                 finally:
                     gate.exit_shared()
+                self._cluster._commits += 1
             self._finish("committed")
         except BaseException:
             self._finish("rolled back")
@@ -430,8 +447,14 @@ class Transaction:
     # --- internals ----------------------------------------------------------------------
 
     def _check_active(self) -> None:
-        if self._state != "active":
-            raise InvalidOperation(f"the transaction is over ({self._state})")
+        if self._state == "active":
+            limit = self._cluster.config.max_txn_duration
+            if time.monotonic() - self._started <= limit and not self._snapshot.released:
+                return
+            self._finish("expired")
+        if self._state == "expired":
+            raise TransactionExpired(_expired_message(self._cluster.config.max_txn_duration))
+        raise InvalidOperation(f"the transaction is over ({self._state})")
 
     def _enter(self) -> None:
         me = threading.get_ident()

@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 from .errors import ConfigurationError
 
-__all__ = ["Config", "parse_size"]
+__all__ = ["Config", "parse_duration", "parse_size"]
 
 #: "auto" picks "memory" without a path and "btree" with one.
 ENGINES = ("auto", "memory", "btree")
@@ -30,6 +30,7 @@ _SIZE_FIELDS = (
     "checkpoint_wal_size",
     "max_write_set",
 )
+_DURATION_FIELDS = ("max_txn_duration", "cursor_idle_timeout")
 _NAIVE_POLICIES = ("reject", "utc")
 _MAX_DEPTH_CAP = 500  # keeps recursive encoders well inside Python's recursion limit
 
@@ -63,6 +64,26 @@ def parse_size(value: int | str) -> int:
     raise ConfigurationError(f"invalid size {value!r}; use e.g. 16MiB, 512KB or 1024")
 
 
+_DURATION_RE = re.compile(r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h)?\s*", re.IGNORECASE)
+_SECONDS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
+
+
+def parse_duration(value: float | str) -> float:
+    """Parse ``60s``, ``5m``, ``500ms``, ``1h`` or a number of seconds."""
+    if isinstance(value, bool):
+        raise ConfigurationError(f"invalid duration {value!r}")
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    elif isinstance(value, str) and (match := _DURATION_RE.fullmatch(value)):
+        number, unit = match.groups()
+        seconds = float(number) * _SECONDS[(unit or "s").lower()]
+    else:
+        raise ConfigurationError(f"invalid duration {value!r}; use e.g. 60s, 5m or 500ms")
+    if not seconds > 0:  # also refuses NaN
+        raise ConfigurationError(f"duration must be positive: {value!r}")
+    return seconds
+
+
 def _parse_int(value: Any) -> int:
     if isinstance(value, bool):
         raise ConfigurationError(f"expected an integer, got {value!r}")
@@ -86,8 +107,10 @@ _SCHEMA: dict[tuple[str, str], tuple[str, Callable[[Any], Any]]] = {
     ("durability", "wal_segment_size"): ("wal_segment_size", parse_size),
     ("durability", "checkpoint_wal_size"): ("checkpoint_wal_size", parse_size),
     ("transactions", "max_write_set"): ("max_write_set", parse_size),
+    ("transactions", "max_txn_duration"): ("max_txn_duration", parse_duration),
     ("limits", "max_record_size"): ("max_record_size", parse_size),
     ("limits", "max_nesting_depth"): ("max_nesting_depth", _parse_int),
+    ("limits", "cursor_idle_timeout"): ("cursor_idle_timeout", parse_duration),
     ("data", "naive_datetime"): ("naive_datetime", _parse_str),
 }
 
@@ -106,8 +129,14 @@ class Config:
     checkpoint_wal_size: int = 2**30
     #: Bytes of writes one transaction may stage before ``TransactionTooLarge``.
     max_write_set: int = 64 * 2**20
+    #: Seconds a transaction may stay open: then it expires (``TransactionExpired``)
+    #: and is rolled back, so it cannot pin old versions for long.
+    max_txn_duration: float = 60.0
     max_record_size: int = 16 * 2**20
     max_nesting_depth: int = 100
+    #: Seconds a cursor may go unread: then it expires (``TransactionExpired``)
+    #: and stops pinning old versions. A cursor that keeps being read stays open.
+    cursor_idle_timeout: float = 600.0
     naive_datetime: Literal["reject", "utc"] = "reject"
 
     def __post_init__(self) -> None:
@@ -130,6 +159,9 @@ class Config:
             raise ConfigurationError("checkpoint_wal_size must be positive")
         if self.max_write_set <= 0:
             raise ConfigurationError("max_write_set must be positive")
+        for name in _DURATION_FIELDS:
+            if not getattr(self, name) > 0:  # also refuses NaN
+                raise ConfigurationError(f"{name} must be positive")
         if self.max_record_size <= 0:
             raise ConfigurationError("max_record_size must be positive")
         if not 1 <= self.max_nesting_depth <= _MAX_DEPTH_CAP:
@@ -163,8 +195,14 @@ class Config:
 
 
 def _sizes(values: dict[str, Any]) -> dict[str, Any]:
-    """Accept "16MiB"-style strings for every size field."""
-    return {k: parse_size(v) if k in _SIZE_FIELDS else v for k, v in values.items()}
+    """Accept "16MiB"-style strings for sizes, and "60s"-style ones for durations."""
+    parsed = dict(values)
+    for k, v in values.items():
+        if k in _SIZE_FIELDS:
+            parsed[k] = parse_size(v)
+        elif k in _DURATION_FIELDS:
+            parsed[k] = parse_duration(v)
+    return parsed
 
 
 def _from_toml(path: Path) -> dict[str, Any]:

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 import warnings
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Self, TypeVar
+from typing import Any, Literal, Self, TypeVar
 
 from ..config import Config
 from ..errors import (
@@ -21,7 +24,7 @@ from ..names import validate_database_name
 from ..storage import MemoryEngine, Snapshot, StorageEngine, TreeId, WriteBatch
 from . import _catalog
 from .database import Database
-from .transaction import AutoCommit, Transaction, _backoff, _Gate
+from .transaction import AutoCommit, Transaction, _backoff, _expired_message, _Gate
 
 __all__ = ["CloudSyncWarning", "Cluster", "open_cluster"]
 
@@ -132,7 +135,16 @@ class Cluster:
         self._config = config
         self._gate = _Gate()
         self._auto = AutoCommit(self)
+        # Every snapshot handed out, with its lease: the maintenance thread
+        # expires those open too long. Weak, so tracking keeps none alive.
+        self._snapshots: weakref.WeakKeyDictionary[Snapshot, _Lease] = weakref.WeakKeyDictionary()
+        self._snapshots_lock = threading.Lock()
+        self._commits = 0  # commits since the cluster opened (approximate)
+        self._vacuumed_at = 0  # self._commits when the last vacuum pass completed
+        self._maintenance_error: str | None = None
         self._drop_unfinished_indexes()
+        self._maintenance = _Maintenance(self)
+        self._maintenance.start()
 
     # --- public API -------------------------------------------------------------
 
@@ -216,11 +228,20 @@ class Cluster:
                 for meta in _catalog.list_colls(snapshot, db):
                     collections += 1
                     records += snapshot.count(meta["tree"])
+        open_snapshots = self._open_snapshots()
+        now = time.monotonic()
         return {
             "engine": self._engine.name,
             "databases": len(databases),
             "collections": collections,
             "records": records,
+            # Snapshots still open (transactions, cursors not yet finished) and
+            # the age of the oldest: old ones keep vacuum from reclaiming space.
+            "open_snapshots": len(open_snapshots),
+            "oldest_snapshot_age": max(
+                (now - lease.taken for _, lease in open_snapshots), default=None
+            ),
+            "maintenance_error": self._maintenance_error,
         }
 
     def check(self) -> dict[str, Any]:
@@ -237,6 +258,7 @@ class Cluster:
 
     def close(self) -> None:
         """Close the cluster. Idempotent. Later calls raise ``InvalidOperation``."""
+        self._maintenance.stop()
         if not self._engine.closed:
             self._engine.close()
 
@@ -278,10 +300,42 @@ class Cluster:
         if self._engine.closed:
             raise InvalidOperation("cluster is closed")
 
-    def _snapshot(self) -> Snapshot:
-        """A snapshot of the newest state. Release it when done (``with``)."""
+    def _snapshot(self, kind: LeaseKind = "operation") -> Snapshot:
+        """A snapshot of the newest state, for one ``kind`` of use (see
+        ``_Lease``). Release it when done (``with``)."""
         self._check_open()
-        return self._engine.snapshot()
+        snapshot = self._engine.snapshot()
+        with self._snapshots_lock:
+            self._snapshots[snapshot] = _Lease(kind)
+        return snapshot
+
+    def _cursor_lease(self, snapshot: Snapshot) -> _Lease:
+        """Hand ``snapshot`` (from ``_snapshot()``) to a cursor: from now on it
+        expires once the cursor goes unread for ``cursor_idle_timeout``."""
+        with self._snapshots_lock:
+            lease = self._snapshots[snapshot]
+        lease.kind = "cursor"
+        return lease
+
+    def _open_snapshots(self) -> list[tuple[Snapshot, _Lease]]:
+        with self._snapshots_lock:
+            items = list(self._snapshots.items())
+        return [(s, lease) for s, lease in items if not s.released]
+
+    def _maintain(self) -> None:
+        """One round of upkeep (the maintenance thread calls it): expire the
+        snapshots that stayed open too long (see ``_Lease``), then vacuum a
+        little if there were commits since the last complete pass."""
+        now = time.monotonic()
+        for snapshot, lease in self._open_snapshots():
+            message = lease.tick(now, self._config)
+            if message is not None:
+                lease.expired = message
+                snapshot.expire(message)
+        if self._commits != self._vacuumed_at:
+            commits = self._commits
+            if self._engine.vacuum_step(_VACUUM_BUDGET):
+                self._vacuumed_at = commits
 
     def _ensure_collection(self, view: Snapshot, batch: WriteBatch, db: str, coll: str) -> TreeId:
         """Tree of ``db.coll``; adds catalog entries to ``batch`` when it does not exist yet."""
@@ -293,3 +347,83 @@ class Cluster:
         tree = _catalog.allocate_tree(view, batch)
         _catalog.put_coll(batch, db, coll, _catalog.new_collection_meta(tree))
         return tree
+
+
+#: Versions one vacuum step looks at; the maintenance thread runs one step per round.
+_VACUUM_BUDGET = 10_000
+#: Seconds between maintenance rounds.
+_MAINTENANCE_INTERVAL = 0.5
+
+LeaseKind = Literal["operation", "cursor", "transaction"]
+
+
+class _Lease:
+    """How long a snapshot the cluster handed out may stay open, by ``kind``:
+
+    * ``operation``: a single call's. It ends with the call, so it never expires.
+    * ``transaction``: expires ``max_txn_duration`` after it was taken.
+    * ``cursor``: expires once the cursor goes unread for
+      ``cursor_idle_timeout``. Each ``next()`` sets ``read``, and every
+      maintenance round turns that into ``used``, the time of the round:
+      setting a flag costs a cursor less per record than reading the clock,
+      and the timeout needs no finer precision than one round.
+
+    ``expired`` is the error message once the snapshot has expired.
+    """
+
+    __slots__ = ("expired", "kind", "read", "taken", "used")
+
+    def __init__(self, kind: LeaseKind) -> None:
+        self.kind = kind
+        self.taken = self.used = time.monotonic()
+        self.read = False
+        self.expired: str | None = None
+
+    def tick(self, now: float, config: Config) -> str | None:
+        """One maintenance round at time ``now``: the error message if the
+        snapshot must expire now, else ``None``."""
+        if self.kind == "transaction":
+            if now - self.taken > config.max_txn_duration:
+                return _expired_message(config.max_txn_duration)
+        elif self.kind == "cursor":
+            if self.read:
+                self.read = False
+                self.used = now
+            elif now - self.used > config.cursor_idle_timeout:
+                return (
+                    "the cursor expired: it went unread for longer than cursor_idle_timeout "
+                    f"({config.cursor_idle_timeout:g}s), so it no longer keeps the versions it "
+                    "reads; run the query again"
+                )
+        return None
+
+
+class _Maintenance(threading.Thread):
+    """Background upkeep of one cluster: expires old snapshots and vacuums.
+
+    Holds the cluster weakly, so an unclosed cluster can still be garbage
+    collected (the thread then ends); ``Cluster.close()`` stops it.
+    """
+
+    def __init__(self, cluster: Cluster) -> None:
+        super().__init__(name="senorita-maintenance", daemon=True)
+        self._cluster = weakref.ref(cluster)
+        self._stopping = threading.Event()
+
+    def run(self) -> None:
+        while not self._stopping.wait(_MAINTENANCE_INTERVAL):
+            cluster = self._cluster()
+            if cluster is None or cluster.closed:
+                return
+            try:
+                cluster._maintain()
+            except InvalidOperation:
+                return  # closed meanwhile
+            except Exception as exc:  # keep running; stats() reports it
+                cluster._maintenance_error = f"{type(exc).__name__}: {exc}"
+            del cluster
+
+    def stop(self) -> None:
+        self._stopping.set()
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join()

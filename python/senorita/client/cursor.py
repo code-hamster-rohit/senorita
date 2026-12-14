@@ -6,7 +6,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
-from ..errors import InvalidOperation, ValidationError
+from ..errors import InvalidOperation, TransactionExpired, ValidationError
 from ..query import compile_filter, compile_projection, compile_sort, normalize_sort
 from . import _indexes, _paging
 from ._planner import Explain, Plan, SortFields, execute, explain_of, plan_query
@@ -191,7 +191,12 @@ class Cursor:
     def _execute(self) -> Iterator[dict[str, Any]]:
         # The snapshot is released when the iteration ends, the cursor is
         # closed, or the generator is garbage-collected.
-        with self._collection._ctx.read() as snapshot:
+        ctx = self._collection._ctx
+        with ctx.read() as snapshot:
+            # It expires once the cursor goes unread for cursor_idle_timeout
+            # (inside a transaction, the transaction's own limit applies).
+            cluster = self._collection.database.cluster
+            lease = None if ctx.in_transaction else cluster._cursor_lease(snapshot)
             position = self._position()  # validate the token before reading anything
             planned = self._plan(snapshot)
             if planned is None:
@@ -206,6 +211,12 @@ class Cursor:
                 if position_key is not None:
                     self._last = (position_key(doc), pk)
                 yield project(doc) if project is not None else doc
+                if lease is not None:
+                    # Read again. An expired cursor fails at once, even when
+                    # it already holds the records that come next.
+                    if lease.expired is not None:
+                        raise TransactionExpired(lease.expired)
+                    lease.read = True
 
     def __repr__(self) -> str:
         return f"<Cursor on {self._collection.full_name}>"

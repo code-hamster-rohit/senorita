@@ -10,9 +10,8 @@ The engine keeps versions of every key (MVCC). A snapshot registers its
 timestamp with the engine, and every read through it sees the database as of
 that timestamp. Every commit is one durable, atomic WAL transaction.
 
-Until M3 step 4, snapshots report ``streaming = False``: the planner still
-reads each query in one engine call (``get_many``, ``index_fetch`` or one
-range scan) and filters in memory.
+Queries stream: the planner reads a snapshot in growing chunks, and stops
+as soon as it has what it needs. ``get_many`` batches point reads.
 """
 
 from __future__ import annotations
@@ -25,7 +24,7 @@ from typing import Any, Self
 
 from .. import _core
 from ..config import Config
-from ..errors import InvalidOperation
+from ..errors import InvalidOperation, TransactionExpired
 from .base import Delete, DropTree, Put, TreeId, WriteBatch
 
 __all__ = ["BTreeEngine"]
@@ -36,17 +35,19 @@ _PUT, _DELETE, _DROP, _CHECK = 0, 1, 2, 3
 class _Snapshot:
     """A snapshot registered with the engine: reads see the state as of ``ts``."""
 
-    __slots__ = ("_core", "_id", "_released", "ts")
-    streaming = False
+    __slots__ = ("__weakref__", "_core", "_expired", "_id", "_released", "ts")
 
     def __init__(self, core: _core.BTreeEngine) -> None:
         self._released = True  # until registered: __del__ must not release
+        self._expired: str | None = None  # why it expired: the error to raise
         self._core = core
         self._id, self.ts = core.snapshot()
         self._released = False
 
     def _live(self) -> _core.BTreeEngine:
         if self._released:
+            if self._expired is not None:
+                raise TransactionExpired(self._expired)
             raise InvalidOperation("the snapshot was released")
         return self._core
 
@@ -70,21 +71,19 @@ class _Snapshot:
     def get_many(self, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
         return self._live().get_many(tree, keys, self.ts)
 
-    def index_fetch(
-        self,
-        index: TreeId,
-        primary: TreeId,
-        ranges: list[tuple[bytes | None, bytes | None]],
-        reverse: bool,
-        dedupe: bool,
-        limit: int | None = None,
-    ) -> tuple[list[tuple[bytes, bytes]], int]:
-        return self._live().index_fetch(index, primary, ranges, reverse, dedupe, limit, self.ts)
+    @property
+    def released(self) -> bool:
+        return self._released
 
     def release(self) -> None:
         if not self._released:
             self._released = True
             self._core.release(self._id)
+
+    def expire(self, message: str) -> None:
+        if not self._released:
+            self._expired = message
+        self.release()
 
     def __del__(self) -> None:
         # Garbage-collected without release(): release it now.
@@ -142,6 +141,9 @@ class BTreeEngine:
         while passes < 2:
             if self._core.vacuum()["finished"]:
                 passes += 1
+
+    def vacuum_step(self, budget: int) -> bool:
+        return bool(self._core.vacuum(budget)["finished"])
 
     def checkpoint(self) -> None:
         self._core.checkpoint()

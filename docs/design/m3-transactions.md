@@ -1,6 +1,6 @@
 # M3 design: MVCC, transactions, group commit and async
 
-**Status:** steps 1–3 (Rust MVCC, storage interface v2, transactions) are implemented; steps 4–6 are to do. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
+**Status:** steps 1–4 (Rust MVCC, storage interface v2, transactions, streaming and snapshot lifetimes) are implemented; steps 5–6 are to do. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
 
 ## 1. Goals and exit criteria
 
@@ -215,6 +215,18 @@ cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jitt
 - **Cursors stream:** a cursor takes a snapshot on first iteration and releases it when exhausted, closed or garbage-collected (`weakref.finalize`).
 - **Forgotten cursors:** a cursor that's never finished pins old versions. `max_txn_duration` bounds that too, and the oldest snapshot's age becomes a metric (`cluster.stats()`).
 
+**As built (step 4):**
+
+- **Every snapshot streams.** The planner reads in growing chunks (64 to 4096 entries) at the snapshot's timestamp. `_bounded`, `_read` and the `streaming` flag are gone, and so is the btree snapshot's `index_fetch`. Index scans fetch each chunk's records with one `get_many` call, so the btree still batches its point reads.
+- **Snapshot tracking:** the cluster records every snapshot it hands out, weakly, with a lease that says how long it may stay open. A maintenance thread (one per cluster, every 0.5 s, holding the cluster weakly) expires the ones open too long. Reading an expired one raises `TransactionExpired`, whose message names the limit.
+  - **A transaction's snapshot** expires `max_txn_duration` after the transaction began, however busy it is. The transaction also checks its own age on every use.
+  - **A cursor's snapshot** expires once the cursor goes unread for `cursor_idle_timeout` (10 minutes, as in MongoDB): a slow consumer is fine, and only a forgotten cursor is cut off. Each `next()` sets a flag that the next round turns into a time. That costs nothing measurable per record, where reading the clock cost about 2%. An expired cursor fails at its next `next()`, even when it holds buffered records. A cursor inside a transaction falls under the transaction's limit.
+  - **A single operation's snapshot** (`find_one`, `explain`, a write) never expires: it ends with the call.
+  - **Changed in review (2026-12-14):** step 4 first expired every snapshot `max_txn_duration` after it was taken, which cut off slow cursor consumers and long single operations. A cursor that keeps being read now keeps its snapshot for as long as it lives; `oldest_snapshot_age` shows it.
+- **Background vacuum:** the same thread runs one `vacuum_step(10_000)` per round when there were commits since the last complete pass. It isn't tied to commit counts or checkpoints, as the design said, which keeps it out of the commit path.
+- **Metrics:** `cluster.stats()` reports `open_snapshots`, `oldest_snapshot_age` and `maintenance_error` (the last error the thread swallowed, or `None`).
+- **Config:** `[transactions] max_txn_duration` (default `60s`) and `[limits] cursor_idle_timeout` (default `10m`) accept `500ms`, `60s`, `5m` or `1h`.
+
 ### 7.4 What OCC gives for free
 
 - **Unique indexes across concurrent transactions:** two transactions inserting the same unique value both write the same index key. The second to commit gets `WriteConflict`, retries, then sees the first one's record and raises `DuplicateKeyError`.
@@ -273,7 +285,7 @@ Each step ends green (tests, lint, clippy on three platforms, Python 3.14 and 3.
 |---|---|
 | Vacuum deletes a version a snapshot still needs | Registry-driven `oldest`; property test comparing reads before and after vacuum for every active snapshot |
 | Visibility before durability | `visible_ts` advances only over a durable contiguous prefix; crash test asserts it |
-| Forgotten cursors pin history forever | `weakref.finalize`, `max_txn_duration`, oldest-snapshot metric |
+| Forgotten cursors pin history forever | `weakref.finalize`, `cursor_idle_timeout`, oldest-snapshot metric |
 | Hot keys (catalog counter, multikey flag) cause retry storms | Implicit retries with jittered backoff; measure in the stress test; move such counters out of shared keys if needed |
 | Conflicts surface in unexpected places | Every conflict is `WriteConflict` (retryable); `run_transaction` documents what to retry |
 | Reverse scans over versions get subtle | Model test covers reverse scans at random timestamps |

@@ -23,7 +23,7 @@ from collections.abc import Iterator
 from itertools import islice
 from typing import Self
 
-from ..errors import InvalidOperation, ValidationError, WriteConflict
+from ..errors import InvalidOperation, TransactionExpired, ValidationError, WriteConflict
 from ._pmap import SortedMap
 from .base import Check, Delete, DropTree, Put, TreeId, WriteBatch
 
@@ -36,8 +36,7 @@ _PRUNE_AT = 1024
 class _Snapshot:
     """The trees as they were at commit ``ts`` (immutable, so reads may stream)."""
 
-    __slots__ = ("_engine", "_id", "_released", "_trees", "ts")
-    streaming = True
+    __slots__ = ("__weakref__", "_engine", "_expired", "_id", "_released", "_trees", "ts")
 
     def __init__(
         self,
@@ -51,9 +50,12 @@ class _Snapshot:
         self.ts = ts
         self._id = snapshot_id
         self._released = False
+        self._expired: str | None = None  # why it expired: the error to raise
 
     def _tree(self, tree: TreeId) -> SortedMap[bytes] | None:
         if self._released:
+            if self._expired is not None:
+                raise TransactionExpired(self._expired)
             raise InvalidOperation("the snapshot was released")
         if self._engine._closed:
             raise InvalidOperation("storage engine is closed")
@@ -81,10 +83,19 @@ class _Snapshot:
         t = self._tree(tree)
         return 0 if t is None else len(t)
 
+    @property
+    def released(self) -> bool:
+        return self._released
+
     def release(self) -> None:
         if not self._released:
             self._released = True
             self._engine._forget(self._id)
+
+    def expire(self, message: str) -> None:
+        if not self._released:
+            self._expired = message
+        self.release()
 
     def __del__(self) -> None:
         # Garbage-collected without release(): release it now.
@@ -251,6 +262,10 @@ class MemoryEngine:
         with self._lock:
             self._check_open()
             self._prune()
+
+    def vacuum_step(self, budget: int) -> bool:
+        self.vacuum()  # cheap: only the conflict bookkeeping of deletions
+        return True
 
     def _prune(self) -> None:
         """Forget deletions that no registered snapshot predates: a commit
