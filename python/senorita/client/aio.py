@@ -27,6 +27,7 @@ import asyncio
 import contextlib
 import functools
 import os
+import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -101,13 +102,30 @@ class _Runner:
     """Runs one cluster's blocking calls off the event loop."""
 
     def __init__(self) -> None:
-        self._pool = ThreadPoolExecutor(max_workers=_threads(), thread_name_prefix="senorita")
+        self._size = _threads()
+        self._pool = ThreadPoolExecutor(max_workers=self._size, thread_name_prefix="senorita")
         self._slots: asyncio.Semaphore | None = None
         self._closed = False
 
     def limit(self, ops: int) -> None:
         """At most ``ops`` operations run or wait for a thread at once."""
         self._slots = asyncio.Semaphore(ops)
+
+    def start_threads(self) -> None:
+        """Start the rest of the pool's threads. Call it once, from the
+        pool's first thread, while it is the only one.
+
+        A pool starts a thread when work arrives and none is idle, and the
+        caller waits until the new thread runs. From the event loop, on a
+        busy machine, that wait has taken over 100 ms (a scheduler time
+        slice), so every thread starts here, off the loop, at open.
+        """
+        go = threading.Event()
+        try:
+            for _ in range(self._size - 1):
+                self._pool.submit(go.wait)  # each finds the others busy: a new thread
+        finally:
+            go.set()
 
     async def run(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
         if self._closed:
@@ -156,12 +174,21 @@ class _Opening:
     async def _open(self) -> AsyncCluster:
         runner = _Runner()
         try:
-            cluster = await runner.run(self._opener)
+            cluster = await runner.run(self._open_in_pool, runner)
         except BaseException:
             runner.shutdown()
             raise
         runner.limit(cluster.config.max_concurrent_ops)
         return AsyncCluster(cluster, runner)
+
+    def _open_in_pool(self, runner: _Runner) -> Cluster:
+        cluster = self._opener()
+        try:
+            runner.start_threads()
+        except BaseException:
+            cluster.close()
+            raise
+        return cluster
 
     def __await__(self) -> Generator[Any, None, AsyncCluster]:
         return self._open().__await__()

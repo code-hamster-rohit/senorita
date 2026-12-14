@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
-import logging
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping
@@ -31,7 +30,7 @@ from senorita.client.aio import (
 )
 from senorita.client.cursor import Cursor
 
-from ._async_bridge import _COLLECTIONS, SlowCallbacks, run_in_debug_loop
+from ._async_bridge import blocked, run_in_debug_loop
 from .conftest import DISK_CONFIG
 
 Opener = Callable[..., _Opening]
@@ -128,26 +127,27 @@ def test_the_checks_catch_a_blocked_loop() -> None:
     with pytest.raises(AssertionError, match="storage engine calls"):
         run_in_debug_loop(inline_read())
 
-    async def hold() -> None:
-        time.sleep(0.15)
+    async def compute() -> None:
+        deadline = time.thread_time() + 0.2
+        while time.thread_time() < deadline:
+            pass
 
     with pytest.raises(AssertionError, match="blocked the event loop"):
-        run_in_debug_loop(hold())
+        run_in_debug_loop(compute())
+
+    async def wait() -> None:
+        time.sleep(1.1)
+
+    with pytest.raises(AssertionError, match="blocked the event loop"):
+        run_in_debug_loop(wait())
 
 
-def test_slow_callbacks_leave_out_garbage_collection() -> None:
-    def report(took: float) -> logging.LogRecord:
-        message = "Executing %s took %.3f seconds"
-        return logging.LogRecord("asyncio", logging.WARNING, "", 0, message, ("<Task>", took), None)
-
-    slow = SlowCallbacks()
-    now = time.monotonic()
-    _COLLECTIONS._spans.append((now - 0.15, now))  # a collection just took 150 ms
-    slow.emit(report(0.16))
-    assert slow.reports == []
-    slow.emit(report(0.3))
-    assert len(slow.reports) == 1
-    assert "s of it collecting garbage" in slow.reports[0]
+def test_what_counts_as_blocking() -> None:
+    assert blocked(wall=0.15, cpu=0.15, collecting=0.0)  # computing on the loop
+    assert blocked(wall=1.2, cpu=0.0, collecting=0.0)  # waiting: a sleep, a lock, I/O
+    assert not blocked(wall=0.15, cpu=0.01, collecting=0.0)  # other threads ran meanwhile
+    assert not blocked(wall=0.16, cpu=0.16, collecting=0.15)  # collecting garbage
+    assert not blocked(wall=1.2, cpu=0.2, collecting=1.1)
 
 
 def test_the_package_exports_the_async_api() -> None:
@@ -186,6 +186,17 @@ async def test_open_by_await_or_by_context_manager(open_cluster: Opener) -> None
     async with open_cluster() as again:
         assert isinstance(again, AsyncCluster)
     assert again.closed
+
+
+async def test_every_thread_starts_at_open(open_cluster: Opener) -> None:
+    """Operations never start a thread: the event loop would wait for it."""
+    async with open_cluster() as cluster:
+        runner = cluster._runner
+        threads = runner._pool._threads
+        assert len(threads) == runner._size
+        before = set(threads)
+        await gather_gradually(cluster["db"]["c"].insert_one({"_id": i}) for i in range(100))
+        assert threads == before
 
 
 async def test_a_fastapi_style_lifespan(open_cluster: Opener) -> None:

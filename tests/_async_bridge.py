@@ -16,9 +16,11 @@ them too, see conftest):
   storage engine makes on a thread that is running an event loop is
   recorded, however quick it was. Releasing a snapshot is allowed: closing a
   cursor and rolling back do it inline, and it only updates a registry.
-* **Slow callbacks.** asyncio's debug mode reports a callback that held the
-  loop for longer than :data:`SLOW_CALLBACK`. Time spent collecting garbage
-  is not counted: a collection stops every thread, whatever it was doing.
+* **Slow callbacks.** Every callback of the loop is timed. One that keeps the
+  loop's thread computing for :data:`SLOW_CALLBACK` seconds, or holds the
+  loop for :data:`STALL_LIMIT` seconds in all, fails the test (see
+  :func:`blocked`). Time spent collecting garbage is not counted: a
+  collection stops every thread, whatever it was doing.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ import concurrent.futures
 import functools
 import gc
 import inspect
-import logging
+import os
 import threading
 import time
 from collections import deque
@@ -48,8 +50,10 @@ from senorita.storage import btree, memory
 
 T = TypeVar("T")
 
-#: A callback that holds the event loop longer than this fails the test.
+#: A callback that keeps the event loop's thread computing this long fails the test.
 SLOW_CALLBACK = 0.1
+#: A callback that holds the event loop this long, computing or not, fails it too.
+STALL_LIMIT = 1.0
 
 # --- storage engine calls on an event loop's thread -----------------------------------
 
@@ -111,26 +115,78 @@ class _Collections:
 _COLLECTIONS = _Collections()
 
 
-class SlowCallbacks(logging.Handler):
-    """Collects asyncio's debug-mode reports of callbacks that blocked the
-    loop, leaving out the time they spent collecting garbage."""
+def blocked(wall: float, cpu: float, collecting: float) -> bool:
+    """Whether a callback that took ``wall`` seconds, ``cpu`` of them
+    computing on the loop's thread and ``collecting`` of them collecting
+    garbage, blocked its loop.
 
-    def __init__(self) -> None:
-        super().__init__(logging.WARNING)
+    Wall time alone would also count time the operating system ran other
+    threads instead of the loop's: on a busy machine, steps that only hand
+    work to a thread pool took over 100 ms. So a callback fails for
+    computing :data:`SLOW_CALLBACK` seconds (work done on the loop), or for
+    holding the loop :data:`STALL_LIMIT` seconds whatever it did (waiting:
+    a sleep, a lock, I/O). Storage engine calls on the loop fail whatever
+    they take (``LOOP_ENGINE_CALLS``).
+    """
+    return cpu - collecting >= SLOW_CALLBACK or wall - collecting >= STALL_LIMIT
+
+
+class SlowCallbacks:
+    """Times every callback of one event loop; ``reports`` lists those that blocked it."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self.reports: list[str] = []
+        self._loop = loop
+        _WATCHED[loop] = self
 
-    def emit(self, record: logging.LogRecord) -> None:
-        message = record.getMessage()
-        if not (message.startswith("Executing ") and " took " in message):
-            return
-        took = record.args[-1] if isinstance(record.args, tuple) and record.args else None
-        if not isinstance(took, float):
-            self.reports.append(message)
-            return
-        now = time.monotonic()  # the callback has just ended
-        collecting = _COLLECTIONS.within(now - took, now)
-        if took - collecting >= SLOW_CALLBACK:
-            self.reports.append(f"{message}, {collecting:.3f} s of it collecting garbage")
+    def close(self) -> None:
+        _WATCHED.pop(self._loop, None)
+
+
+_WATCHED: dict[object, SlowCallbacks] = {}  # by event loop
+_run_handle = asyncio.Handle._run
+
+
+def _timed_run(handle: asyncio.Handle) -> None:
+    slow = _WATCHED.get(getattr(handle, "_loop", None))
+    if slow is None:
+        _run_handle(handle)
+        return
+    started, cpu = time.monotonic(), time.thread_time()
+    try:
+        _run_handle(handle)
+    finally:
+        ended = time.monotonic()
+        wall = ended - started
+        if wall >= SLOW_CALLBACK:
+            cpu = time.thread_time() - cpu
+            collecting = _COLLECTIONS.within(started, ended)
+            if blocked(wall, cpu, collecting):
+                owner = getattr(getattr(handle, "_callback", None), "__self__", None)  # a task
+                what = repr(owner) if isinstance(owner, asyncio.Task) else repr(handle)
+                slow.reports.append(
+                    f"{what} took {wall:.3f} s: {cpu:.3f} s computing, "
+                    f"{collecting:.3f} s collecting garbage"
+                )
+
+
+setattr(asyncio.Handle, "_run", _timed_run)  # noqa: B010 (a private method)
+
+
+def started_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """A loop's default executor (``asyncio.to_thread``) with every thread
+    already running. Call it off the loop: a pool starts threads on demand,
+    and the caller waits until each new one runs, which would hold up the
+    loop's thread (``senorita.open_async`` starts its own pool the same way)."""
+    size = min(32, (os.cpu_count() or 1) + 4)  # asyncio's default
+    pool = concurrent.futures.ThreadPoolExecutor(size, thread_name_prefix="loop-default")
+    go = threading.Event()
+    try:
+        for _ in range(size):
+            pool.submit(go.wait)
+    finally:
+        go.set()
+    return pool
 
 
 def assert_loop_never_blocked(slow: SlowCallbacks) -> None:
@@ -144,16 +200,16 @@ def assert_loop_never_blocked(slow: SlowCallbacks) -> None:
 
 def run_in_debug_loop[R](coro: Coroutine[Any, Any, R]) -> R:
     """Run ``coro`` in a fresh event loop in debug mode, with both checks."""
-    slow = SlowCallbacks()
-    logger = logging.getLogger("asyncio")
-    logger.addHandler(slow)
     LOOP_ENGINE_CALLS.clear()
-    try:
-        with asyncio.Runner(debug=True) as runner:
-            runner.get_loop().slow_callback_duration = SLOW_CALLBACK
+    with asyncio.Runner(debug=True) as runner:
+        loop = runner.get_loop()
+        loop.slow_callback_duration = SLOW_CALLBACK  # asyncio's own warnings, for the log
+        loop.set_default_executor(started_executor())
+        slow = SlowCallbacks(loop)
+        try:
             result = runner.run(coro)
-    finally:
-        logger.removeHandler(slow)
+        finally:
+            slow.close()
     assert_loop_never_blocked(slow)
     return result
 
@@ -164,9 +220,9 @@ class Bridge:
     def __init__(self) -> None:
         self.loop = asyncio.new_event_loop()
         self.loop.set_debug(True)
-        self.loop.slow_callback_duration = SLOW_CALLBACK
-        self.slow = SlowCallbacks()
-        logging.getLogger("asyncio").addHandler(self.slow)
+        self.loop.slow_callback_duration = SLOW_CALLBACK  # asyncio's own warnings, for the log
+        self.loop.set_default_executor(started_executor())
+        self.slow = SlowCallbacks(self.loop)
         LOOP_ENGINE_CALLS.clear()
         self.died: BaseException | None = None
         self._thread = threading.Thread(target=self._serve, name="bridge", daemon=True)
@@ -194,7 +250,7 @@ class Bridge:
         self.loop.call_soon_threadsafe(self.loop.stop)
         self._thread.join()
         self.loop.close()
-        logging.getLogger("asyncio").removeHandler(self.slow)
+        self.slow.close()
 
 
 class _Bridged:
