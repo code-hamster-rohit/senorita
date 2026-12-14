@@ -431,7 +431,7 @@ Tiers: **MVP** is the first usable release, **v1.0** is industry-ready, **Later*
 | Isolation levels: `snapshot` (default) and `serializable` | v1.0 (`snapshot`), Later (`serializable`) |
 | No deadlocks by design; timeouts on metadata locks | v1.0 |
 | Multi-process safety through an OS file lock; extra writer processes are refused with a clear error | MVP |
-| Session guarantees in server mode: read-your-writes and causal tokens | v1.0 |
+| Session guarantees in server mode: read-your-writes and causal tokens | Later |
 
 ### 6.6 Asynchronous API
 
@@ -441,28 +441,28 @@ Tiers: **MVP** is the first usable release, **v1.0** is industry-ready, **Later*
 | The event loop is never blocked: engine work runs off the loop (Rust thread pool) with the GIL released | MVP |
 | Cancellation safety: a cancelled task before commit rolls back; once commit starts, it is shielded and finishes | MVP |
 | Backpressure: bounded queues and `max_concurrent_ops` | v1.0 |
-| Pipelined, multiplexed requests on one server connection | v1.0 |
+| Pipelined, multiplexed requests on one server connection | Later |
 | AnyIO and Trio support | Later |
 
 ### 6.7 Security
 
 | Area | Feature | Tier |
 |---|---|---|
-| Authentication | Users with Argon2id password hashes | MVP |
-| | Network login over TLS only; SCRAM-SHA-256 challenge–response option | v1.0 |
-| | API keys (scoped, expiring, revocable) and mutual TLS (client certificates) | v1.0 |
-| | Lockout with exponential backoff after failed logins | v1.0 |
-| Authorization (RBAC) | Built-in roles: `read`, `readWrite`, `dbAdmin`, `userAdmin`, `clusterAdmin`, `backup`, `restore`, `root` | MVP |
-| | Custom roles, role inheritance, privileges scoped to cluster, database or collection, deny by default | v1.0 |
+| Authentication | Users with Argon2id password hashes | Later |
+| | Network login over TLS only; SCRAM-SHA-256 challenge–response option | Later |
+| | API keys (scoped, expiring, revocable) and mutual TLS (client certificates) | Later |
+| | Lockout with exponential backoff after failed logins | Later |
+| Authorization (RBAC) | Built-in roles: `read`, `readWrite`, `dbAdmin`, `userAdmin`, `clusterAdmin`, `backup`, `restore`, `root` | Later |
+| | Custom roles, role inheritance, privileges scoped to cluster, database or collection, deny by default | Later |
 | | Record-level security (automatic filters per role) and field redaction | Later |
-| Network access | IP access list: CIDR allow and deny lists, IPv4 and IPv6, per-user IP restrictions, hot reload | v1.0 |
-| | TLS 1.3 by default, localhost-only default bind, named pipe transport | v1.0 |
-| | Rate limiting, connection caps, maximum message size, handshake timeouts | v1.0 |
+| Network access | IP access list: CIDR allow and deny lists, IPv4 and IPv6, per-user IP restrictions, hot reload | Later |
+| | TLS 1.3 by default, localhost-only default bind, named pipe transport | Later |
+| | Rate limiting, connection caps, maximum message size, handshake timeouts | Later |
 | Data protection | Encryption at rest (AES-256-GCM or XChaCha20-Poly1305) for pages, WAL, temp files and backups | v1.0 |
 | | Envelope keys: OS keyring, passphrase, environment variable or KMS plugin; key rotation | v1.0 |
 | | Client-side field-level encryption | Later |
 | | Crypto-shredding: delete a key to make a database or collection's data unreadable | Later |
-| Accountability | Tamper-evident, hash-chained audit log | v1.0 |
+| Accountability | Tamper-evident, hash-chained audit log | Later |
 | Hardening | No pickle or eval; operator-injection protection; resource limits; secret redaction in logs | MVP |
 | Supply chain | Signed releases with PyPI attestations, SBOM, dependency audits in CI | v1.0 |
 
@@ -490,10 +490,10 @@ Tiers: **MVP** is the first usable release, **v1.0** is industry-ready, **Later*
 | Clear exception hierarchy; every error has `.code` and `.retryable` | MVP |
 | Configuration from code, `senorita.toml` and environment variables | MVP |
 | In-memory engine and pytest fixtures for fast tests | MVP |
-| `senorita` CLI and interactive shell | v1.0 |
+| `senorita` CLI and interactive shell | Later |
 | Migrations: versioned changes to indexes, validators and data | v1.0 |
 | Plugin system through entry points: engines, codecs, auth and key providers, hooks | v1.0 |
-| Wire-protocol specification, so drivers for other languages can exist | v1.0 |
+| Wire-protocol specification, so drivers for other languages can exist | Later |
 
 ---
 
@@ -961,7 +961,7 @@ Pages, WAL records, temp spill files, backups
 
 ### 8.14 Backups, restore and data movement
 
-> **Status (M2):** NDJSON import and export are implemented: `collection.export_ndjson(path_or_file, filter=None)` and `collection.import_ndjson(path_or_file, batch_size=1000, mode="insert" | "replace", start_line=1)`, with the extended JSON in `senorita.ejson` (`$date`, `$dateOnly`, `$decimal`, `$binary`, `$uuid`, `$bigint`, `$float`). Exports stream in `_id` order with constant memory and are written to `<path>.partial`, then renamed, so a failed export never leaves a truncated file. Imports go in atomic batches; an error names the line and the `start_line` that resumes. An export running alongside writes sees each record exactly once but is not a point-in-time copy; that is what the backups below are for. The CLI commands come with M6.
+> **Status (M2):** NDJSON import and export are implemented: `collection.export_ndjson(path_or_file, filter=None)` and `collection.import_ndjson(path_or_file, batch_size=1000, mode="insert" | "replace", start_line=1)`, with the extended JSON in `senorita.ejson` (`$date`, `$dateOnly`, `$decimal`, `$binary`, `$uuid`, `$bigint`, `$float`). Exports stream in `_id` order with constant memory and are written to `<path>.partial`, then renamed, so a failed export never leaves a truncated file. Imports go in atomic batches; an error names the line and the `start_line` that resumes. An export running alongside writes sees each record exactly once but is not a point-in-time copy; that is what the backups below are for. The CLI commands come later (M8+).
 
 | Kind | How it works | Use it for |
 |---|---|---|
@@ -1267,17 +1267,19 @@ senorita/
 
 Each milestone ends with exit criteria that are proven by tests, not by opinion.
 
+On 2026-12-14 the order after M3 changed to put the embedded library first: security, reliability and speed for applications that open their own database come before v1.0. Server mode, users and roles, the audit log and the CLI moved to M8+.
+
 | Milestone | Deliverables | Exit criteria |
 |---|---|---|
 | **M0: Foundations** | Repository, `pyproject.toml` with maturin, CI matrix, lint and type checks (`ruff`, `mypy --strict`, `clippy`, `rustfmt`), error hierarchy, config, `StorageEngine` protocol, memory engine, codec v1, the `Cluster`, `Database`, `Collection` and record API on the memory engine | CRUD passes the Hypothesis model tests on Windows |
 | **M1: Durable embedded engine** | VFS, pager, buffer pool, B+tree, redo WAL, group commit, checkpoints, recovery, checksums, file lock, format versioning (or the LMDB fast track from section 8.1) | 10,000 random-kill crash tests with zero lost acknowledged commits; fault-injection suite green |
 | **M2: Queries and indexes** | Filter and update operators, projection, sort, limit, keyset cursors, secondary, compound and unique indexes, rule-based planner, `explain()`, core aggregation stages, NDJSON import and export | Query-semantics suite (and optional MongoDB differential tests) green; first benchmark baseline published |
 | **M3: Transactions, MVCC, async** | Snapshot isolation, OCC, commit sequencer, vacuum, metadata locks, `run_transaction`, the full async API, cancellation safety, backpressure | Concurrent model tests and stress tests show no anomalies; async suite clean in asyncio debug mode |
-| **M4: Security** | Users (Argon2id), RBAC (built-in and custom roles), encryption at rest with envelope keys and rotation, audit log, limits, injection protection, secret redaction | RBAC matrix green; fuzzing clean for an agreed number of CPU-hours; an external security review done |
-| **M5: Server mode** | Wire protocol, TLS 1.3, authentication, sessions, IP access list, rate limits, connection pooling client, `/metrics`, `/health` and `/ready` | Protocol fuzzed; load test reaches the targets; hardening checklist complete |
-| **M6: Operations** | Online and incremental backup, PITR, `check`, `repair`, `salvage`, compaction, TTL, CLI and shell, migrations, observability, `doctor` | Automated restore drills in CI; soak test passes |
-| **M7: v1.0** | Performance work (filters in Rust, cost-based planner, PGO), complete docs, API and format freeze, semantic versioning and long-term-support policy | Every "industry-ready" box in section 1 is checked; benchmarks published |
-| **M8+: Beyond 1.0** | LSM engine, `serializable` isolation, ODM extras, full-text search, vector search, change streams, replication and Raft failover, record-level security, client-side field encryption, drivers for other languages | Each feature ships with its own design record (ADR) and test plan |
+| **M4: Security for embedded apps** | Operator-injection protection; encryption at rest (pages, WAL, temp files, backups) with envelope keys from the Windows keyring, a passphrase or an environment variable, and key rotation; resource limits; secret redaction in logs and errors | Injection test suite green; crash, recovery and model tests pass with encryption on; fuzzing clean for an agreed number of CPU-hours; an external security review done |
+| **M5: Reliability and operations** | Online and incremental backup with verification, restore, point-in-time recovery, `check`, `repair` and `salvage`, compaction, TTL collections, read-only degradation on disk full or corruption, background scrubbing, migrations, observability (metrics, structured and slow-query logs) and deployment checks (`doctor`), all as Python APIs | Automated restore drills in CI; repair and salvage recover data in damaged-file tests; soak test passes |
+| **M6: Speed** | Per-record work in Rust (decoding, filters, projection), fast paths for `_id` reads and other simple operations, cached and cost-based query plans, smaller WAL records (changed bytes instead of whole pages), allocator and PGO builds | The section 9.4 targets met; benchmarks against SQLite and MongoDB at equal durability published |
+| **M7: v1.0** | Complete docs, including a FastAPI integration guide; API and file-format freeze with an upgrade path; semantic versioning and a long-term-support policy; signed Windows wheels | Every "industry-ready" box in section 1 is checked |
+| **M8+: Later** | Server mode (wire protocol, TLS 1.3, sessions, IP access list, rate limits, a connection-pooling client, `/metrics`, `/health` and `/ready`), users (Argon2id) and roles (RBAC), the audit log, and the `senorita` CLI and shell; then the LSM engine, `serializable` isolation, ODM extras, full-text search, vector search, change streams, replication and Raft failover, record-level security, client-side field encryption, and drivers for other languages | Each feature ships with its own design record (ADR) and test plan; server mode also needs protocol fuzzing, a load test that reaches the targets and a completed hardening checklist |
 
 ---
 
