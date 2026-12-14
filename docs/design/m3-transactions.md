@@ -1,6 +1,6 @@
 # M3 design: MVCC, transactions, group commit and async
 
-**Status:** steps 1–6 (Rust MVCC, storage interface v2, transactions, streaming and snapshot lifetimes, group commit, relaxed durability) are implemented; step 7 (async) is to do. Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
+**Status:** implemented: all seven steps (Rust MVCC, storage interface v2, transactions, streaming and snapshot lifetimes, group commit, relaxed durability, the async API). Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
 
 ## 1. Goals and exit criteria
 
@@ -303,6 +303,27 @@ cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jitt
 - **Cancellation:** cancelled before commit means rollback. Once commit has started, it's wrapped in `asyncio.shield`, so it finishes and the cancellation is delivered afterwards.
 - **Backpressure:** a semaphore (`max_concurrent_ops`, default 1024) makes excess callers wait.
 - **Keeping sync and async in step:** generate or test both surfaces from one shared test suite, so they can't drift apart.
+
+**Plan for step 7 (2026-12-14):**
+
+- **Opening:** `senorita.open_async(...)` takes `senorita.open`'s arguments. Await it, or use it with `async with`, which closes the cluster at the end; opening, which may replay the WAL, runs off the loop.
+- **One thread pool per `AsyncCluster`** (`min(32, CPUs + 4)` threads, the standard library's default) and a semaphore of `max_concurrent_ops` (new, `[limits]`, default 1024). An `AsyncCluster` belongs to one event loop.
+- **What is a coroutine:** every method that may touch the engine or a file runs the sync implementation in the pool. Handles (`cluster["db"]["coll"]`), cursor modifiers and properties stay synchronous, and `find()` and `aggregate()` validate at once, as in the sync API. `AsyncCluster.sync` gives the sync cluster to code running in threads.
+- **Cancellation:** work running in a thread can't be stopped, so a cancelled caller gets `CancelledError` only once that work has finished. A started commit therefore completes, and nothing keeps running on the caller's behalf afterwards.
+- **Transactions:** `async with cluster.transaction() as txn:` (or `txn = await cluster.transaction()`) takes the snapshot in the pool. The block commits when it ends; an exception, cancellation included, rolls it back. Operations run in pool threads one at a time, which the sync transaction's confinement allows. Rollback is in-memory work and runs inline. `run_transaction(fn, ...)` takes an async function and backs off with `asyncio.sleep`.
+- **Async cursors** fetch records in batches in the pool (64, doubling up to 1024; `batch_size(n)` fixes the size), and prefetch the next batch while the caller consumes the current one. `last_token` points after the last record *returned*, not the last fetched. `close()` waits for a fetch in flight.
+- **The shared suite:** the `cluster` fixture gains async variants. They drive the async API from the existing sync tests through an adapter running an event loop in a background thread, in debug mode. Every test using the fixture also runs through the async layer, and a callback that blocks the loop for over 100 ms fails the test.
+- **Async-only tests:** cancellation at each await point, backpressure, prefetch and pagination tokens, concurrent `gather`, a FastAPI-style lifespan, and a parity test: every public sync method has an async counterpart with the same parameters. `async def` tests run in a fresh loop in debug mode, with the same slow-callback check, via a small conftest hook (no new dependency).
+- **README:** status, limits, section 8.8, the storage interface in 8.2, sections 8.6 and 8.7, the error model's `IncompatibleFormatError` line, and a FastAPI example.
+
+**As built (step 7):** as planned, with these findings and refinements. Running the whole suite through the async API found the first one.
+
+- **A cursor could stop early.** The first async cursor marked itself finished as soon as a prefetch came back short, while the records that prefetch had fetched were still waiting to be returned, so `async for` could end before them. Now one buffer holds the batch being returned, and at most one fetch runs ahead, as a task that returns its records; the cursor ends only when both are used up.
+- **Closing releases at once, in any thread.** A cursor released its snapshot when its generator was freed. Async cursors are read in pool threads and closed on the event loop, and on the free-threaded build, freeing an object that another thread created may wait for that thread. `close()` on a cursor or an aggregation cursor now closes the generator, which releases the snapshot in the calling thread. A test closes cursors while the thread that read them is still alive, on every engine and through both APIs.
+- **Ctrl-C reaches only the main thread.** `test_interrupted_build_is_cleaned_up` simulates Ctrl-C by raising `KeyboardInterrupt` inside an index build. Through the async API the build runs in a pool thread, and asyncio lets a `KeyboardInterrupt` from awaited work escape the event loop instead of reaching the awaiting task; that stopped the test's loop, and the test hung. A real Ctrl-C never arrives in a pool thread, so that test runs through the sync API only (`sync_only`), and the test adapter now fails a test whose event loop died instead of waiting forever.
+- **A precise check joined the timing one.** The plan relied on asyncio's reports of callbacks that hold the loop for over 100 ms. They are coarse: on test data, an engine call made on the loop by mistake takes about a millisecond and goes unnoticed. They are also noisy: in one full run, a step that only hands work to the thread pool took 148 ms, since other threads, or a garbage collection, which stops every thread, can stall the loop's thread. The test harness now also records every storage engine read or write made on a thread that is running an event loop, however brief, and fails the test (releasing a snapshot is allowed: closing a cursor and rolling back do it inline). Slow-callback reports leave out time spent collecting garbage. Tests show that each check catches what it should.
+- **Debug mode has its own cost.** In debug mode asyncio records where every task and callback was created: about 0.7 ms per task on the benchmark machine, against 2 µs without debug mode. A test step that started 200 tasks at once passed the 100 ms limit by itself, so tests start at most 10 tasks per step of the loop.
+- **Smaller changes:** reprs mirror the sync ones (`<AsyncDatabase 'shop' in a transaction>`). The parity test leaves out `read`, `write` and `in_transaction`, the transaction's protocol for the library's own use.
 
 ## 8. Testing plan
 

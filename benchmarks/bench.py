@@ -21,6 +21,11 @@ The "concurrent inserts" workloads run single-record durable inserts from
 several threads at once: Senorita's threads share one cluster (group commit
 lets their commits share syncs), SQLite's each have their own connection.
 
+The "async:" workloads repeat some of them through Senorita's asyncio API
+(``senorita.open_async``), on a fresh cluster loaded the same way: each
+operation awaited in a running event loop, as a request handler would, and
+inserts from many tasks of one event loop at once.
+
 Usage::
 
     python benchmarks/bench.py                 # default size
@@ -35,6 +40,8 @@ OS and file system, so always publish them together with the environment.
 from __future__ import annotations
 
 import argparse
+import asyncio
+import functools
 import json
 import os
 import platform
@@ -45,7 +52,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -56,6 +63,8 @@ import senorita
 CITIES = ["Pune", "Goa", "Delhi", "Mumbai", "Chennai", "Kolkata", "Jaipur", "Agra"]
 #: Thread counts of the concurrent insert workloads.
 CONCURRENT_THREADS = (2, 4, 8, 16)
+#: Task counts of the async concurrent insert workloads (one event loop).
+CONCURRENT_TASKS = (4, 16, 64)
 
 
 def make_record(i: int, rng: random.Random) -> dict[str, Any]:
@@ -401,6 +410,103 @@ def run_workloads(
     return results
 
 
+# --- the asyncio API ----------------------------------------------------------------------
+
+
+async def measure_async(
+    system: str, workload: str, calls: list[Callable[[], Awaitable[Any]]]
+) -> Result:
+    """Await each call in turn, as one request handler would."""
+    latencies: list[float] = []
+    start = time.perf_counter()
+    for call in calls:
+        t0 = time.perf_counter_ns()
+        await call()
+        latencies.append((time.perf_counter_ns() - t0) / 1000)
+    seconds = time.perf_counter() - start
+    return _result(system, workload, latencies, seconds, len(calls))
+
+
+async def measure_tasks(
+    system: str,
+    workload: str,
+    coll: senorita.AsyncCollection,
+    shares: list[list[dict[str, Any]]],
+) -> Result:
+    """Insert each share of records from its own task, all tasks at once."""
+    latencies: list[list[float]] = [[] for _ in shares]
+    start_line = asyncio.Event()
+
+    async def work(n: int) -> None:
+        await start_line.wait()
+        for record in shares[n]:
+            t0 = time.perf_counter_ns()
+            await coll.insert_one(record)
+            latencies[n].append((time.perf_counter_ns() - t0) / 1000)
+
+    tasks = [asyncio.create_task(work(n)) for n in range(len(shares))]
+    await asyncio.sleep(0)  # every task is waiting at the start line
+    start = time.perf_counter()
+    start_line.set()
+    await asyncio.gather(*tasks)
+    seconds = time.perf_counter() - start
+    every = [x for share in latencies for x in share]
+    return _result(system, workload, every, seconds, len(every))
+
+
+async def run_async_workloads(
+    name: str,
+    opening: Callable[[], Any],
+    size: int,
+    durable_ops: int,
+    queries: int,
+    seed: int,
+) -> list[Result]:
+    """Writes and point reads through the asyncio API, on a fresh cluster
+    loaded with the same records as the sync run."""
+    rng = random.Random(seed)
+    records = [make_record(i, rng) for i in range(size)]
+    async with opening() as cluster:
+        coll = cluster["bench"]["people"]
+        for i in range(0, size, 1000):
+            await coll.insert_many(records[i : i + 1000])
+        extra = [make_record(size + i, rng) for i in range(durable_ops)]
+        results = [
+            await measure_async(
+                name,
+                "async: single insert (durable)",
+                [functools.partial(coll.insert_one, r) for r in extra],
+            )
+        ]
+        next_id = size + durable_ops
+        for tasks in CONCURRENT_TASKS:
+            per_task = max(1, durable_ops // tasks)
+            shares = [
+                [make_record(next_id + n * per_task + i, rng) for i in range(per_task)]
+                for n in range(tasks)
+            ]
+            next_id += tasks * per_task
+            workload = f"async: concurrent inserts (durable), {tasks} tasks"
+            results.append(await measure_tasks(name, workload, coll, shares))
+        ids = [rng.randrange(size) for _ in range(queries)]
+        results.append(
+            await measure_async(
+                name,
+                "async: point read by _id",
+                [functools.partial(coll.find_one, {"_id": i}) for i in ids],
+            )
+        )
+        upd = [rng.randrange(size) for _ in range(durable_ops)]
+        results.append(
+            await measure_async(
+                name,
+                "async: update by _id (durable)",
+                [functools.partial(coll.update_one, {"_id": i}, {"$inc": {"age": 1}}) for i in upd],
+            )
+        )
+    return results
+
+
 def environment(directory: Path) -> dict[str, Any]:
     return {
         "platform": platform.platform(),
@@ -439,6 +545,7 @@ def main(argv: list[str] | None = None) -> Report:
             "repeat": args.repeat,
             "senorita_durability": "group: durable on return, syncs shared; relaxed: 100 ms",
             "sqlite_durability": "journal_mode=WAL, synchronous=FULL (sqlite) or NORMAL",
+            "async": "senorita.open_async, one event loop, default max_concurrent_ops",
         },
     )
     for run in range(args.repeat):
@@ -466,6 +573,25 @@ def main(argv: list[str] | None = None) -> Report:
                         report.results.append(result)
                 finally:
                     sut.close()
+            open_async = senorita.open_async
+            asyncs: list[tuple[str, Callable[[], Any]]] = [
+                ("senorita-btree", functools.partial(open_async, base / "async", create=True)),
+                (
+                    "senorita-btree-relaxed",
+                    functools.partial(
+                        open_async, base / "relaxed-async", create=True, durability="relaxed"
+                    ),
+                ),
+                ("senorita-memory", open_async),
+            ]
+            for name, opening in asyncs:
+                for result in asyncio.run(
+                    run_async_workloads(
+                        name, opening, args.size, args.durable_ops, args.queries, args.seed
+                    )
+                ):
+                    result.run = run
+                    report.results.append(result)
 
     print(format_table(report))
     if args.json:

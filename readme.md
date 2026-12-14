@@ -2,9 +2,9 @@
 
 > A modular, lightweight, secure NoSQL database library for Python. It **creates** local databases and **manages** them for their whole life. You can embed it in your application like SQLite or run it as a small server.
 
-**Status:** milestones **M0, M1 and M2 are implemented**, and **M3 is in progress** (MVCC snapshots, multi-record transactions with snapshot isolation, streaming cursors, group commit and relaxed durability are done; the async API remains): the synchronous CRUD API for cluster, database, collection and record, on two engines, with secondary indexes, a query planner, aggregation, NDJSON import/export and a first [benchmark baseline](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
+**Status:** milestones **M0 to M3 are implemented**: the synchronous and `asyncio` APIs for cluster, database, collection and record, on two engines, with multi-record ACID transactions (snapshot isolation), group commit and a relaxed durability mode, secondary indexes, a query planner, aggregation, NDJSON import/export and [benchmarks](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
 
-> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). One write batch or transaction can touch at most `cache_size` worth of pages. A transaction lives at most `max_txn_duration` (60 s by default), and a cursor expires after `cursor_idle_timeout` (10 min by default) without being read. A durable commit waits for a disk sync, which commits from other threads share (group commit), so one thread's small writes go faster batched with `insert_many` or a transaction, or with `durability="relaxed"`. There is no async API yet. Queries run in Python, so they are several times slower than SQLite today (see the benchmarks).
+> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). One write batch or transaction can touch at most `cache_size` worth of pages. A transaction lives at most `max_txn_duration` (60 s by default), and a cursor expires after `cursor_idle_timeout` (10 min by default) without being read. A durable commit waits for a disk sync, which commits from other threads share (group commit), so one thread's small writes go faster batched with `insert_many` or a transaction, or with `durability="relaxed"`. Queries run in Python, so they are several times slower than SQLite today (see the benchmarks).
 
 ### Development setup
 
@@ -239,7 +239,7 @@ import senorita
 
 
 async def main() -> None:
-    async with senorita.open_async("./data") as cluster:
+    async with senorita.open_async("./data", create=True) as cluster:
         orders = cluster["shop"]["orders"]
         await orders.insert_one({"user": "u1", "total": 42.0, "status": "pending"})
 
@@ -254,6 +254,32 @@ async def main() -> None:
 
 
 asyncio.run(main())
+```
+
+### In a FastAPI app
+
+```python
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+import senorita
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # One process owns a cluster: run the app with a single worker process.
+    async with senorita.open_async("./data", create=True) as cluster:
+        app.state.orders = cluster["shop"]["orders"]
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/orders/{status}")
+async def orders_by_status(status: str) -> list[dict]:
+    return await app.state.orders.find({"status": status}, limit=100).to_list()
 ```
 
 ### Transactions
@@ -278,7 +304,7 @@ def transfer(txn, src: str, dst: str, amount: int) -> None:
 
 cluster.run_transaction(transfer, "alice", "bob", 100, max_retries=5)
 
-# Async version
+# With an AsyncCluster (from senorita.open_async)
 async with cluster.transaction() as txn:
     await txn["bank"]["accounts"].update_one({"_id": "alice"}, {"$inc": {"balance": -5}})
 ```
@@ -617,19 +643,26 @@ Everything above the engine is expressed as ordered byte keys. The interface sta
 
 ```python
 class StorageEngine(Protocol):
-    def snapshot(self) -> Snapshot: ...  # consistent read view
-    def apply(self, batch: WriteBatch, *, sync: bool) -> Lsn: ...  # atomic and durable
+    def snapshot(self) -> Snapshot: ...  # a registered read view of the newest commit
+    def commit(
+        self, batch: WriteBatch, read_ts: int | None, *, sync: bool | None = None
+    ) -> int: ...
+    def vacuum_step(self, budget: int) -> bool: ...  # forget versions no snapshot can read
     def checkpoint(self) -> None: ...
-    def backup(self, dest: Path, *, since: Lsn | None = None) -> BackupManifest: ...
     def close(self) -> None: ...
 
 
 class Snapshot(Protocol):
+    ts: int  # every read sees the database as of this commit
+
     def get(self, tree: TreeId, key: bytes) -> bytes | None: ...
     def scan(
         self, tree: TreeId, lo: bytes | None, hi: bytes | None, *, reverse: bool = False
     ) -> Iterator[tuple[bytes, bytes]]: ...
+    def release(self) -> None: ...
 ```
+
+> **Status (M3):** this is interface version 2 (`python/senorita/storage/base.py`). `commit(batch, read_ts)` fails with `WriteConflict` if a commit after `read_ts` wrote one of the batch's keys (first committer wins); `sync` chooses group or relaxed durability for one commit. Both engines pass one shared test suite. Backups join the interface with M5.
 
 **How data maps onto keys:**
 
@@ -747,6 +780,8 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 
 **Contention without errors for simple operations:** a single-record `update_one` with operators (`$inc`, `$push`, ...) is not a user-visible transaction. If it conflicts, the engine re-reads the record and re-applies the operators internally, so users never see `WriteConflict` for single-record operations. Only explicit multi-record transactions surface it, and `run_transaction()` retries those with jittered exponential backoff.
 
+> **Status (M3):** implemented, with two differences. Validation runs in the engine under its structure latch rather than in a separate sequencer thread. Unique indexes need no separate check: two inserts of the same value write the same index key, so they conflict like any other writes. Single operations retry on a newer snapshot and, after four conflicts, run alone behind a gate. Commits share syncs (group commit, section 8.5), and `durability="relaxed"` lets them return before the sync. Details and tests: [docs/design/m3-transactions.md](docs/design/m3-transactions.md).
+
 ### 8.7 Concurrency control and locking
 
 | Level | Mechanism | Why |
@@ -760,6 +795,8 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 - **Locks are always taken in the same order**, from the top down, and every wait has a timeout (`lock_timeout`, default 5 s). Together these guarantee no deadlocks.
 - **Several processes:** the writer process holds an exclusive OS lock (`LockFileEx`). A second writer gets `ClusterLockedError`, which names the owner's PID and host. The lock file stores a boot id, so a lock left behind by a crash or reboot can be safely broken. For several processes writing at once, use **server mode**: it is the correct design, not a workaround.
 - **Thread safety:** `Cluster`, `Database`, `Collection` and `Cursor` factories are thread-safe and should be shared. A `Transaction` object belongs to one thread or task. Using it from two at once raises an error, so misuse is never silent.
+
+> **Status (M3):** the B+tree has one engine-wide structure latch instead of per-page latches: reads share it, and a commit or vacuum step holds it alone only for its in-memory work, never through an `fsync`. There are no metadata locks. DDL is a transactional write like any other, and every write checks its collection's catalog entry, so a write and a concurrent `drop_collection` conflict and one of them retries. Per-page latching and metadata locks may come with M6 if measurements call for them.
 
 ### 8.8 Async API
 
@@ -779,6 +816,8 @@ Rules that keep it correct:
 - **Backpressure:** a per-cluster semaphore (`max_concurrent_ops`) and bounded queues. Under overload, callers wait or get `Overloaded` instead of memory growing without bound.
 - **Async cursors** prefetch the next batch while the current one is being consumed.
 - **Sync and async parity:** generate both APIs from one definition, or test them with one shared test suite, so their behaviour can never drift apart.
+
+> **Status (M3):** the MVP path is implemented (`python/senorita/client/aio.py`). `senorita.open_async()` gives an `AsyncCluster` whose classes mirror the sync ones method for method. Each cluster has its own thread pool and a `max_concurrent_ops` semaphore (`[limits]`, default 1024). A cancellation arrives once the work already running in a thread has finished, so a started commit always completes. Async cursors fetch batches of 64 records, doubling up to 1,024, and fetch the next batch while the caller works through the current one. Every test that uses the shared `cluster` fixture also runs through the async API, on an event loop in debug mode. A test fails if a storage engine is called on the loop's thread, however briefly, or if a callback holds the loop for over 100 ms (time spent collecting garbage aside).
 
 ### 8.9 Indexes
 
@@ -1385,7 +1424,7 @@ SenoritaError
 `-- StorageError
     |-- DiskFullError
     |-- CorruptionError                     never silently ignored
-    `-- IncompatibleFormatError             written by a newer, unknown format version
+    `-- IncompatibleFormatError             written by an older format, or a newer unknown one
 ```
 
 ---

@@ -1,17 +1,28 @@
 """Senorita: a modular, lightweight, secure NoSQL database library for Python.
 
-Milestone M0: in-memory engine and the synchronous CRUD API::
+::
 
     import senorita
 
-    with senorita.open() as cluster:
+    with senorita.open("./data", create=True) as cluster:
         products = cluster["shop"]["products"]
         products.insert_one({"name": "Laptop", "price": 999.0})
         print(products.find_one({"price": {"$lt": 1000}}))
+
+The same from ``asyncio``::
+
+    async with senorita.open_async("./data", create=True) as cluster:
+        products = cluster["shop"]["products"]
+        await products.insert_one({"name": "Laptop", "price": 999.0})
 """
 
 from . import ejson
 from .client import (
+    AsyncCluster,
+    AsyncCollection,
+    AsyncCursor,
+    AsyncDatabase,
+    AsyncTransaction,
     CloudSyncWarning,
     Cluster,
     Collection,
@@ -24,6 +35,7 @@ from .client import (
     ReturnDocument,
     Transaction,
     UpdateResult,
+    open_async,
     open_cluster,
 )
 from .config import Config
@@ -39,6 +51,11 @@ open = open_cluster
 __all__ = [
     "ASC",
     "DESC",
+    "AsyncCluster",
+    "AsyncCollection",
+    "AsyncCursor",
+    "AsyncDatabase",
+    "AsyncTransaction",
     "CloudSyncWarning",
     "Cluster",
     "Collection",
@@ -57,6 +74,7 @@ __all__ = [
     "ejson",
     "literal",
     "open",
+    "open_async",
     "open_cluster",
     "uuid7",
     *_error_names,

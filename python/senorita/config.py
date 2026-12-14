@@ -114,6 +114,7 @@ _SCHEMA: dict[tuple[str, str], tuple[str, Callable[[Any], Any]]] = {
     ("limits", "max_record_size"): ("max_record_size", parse_size),
     ("limits", "max_nesting_depth"): ("max_nesting_depth", _parse_int),
     ("limits", "cursor_idle_timeout"): ("cursor_idle_timeout", parse_duration),
+    ("limits", "max_concurrent_ops"): ("max_concurrent_ops", _parse_int),
     ("data", "naive_datetime"): ("naive_datetime", _parse_str),
 }
 
@@ -148,6 +149,9 @@ class Config:
     #: Seconds a cursor may go unread: then it expires (``TransactionExpired``)
     #: and stops pinning old versions. A cursor that keeps being read stays open.
     cursor_idle_timeout: float = 600.0
+    #: Operations one async cluster runs, or queues for its threads, at once;
+    #: more callers wait their turn (backpressure).
+    max_concurrent_ops: int = 1024
     naive_datetime: Literal["reject", "utc"] = "reject"
 
     def __post_init__(self) -> None:
@@ -175,6 +179,8 @@ class Config:
                 raise ConfigurationError(f"{name} must be positive")
         if self.max_record_size <= 0:
             raise ConfigurationError("max_record_size must be positive")
+        if self.max_concurrent_ops < 1:
+            raise ConfigurationError("max_concurrent_ops must be at least 1")
         if not 1 <= self.max_nesting_depth <= _MAX_DEPTH_CAP:
             raise ConfigurationError(f"max_nesting_depth must be between 1 and {_MAX_DEPTH_CAP}")
         mode: str = self.durability  # any string, if the caller ignored the type

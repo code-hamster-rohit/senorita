@@ -4,6 +4,7 @@ background vacuum."""
 from __future__ import annotations
 
 import gc
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -65,6 +66,37 @@ def test_cursors_stream_one_snapshot_and_release_it(cluster: senorita.Cluster) -
     del forgotten
     gc.collect()
     assert open_snapshots(cluster) == 0
+
+
+@pytest.mark.parametrize("kind", ["find", "aggregate"])
+def test_closing_releases_at_once_whichever_thread_closes(
+    cluster: senorita.Cluster, kind: str
+) -> None:
+    """A cursor iterated in one thread and closed in another releases its
+    snapshot in ``close()``, while the first thread is still alive. (On the
+    free-threaded build, freeing an object another thread created may wait
+    for that thread; the async API iterates in pool threads and closes on the
+    event loop.)"""
+    coll = cluster["db"]["c"]
+    coll.insert_many([{"_id": i} for i in range(1000)])  # more than the first batches
+    cursor = coll.find() if kind == "find" else coll.aggregate([{"$match": {}}])
+    started, finish = threading.Event(), threading.Event()
+
+    def iterate() -> None:
+        next(cursor)
+        started.set()
+        finish.wait(10)  # alive, but idle
+
+    thread = threading.Thread(target=iterate)
+    thread.start()
+    try:
+        assert started.wait(10)
+        assert open_snapshots(cluster) == 1
+        cursor.close()
+        assert open_snapshots(cluster) == 0
+    finally:
+        finish.set()
+        thread.join()
 
 
 def test_a_limit_reads_only_what_it_needs(cluster: senorita.Cluster) -> None:

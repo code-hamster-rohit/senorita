@@ -237,6 +237,9 @@ def test_failed_build_leaves_nothing_behind(coll: senorita.Collection) -> None:
     assert_consistent(coll)
 
 
+# Ctrl-C reaches only the main thread; through the async API the build runs in
+# a pool thread, and asyncio lets a KeyboardInterrupt escape its event loop.
+@pytest.mark.sync_only
 def test_interrupted_build_is_cleaned_up(
     coll: senorita.Collection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
