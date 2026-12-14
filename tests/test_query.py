@@ -78,6 +78,34 @@ def test_operators(spec: Any, expected: list[int]) -> None:
 
 
 @pytest.mark.parametrize(
+    ("spec", "doc", "matches"),
+    [
+        # $elemMatch with operators tests each element as one value: an element
+        # that is itself an array is not searched (as in MongoDB).
+        ({"a": {"$elemMatch": {"$eq": 2}}}, {"a": [[1, 2]]}, False),
+        ({"a": {"$elemMatch": {"$gt": 1, "$lt": 3}}}, {"a": [[1, 2], 3]}, False),
+        ({"a": {"$elemMatch": {"$eq": [1, 2]}}}, {"a": [[1, 2]]}, True),
+        ({"a": {"$elemMatch": {"$size": 2}}}, {"a": [[1, 2]]}, True),
+        ({"a": {"$elemMatch": {"$elemMatch": {"$eq": 2}}}}, {"a": [[1, 2]]}, True),
+        ({"a": {"$elemMatch": {"$gte": 80, "$lt": 85}}}, {"a": [82, 85, 88]}, True),
+        # Plain comparisons look one level into arrays, no deeper.
+        ({"a": 2}, {"a": [[1, 2]]}, False),
+        ({"a": {"$gt": 1}}, {"a": [[1, 2]]}, False),
+        # Paths inside the document form still look into arrays.
+        ({"a": {"$elemMatch": {"b": 1}}}, {"a": [{"b": [1, 2]}]}, True),
+        # MongoDB's $type names work too.
+        ({"a": {"$type": "array"}}, {"a": [1]}, True),
+        ({"a": {"$type": "object"}}, {"a": {"b": 1}}, True),
+        ({"a": {"$type": "double"}}, {"a": 1.5}, True),
+        ({"a": {"$type": "long"}}, {"a": 7}, True),
+        ({"a": {"$type": "binData"}}, {"a": b"x"}, True),
+    ],
+)
+def test_array_and_type_semantics_follow_mongodb(spec: Any, doc: Any, matches: bool) -> None:
+    assert compile_filter(spec)(doc) is matches
+
+
+@pytest.mark.parametrize(
     ("spec", "message"),
     [
         ("not a dict", "must be a dict"),

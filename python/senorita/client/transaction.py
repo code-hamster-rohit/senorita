@@ -56,7 +56,10 @@ _BACKOFF_CAP = 0.05
 def _backoff(attempt: int) -> None:
     """Sleep a random time that grows with ``attempt`` (full jitter), so
     transactions that conflicted do not collide again in lockstep."""
-    time.sleep(random.uniform(0, min(_BACKOFF_CAP, _BACKOFF_BASE * 2**attempt)))
+    # The exponent stops growing long before the cap is reached: 2**attempt
+    # would overflow a float after about a thousand attempts.
+    limit = min(_BACKOFF_CAP, _BACKOFF_BASE * 2 ** min(attempt, 16))
+    time.sleep(random.uniform(0, limit))
 
 
 def _expired_message(limit: float) -> str:

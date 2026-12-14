@@ -271,6 +271,16 @@ def test_run_transaction_gives_up_after_max_retries(accounts: senorita.Collectio
     assert calls == 3
 
 
+def test_backoff_stays_capped_after_many_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from senorita.client import transaction
+
+    slept: list[float] = []
+    monkeypatch.setattr(transaction.time, "sleep", slept.append)
+    for attempt in (0, 1, 10, 2_000, 1_000_000):  # 2**2000 overflowed a float
+        transaction._backoff(attempt)
+    assert all(0 <= s <= transaction._BACKOFF_CAP for s in slept)
+
+
 # --- schema changes and limits -------------------------------------------------------
 
 

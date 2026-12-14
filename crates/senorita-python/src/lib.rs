@@ -1,8 +1,9 @@
 //! `senorita._core`: the compiled extension module.
 //!
 //! Only thin bindings live here; the engine itself is in `senorita-core`.
-//! Rules (readme section 8.1): release the GIL during real work, cross the
-//! boundary rarely, and never let a Rust panic reach Python.
+//! Rules (readme section 8.1): release the GIL during real work (and only
+//! then, see [`SMALL_READ`]), cross the boundary rarely, and never let a Rust
+//! panic reach Python.
 
 use std::borrow::Cow;
 use std::io::ErrorKind;
@@ -13,7 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use senorita_core::Error;
-use senorita_core::engine::{Engine, EngineOptions, KeyRange, Op};
+use senorita_core::engine::{Engine, EngineOptions, KeyRange, Op, Reader};
 use senorita_core::pager::PagerOptions;
 use senorita_core::store::StoreOptions;
 use senorita_core::vfs::OsVfs;
@@ -182,6 +183,37 @@ impl PyEngine {
     }
 }
 
+/// Reads of at most this many entries keep the GIL.
+///
+/// Such a read takes microseconds. Releasing the GIL for it costs more than
+/// the read (point reads run twice as fast without), and doing so over and
+/// over can starve other threads: each release wakes a thread waiting for the
+/// GIL, which restarts that thread's switch-interval timer, and if the
+/// releasing thread takes the GIL back before the woken one runs, the waiter
+/// never asks for a switch. (That stalled M3 step 3's CI on Linux for over an
+/// hour.) Holding the GIL leaves the switching to the interpreter, as for any
+/// Python code. Bigger reads, and every read that would wait for a commit,
+/// vacuum or checkpoint, still release it.
+const SMALL_READ: usize = 256;
+
+/// Run `read`: with the GIL held if `small` and the structure latch is free
+/// right now, otherwise with the GIL released.
+fn read<T: Send>(
+    py: Python<'_>,
+    engine: &Engine,
+    small: bool,
+    read: impl Fn(&Reader<'_>) -> senorita_core::Result<T> + Sync,
+) -> senorita_core::Result<T> {
+    if small && let Some(reader) = engine.try_reader() {
+        return read(&reader);
+    }
+    py.detach(|| read(&engine.reader()))
+}
+
+fn small_limit(limit: Option<usize>) -> bool {
+    limit.is_some_and(|n| n <= SMALL_READ)
+}
+
 fn bytes_list<'py>(py: Python<'py>, rows: Vec<(Vec<u8>, Vec<u8>)>) -> PyResult<Bound<'py, PyList>> {
     let items = rows
         .into_iter()
@@ -245,7 +277,7 @@ impl PyEngine {
         ts: Option<u64>,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let engine = self.engine()?;
-        let value = py.detach(|| engine.get(tree, key, ts)).map_err(to_py)?;
+        let value = read(py, &engine, true, |r| r.get(tree, key, ts)).map_err(to_py)?;
         Ok(value.map(|v| PyBytes::new(py, &v)))
     }
 
@@ -263,9 +295,10 @@ impl PyEngine {
         ts: Option<u64>,
     ) -> PyResult<Bound<'py, PyList>> {
         let engine = self.engine()?;
-        let rows = py
-            .detach(|| engine.scan(tree, lo, hi, reverse, limit, ts))
-            .map_err(to_py)?;
+        let rows = read(py, &engine, small_limit(limit), |r| {
+            r.scan(tree, lo, hi, reverse, limit, ts)
+        })
+        .map_err(to_py)?;
         bytes_list(py, rows)
     }
 
@@ -279,9 +312,8 @@ impl PyEngine {
         ts: Option<u64>,
     ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
         let engine = self.engine()?;
-        let values = py
-            .detach(|| engine.get_many(tree, &keys, ts))
-            .map_err(to_py)?;
+        let small = keys.len() <= SMALL_READ;
+        let values = read(py, &engine, small, |r| r.get_many(tree, &keys, ts)).map_err(to_py)?;
         Ok(values
             .into_iter()
             .map(|v| v.map(|v| PyBytes::new(py, &v)))
@@ -304,9 +336,10 @@ impl PyEngine {
         ts: Option<u64>,
     ) -> PyResult<(Bound<'py, PyList>, u64)> {
         let engine = self.engine()?;
-        let (rows, examined) = py
-            .detach(|| engine.index_fetch(index, primary, &ranges, reverse, dedupe, limit, ts))
-            .map_err(to_py)?;
+        let (rows, examined) = read(py, &engine, small_limit(limit), |r| {
+            r.index_fetch(index, primary, &ranges, reverse, dedupe, limit, ts)
+        })
+        .map_err(to_py)?;
         Ok((bytes_list(py, rows)?, examined))
     }
 

@@ -19,7 +19,7 @@ from __future__ import annotations
 import datetime as _dt
 import re
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from decimal import Decimal
 from typing import Any
 
@@ -56,6 +56,15 @@ _TYPE_CHECKS: dict[str, Callable[[Any], bool]] = {
     "datetime": lambda v: isinstance(v, _dt.datetime),
     "date": lambda v: isinstance(v, _dt.date) and not isinstance(v, _dt.datetime),
     "uuid": lambda v: isinstance(v, uuid.UUID),
+}
+# MongoDB's names for the same types. (MongoDB's "date" is a datetime, so it
+# has no alias here: Senorita's "date" is a calendar date.)
+_TYPE_CHECKS |= {
+    "array": _TYPE_CHECKS["list"],
+    "object": _TYPE_CHECKS["dict"],
+    "double": _TYPE_CHECKS["float"],
+    "long": _TYPE_CHECKS["int"],
+    "binData": _TYPE_CHECKS["bytes"],
 }
 
 
@@ -111,8 +120,11 @@ def is_operator_dict(value: Any) -> bool:
 
 
 class _Compiler:
-    def __init__(self, naive: NaivePolicy) -> None:
+    def __init__(self, naive: NaivePolicy, *, traverse: bool = True) -> None:
         self.naive = naive
+        # Values a comparison looks at: with ``traverse``, a field holding an
+        # array also offers its elements (``{"a": 1}`` matches ``[1, 2]``).
+        self.expand: Callable[[list[Any]], Iterator[Any]] = candidates if traverse else iter
 
     def key(self, value: Any) -> bytes:
         return encode_key(value, self.naive)
@@ -173,8 +185,9 @@ class _Compiler:
     def regex(self, parts: tuple[str, ...], pattern: Any) -> Predicate:
         """Strings (and string elements of arrays) the pattern matches anywhere."""
         is_match = pattern.is_match
+        expand = self.expand
         return lambda doc: any(
-            isinstance(c, str) and is_match(c) for c in candidates(resolve(doc, parts))
+            isinstance(c, str) and is_match(c) for c in expand(resolve(doc, parts))
         )
 
     def operator(self, parts: tuple[str, ...], op: str, arg: Any, depth: int) -> Predicate:
@@ -222,12 +235,13 @@ class _Compiler:
     def eq(self, parts: tuple[str, ...], target: Any) -> Predicate:
         tkey = self.key(target)
         match_missing = target is None
+        expand = self.expand
 
         def pred(doc: Mapping[str, Any]) -> bool:
             values = resolve(doc, parts)
             if not values:
                 return match_missing
-            return any(encode_key(c, "utc") == tkey for c in candidates(values))
+            return any(encode_key(c, "utc") == tkey for c in expand(values))
 
         return pred
 
@@ -238,12 +252,13 @@ class _Compiler:
             raise ResourceLimitExceeded(f"{op} accepts at most {_MAX_IN_VALUES} values")
         tkeys = {self.key(v) for v in arg}
         match_missing = any(v is None for v in arg)
+        expand = self.expand
 
         def pred(doc: Mapping[str, Any]) -> bool:
             values = resolve(doc, parts)
             if not values:
                 return match_missing
-            return any(encode_key(c, "utc") in tkeys for c in candidates(values))
+            return any(encode_key(c, "utc") in tkeys for c in expand(values))
 
         return pred
 
@@ -256,9 +271,10 @@ class _Compiler:
             "$lt": lambda k: k < tkey,
             "$lte": lambda k: k <= tkey,
         }[op]
+        expand = self.expand
 
         def pred(doc: Mapping[str, Any]) -> bool:
-            for c in candidates(resolve(doc, parts)):
+            for c in expand(resolve(doc, parts)):
                 k = encode_key(c, "utc")
                 if type_class(k) == tclass and test(k):
                     return True
@@ -274,15 +290,16 @@ class _Compiler:
             if check is None:
                 raise ValidationError(f"unknown $type {name!r}; use one of {sorted(_TYPE_CHECKS)}")
             checks.append(check)
-        return lambda doc: any(
-            check(v) for v in candidates(resolve(doc, parts)) for check in checks
-        )
+        expand = self.expand
+        return lambda doc: any(check(v) for v in expand(resolve(doc, parts)) for check in checks)
 
     def elem_match(self, parts: tuple[str, ...], arg: Any, depth: int) -> Predicate:
         if not isinstance(arg, Mapping) or not arg:
             raise ValidationError("$elemMatch needs a non-empty dict")
         if is_operator_dict(arg):
-            inner = self.field(("e",), arg, depth + 1)
+            # Each element is one value: an element that is itself an array
+            # is not searched (MongoDB: [[1, 2]] has no element equal to 2).
+            inner = _Compiler(self.naive, traverse=False).field(("e",), arg, depth + 1)
 
             def element_ok(element: Any) -> bool:
                 return inner({"e": element})

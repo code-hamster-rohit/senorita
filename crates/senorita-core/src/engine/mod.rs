@@ -27,7 +27,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
 
 use crate::btree::BTree;
 use crate::error::{Error, Result};
@@ -223,6 +225,16 @@ impl std::fmt::Debug for Engine {
 
 fn read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     l.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A shared hold of `l` if one is free right now; `None` if a writer holds
+/// it or waits for it.
+fn try_read<T>(l: &RwLock<T>) -> Option<RwLockReadGuard<'_, T>> {
+    match l.try_read() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 fn write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
@@ -452,19 +464,33 @@ impl Engine {
     // Every read takes `ts`: read as of that timestamp, or as of the newest
     // visible commit when `None`. Explicit timestamps should come from
     // registered snapshots ([`Engine::snapshot`]): vacuum may clean up what
-    // older timestamps need.
+    // older timestamps need. The reads themselves are [`Reader`] methods; the
+    // `Engine` ones below wait for the structure latch, then read.
 
-    pub fn get(&self, tree: TreeId, key: &[u8], ts: Option<Ts>) -> Result<Option<Vec<u8>>> {
-        let _r = read(&self.latch);
-        let ts = self.read_ts(ts)?;
-        match self.root_at(tree, ts)? {
-            Some(root) => self.tree(root)?.get(key, ts),
-            None => Ok(None),
+    /// A [`Reader`], once no commit, vacuum or checkpoint holds the
+    /// structure latch.
+    pub fn reader(&self) -> Reader<'_> {
+        Reader {
+            engine: self,
+            _latch: read(&self.latch),
         }
     }
 
-    /// Entries with `lo <= key < hi` (each bound optional), at most `limit`
-    /// of them.
+    /// A [`Reader`] if the structure latch is free right now; `None`, without
+    /// waiting, while a commit, vacuum or checkpoint holds it or waits for it.
+    pub fn try_reader(&self) -> Option<Reader<'_>> {
+        Some(Reader {
+            engine: self,
+            _latch: try_read(&self.latch)?,
+        })
+    }
+
+    /// [`Reader::get`] as soon as the latch is free.
+    pub fn get(&self, tree: TreeId, key: &[u8], ts: Option<Ts>) -> Result<Option<Vec<u8>>> {
+        self.reader().get(tree, key, ts)
+    }
+
+    /// [`Reader::scan`] as soon as the latch is free.
     pub fn scan(
         &self,
         tree: TreeId,
@@ -474,40 +500,20 @@ impl Engine {
         limit: Option<usize>,
         ts: Option<Ts>,
     ) -> Result<Rows> {
-        let _r = read(&self.latch);
-        let ts = self.read_ts(ts)?;
-        let Some(root) = self.root_at(tree, ts)? else {
-            return Ok(Vec::new());
-        };
-        let tree = self.tree(root)?;
-        tree.scan(lo, hi, reverse, ts)?
-            .take(limit.unwrap_or(usize::MAX))
-            .collect()
+        self.reader().scan(tree, lo, hi, reverse, limit, ts)
     }
 
-    /// Several point reads at one timestamp.
+    /// [`Reader::get_many`] as soon as the latch is free.
     pub fn get_many(
         &self,
         tree: TreeId,
         keys: &[Vec<u8>],
         ts: Option<Ts>,
     ) -> Result<Vec<Option<Vec<u8>>>> {
-        let _r = read(&self.latch);
-        let ts = self.read_ts(ts)?;
-        let Some(root) = self.root_at(tree, ts)? else {
-            return Ok(vec![None; keys.len()]);
-        };
-        let tree = self.tree(root)?;
-        keys.iter().map(|key| tree.get(key, ts)).collect()
+        self.reader().get_many(tree, keys, ts)
     }
 
-    /// Read index entries in `ranges` and fetch the record each one points
-    /// to, all at one timestamp. Index values are primary keys.
-    ///
-    /// Ranges are `[lo, hi)` and visited in order (reversed when `reverse`).
-    /// With `dedupe`, a record reached by several entries (a multikey index)
-    /// is returned once. At most `limit` records are returned. Returns the
-    /// records and the number of index entries examined.
+    /// [`Reader::index_fetch`] as soon as the latch is free.
     #[allow(clippy::too_many_arguments)]
     pub fn index_fetch(
         &self,
@@ -519,50 +525,13 @@ impl Engine {
         limit: Option<usize>,
         ts: Option<Ts>,
     ) -> Result<(Rows, u64)> {
-        let limit = limit.unwrap_or(usize::MAX);
-        let _r = read(&self.latch);
-        let ts = self.read_ts(ts)?;
-        let (Some(index_root), Some(primary_root)) =
-            (self.root_at(index, ts)?, self.root_at(primary, ts)?)
-        else {
-            return Ok((Vec::new(), 0));
-        };
-        let index = self.tree(index_root)?;
-        let primary = self.tree(primary_root)?;
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        let mut examined = 0u64;
-        let ordered: Box<dyn Iterator<Item = &KeyRange>> = if reverse {
-            Box::new(ranges.iter().rev())
-        } else {
-            Box::new(ranges.iter())
-        };
-        'ranges: for (lo, hi) in ordered {
-            for entry in index.scan(lo.as_deref(), hi.as_deref(), reverse, ts)? {
-                let (_, pk) = entry?;
-                examined += 1;
-                if dedupe && !seen.insert(pk.clone()) {
-                    continue;
-                }
-                if let Some(raw) = primary.get(&pk, ts)? {
-                    out.push((pk, raw));
-                    if out.len() >= limit {
-                        break 'ranges;
-                    }
-                }
-            }
-        }
-        Ok((out, examined))
+        self.reader()
+            .index_fetch(index, primary, ranges, reverse, dedupe, limit, ts)
     }
 
-    /// Number of keys in `tree`. Walks every version, reading no values.
+    /// [`Reader::count`] as soon as the latch is free.
     pub fn count(&self, tree: TreeId, ts: Option<Ts>) -> Result<u64> {
-        let _r = read(&self.latch);
-        let ts = self.read_ts(ts)?;
-        match self.root_at(tree, ts)? {
-            Some(root) => self.tree(root)?.count(ts),
-            None => Ok(0),
-        }
+        self.reader().count(tree, ts)
     }
 
     // --- writes ------------------------------------------------------------------------
@@ -860,6 +829,128 @@ impl Engine {
     /// too: the WAL is replayed on the next open.
     pub fn close(self) -> Result<()> {
         self.checkpoint()
+    }
+}
+
+/// Reads under one shared hold of the structure latch: no commit, vacuum or
+/// checkpoint changes pages while it lives. Get one from [`Engine::reader`]
+/// or [`Engine::try_reader`], and drop it soon: commits wait for it.
+pub struct Reader<'a> {
+    engine: &'a Engine,
+    _latch: RwLockReadGuard<'a, ()>,
+}
+
+impl Reader<'_> {
+    /// The value of `key` in `tree`.
+    pub fn get(&self, tree: TreeId, key: &[u8], ts: Option<Ts>) -> Result<Option<Vec<u8>>> {
+        let engine = self.engine;
+        let ts = engine.read_ts(ts)?;
+        match engine.root_at(tree, ts)? {
+            Some(root) => engine.tree(root)?.get(key, ts),
+            None => Ok(None),
+        }
+    }
+
+    /// Entries with `lo <= key < hi` (each bound optional), at most `limit`
+    /// of them.
+    pub fn scan(
+        &self,
+        tree: TreeId,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        reverse: bool,
+        limit: Option<usize>,
+        ts: Option<Ts>,
+    ) -> Result<Rows> {
+        let engine = self.engine;
+        let ts = engine.read_ts(ts)?;
+        let Some(root) = engine.root_at(tree, ts)? else {
+            return Ok(Vec::new());
+        };
+        let tree = engine.tree(root)?;
+        tree.scan(lo, hi, reverse, ts)?
+            .take(limit.unwrap_or(usize::MAX))
+            .collect()
+    }
+
+    /// Several point reads at one timestamp.
+    pub fn get_many(
+        &self,
+        tree: TreeId,
+        keys: &[Vec<u8>],
+        ts: Option<Ts>,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        let engine = self.engine;
+        let ts = engine.read_ts(ts)?;
+        let Some(root) = engine.root_at(tree, ts)? else {
+            return Ok(vec![None; keys.len()]);
+        };
+        let tree = engine.tree(root)?;
+        keys.iter().map(|key| tree.get(key, ts)).collect()
+    }
+
+    /// Read index entries in `ranges` and fetch the record each one points
+    /// to, all at one timestamp. Index values are primary keys.
+    ///
+    /// Ranges are `[lo, hi)` and visited in order (reversed when `reverse`).
+    /// With `dedupe`, a record reached by several entries (a multikey index)
+    /// is returned once. At most `limit` records are returned. Returns the
+    /// records and the number of index entries examined.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_fetch(
+        &self,
+        index: TreeId,
+        primary: TreeId,
+        ranges: &[KeyRange],
+        reverse: bool,
+        dedupe: bool,
+        limit: Option<usize>,
+        ts: Option<Ts>,
+    ) -> Result<(Rows, u64)> {
+        let engine = self.engine;
+        let limit = limit.unwrap_or(usize::MAX);
+        let ts = engine.read_ts(ts)?;
+        let (Some(index_root), Some(primary_root)) =
+            (engine.root_at(index, ts)?, engine.root_at(primary, ts)?)
+        else {
+            return Ok((Vec::new(), 0));
+        };
+        let index = engine.tree(index_root)?;
+        let primary = engine.tree(primary_root)?;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut examined = 0u64;
+        let ordered: Box<dyn Iterator<Item = &KeyRange>> = if reverse {
+            Box::new(ranges.iter().rev())
+        } else {
+            Box::new(ranges.iter())
+        };
+        'ranges: for (lo, hi) in ordered {
+            for entry in index.scan(lo.as_deref(), hi.as_deref(), reverse, ts)? {
+                let (_, pk) = entry?;
+                examined += 1;
+                if dedupe && !seen.insert(pk.clone()) {
+                    continue;
+                }
+                if let Some(raw) = primary.get(&pk, ts)? {
+                    out.push((pk, raw));
+                    if out.len() >= limit {
+                        break 'ranges;
+                    }
+                }
+            }
+        }
+        Ok((out, examined))
+    }
+
+    /// Number of keys in `tree`. Walks every version, reading no values.
+    pub fn count(&self, tree: TreeId, ts: Option<Ts>) -> Result<u64> {
+        let engine = self.engine;
+        let ts = engine.read_ts(ts)?;
+        match engine.root_at(tree, ts)? {
+            Some(root) => engine.tree(root)?.count(ts),
+            None => Ok(0),
+        }
     }
 }
 

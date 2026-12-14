@@ -603,7 +603,7 @@ How to build each subsystem: the design to use, why, and the traps to avoid.
 
 Rules for the boundary:
 
-- **Release the GIL during every engine call.** Other Python threads keep running, and multiple threads can use the engine in parallel.
+- **Release the GIL for real work, not for tiny calls.** Commits, scans and anything that may wait release it, so other Python threads keep running and several threads use the engine in parallel. Small reads keep it: releasing the GIL for a few microseconds costs more than the read, and doing it in a loop can starve other threads (found in M3 step 3).
 - **Cross the boundary rarely.** Use batch APIs and cursors that fetch hundreds of records per call. One crossing costs roughly a microsecond, so a per-record crossing would erase the Rust advantage.
 - **Rust must not panic across the boundary.** Map every error to a typed Python exception.
 - **Build:** `maturin` produces the wheels and `maturin-action` builds them for Windows on x86-64 and arm64. Ship stable-ABI (`abi3`) wheels plus separate free-threaded wheels (CPython 3.15t and later).
@@ -1101,7 +1101,7 @@ The problems this project will hit, and how to solve each one.
 | Challenge | Why it happens | Solution |
 |---|---|---|
 | Python is too slow for a storage engine | Interpreter overhead on byte-level work | Rust core (PyO3); Python only orchestrates (section 8.1) |
-| The GIL blocks parallelism | CPython runs one thread of Python code at a time | Release the GIL in every engine call; support free-threaded CPython; server mode for many processes |
+| The GIL blocks parallelism | CPython runs one thread of Python code at a time | Release the GIL for real engine work, not for microsecond reads; support free-threaded CPython; server mode for many processes |
 | Per-record Python–Rust overhead | Each crossing costs about a microsecond | Batch APIs, batched cursors, filtering in Rust |
 | Building Python dicts is expensive | Every record turns into many Python objects | Lazy decoding, projection pushdown, `raw=True` record views |
 | `fsync` caps write throughput | One flush per commit takes 0.1–10 ms | Group commit; `durability="group"` by default |

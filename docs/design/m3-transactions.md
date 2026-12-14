@@ -136,6 +136,11 @@ The WAL becomes unusable (M1 behavior). Every pending commit fails with an `Io` 
 
 `WriteTxn` currently holds the store writer mutex for the whole transaction. With OCC, the engine builds the batch only at commit time, inside the mutex: Python buffers writes privately. So `begin → apply → end_batch(Some(lsn))` still happens entirely inside the mutex, and only the wait for `fsync` moves outside it.
 
+### 5.5 Also for step 5 (found while auditing step 4)
+
+- **Vacuum syncs inside the latch too.** The background vacuum (step 4) runs one step every 0.5 s under write load, and each step commits a WAL transaction, `fsync` included, while holding the structure latch exclusively: every read and write pauses for it. Its sync must move outside the latch like a commit's.
+- **Small reads hold the GIL** (section 7.2). Once commits stop syncing inside the latch, a reader that evicts a page whose WAL record is not durable yet would sync while holding the GIL. Either such reads release the GIL first, or eviction prefers pages that are already durable.
+
 ## 6. Memory engine
 
 The memory engine is the semantic reference, so it must match the btree engine exactly:
@@ -209,6 +214,7 @@ cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jitt
 - **Confinement**: a transaction records the thread inside an operation; a second thread entering at the same time gets `InvalidOperation`. Sequential use from different threads is allowed, which is what the async API's thread pool needs.
 - **`max_write_set`** counts every staged write, rewrites of a key included: a bound on memory, not the exact set size.
 - **`max_txn_duration`** moves to step 4, with snapshot lifetimes.
+- **Small reads keep the GIL** (fixed during step 4). The bindings released the GIL for every read, even a point read of a few microseconds. Each release wakes a thread waiting for the GIL, restarting its switch-interval timer, and the releasing thread took the GIL back before the woken one ran, so a thread looping over small reads could keep the GIL indefinitely. That hung step 3's CI on Linux in `test_concurrent_transfers_keep_every_snapshot_consistent`. Now reads of at most 256 entries run with the GIL held when the structure latch is free (`Engine::try_reader`); bigger reads, and reads that would wait, still release it. Small reads also got about twice as fast.
 
 ### 7.3 Cursors and snapshot lifetime
 
