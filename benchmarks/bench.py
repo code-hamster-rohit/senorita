@@ -488,6 +488,9 @@ async def run_async_workloads(
             next_id += tasks * per_task
             workload = f"async: concurrent inserts (durable), {tasks} tasks"
             results.append(await measure_tasks(name, workload, coll, shares))
+        # The same indexes as the sync run: updates of "age" maintain one.
+        await coll.create_index("city")
+        await coll.create_index("age")
         ids = [rng.randrange(size) for _ in range(queries)]
         results.append(
             await measure_async(

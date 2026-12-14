@@ -1,0 +1,3925 @@
+{
+  "environment": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 142 Stepping 10, GenuineIntel",
+    "cpu_count": 8,
+    "python": "3.15.3",
+    "senorita": "0.0.1",
+    "sqlite": "3.53.4",
+    "data_directory": "C:\\Users\\rajku\\AppData\\Local\\Temp",
+    "date": "2026-12-15"
+  },
+  "settings": {
+    "size": 20000,
+    "durable_ops": 500,
+    "queries": 2000,
+    "seed": 42,
+    "repeat": 5,
+    "senorita_durability": "group: durable on return, syncs shared; relaxed: 100 ms",
+    "sqlite_durability": "journal_mode=WAL, synchronous=FULL (sqlite) or NORMAL",
+    "async": "senorita.open_async, one event loop, default max_concurrent_ops"
+  },
+  "results": [
+    {
+      "system": "senorita-btree",
+      "workload": "bulk insert (1000/txn)",
+      "run": 0,
+      "ops": 20000,
+      "seconds": 0.9038,
+      "ops_per_sec": 22129.3,
+      "p50_us": 41515.3,
+      "p99_us": 74113.6
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "single insert (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.2718,
+      "ops_per_sec": 1839.9,
+      "p50_us": 456.0,
+      "p99_us": 1258.4
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.2242,
+      "ops_per_sec": 2230.3,
+      "p50_us": 548.9,
+      "p99_us": 985.2
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.1232,
+      "ops_per_sec": 4058.7,
+      "p50_us": 838.6,
+      "p99_us": 3485.6
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 0,
+      "ops": 496,
+      "seconds": 0.1346,
+      "ops_per_sec": 3685.0,
+      "p50_us": 1382.2,
+      "p99_us": 18106.4
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 0,
+      "ops": 496,
+      "seconds": 0.1028,
+      "ops_per_sec": 4826.4,
+      "p50_us": 2771.6,
+      "p99_us": 8413.2
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "point read by _id",
+      "run": 0,
+      "ops": 2000,
+      "seconds": 0.2548,
+      "ops_per_sec": 7847.8,
+      "p50_us": 112.4,
+      "p99_us": 392.6
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "update by _id (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.5416,
+      "ops_per_sec": 923.2,
+      "p50_us": 1010.1,
+      "p99_us": 1721.3
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 0,
+      "ops": 100,
+      "seconds": 3.9536,
+      "ops_per_sec": 25.3,
+      "p50_us": 37182.7,
+      "p99_us": 83328.6
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.6434,
+      "ops_per_sec": 777.2,
+      "p50_us": 1195.3,
+      "p99_us": 2332.4
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "full scan + filter",
+      "run": 0,
+      "ops": 25,
+      "seconds": 9.9546,
+      "ops_per_sec": 2.5,
+      "p50_us": 391390.2,
+      "p99_us": 484547.2
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "group by (aggregate)",
+      "run": 0,
+      "ops": 25,
+      "seconds": 7.1332,
+      "ops_per_sec": 3.5,
+      "p50_us": 282324.7,
+      "p99_us": 323108.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "bulk insert (1000/txn)",
+      "run": 0,
+      "ops": 20000,
+      "seconds": 0.7835,
+      "ops_per_sec": 25527.6,
+      "p50_us": 39065.4,
+      "p99_us": 44036.5
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "single insert (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.0815,
+      "ops_per_sec": 6132.1,
+      "p50_us": 150.1,
+      "p99_us": 319.1
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.1005,
+      "ops_per_sec": 4972.8,
+      "p50_us": 306.2,
+      "p99_us": 1114.2
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.0826,
+      "ops_per_sec": 6050.3,
+      "p50_us": 492.6,
+      "p99_us": 2093.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 0,
+      "ops": 496,
+      "seconds": 0.095,
+      "ops_per_sec": 5218.7,
+      "p50_us": 1342.6,
+      "p99_us": 4743.8
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 0,
+      "ops": 496,
+      "seconds": 0.0952,
+      "ops_per_sec": 5210.4,
+      "p50_us": 2217.2,
+      "p99_us": 10049.3
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "point read by _id",
+      "run": 0,
+      "ops": 2000,
+      "seconds": 0.2502,
+      "ops_per_sec": 7994.9,
+      "p50_us": 112.8,
+      "p99_us": 402.9
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "update by _id (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.2874,
+      "ops_per_sec": 1739.7,
+      "p50_us": 518.4,
+      "p99_us": 1259.1
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 0,
+      "ops": 100,
+      "seconds": 3.7373,
+      "ops_per_sec": 26.8,
+      "p50_us": 36881.8,
+      "p99_us": 55046.6
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.6212,
+      "ops_per_sec": 805.0,
+      "p50_us": 1195.4,
+      "p99_us": 1792.5
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "full scan + filter",
+      "run": 0,
+      "ops": 25,
+      "seconds": 9.6444,
+      "ops_per_sec": 2.6,
+      "p50_us": 382124.6,
+      "p99_us": 434791.1
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "group by (aggregate)",
+      "run": 0,
+      "ops": 25,
+      "seconds": 7.0148,
+      "ops_per_sec": 3.6,
+      "p50_us": 278228.9,
+      "p99_us": 305019.9
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "bulk insert (1000/txn)",
+      "run": 0,
+      "ops": 20000,
+      "seconds": 0.4289,
+      "ops_per_sec": 46627.9,
+      "p50_us": 21327.0,
+      "p99_us": 22781.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "single insert (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.0431,
+      "ops_per_sec": 11604.6,
+      "p50_us": 81.7,
+      "p99_us": 156.5
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.0446,
+      "ops_per_sec": 11209.9,
+      "p50_us": 81.5,
+      "p99_us": 185.4
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.0444,
+      "ops_per_sec": 11268.3,
+      "p50_us": 82.2,
+      "p99_us": 163.4
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 0,
+      "ops": 496,
+      "seconds": 0.0457,
+      "ops_per_sec": 10855.0,
+      "p50_us": 83.3,
+      "p99_us": 173.8
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 0,
+      "ops": 496,
+      "seconds": 0.0487,
+      "ops_per_sec": 10188.8,
+      "p50_us": 91.7,
+      "p99_us": 179.3
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "point read by _id",
+      "run": 0,
+      "ops": 2000,
+      "seconds": 0.2308,
+      "ops_per_sec": 8663.6,
+      "p50_us": 105.1,
+      "p99_us": 403.0
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "update by _id (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.1857,
+      "ops_per_sec": 2692.3,
+      "p50_us": 323.0,
+      "p99_us": 1217.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 0,
+      "ops": 100,
+      "seconds": 3.4807,
+      "ops_per_sec": 28.7,
+      "p50_us": 34300.4,
+      "p99_us": 51467.8
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.5689,
+      "ops_per_sec": 878.9,
+      "p50_us": 1098.7,
+      "p99_us": 1600.8
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "full scan + filter",
+      "run": 0,
+      "ops": 25,
+      "seconds": 9.3369,
+      "ops_per_sec": 2.7,
+      "p50_us": 371536.2,
+      "p99_us": 402274.6
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "group by (aggregate)",
+      "run": 0,
+      "ops": 25,
+      "seconds": 6.7948,
+      "ops_per_sec": 3.7,
+      "p50_us": 271412.5,
+      "p99_us": 285469.1
+    },
+    {
+      "system": "sqlite",
+      "workload": "bulk insert (1000/txn)",
+      "run": 0,
+      "ops": 20000,
+      "seconds": 0.2012,
+      "ops_per_sec": 99424.1,
+      "p50_us": 7568.3,
+      "p99_us": 51534.9
+    },
+    {
+      "system": "sqlite",
+      "workload": "single insert (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.1562,
+      "ops_per_sec": 3201.4,
+      "p50_us": 290.9,
+      "p99_us": 563.8
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.1911,
+      "ops_per_sec": 2616.5,
+      "p50_us": 295.6,
+      "p99_us": 879.3
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.2847,
+      "ops_per_sec": 1756.3,
+      "p50_us": 289.7,
+      "p99_us": 2065.4
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 0,
+      "ops": 496,
+      "seconds": 0.3486,
+      "ops_per_sec": 1423.0,
+      "p50_us": 346.9,
+      "p99_us": 110133.9
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 0,
+      "ops": 496,
+      "seconds": 0.8166,
+      "ops_per_sec": 607.4,
+      "p50_us": 441.9,
+      "p99_us": 332455.4
+    },
+    {
+      "system": "sqlite",
+      "workload": "point read by _id",
+      "run": 0,
+      "ops": 2000,
+      "seconds": 0.0402,
+      "ops_per_sec": 49698.0,
+      "p50_us": 20.5,
+      "p99_us": 41.2
+    },
+    {
+      "system": "sqlite",
+      "workload": "update by _id (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.2466,
+      "ops_per_sec": 2027.3,
+      "p50_us": 402.9,
+      "p99_us": 876.0
+    },
+    {
+      "system": "sqlite",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 0,
+      "ops": 100,
+      "seconds": 1.9486,
+      "ops_per_sec": 51.3,
+      "p50_us": 19035.5,
+      "p99_us": 37738.6
+    },
+    {
+      "system": "sqlite",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.1073,
+      "ops_per_sec": 4658.0,
+      "p50_us": 204.3,
+      "p99_us": 400.9
+    },
+    {
+      "system": "sqlite",
+      "workload": "full scan + filter",
+      "run": 0,
+      "ops": 25,
+      "seconds": 1.7399,
+      "ops_per_sec": 14.4,
+      "p50_us": 60240.9,
+      "p99_us": 119821.6
+    },
+    {
+      "system": "sqlite",
+      "workload": "group by (aggregate)",
+      "run": 0,
+      "ops": 25,
+      "seconds": 2.0564,
+      "ops_per_sec": 12.2,
+      "p50_us": 81953.1,
+      "p99_us": 84707.4
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "bulk insert (1000/txn)",
+      "run": 0,
+      "ops": 20000,
+      "seconds": 0.1608,
+      "ops_per_sec": 124368.8,
+      "p50_us": 5404.7,
+      "p99_us": 57466.8
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "single insert (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.0218,
+      "ops_per_sec": 22981.1,
+      "p50_us": 39.2,
+      "p99_us": 78.5
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.0492,
+      "ops_per_sec": 10163.2,
+      "p50_us": 40.5,
+      "p99_us": 3481.4
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.0762,
+      "ops_per_sec": 6558.2,
+      "p50_us": 76.8,
+      "p99_us": 329.7
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 0,
+      "ops": 496,
+      "seconds": 0.1873,
+      "ops_per_sec": 2647.7,
+      "p50_us": 162.1,
+      "p99_us": 37432.0
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 0,
+      "ops": 496,
+      "seconds": 0.7882,
+      "ops_per_sec": 629.2,
+      "p50_us": 80.5,
+      "p99_us": 337536.5
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "point read by _id",
+      "run": 0,
+      "ops": 2000,
+      "seconds": 0.0402,
+      "ops_per_sec": 49768.0,
+      "p50_us": 20.4,
+      "p99_us": 42.4
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "update by _id (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.1866,
+      "ops_per_sec": 2679.5,
+      "p50_us": 96.2,
+      "p99_us": 421.4
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 0,
+      "ops": 100,
+      "seconds": 1.8753,
+      "ops_per_sec": 53.3,
+      "p50_us": 18347.0,
+      "p99_us": 32085.2
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.1067,
+      "ops_per_sec": 4684.2,
+      "p50_us": 201.0,
+      "p99_us": 412.7
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "full scan + filter",
+      "run": 0,
+      "ops": 25,
+      "seconds": 1.6954,
+      "ops_per_sec": 14.7,
+      "p50_us": 59526.6,
+      "p99_us": 121565.6
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "group by (aggregate)",
+      "run": 0,
+      "ops": 25,
+      "seconds": 1.9781,
+      "ops_per_sec": 12.6,
+      "p50_us": 78444.4,
+      "p99_us": 82321.8
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: single insert (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.3532,
+      "ops_per_sec": 1415.7,
+      "p50_us": 644.3,
+      "p99_us": 1289.1
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.1576,
+      "ops_per_sec": 3172.7,
+      "p50_us": 1196.0,
+      "p99_us": 2117.9
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 0,
+      "ops": 496,
+      "seconds": 0.155,
+      "ops_per_sec": 3199.8,
+      "p50_us": 4172.4,
+      "p99_us": 15593.0
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 0,
+      "ops": 448,
+      "seconds": 0.1136,
+      "ops_per_sec": 3943.9,
+      "p50_us": 15461.8,
+      "p99_us": 22097.2
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: point read by _id",
+      "run": 0,
+      "ops": 2000,
+      "seconds": 0.6027,
+      "ops_per_sec": 3318.5,
+      "p50_us": 277.1,
+      "p99_us": 614.0
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: update by _id (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.7541,
+      "ops_per_sec": 663.0,
+      "p50_us": 1416.6,
+      "p99_us": 2236.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: single insert (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.17,
+      "ops_per_sec": 2941.7,
+      "p50_us": 310.5,
+      "p99_us": 655.4
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.15,
+      "ops_per_sec": 3333.2,
+      "p50_us": 1073.2,
+      "p99_us": 2395.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 0,
+      "ops": 496,
+      "seconds": 0.1287,
+      "ops_per_sec": 3854.7,
+      "p50_us": 3646.9,
+      "p99_us": 8028.2
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 0,
+      "ops": 448,
+      "seconds": 0.1095,
+      "ops_per_sec": 4090.8,
+      "p50_us": 15445.3,
+      "p99_us": 22244.5
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: point read by _id",
+      "run": 0,
+      "ops": 2000,
+      "seconds": 0.6249,
+      "ops_per_sec": 3200.7,
+      "p50_us": 293.1,
+      "p99_us": 636.3
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: update by _id (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.3914,
+      "ops_per_sec": 1277.5,
+      "p50_us": 701.5,
+      "p99_us": 1365.2
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: single insert (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.1263,
+      "ops_per_sec": 3957.7,
+      "p50_us": 238.4,
+      "p99_us": 450.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.1185,
+      "ops_per_sec": 4220.6,
+      "p50_us": 912.0,
+      "p99_us": 1578.0
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 0,
+      "ops": 496,
+      "seconds": 0.1026,
+      "ops_per_sec": 4834.0,
+      "p50_us": 2966.1,
+      "p99_us": 6414.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 0,
+      "ops": 448,
+      "seconds": 0.0845,
+      "ops_per_sec": 5304.4,
+      "p50_us": 10091.1,
+      "p99_us": 21057.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: point read by _id",
+      "run": 0,
+      "ops": 2000,
+      "seconds": 0.608,
+      "ops_per_sec": 3289.7,
+      "p50_us": 272.2,
+      "p99_us": 614.3
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: update by _id (durable)",
+      "run": 0,
+      "ops": 500,
+      "seconds": 0.2707,
+      "ops_per_sec": 1847.2,
+      "p50_us": 494.6,
+      "p99_us": 1360.4
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "bulk insert (1000/txn)",
+      "run": 1,
+      "ops": 20000,
+      "seconds": 1.5798,
+      "ops_per_sec": 12659.5,
+      "p50_us": 41429.4,
+      "p99_us": 451831.7
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "single insert (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.2413,
+      "ops_per_sec": 2072.1,
+      "p50_us": 449.6,
+      "p99_us": 887.8
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.1506,
+      "ops_per_sec": 3319.1,
+      "p50_us": 566.3,
+      "p99_us": 983.8
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.1195,
+      "ops_per_sec": 4182.6,
+      "p50_us": 822.7,
+      "p99_us": 1969.7
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 1,
+      "ops": 496,
+      "seconds": 0.0936,
+      "ops_per_sec": 5299.3,
+      "p50_us": 1304.0,
+      "p99_us": 3134.3
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 1,
+      "ops": 496,
+      "seconds": 0.0926,
+      "ops_per_sec": 5356.4,
+      "p50_us": 2281.4,
+      "p99_us": 6636.7
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "point read by _id",
+      "run": 1,
+      "ops": 2000,
+      "seconds": 0.2475,
+      "ops_per_sec": 8081.3,
+      "p50_us": 111.1,
+      "p99_us": 444.4
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "update by _id (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.5648,
+      "ops_per_sec": 885.3,
+      "p50_us": 1016.7,
+      "p99_us": 1839.2
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 1,
+      "ops": 100,
+      "seconds": 3.9482,
+      "ops_per_sec": 25.3,
+      "p50_us": 38497.1,
+      "p99_us": 71607.0
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.6307,
+      "ops_per_sec": 792.7,
+      "p50_us": 1204.7,
+      "p99_us": 2081.0
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "full scan + filter",
+      "run": 1,
+      "ops": 25,
+      "seconds": 9.5895,
+      "ops_per_sec": 2.6,
+      "p50_us": 378145.1,
+      "p99_us": 425095.6
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "group by (aggregate)",
+      "run": 1,
+      "ops": 25,
+      "seconds": 7.0236,
+      "ops_per_sec": 3.6,
+      "p50_us": 279865.7,
+      "p99_us": 293705.5
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "bulk insert (1000/txn)",
+      "run": 1,
+      "ops": 20000,
+      "seconds": 0.7876,
+      "ops_per_sec": 25392.1,
+      "p50_us": 39258.2,
+      "p99_us": 41806.7
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "single insert (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.0824,
+      "ops_per_sec": 6068.6,
+      "p50_us": 151.8,
+      "p99_us": 315.2
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.0923,
+      "ops_per_sec": 5415.0,
+      "p50_us": 319.0,
+      "p99_us": 1107.3
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.1031,
+      "ops_per_sec": 4851.3,
+      "p50_us": 726.7,
+      "p99_us": 2683.1
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 1,
+      "ops": 496,
+      "seconds": 0.0954,
+      "ops_per_sec": 5198.9,
+      "p50_us": 1312.2,
+      "p99_us": 5332.2
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 1,
+      "ops": 496,
+      "seconds": 0.0945,
+      "ops_per_sec": 5247.8,
+      "p50_us": 2502.6,
+      "p99_us": 10013.6
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "point read by _id",
+      "run": 1,
+      "ops": 2000,
+      "seconds": 0.2422,
+      "ops_per_sec": 8259.0,
+      "p50_us": 112.4,
+      "p99_us": 408.3
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "update by _id (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.2857,
+      "ops_per_sec": 1749.8,
+      "p50_us": 520.2,
+      "p99_us": 914.2
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 1,
+      "ops": 100,
+      "seconds": 3.7484,
+      "ops_per_sec": 26.7,
+      "p50_us": 36968.9,
+      "p99_us": 55902.3
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.6266,
+      "ops_per_sec": 798.0,
+      "p50_us": 1196.9,
+      "p99_us": 2030.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "full scan + filter",
+      "run": 1,
+      "ops": 25,
+      "seconds": 9.7964,
+      "ops_per_sec": 2.6,
+      "p50_us": 390678.2,
+      "p99_us": 464448.2
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "group by (aggregate)",
+      "run": 1,
+      "ops": 25,
+      "seconds": 7.4918,
+      "ops_per_sec": 3.3,
+      "p50_us": 292280.9,
+      "p99_us": 465028.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "bulk insert (1000/txn)",
+      "run": 1,
+      "ops": 20000,
+      "seconds": 0.4447,
+      "ops_per_sec": 44974.5,
+      "p50_us": 21598.2,
+      "p99_us": 27317.8
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "single insert (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.0472,
+      "ops_per_sec": 10583.5,
+      "p50_us": 81.5,
+      "p99_us": 273.9
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.0468,
+      "ops_per_sec": 10684.2,
+      "p50_us": 81.8,
+      "p99_us": 255.6
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.0468,
+      "ops_per_sec": 10681.8,
+      "p50_us": 82.4,
+      "p99_us": 246.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 1,
+      "ops": 496,
+      "seconds": 0.0481,
+      "ops_per_sec": 10320.2,
+      "p50_us": 85.1,
+      "p99_us": 176.4
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 1,
+      "ops": 496,
+      "seconds": 0.0533,
+      "ops_per_sec": 9308.3,
+      "p50_us": 91.3,
+      "p99_us": 269.0
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "point read by _id",
+      "run": 1,
+      "ops": 2000,
+      "seconds": 0.2369,
+      "ops_per_sec": 8443.6,
+      "p50_us": 107.5,
+      "p99_us": 384.9
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "update by _id (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.1748,
+      "ops_per_sec": 2860.0,
+      "p50_us": 321.5,
+      "p99_us": 1036.8
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 1,
+      "ops": 100,
+      "seconds": 3.476,
+      "ops_per_sec": 28.8,
+      "p50_us": 34339.9,
+      "p99_us": 49771.7
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.5718,
+      "ops_per_sec": 874.4,
+      "p50_us": 1097.4,
+      "p99_us": 1721.5
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "full scan + filter",
+      "run": 1,
+      "ops": 25,
+      "seconds": 9.3,
+      "ops_per_sec": 2.7,
+      "p50_us": 367998.7,
+      "p99_us": 404320.7
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "group by (aggregate)",
+      "run": 1,
+      "ops": 25,
+      "seconds": 6.69,
+      "ops_per_sec": 3.7,
+      "p50_us": 263656.1,
+      "p99_us": 285665.3
+    },
+    {
+      "system": "sqlite",
+      "workload": "bulk insert (1000/txn)",
+      "run": 1,
+      "ops": 20000,
+      "seconds": 0.1711,
+      "ops_per_sec": 116893.3,
+      "p50_us": 7329.3,
+      "p99_us": 32772.5
+    },
+    {
+      "system": "sqlite",
+      "workload": "single insert (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.159,
+      "ops_per_sec": 3144.4,
+      "p50_us": 291.4,
+      "p99_us": 669.5
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.1578,
+      "ops_per_sec": 3169.5,
+      "p50_us": 280.1,
+      "p99_us": 1416.4
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.2562,
+      "ops_per_sec": 1951.9,
+      "p50_us": 340.8,
+      "p99_us": 2402.3
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 1,
+      "ops": 496,
+      "seconds": 0.3415,
+      "ops_per_sec": 1452.3,
+      "p50_us": 356.5,
+      "p99_us": 102873.1
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 1,
+      "ops": 496,
+      "seconds": 0.9078,
+      "ops_per_sec": 546.4,
+      "p50_us": 554.6,
+      "p99_us": 435123.8
+    },
+    {
+      "system": "sqlite",
+      "workload": "point read by _id",
+      "run": 1,
+      "ops": 2000,
+      "seconds": 0.0394,
+      "ops_per_sec": 50813.7,
+      "p50_us": 20.1,
+      "p99_us": 39.9
+    },
+    {
+      "system": "sqlite",
+      "workload": "update by _id (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.286,
+      "ops_per_sec": 1748.3,
+      "p50_us": 400.8,
+      "p99_us": 2789.5
+    },
+    {
+      "system": "sqlite",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 1,
+      "ops": 100,
+      "seconds": 1.9027,
+      "ops_per_sec": 52.6,
+      "p50_us": 18584.0,
+      "p99_us": 38518.5
+    },
+    {
+      "system": "sqlite",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.1061,
+      "ops_per_sec": 4711.7,
+      "p50_us": 201.9,
+      "p99_us": 384.8
+    },
+    {
+      "system": "sqlite",
+      "workload": "full scan + filter",
+      "run": 1,
+      "ops": 25,
+      "seconds": 1.703,
+      "ops_per_sec": 14.7,
+      "p50_us": 60169.7,
+      "p99_us": 128905.9
+    },
+    {
+      "system": "sqlite",
+      "workload": "group by (aggregate)",
+      "run": 1,
+      "ops": 25,
+      "seconds": 1.9873,
+      "ops_per_sec": 12.6,
+      "p50_us": 78899.0,
+      "p99_us": 82246.2
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "bulk insert (1000/txn)",
+      "run": 1,
+      "ops": 20000,
+      "seconds": 0.171,
+      "ops_per_sec": 116976.6,
+      "p50_us": 5506.9,
+      "p99_us": 42096.4
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "single insert (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.0225,
+      "ops_per_sec": 22256.1,
+      "p50_us": 39.7,
+      "p99_us": 109.1
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.0418,
+      "ops_per_sec": 11971.5,
+      "p50_us": 38.1,
+      "p99_us": 528.3
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.0503,
+      "ops_per_sec": 9940.5,
+      "p50_us": 38.7,
+      "p99_us": 488.4
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 1,
+      "ops": 496,
+      "seconds": 0.1755,
+      "ops_per_sec": 2826.7,
+      "p50_us": 39.8,
+      "p99_us": 38480.9
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 1,
+      "ops": 496,
+      "seconds": 0.6537,
+      "ops_per_sec": 758.7,
+      "p50_us": 76.5,
+      "p99_us": 332782.3
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "point read by _id",
+      "run": 1,
+      "ops": 2000,
+      "seconds": 0.0398,
+      "ops_per_sec": 50228.8,
+      "p50_us": 20.3,
+      "p99_us": 40.3
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "update by _id (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.2178,
+      "ops_per_sec": 2295.5,
+      "p50_us": 99.4,
+      "p99_us": 441.8
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 1,
+      "ops": 100,
+      "seconds": 1.8618,
+      "ops_per_sec": 53.7,
+      "p50_us": 18311.5,
+      "p99_us": 29929.0
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.1098,
+      "ops_per_sec": 4555.3,
+      "p50_us": 201.9,
+      "p99_us": 574.5
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "full scan + filter",
+      "run": 1,
+      "ops": 25,
+      "seconds": 1.6879,
+      "ops_per_sec": 14.8,
+      "p50_us": 58899.8,
+      "p99_us": 117834.8
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "group by (aggregate)",
+      "run": 1,
+      "ops": 25,
+      "seconds": 1.9873,
+      "ops_per_sec": 12.6,
+      "p50_us": 79073.0,
+      "p99_us": 85125.3
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: single insert (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.3532,
+      "ops_per_sec": 1415.8,
+      "p50_us": 638.9,
+      "p99_us": 1215.6
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.1756,
+      "ops_per_sec": 2847.5,
+      "p50_us": 1199.6,
+      "p99_us": 2814.6
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 1,
+      "ops": 496,
+      "seconds": 0.1324,
+      "ops_per_sec": 3747.4,
+      "p50_us": 4095.1,
+      "p99_us": 7550.4
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 1,
+      "ops": 448,
+      "seconds": 0.1191,
+      "ops_per_sec": 3760.2,
+      "p50_us": 15901.3,
+      "p99_us": 24150.6
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: point read by _id",
+      "run": 1,
+      "ops": 2000,
+      "seconds": 0.6111,
+      "ops_per_sec": 3272.9,
+      "p50_us": 278.4,
+      "p99_us": 635.1
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: update by _id (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.7352,
+      "ops_per_sec": 680.1,
+      "p50_us": 1421.4,
+      "p99_us": 2434.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: single insert (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.1691,
+      "ops_per_sec": 2957.2,
+      "p50_us": 311.9,
+      "p99_us": 640.6
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.1466,
+      "ops_per_sec": 3409.7,
+      "p50_us": 1057.4,
+      "p99_us": 2557.9
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 1,
+      "ops": 496,
+      "seconds": 0.1235,
+      "ops_per_sec": 4016.8,
+      "p50_us": 3532.1,
+      "p99_us": 7737.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 1,
+      "ops": 448,
+      "seconds": 0.1083,
+      "ops_per_sec": 4137.2,
+      "p50_us": 14965.1,
+      "p99_us": 24766.3
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: point read by _id",
+      "run": 1,
+      "ops": 2000,
+      "seconds": 0.6258,
+      "ops_per_sec": 3196.0,
+      "p50_us": 278.4,
+      "p99_us": 645.1
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: update by _id (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.3915,
+      "ops_per_sec": 1277.3,
+      "p50_us": 703.2,
+      "p99_us": 1431.2
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: single insert (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.1243,
+      "ops_per_sec": 4023.1,
+      "p50_us": 232.4,
+      "p99_us": 397.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.12,
+      "ops_per_sec": 4167.9,
+      "p50_us": 913.4,
+      "p99_us": 1637.8
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 1,
+      "ops": 496,
+      "seconds": 0.0989,
+      "ops_per_sec": 5015.3,
+      "p50_us": 2842.5,
+      "p99_us": 6628.8
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 1,
+      "ops": 448,
+      "seconds": 0.0748,
+      "ops_per_sec": 5987.4,
+      "p50_us": 10355.7,
+      "p99_us": 20492.0
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: point read by _id",
+      "run": 1,
+      "ops": 2000,
+      "seconds": 0.5861,
+      "ops_per_sec": 3412.2,
+      "p50_us": 269.2,
+      "p99_us": 609.4
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: update by _id (durable)",
+      "run": 1,
+      "ops": 500,
+      "seconds": 0.2773,
+      "ops_per_sec": 1803.4,
+      "p50_us": 495.1,
+      "p99_us": 1501.2
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "bulk insert (1000/txn)",
+      "run": 2,
+      "ops": 20000,
+      "seconds": 1.6494,
+      "ops_per_sec": 12125.7,
+      "p50_us": 40191.7,
+      "p99_us": 450390.1
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "single insert (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.2386,
+      "ops_per_sec": 2095.9,
+      "p50_us": 449.6,
+      "p99_us": 746.8
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.1494,
+      "ops_per_sec": 3346.6,
+      "p50_us": 534.2,
+      "p99_us": 1063.4
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.1112,
+      "ops_per_sec": 4497.4,
+      "p50_us": 824.2,
+      "p99_us": 1462.3
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 2,
+      "ops": 496,
+      "seconds": 0.0918,
+      "ops_per_sec": 5405.1,
+      "p50_us": 1289.8,
+      "p99_us": 2930.7
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 2,
+      "ops": 496,
+      "seconds": 0.0915,
+      "ops_per_sec": 5418.4,
+      "p50_us": 2152.1,
+      "p99_us": 6204.9
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "point read by _id",
+      "run": 2,
+      "ops": 2000,
+      "seconds": 0.2421,
+      "ops_per_sec": 8259.8,
+      "p50_us": 111.2,
+      "p99_us": 422.4
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "update by _id (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.535,
+      "ops_per_sec": 934.6,
+      "p50_us": 987.2,
+      "p99_us": 2291.4
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 2,
+      "ops": 100,
+      "seconds": 3.8601,
+      "ops_per_sec": 25.9,
+      "p50_us": 37299.2,
+      "p99_us": 61942.0
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.6429,
+      "ops_per_sec": 777.7,
+      "p50_us": 1198.5,
+      "p99_us": 2222.7
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "full scan + filter",
+      "run": 2,
+      "ops": 25,
+      "seconds": 9.4321,
+      "ops_per_sec": 2.7,
+      "p50_us": 374804.6,
+      "p99_us": 408009.5
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "group by (aggregate)",
+      "run": 2,
+      "ops": 25,
+      "seconds": 6.8967,
+      "ops_per_sec": 3.6,
+      "p50_us": 275342.5,
+      "p99_us": 309835.6
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "bulk insert (1000/txn)",
+      "run": 2,
+      "ops": 20000,
+      "seconds": 0.7926,
+      "ops_per_sec": 25231.9,
+      "p50_us": 39039.8,
+      "p99_us": 51853.8
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "single insert (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.0837,
+      "ops_per_sec": 5971.7,
+      "p50_us": 152.9,
+      "p99_us": 313.3
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.1452,
+      "ops_per_sec": 3443.9,
+      "p50_us": 340.8,
+      "p99_us": 961.2
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.0953,
+      "ops_per_sec": 5245.7,
+      "p50_us": 730.8,
+      "p99_us": 2504.8
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 2,
+      "ops": 496,
+      "seconds": 0.0923,
+      "ops_per_sec": 5372.3,
+      "p50_us": 1297.9,
+      "p99_us": 4878.6
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 2,
+      "ops": 496,
+      "seconds": 0.0928,
+      "ops_per_sec": 5346.0,
+      "p50_us": 2545.2,
+      "p99_us": 9488.6
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "point read by _id",
+      "run": 2,
+      "ops": 2000,
+      "seconds": 0.2411,
+      "ops_per_sec": 8296.1,
+      "p50_us": 112.6,
+      "p99_us": 407.4
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "update by _id (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.3023,
+      "ops_per_sec": 1653.9,
+      "p50_us": 522.1,
+      "p99_us": 943.9
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 2,
+      "ops": 100,
+      "seconds": 3.7248,
+      "ops_per_sec": 26.8,
+      "p50_us": 36438.8,
+      "p99_us": 56389.6
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.6271,
+      "ops_per_sec": 797.3,
+      "p50_us": 1185.5,
+      "p99_us": 2532.8
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "full scan + filter",
+      "run": 2,
+      "ops": 25,
+      "seconds": 9.432,
+      "ops_per_sec": 2.7,
+      "p50_us": 378476.9,
+      "p99_us": 408631.1
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "group by (aggregate)",
+      "run": 2,
+      "ops": 25,
+      "seconds": 6.8539,
+      "ops_per_sec": 3.6,
+      "p50_us": 273179.9,
+      "p99_us": 289865.9
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "bulk insert (1000/txn)",
+      "run": 2,
+      "ops": 20000,
+      "seconds": 0.4371,
+      "ops_per_sec": 45761.3,
+      "p50_us": 20966.7,
+      "p99_us": 34062.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "single insert (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.0474,
+      "ops_per_sec": 10545.0,
+      "p50_us": 82.6,
+      "p99_us": 189.5
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.0443,
+      "ops_per_sec": 11288.9,
+      "p50_us": 81.9,
+      "p99_us": 188.6
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.0436,
+      "ops_per_sec": 11479.5,
+      "p50_us": 81.5,
+      "p99_us": 168.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 2,
+      "ops": 496,
+      "seconds": 0.0458,
+      "ops_per_sec": 10841.0,
+      "p50_us": 83.7,
+      "p99_us": 202.9
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 2,
+      "ops": 496,
+      "seconds": 0.0483,
+      "ops_per_sec": 10264.9,
+      "p50_us": 90.4,
+      "p99_us": 180.2
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "point read by _id",
+      "run": 2,
+      "ops": 2000,
+      "seconds": 0.2303,
+      "ops_per_sec": 8683.7,
+      "p50_us": 105.8,
+      "p99_us": 402.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "update by _id (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.1759,
+      "ops_per_sec": 2843.1,
+      "p50_us": 321.1,
+      "p99_us": 1016.3
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 2,
+      "ops": 100,
+      "seconds": 3.421,
+      "ops_per_sec": 29.2,
+      "p50_us": 33956.3,
+      "p99_us": 48913.9
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.6024,
+      "ops_per_sec": 830.1,
+      "p50_us": 1098.3,
+      "p99_us": 2490.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "full scan + filter",
+      "run": 2,
+      "ops": 25,
+      "seconds": 9.2336,
+      "ops_per_sec": 2.7,
+      "p50_us": 368397.8,
+      "p99_us": 394214.3
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "group by (aggregate)",
+      "run": 2,
+      "ops": 25,
+      "seconds": 6.6769,
+      "ops_per_sec": 3.7,
+      "p50_us": 264680.0,
+      "p99_us": 289095.4
+    },
+    {
+      "system": "sqlite",
+      "workload": "bulk insert (1000/txn)",
+      "run": 2,
+      "ops": 20000,
+      "seconds": 0.1667,
+      "ops_per_sec": 119949.7,
+      "p50_us": 7090.7,
+      "p99_us": 30973.8
+    },
+    {
+      "system": "sqlite",
+      "workload": "single insert (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.1541,
+      "ops_per_sec": 3244.5,
+      "p50_us": 288.1,
+      "p99_us": 530.6
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.2203,
+      "ops_per_sec": 2269.5,
+      "p50_us": 340.2,
+      "p99_us": 1424.4
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.2484,
+      "ops_per_sec": 2013.3,
+      "p50_us": 284.6,
+      "p99_us": 1703.6
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 2,
+      "ops": 496,
+      "seconds": 0.3111,
+      "ops_per_sec": 1594.3,
+      "p50_us": 348.5,
+      "p99_us": 107847.9
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 2,
+      "ops": 496,
+      "seconds": 0.7872,
+      "ops_per_sec": 630.1,
+      "p50_us": 418.4,
+      "p99_us": 333361.5
+    },
+    {
+      "system": "sqlite",
+      "workload": "point read by _id",
+      "run": 2,
+      "ops": 2000,
+      "seconds": 0.0403,
+      "ops_per_sec": 49625.2,
+      "p50_us": 20.6,
+      "p99_us": 40.9
+    },
+    {
+      "system": "sqlite",
+      "workload": "update by _id (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.2357,
+      "ops_per_sec": 2121.4,
+      "p50_us": 394.2,
+      "p99_us": 845.7
+    },
+    {
+      "system": "sqlite",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 2,
+      "ops": 100,
+      "seconds": 1.9136,
+      "ops_per_sec": 52.3,
+      "p50_us": 18792.2,
+      "p99_us": 38951.9
+    },
+    {
+      "system": "sqlite",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.1055,
+      "ops_per_sec": 4739.2,
+      "p50_us": 201.4,
+      "p99_us": 335.4
+    },
+    {
+      "system": "sqlite",
+      "workload": "full scan + filter",
+      "run": 2,
+      "ops": 25,
+      "seconds": 1.7181,
+      "ops_per_sec": 14.6,
+      "p50_us": 60350.5,
+      "p99_us": 136168.6
+    },
+    {
+      "system": "sqlite",
+      "workload": "group by (aggregate)",
+      "run": 2,
+      "ops": 25,
+      "seconds": 2.0232,
+      "ops_per_sec": 12.4,
+      "p50_us": 80893.3,
+      "p99_us": 83570.6
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "bulk insert (1000/txn)",
+      "run": 2,
+      "ops": 20000,
+      "seconds": 0.1439,
+      "ops_per_sec": 138951.5,
+      "p50_us": 5294.8,
+      "p99_us": 42263.9
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "single insert (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.0209,
+      "ops_per_sec": 23942.2,
+      "p50_us": 39.4,
+      "p99_us": 62.1
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.0506,
+      "ops_per_sec": 9883.8,
+      "p50_us": 38.0,
+      "p99_us": 823.8
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.0717,
+      "ops_per_sec": 6977.4,
+      "p50_us": 38.5,
+      "p99_us": 597.3
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 2,
+      "ops": 496,
+      "seconds": 0.1482,
+      "ops_per_sec": 3347.2,
+      "p50_us": 43.6,
+      "p99_us": 26704.2
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 2,
+      "ops": 496,
+      "seconds": 0.5621,
+      "ops_per_sec": 882.4,
+      "p50_us": 86.0,
+      "p99_us": 274723.1
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "point read by _id",
+      "run": 2,
+      "ops": 2000,
+      "seconds": 0.0397,
+      "ops_per_sec": 50331.9,
+      "p50_us": 20.5,
+      "p99_us": 40.6
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "update by _id (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.1384,
+      "ops_per_sec": 3612.8,
+      "p50_us": 95.4,
+      "p99_us": 232.2
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 2,
+      "ops": 100,
+      "seconds": 1.87,
+      "ops_per_sec": 53.5,
+      "p50_us": 18350.8,
+      "p99_us": 31999.2
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.1054,
+      "ops_per_sec": 4746.0,
+      "p50_us": 200.9,
+      "p99_us": 369.2
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "full scan + filter",
+      "run": 2,
+      "ops": 25,
+      "seconds": 1.7117,
+      "ops_per_sec": 14.6,
+      "p50_us": 60114.4,
+      "p99_us": 134749.5
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "group by (aggregate)",
+      "run": 2,
+      "ops": 25,
+      "seconds": 2.0496,
+      "ops_per_sec": 12.2,
+      "p50_us": 80015.4,
+      "p99_us": 105830.1
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: single insert (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.353,
+      "ops_per_sec": 1416.5,
+      "p50_us": 667.8,
+      "p99_us": 1190.1
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.1587,
+      "ops_per_sec": 3150.0,
+      "p50_us": 1234.8,
+      "p99_us": 2199.2
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 2,
+      "ops": 496,
+      "seconds": 0.1744,
+      "ops_per_sec": 2843.6,
+      "p50_us": 4470.4,
+      "p99_us": 19050.9
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 2,
+      "ops": 448,
+      "seconds": 0.1128,
+      "ops_per_sec": 3972.8,
+      "p50_us": 15857.2,
+      "p99_us": 21655.6
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: point read by _id",
+      "run": 2,
+      "ops": 2000,
+      "seconds": 0.6222,
+      "ops_per_sec": 3214.7,
+      "p50_us": 290.2,
+      "p99_us": 645.5
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: update by _id (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.8994,
+      "ops_per_sec": 556.0,
+      "p50_us": 1409.2,
+      "p99_us": 3486.3
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: single insert (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.1713,
+      "ops_per_sec": 2919.4,
+      "p50_us": 312.9,
+      "p99_us": 638.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.1847,
+      "ops_per_sec": 2706.6,
+      "p50_us": 1103.6,
+      "p99_us": 17131.3
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 2,
+      "ops": 496,
+      "seconds": 0.128,
+      "ops_per_sec": 3874.3,
+      "p50_us": 3593.2,
+      "p99_us": 7928.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 2,
+      "ops": 448,
+      "seconds": 0.1109,
+      "ops_per_sec": 4040.5,
+      "p50_us": 14908.2,
+      "p99_us": 22694.4
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: point read by _id",
+      "run": 2,
+      "ops": 2000,
+      "seconds": 0.6133,
+      "ops_per_sec": 3260.8,
+      "p50_us": 281.1,
+      "p99_us": 634.5
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: update by _id (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.3912,
+      "ops_per_sec": 1278.2,
+      "p50_us": 703.5,
+      "p99_us": 1474.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: single insert (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.1247,
+      "ops_per_sec": 4009.4,
+      "p50_us": 238.4,
+      "p99_us": 427.5
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.1213,
+      "ops_per_sec": 4123.7,
+      "p50_us": 924.1,
+      "p99_us": 1764.6
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 2,
+      "ops": 496,
+      "seconds": 0.0999,
+      "ops_per_sec": 4966.7,
+      "p50_us": 2844.9,
+      "p99_us": 8997.2
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 2,
+      "ops": 448,
+      "seconds": 0.0764,
+      "ops_per_sec": 5866.9,
+      "p50_us": 9916.0,
+      "p99_us": 27568.5
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: point read by _id",
+      "run": 2,
+      "ops": 2000,
+      "seconds": 0.5888,
+      "ops_per_sec": 3396.9,
+      "p50_us": 273.7,
+      "p99_us": 612.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: update by _id (durable)",
+      "run": 2,
+      "ops": 500,
+      "seconds": 0.2681,
+      "ops_per_sec": 1864.8,
+      "p50_us": 490.4,
+      "p99_us": 1370.7
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "bulk insert (1000/txn)",
+      "run": 3,
+      "ops": 20000,
+      "seconds": 0.8171,
+      "ops_per_sec": 24476.6,
+      "p50_us": 41087.2,
+      "p99_us": 43005.8
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "single insert (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.2456,
+      "ops_per_sec": 2036.0,
+      "p50_us": 449.6,
+      "p99_us": 830.6
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1622,
+      "ops_per_sec": 3082.4,
+      "p50_us": 538.8,
+      "p99_us": 1262.9
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1133,
+      "ops_per_sec": 4412.4,
+      "p50_us": 788.5,
+      "p99_us": 1785.5
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 3,
+      "ops": 496,
+      "seconds": 1.0525,
+      "ops_per_sec": 471.2,
+      "p50_us": 1500.7,
+      "p99_us": 708328.6
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 3,
+      "ops": 496,
+      "seconds": 0.0947,
+      "ops_per_sec": 5237.9,
+      "p50_us": 2384.4,
+      "p99_us": 6236.9
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "point read by _id",
+      "run": 3,
+      "ops": 2000,
+      "seconds": 0.2503,
+      "ops_per_sec": 7989.6,
+      "p50_us": 112.7,
+      "p99_us": 437.0
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "update by _id (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.5622,
+      "ops_per_sec": 889.4,
+      "p50_us": 927.1,
+      "p99_us": 2098.8
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 3,
+      "ops": 100,
+      "seconds": 3.8975,
+      "ops_per_sec": 25.7,
+      "p50_us": 37595.7,
+      "p99_us": 72002.0
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.624,
+      "ops_per_sec": 801.3,
+      "p50_us": 1183.3,
+      "p99_us": 2281.7
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "full scan + filter",
+      "run": 3,
+      "ops": 25,
+      "seconds": 9.4965,
+      "ops_per_sec": 2.6,
+      "p50_us": 375930.6,
+      "p99_us": 406025.2
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "group by (aggregate)",
+      "run": 3,
+      "ops": 25,
+      "seconds": 6.9855,
+      "ops_per_sec": 3.6,
+      "p50_us": 277296.0,
+      "p99_us": 311124.4
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "bulk insert (1000/txn)",
+      "run": 3,
+      "ops": 20000,
+      "seconds": 0.7792,
+      "ops_per_sec": 25665.7,
+      "p50_us": 39063.1,
+      "p99_us": 40545.7
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "single insert (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.0797,
+      "ops_per_sec": 6272.6,
+      "p50_us": 150.4,
+      "p99_us": 296.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.095,
+      "ops_per_sec": 5263.5,
+      "p50_us": 324.6,
+      "p99_us": 1361.1
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1555,
+      "ops_per_sec": 3216.5,
+      "p50_us": 733.4,
+      "p99_us": 2345.3
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 3,
+      "ops": 496,
+      "seconds": 0.0956,
+      "ops_per_sec": 5188.0,
+      "p50_us": 1308.2,
+      "p99_us": 5312.4
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 3,
+      "ops": 496,
+      "seconds": 0.0969,
+      "ops_per_sec": 5120.4,
+      "p50_us": 2688.2,
+      "p99_us": 9967.5
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "point read by _id",
+      "run": 3,
+      "ops": 2000,
+      "seconds": 0.2442,
+      "ops_per_sec": 8190.8,
+      "p50_us": 112.6,
+      "p99_us": 414.2
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "update by _id (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.3102,
+      "ops_per_sec": 1611.7,
+      "p50_us": 524.2,
+      "p99_us": 1180.5
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 3,
+      "ops": 100,
+      "seconds": 3.6972,
+      "ops_per_sec": 27.0,
+      "p50_us": 36683.6,
+      "p99_us": 56308.6
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.6206,
+      "ops_per_sec": 805.6,
+      "p50_us": 1190.8,
+      "p99_us": 1903.7
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "full scan + filter",
+      "run": 3,
+      "ops": 25,
+      "seconds": 9.4705,
+      "ops_per_sec": 2.6,
+      "p50_us": 376428.9,
+      "p99_us": 419472.5
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "group by (aggregate)",
+      "run": 3,
+      "ops": 25,
+      "seconds": 7.1371,
+      "ops_per_sec": 3.5,
+      "p50_us": 276631.4,
+      "p99_us": 391960.4
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "bulk insert (1000/txn)",
+      "run": 3,
+      "ops": 20000,
+      "seconds": 0.421,
+      "ops_per_sec": 47501.4,
+      "p50_us": 21066.5,
+      "p99_us": 24001.3
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "single insert (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.0425,
+      "ops_per_sec": 11774.2,
+      "p50_us": 81.6,
+      "p99_us": 121.6
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.0446,
+      "ops_per_sec": 11199.4,
+      "p50_us": 81.5,
+      "p99_us": 184.8
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.0446,
+      "ops_per_sec": 11204.9,
+      "p50_us": 82.1,
+      "p99_us": 167.3
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 3,
+      "ops": 496,
+      "seconds": 0.0466,
+      "ops_per_sec": 10644.8,
+      "p50_us": 85.0,
+      "p99_us": 168.0
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 3,
+      "ops": 496,
+      "seconds": 0.0484,
+      "ops_per_sec": 10240.3,
+      "p50_us": 85.5,
+      "p99_us": 190.4
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "point read by _id",
+      "run": 3,
+      "ops": 2000,
+      "seconds": 0.2324,
+      "ops_per_sec": 8606.8,
+      "p50_us": 105.7,
+      "p99_us": 397.5
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "update by _id (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1885,
+      "ops_per_sec": 2652.9,
+      "p50_us": 320.9,
+      "p99_us": 1051.0
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 3,
+      "ops": 100,
+      "seconds": 3.487,
+      "ops_per_sec": 28.7,
+      "p50_us": 34445.0,
+      "p99_us": 50275.5
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.5791,
+      "ops_per_sec": 863.5,
+      "p50_us": 1097.0,
+      "p99_us": 1831.2
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "full scan + filter",
+      "run": 3,
+      "ops": 25,
+      "seconds": 9.3212,
+      "ops_per_sec": 2.7,
+      "p50_us": 372392.2,
+      "p99_us": 408164.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "group by (aggregate)",
+      "run": 3,
+      "ops": 25,
+      "seconds": 6.6882,
+      "ops_per_sec": 3.7,
+      "p50_us": 264967.1,
+      "p99_us": 284951.1
+    },
+    {
+      "system": "sqlite",
+      "workload": "bulk insert (1000/txn)",
+      "run": 3,
+      "ops": 20000,
+      "seconds": 0.1631,
+      "ops_per_sec": 122610.3,
+      "p50_us": 6938.1,
+      "p99_us": 30490.8
+    },
+    {
+      "system": "sqlite",
+      "workload": "single insert (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1574,
+      "ops_per_sec": 3175.8,
+      "p50_us": 288.6,
+      "p99_us": 606.1
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.2016,
+      "ops_per_sec": 2480.7,
+      "p50_us": 289.4,
+      "p99_us": 713.5
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.2462,
+      "ops_per_sec": 2031.3,
+      "p50_us": 306.8,
+      "p99_us": 1788.7
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 3,
+      "ops": 496,
+      "seconds": 0.3503,
+      "ops_per_sec": 1416.0,
+      "p50_us": 337.3,
+      "p99_us": 109242.2
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 3,
+      "ops": 496,
+      "seconds": 0.9873,
+      "ops_per_sec": 502.4,
+      "p50_us": 594.1,
+      "p99_us": 514804.5
+    },
+    {
+      "system": "sqlite",
+      "workload": "point read by _id",
+      "run": 3,
+      "ops": 2000,
+      "seconds": 0.0398,
+      "ops_per_sec": 50247.8,
+      "p50_us": 20.4,
+      "p99_us": 40.6
+    },
+    {
+      "system": "sqlite",
+      "workload": "update by _id (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.2608,
+      "ops_per_sec": 1917.2,
+      "p50_us": 406.1,
+      "p99_us": 1030.3
+    },
+    {
+      "system": "sqlite",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 3,
+      "ops": 100,
+      "seconds": 1.8941,
+      "ops_per_sec": 52.8,
+      "p50_us": 18431.4,
+      "p99_us": 41690.2
+    },
+    {
+      "system": "sqlite",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1051,
+      "ops_per_sec": 4758.9,
+      "p50_us": 203.0,
+      "p99_us": 341.1
+    },
+    {
+      "system": "sqlite",
+      "workload": "full scan + filter",
+      "run": 3,
+      "ops": 25,
+      "seconds": 1.6757,
+      "ops_per_sec": 14.9,
+      "p50_us": 59852.5,
+      "p99_us": 115404.9
+    },
+    {
+      "system": "sqlite",
+      "workload": "group by (aggregate)",
+      "run": 3,
+      "ops": 25,
+      "seconds": 1.9617,
+      "ops_per_sec": 12.7,
+      "p50_us": 78280.4,
+      "p99_us": 80818.5
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "bulk insert (1000/txn)",
+      "run": 3,
+      "ops": 20000,
+      "seconds": 0.1416,
+      "ops_per_sec": 141275.2,
+      "p50_us": 5469.7,
+      "p99_us": 37490.8
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "single insert (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.0219,
+      "ops_per_sec": 22876.4,
+      "p50_us": 40.0,
+      "p99_us": 82.0
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1001,
+      "ops_per_sec": 4997.4,
+      "p50_us": 40.5,
+      "p99_us": 9251.5
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.0621,
+      "ops_per_sec": 8052.6,
+      "p50_us": 44.3,
+      "p99_us": 155.9
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 3,
+      "ops": 496,
+      "seconds": 0.1523,
+      "ops_per_sec": 3257.2,
+      "p50_us": 66.5,
+      "p99_us": 35638.0
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 3,
+      "ops": 496,
+      "seconds": 0.7497,
+      "ops_per_sec": 661.6,
+      "p50_us": 84.1,
+      "p99_us": 311468.6
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "point read by _id",
+      "run": 3,
+      "ops": 2000,
+      "seconds": 0.0403,
+      "ops_per_sec": 49605.1,
+      "p50_us": 20.3,
+      "p99_us": 46.7
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "update by _id (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1175,
+      "ops_per_sec": 4255.1,
+      "p50_us": 95.7,
+      "p99_us": 564.4
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 3,
+      "ops": 100,
+      "seconds": 1.8462,
+      "ops_per_sec": 54.2,
+      "p50_us": 18241.0,
+      "p99_us": 30785.7
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1065,
+      "ops_per_sec": 4695.2,
+      "p50_us": 202.9,
+      "p99_us": 337.5
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "full scan + filter",
+      "run": 3,
+      "ops": 25,
+      "seconds": 1.6718,
+      "ops_per_sec": 15.0,
+      "p50_us": 58167.3,
+      "p99_us": 123879.0
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "group by (aggregate)",
+      "run": 3,
+      "ops": 25,
+      "seconds": 1.9733,
+      "ops_per_sec": 12.7,
+      "p50_us": 78349.6,
+      "p99_us": 81556.1
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: single insert (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.3288,
+      "ops_per_sec": 1520.5,
+      "p50_us": 609.0,
+      "p99_us": 992.8
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1804,
+      "ops_per_sec": 2771.1,
+      "p50_us": 1223.7,
+      "p99_us": 3489.8
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 3,
+      "ops": 496,
+      "seconds": 0.1728,
+      "ops_per_sec": 2871.0,
+      "p50_us": 4136.6,
+      "p99_us": 20059.6
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 3,
+      "ops": 448,
+      "seconds": 0.1187,
+      "ops_per_sec": 3775.4,
+      "p50_us": 16248.9,
+      "p99_us": 24652.4
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: point read by _id",
+      "run": 3,
+      "ops": 2000,
+      "seconds": 0.611,
+      "ops_per_sec": 3273.2,
+      "p50_us": 281.3,
+      "p99_us": 631.5
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: update by _id (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.7378,
+      "ops_per_sec": 677.7,
+      "p50_us": 1419.9,
+      "p99_us": 2138.1
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: single insert (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1697,
+      "ops_per_sec": 2946.4,
+      "p50_us": 313.6,
+      "p99_us": 602.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1462,
+      "ops_per_sec": 3420.6,
+      "p50_us": 1038.7,
+      "p99_us": 2713.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 3,
+      "ops": 496,
+      "seconds": 0.1229,
+      "ops_per_sec": 4034.6,
+      "p50_us": 3469.8,
+      "p99_us": 8269.3
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 3,
+      "ops": 448,
+      "seconds": 0.108,
+      "ops_per_sec": 4149.7,
+      "p50_us": 14164.3,
+      "p99_us": 21328.1
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: point read by _id",
+      "run": 3,
+      "ops": 2000,
+      "seconds": 0.6062,
+      "ops_per_sec": 3299.4,
+      "p50_us": 281.2,
+      "p99_us": 626.4
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: update by _id (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.3972,
+      "ops_per_sec": 1258.9,
+      "p50_us": 712.0,
+      "p99_us": 1331.6
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: single insert (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1232,
+      "ops_per_sec": 4059.4,
+      "p50_us": 239.9,
+      "p99_us": 335.3
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.1201,
+      "ops_per_sec": 4162.1,
+      "p50_us": 933.4,
+      "p99_us": 1651.7
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 3,
+      "ops": 496,
+      "seconds": 0.1016,
+      "ops_per_sec": 4882.7,
+      "p50_us": 2958.3,
+      "p99_us": 6904.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 3,
+      "ops": 448,
+      "seconds": 0.0754,
+      "ops_per_sec": 5941.0,
+      "p50_us": 10316.2,
+      "p99_us": 22401.7
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: point read by _id",
+      "run": 3,
+      "ops": 2000,
+      "seconds": 0.5919,
+      "ops_per_sec": 3379.0,
+      "p50_us": 275.8,
+      "p99_us": 626.2
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: update by _id (durable)",
+      "run": 3,
+      "ops": 500,
+      "seconds": 0.2873,
+      "ops_per_sec": 1740.3,
+      "p50_us": 493.7,
+      "p99_us": 1908.5
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "bulk insert (1000/txn)",
+      "run": 4,
+      "ops": 20000,
+      "seconds": 1.6014,
+      "ops_per_sec": 12488.8,
+      "p50_us": 41790.3,
+      "p99_us": 434806.3
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "single insert (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.2388,
+      "ops_per_sec": 2093.9,
+      "p50_us": 448.1,
+      "p99_us": 740.3
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.1412,
+      "ops_per_sec": 3542.0,
+      "p50_us": 528.7,
+      "p99_us": 875.2
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.116,
+      "ops_per_sec": 4309.1,
+      "p50_us": 799.2,
+      "p99_us": 1965.9
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 4,
+      "ops": 496,
+      "seconds": 0.0963,
+      "ops_per_sec": 5153.1,
+      "p50_us": 1343.6,
+      "p99_us": 3341.3
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 4,
+      "ops": 496,
+      "seconds": 0.0906,
+      "ops_per_sec": 5475.8,
+      "p50_us": 2099.3,
+      "p99_us": 6404.8
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "point read by _id",
+      "run": 4,
+      "ops": 2000,
+      "seconds": 0.241,
+      "ops_per_sec": 8299.0,
+      "p50_us": 111.1,
+      "p99_us": 451.4
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "update by _id (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.5324,
+      "ops_per_sec": 939.1,
+      "p50_us": 953.2,
+      "p99_us": 2274.7
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 4,
+      "ops": 100,
+      "seconds": 3.8339,
+      "ops_per_sec": 26.1,
+      "p50_us": 36987.4,
+      "p99_us": 68764.8
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.6164,
+      "ops_per_sec": 811.1,
+      "p50_us": 1195.5,
+      "p99_us": 1703.8
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "full scan + filter",
+      "run": 4,
+      "ops": 25,
+      "seconds": 9.5425,
+      "ops_per_sec": 2.6,
+      "p50_us": 383018.3,
+      "p99_us": 407457.8
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "group by (aggregate)",
+      "run": 4,
+      "ops": 25,
+      "seconds": 6.9277,
+      "ops_per_sec": 3.6,
+      "p50_us": 276455.4,
+      "p99_us": 288614.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "bulk insert (1000/txn)",
+      "run": 4,
+      "ops": 20000,
+      "seconds": 0.7904,
+      "ops_per_sec": 25302.8,
+      "p50_us": 39205.5,
+      "p99_us": 41381.6
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "single insert (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.0819,
+      "ops_per_sec": 6108.5,
+      "p50_us": 151.5,
+      "p99_us": 302.6
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.0923,
+      "ops_per_sec": 5415.1,
+      "p50_us": 306.4,
+      "p99_us": 1148.3
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.085,
+      "ops_per_sec": 5885.8,
+      "p50_us": 484.3,
+      "p99_us": 2534.9
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 4,
+      "ops": 496,
+      "seconds": 0.0939,
+      "ops_per_sec": 5280.1,
+      "p50_us": 1335.0,
+      "p99_us": 5476.3
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 4,
+      "ops": 496,
+      "seconds": 0.1003,
+      "ops_per_sec": 4945.7,
+      "p50_us": 2334.7,
+      "p99_us": 16053.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "point read by _id",
+      "run": 4,
+      "ops": 2000,
+      "seconds": 0.2422,
+      "ops_per_sec": 8256.8,
+      "p50_us": 112.1,
+      "p99_us": 408.9
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "update by _id (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.3012,
+      "ops_per_sec": 1659.9,
+      "p50_us": 522.6,
+      "p99_us": 1138.5
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 4,
+      "ops": 100,
+      "seconds": 3.7414,
+      "ops_per_sec": 26.7,
+      "p50_us": 36762.2,
+      "p99_us": 59138.8
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.6194,
+      "ops_per_sec": 807.2,
+      "p50_us": 1188.2,
+      "p99_us": 1958.6
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "full scan + filter",
+      "run": 4,
+      "ops": 25,
+      "seconds": 9.3736,
+      "ops_per_sec": 2.7,
+      "p50_us": 377811.4,
+      "p99_us": 389212.2
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "group by (aggregate)",
+      "run": 4,
+      "ops": 25,
+      "seconds": 6.8545,
+      "ops_per_sec": 3.6,
+      "p50_us": 274084.1,
+      "p99_us": 282381.7
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "bulk insert (1000/txn)",
+      "run": 4,
+      "ops": 20000,
+      "seconds": 0.4252,
+      "ops_per_sec": 47036.2,
+      "p50_us": 21093.8,
+      "p99_us": 22557.7
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "single insert (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.0429,
+      "ops_per_sec": 11654.3,
+      "p50_us": 82.5,
+      "p99_us": 169.3
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.0435,
+      "ops_per_sec": 11494.0,
+      "p50_us": 81.3,
+      "p99_us": 154.4
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.0441,
+      "ops_per_sec": 11341.7,
+      "p50_us": 81.9,
+      "p99_us": 198.6
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 4,
+      "ops": 496,
+      "seconds": 0.0457,
+      "ops_per_sec": 10845.9,
+      "p50_us": 83.6,
+      "p99_us": 173.4
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 4,
+      "ops": 496,
+      "seconds": 0.0469,
+      "ops_per_sec": 10575.5,
+      "p50_us": 84.5,
+      "p99_us": 172.8
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "point read by _id",
+      "run": 4,
+      "ops": 2000,
+      "seconds": 0.2262,
+      "ops_per_sec": 8840.1,
+      "p50_us": 104.8,
+      "p99_us": 393.2
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "update by _id (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.1737,
+      "ops_per_sec": 2878.0,
+      "p50_us": 320.8,
+      "p99_us": 1034.6
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 4,
+      "ops": 100,
+      "seconds": 3.4544,
+      "ops_per_sec": 28.9,
+      "p50_us": 34015.8,
+      "p99_us": 50774.7
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.5693,
+      "ops_per_sec": 878.3,
+      "p50_us": 1101.2,
+      "p99_us": 1705.5
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "full scan + filter",
+      "run": 4,
+      "ops": 25,
+      "seconds": 9.2328,
+      "ops_per_sec": 2.7,
+      "p50_us": 367239.8,
+      "p99_us": 404758.6
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "group by (aggregate)",
+      "run": 4,
+      "ops": 25,
+      "seconds": 6.5143,
+      "ops_per_sec": 3.8,
+      "p50_us": 258952.9,
+      "p99_us": 273922.8
+    },
+    {
+      "system": "sqlite",
+      "workload": "bulk insert (1000/txn)",
+      "run": 4,
+      "ops": 20000,
+      "seconds": 0.1889,
+      "ops_per_sec": 105893.7,
+      "p50_us": 7379.5,
+      "p99_us": 43496.7
+    },
+    {
+      "system": "sqlite",
+      "workload": "single insert (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.1606,
+      "ops_per_sec": 3114.0,
+      "p50_us": 294.1,
+      "p99_us": 591.1
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.2125,
+      "ops_per_sec": 2352.5,
+      "p50_us": 286.9,
+      "p99_us": 1233.1
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.2455,
+      "ops_per_sec": 2036.3,
+      "p50_us": 286.9,
+      "p99_us": 1437.1
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 4,
+      "ops": 496,
+      "seconds": 0.4496,
+      "ops_per_sec": 1103.2,
+      "p50_us": 336.4,
+      "p99_us": 122692.5
+    },
+    {
+      "system": "sqlite",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 4,
+      "ops": 496,
+      "seconds": 0.9894,
+      "ops_per_sec": 501.3,
+      "p50_us": 559.5,
+      "p99_us": 546390.4
+    },
+    {
+      "system": "sqlite",
+      "workload": "point read by _id",
+      "run": 4,
+      "ops": 2000,
+      "seconds": 0.0403,
+      "ops_per_sec": 49680.7,
+      "p50_us": 20.3,
+      "p99_us": 43.1
+    },
+    {
+      "system": "sqlite",
+      "workload": "update by _id (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.2507,
+      "ops_per_sec": 1994.4,
+      "p50_us": 407.8,
+      "p99_us": 972.8
+    },
+    {
+      "system": "sqlite",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 4,
+      "ops": 100,
+      "seconds": 1.9039,
+      "ops_per_sec": 52.5,
+      "p50_us": 18663.5,
+      "p99_us": 40672.4
+    },
+    {
+      "system": "sqlite",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.1047,
+      "ops_per_sec": 4774.2,
+      "p50_us": 201.0,
+      "p99_us": 342.2
+    },
+    {
+      "system": "sqlite",
+      "workload": "full scan + filter",
+      "run": 4,
+      "ops": 25,
+      "seconds": 1.7004,
+      "ops_per_sec": 14.7,
+      "p50_us": 60000.7,
+      "p99_us": 126767.0
+    },
+    {
+      "system": "sqlite",
+      "workload": "group by (aggregate)",
+      "run": 4,
+      "ops": 25,
+      "seconds": 2.0047,
+      "ops_per_sec": 12.5,
+      "p50_us": 79975.7,
+      "p99_us": 82677.9
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "bulk insert (1000/txn)",
+      "run": 4,
+      "ops": 20000,
+      "seconds": 0.1534,
+      "ops_per_sec": 130374.2,
+      "p50_us": 5460.0,
+      "p99_us": 41564.9
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "single insert (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.0212,
+      "ops_per_sec": 23594.1,
+      "p50_us": 39.2,
+      "p99_us": 80.1
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 2 threads",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.0487,
+      "ops_per_sec": 10269.2,
+      "p50_us": 37.3,
+      "p99_us": 4771.6
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 4 threads",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.0582,
+      "ops_per_sec": 8590.6,
+      "p50_us": 37.9,
+      "p99_us": 196.4
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 8 threads",
+      "run": 4,
+      "ops": 496,
+      "seconds": 0.1505,
+      "ops_per_sec": 3295.8,
+      "p50_us": 53.5,
+      "p99_us": 42540.0
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "concurrent inserts (durable), 16 threads",
+      "run": 4,
+      "ops": 496,
+      "seconds": 0.7405,
+      "ops_per_sec": 669.8,
+      "p50_us": 73.9,
+      "p99_us": 317480.3
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "point read by _id",
+      "run": 4,
+      "ops": 2000,
+      "seconds": 0.0389,
+      "ops_per_sec": 51475.5,
+      "p50_us": 19.9,
+      "p99_us": 38.2
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "update by _id (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.1637,
+      "ops_per_sec": 3053.5,
+      "p50_us": 98.3,
+      "p99_us": 511.0
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "indexed equality (~1/8 rows)",
+      "run": 4,
+      "ops": 100,
+      "seconds": 1.8569,
+      "ops_per_sec": 53.9,
+      "p50_us": 18236.8,
+      "p99_us": 31683.4
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "indexed range, sorted, limit 50",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.1048,
+      "ops_per_sec": 4771.2,
+      "p50_us": 200.2,
+      "p99_us": 372.9
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "full scan + filter",
+      "run": 4,
+      "ops": 25,
+      "seconds": 1.6936,
+      "ops_per_sec": 14.8,
+      "p50_us": 58756.9,
+      "p99_us": 117336.0
+    },
+    {
+      "system": "sqlite-normal",
+      "workload": "group by (aggregate)",
+      "run": 4,
+      "ops": 25,
+      "seconds": 1.9841,
+      "ops_per_sec": 12.6,
+      "p50_us": 79463.3,
+      "p99_us": 81911.3
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: single insert (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.4325,
+      "ops_per_sec": 1156.2,
+      "p50_us": 802.0,
+      "p99_us": 1361.2
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.2068,
+      "ops_per_sec": 2417.5,
+      "p50_us": 1360.1,
+      "p99_us": 2972.5
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 4,
+      "ops": 496,
+      "seconds": 0.1514,
+      "ops_per_sec": 3276.2,
+      "p50_us": 4562.2,
+      "p99_us": 9516.5
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 4,
+      "ops": 448,
+      "seconds": 0.1234,
+      "ops_per_sec": 3630.1,
+      "p50_us": 16796.4,
+      "p99_us": 24889.1
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: point read by _id",
+      "run": 4,
+      "ops": 2000,
+      "seconds": 0.604,
+      "ops_per_sec": 3311.0,
+      "p50_us": 277.8,
+      "p99_us": 612.7
+    },
+    {
+      "system": "senorita-btree",
+      "workload": "async: update by _id (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.7795,
+      "ops_per_sec": 641.4,
+      "p50_us": 1432.7,
+      "p99_us": 2203.4
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: single insert (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.1699,
+      "ops_per_sec": 2942.1,
+      "p50_us": 309.8,
+      "p99_us": 593.0
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.1467,
+      "ops_per_sec": 3409.4,
+      "p50_us": 1031.8,
+      "p99_us": 2639.7
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 4,
+      "ops": 496,
+      "seconds": 0.178,
+      "ops_per_sec": 2787.3,
+      "p50_us": 3942.8,
+      "p99_us": 30287.6
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 4,
+      "ops": 448,
+      "seconds": 0.107,
+      "ops_per_sec": 4185.9,
+      "p50_us": 14235.8,
+      "p99_us": 26779.7
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: point read by _id",
+      "run": 4,
+      "ops": 2000,
+      "seconds": 0.6209,
+      "ops_per_sec": 3221.0,
+      "p50_us": 278.4,
+      "p99_us": 625.5
+    },
+    {
+      "system": "senorita-btree-relaxed",
+      "workload": "async: update by _id (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.392,
+      "ops_per_sec": 1275.6,
+      "p50_us": 704.0,
+      "p99_us": 1714.4
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: single insert (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.125,
+      "ops_per_sec": 4000.6,
+      "p50_us": 231.6,
+      "p99_us": 458.1
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 4 tasks",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.121,
+      "ops_per_sec": 4132.2,
+      "p50_us": 911.4,
+      "p99_us": 1948.5
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 16 tasks",
+      "run": 4,
+      "ops": 496,
+      "seconds": 0.1022,
+      "ops_per_sec": 4854.7,
+      "p50_us": 2849.9,
+      "p99_us": 7526.7
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: concurrent inserts (durable), 64 tasks",
+      "run": 4,
+      "ops": 448,
+      "seconds": 0.0755,
+      "ops_per_sec": 5934.3,
+      "p50_us": 10259.1,
+      "p99_us": 20768.3
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: point read by _id",
+      "run": 4,
+      "ops": 2000,
+      "seconds": 0.5881,
+      "ops_per_sec": 3400.6,
+      "p50_us": 274.6,
+      "p99_us": 619.3
+    },
+    {
+      "system": "senorita-memory",
+      "workload": "async: update by _id (durable)",
+      "run": 4,
+      "ops": 500,
+      "seconds": 0.2671,
+      "ops_per_sec": 1872.0,
+      "p50_us": 491.3,
+      "p99_us": 1362.6
+    }
+  ]
+}

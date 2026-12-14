@@ -64,8 +64,15 @@ def test_cursors_stream_one_snapshot_and_release_it(cluster: senorita.Cluster) -
     forgotten = coll.find()
     next(forgotten)
     del forgotten
-    gc.collect()
-    assert open_snapshots(cluster) == 0
+
+    # Released once the garbage collector frees it. Through the async API
+    # that waits until the batch it started fetching ahead has arrived: on
+    # the free-threaded build, this thread can get here first.
+    def released() -> bool:
+        gc.collect()
+        return open_snapshots(cluster) == 0
+
+    wait_for(released)
 
 
 @pytest.mark.parametrize("kind", ["find", "aggregate"])
