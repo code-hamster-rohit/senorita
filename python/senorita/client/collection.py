@@ -22,6 +22,7 @@ from ..errors import (
     NotFound,
     ResourceLimitExceeded,
     ValidationError,
+    shown,
 )
 from ..ids import uuid7
 from ..keys import encode_key
@@ -127,13 +128,14 @@ class Collection:
 
     def _insert(self, records: list[Mapping[str, Any]]) -> list[Any]:
         prepared = [self._prepare(r) for r in records]  # encode outside the lock
-        seen: set[bytes] = set()
-        for p in prepared:
-            if p.key in seen:
+        seen: dict[bytes, int] = {}
+        for i, p in enumerate(prepared):
+            first = seen.setdefault(p.key, i)
+            if first != i:
                 raise DuplicateKeyError(
-                    f"duplicate _id {p.record_id!r} in the batch", key=p.record_id
+                    f"duplicate _id in the batch: records {first} and {i} (counted from 0)",
+                    key=p.record_id,
                 )
-            seen.add(p.key)
         if not prepared:
             return []
         cluster = self._db.cluster
@@ -447,7 +449,7 @@ class Collection:
             return _indexes.ID_INDEX  # the primary tree already is this index
         name = _indexes.validate_name(name or _indexes.default_name(fields))
         if name == _indexes.ID_INDEX:
-            raise ValidationError(f"index name {name!r} is reserved")
+            raise ValidationError(f"index name {shown(name)} is reserved")
         self._no_index_changes_in_transactions()
         auto = self._db.cluster._auto
         self._db.create_collection(self._name, exist_ok=True)
@@ -465,11 +467,11 @@ class Collection:
                     if same:
                         return None
                     raise AlreadyExistsError(
-                        f"index {name!r} already exists on {self.full_name} with other keys"
+                        f"index {shown(name)} already exists on {self.full_name} with other keys"
                     )
                 if spec.fields == fields:
                     raise AlreadyExistsError(
-                        f"index {spec.name!r} on {self.full_name} already has these keys"
+                        f"index {shown(spec.name)} on {self.full_name} already has these keys"
                     )
             if len(specs) >= _indexes.MAX_INDEXES:
                 raise ResourceLimitExceeded(
@@ -501,7 +503,7 @@ class Collection:
             meta = self._meta(view)
             current = _indexes.specs_of(meta)
             if meta is None or not any(s.tree == spec.tree for s in current):
-                raise InvalidOperation(f"index {name!r} was dropped while it was being built")
+                raise InvalidOperation(f"index {shown(name)} was dropped while it was being built")
             done = [
                 replace(s, state="ready", multikey=s.multikey or multikey)
                 if s.tree == spec.tree
@@ -531,7 +533,9 @@ class Collection:
 
         def chunk(view: Snapshot, batch: WriteBatch) -> tuple[bytes | None, bool]:
             if not any(s.tree == spec.tree for s in _indexes.specs_of(self._meta(view))):
-                raise InvalidOperation(f"index {spec.name!r} was dropped while it was being built")
+                raise InvalidOperation(
+                    f"index {shown(spec.name)} was dropped while it was being built"
+                )
             _catalog.check_coll(batch, self._db.name, self._name)
             rows, resume = view.chunk(tree, lo, None, limit=_BUILD_CHUNK)
             writer = _indexes.IndexWriter(self.full_name, view, batch, [spec])
@@ -567,7 +571,7 @@ class Collection:
             raise ValidationError("the _id index cannot be dropped")
         self._no_index_changes_in_transactions()
         if not self._remove_index(name):
-            raise NotFound(f"index {name!r} not found on {self.full_name}")
+            raise NotFound(f"index {shown(name)} not found on {self.full_name}")
 
     def drop_indexes(self) -> None:
         """Drop every index except the one on ``_id``."""
@@ -641,8 +645,10 @@ class Collection:
         if timeout is not None:
             try:
                 seconds = parse_duration(timeout)
-            except ConfigurationError as exc:
-                raise ValidationError(f"timeout: {exc}") from None
+            except ConfigurationError:
+                raise ValidationError(
+                    "timeout must be a positive number of seconds, or text such as '5s' or 'inf'"
+                ) from None
         return Budget(seconds, config.sort_memory_limit)
 
     @property
@@ -722,7 +728,7 @@ class Collection:
     def _check_unique(self, view: Snapshot, tree: TreeId, p: _Prepared) -> None:
         if view.get(tree, p.key) is not None:
             raise DuplicateKeyError(
-                f"duplicate _id {p.record_id!r} in {self.full_name}", key=p.record_id
+                f"duplicate _id in {self.full_name}; the key attribute holds it", key=p.record_id
             )
 
     def _modify(

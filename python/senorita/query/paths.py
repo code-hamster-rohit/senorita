@@ -5,18 +5,18 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from typing import Any
 
-from ..errors import ValidationError
+from ..errors import ValidationError, shown
 
 __all__ = ["candidates", "position", "resolve", "split_path"]
 
 
 def split_path(path: object) -> tuple[str, ...]:
     if not isinstance(path, str) or not path:
-        raise ValidationError(f"field path must be a non-empty str, got {path!r}")
+        raise ValidationError(f"field path must be a non-empty str, got {shown(path)}")
     parts = tuple(path.split("."))
     for part in parts:
         if not part or part.startswith("$"):
-            raise ValidationError(f"invalid field path {path!r}")
+            raise ValidationError(f"invalid field path {shown(path)}")
     return parts
 
 

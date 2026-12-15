@@ -991,6 +991,7 @@ Pages, WAL records, temp spill files, backups
   > **Status (M4):** implemented. `tests/test_injection.py` sends attacks through every method that takes a filter or an update, and fails if a new method is not covered.
 - **Resource limits:** maximum record size, nesting depth, `$in` length, regex length, query time, result batch size, connections and request size. Every limit has a safe default.
 - **File safety:** create directories and files owner-only, warn when the data directory is world-writable, and refuse to follow symlinks out of the data directory.
+- **Data in errors (M4, implemented):** messages name collections, fields, operators and types, never a stored or queried value, because applications log them. `DuplicateKeyError.key` holds the value for code that needs it.
 - **Secrets:** never log passwords, keys or tokens. Connection strings are redacted in logs and exception messages (`senorita://alice:****@host`).
 - **Supply chain:** keep dependencies minimal and pinned for builds, and run `pip-audit`, `cargo audit` and `cargo deny` in CI. Publish with PyPI Trusted Publishing and attestations (PEP 740), plus an SBOM with each release.
 - **Fuzzing:** fuzz everything that parses untrusted bytes: the record decoder, the query parser, the wire protocol and the file-format reader (section 11).

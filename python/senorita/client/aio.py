@@ -270,7 +270,7 @@ class AsyncCluster:
         and propagates at once.
         """
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
-            raise ValidationError(f"max_retries must be a non-negative int, got {max_retries!r}")
+            raise ValidationError("max_retries must be a non-negative int")
         attempt = 0
         while True:
             try:
@@ -627,7 +627,7 @@ class _Fetching:
         if self._started:
             raise InvalidOperation("cannot change a cursor after iteration has started")
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
-            raise ValidationError(f"batch_size must be a positive int, got {count!r}")
+            raise ValidationError("batch_size must be a positive int")
         self._size = count
         self._grow = False
 

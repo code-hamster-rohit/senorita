@@ -24,7 +24,7 @@ from typing import Any
 
 from ..codec import check_field_name
 from ..config import Config
-from ..errors import ResourceLimitExceeded, ValidationError
+from ..errors import ResourceLimitExceeded, ValidationError, shown
 from ..keys import encode_key
 from .expr import MISSING, Expr, compile_expr
 from .filter import compile_filter, filter_spec
@@ -82,10 +82,10 @@ def _stage_parts(pipeline: Any) -> list[tuple[str, Any]]:
     parts = []
     for stage in pipeline:
         if not isinstance(stage, Mapping) or len(stage) != 1:
-            raise ValidationError(f"each stage must be a dict with one key, got {stage!r}")
+            raise ValidationError("each stage must be a dict with one key")
         ((name, spec),) = stage.items()
         if not isinstance(name, str) or not name.startswith("$"):
-            raise ValidationError(f"stage names start with '$', got {name!r}")
+            raise ValidationError(f"stage names start with '$', got {shown(name)}")
         parts.append((name, spec))
     return parts
 
@@ -93,7 +93,7 @@ def _stage_parts(pipeline: Any) -> list[tuple[str, Any]]:
 def _count(name: str, value: Any, *, positive: bool = False) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < (1 if positive else 0):
         kind = "a positive" if positive else "a non-negative"
-        raise ValidationError(f"{name} needs {kind} int, got {value!r}")
+        raise ValidationError(f"{name} needs {kind} int")
     return value
 
 
@@ -303,7 +303,10 @@ class _Accumulator:
     def result(self, state: Any) -> Any:
         if self.op == "$avg":
             total, count = state
-            return None if count == 0 else total / count
+            try:
+                return None if count == 0 else total / count
+            except ArithmeticError:
+                raise ValidationError("the result of $avg is out of range") from None
         if self.op == "$addToSet":
             return list(state.values())
         if state is MISSING:
@@ -316,9 +319,12 @@ def _is_number(value: Any) -> bool:
 
 
 def _add(a: Any, b: Any) -> Any:
-    if isinstance(a, Decimal) or isinstance(b, Decimal):
-        return Decimal(a) + Decimal(b)
-    return a + b
+    try:
+        if isinstance(a, Decimal) or isinstance(b, Decimal):
+            return Decimal(a) + Decimal(b)
+        return a + b
+    except ArithmeticError:
+        raise ValidationError("a sum in $group is out of range") from None
 
 
 def _group(spec: Any, budget: Budget) -> Stage:
@@ -332,7 +338,7 @@ def _group(spec: Any, budget: Budget) -> Stage:
         check_field_name(name)
         if not isinstance(acc, Mapping) or len(acc) != 1:
             raise ValidationError(
-                f"$group field {name!r} needs one accumulator, e.g. {{'$sum': 1}}"
+                f"$group field {shown(name)} needs one accumulator, e.g. {{'$sum': 1}}"
             )
         ((op, arg),) = acc.items()
         if op not in (
@@ -346,7 +352,7 @@ def _group(spec: Any, budget: Budget) -> Stage:
             "$last",
             "$count",
         ):
-            raise ValidationError(f"unknown accumulator {op!r}")
+            raise ValidationError(f"unknown accumulator {shown(op)}")
         if op == "$count" and arg != {}:
             raise ValidationError("$count takes an empty dict: {'$count': {}}")
         accumulators[name] = _Accumulator(op, compile_expr(arg))
@@ -472,6 +478,6 @@ def compile_stages(
         elif name in _LATER:
             raise ValidationError(f"stage {name} is not supported yet")
         else:
-            raise ValidationError(f"unknown stage {name!r}")
+            raise ValidationError(f"unknown stage {shown(name)}")
         stages.append((name, stage))
     return stages

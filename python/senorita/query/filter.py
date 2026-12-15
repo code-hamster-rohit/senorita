@@ -29,7 +29,7 @@ from decimal import Decimal
 from typing import Any
 
 from ..config import Config
-from ..errors import ResourceLimitExceeded, ValidationError
+from ..errors import ResourceLimitExceeded, ValidationError, shown, types_of
 from ..keys import encode_key, type_class
 from .builder import Condition, Field
 from .operators import Trusted, operators_in, unwrap
@@ -164,7 +164,7 @@ class _Compiler:
         preds: list[Predicate] = []
         for name, cond in filter_spec(spec).items():
             if not isinstance(name, str):
-                raise ValidationError(f"filter keys must be str, got {name!r}")
+                raise ValidationError(f"filter keys must be str, got {types_of(name)}")
             if name.startswith("$"):
                 preds.append(self.logical(name, cond, depth))
             else:
@@ -188,14 +188,14 @@ class _Compiler:
             return ValidationError(f"{op} is not supported: Senorita never runs code in queries")
         if op in _LATER:
             return ValidationError(f"{op} is not available yet; planned for {_LATER[op]}")
-        return ValidationError(f"unknown operator {op!r}")
+        return ValidationError(f"unknown operator {shown(op)}")
 
     def field(self, parts: tuple[str, ...], cond: Any, depth: int) -> Predicate:
         if isinstance(cond, re.Pattern):
             return self.regex(parts, self.compile_regex(cond))
         if isinstance(cond, Condition):
             raise ValidationError(
-                f"field {'.'.join(parts)!r} got a condition built with F, which is a whole "
+                f"field {shown('.'.join(parts))} got a condition built with F, which is a whole "
                 "filter: pass it as the filter, or combine conditions with &, | and ~"
             )
         ops = operators_in(cond, self.strict, "field", parts)
@@ -350,7 +350,9 @@ class _Compiler:
         for name in names:
             check = _TYPE_CHECKS.get(name) if isinstance(name, str) else None
             if check is None:
-                raise ValidationError(f"unknown $type {name!r}; use one of {sorted(_TYPE_CHECKS)}")
+                raise ValidationError(
+                    f"unknown $type; use one of {', '.join(sorted(_TYPE_CHECKS))}"
+                )
             checks.append(check)
         expand = self.expand
         return lambda doc: any(check(v) for v in expand(resolve(doc, parts)) for check in checks)
@@ -394,16 +396,16 @@ def compile_regex(pattern: Any, options: Any, max_length: int) -> Any:
         letters = "".join(letter for flag, letter in _PY_FLAGS.items() if flags & flag)
         if flags & ~sum(_PY_FLAGS):
             raise ValidationError(
-                f"unsupported re flags in {pattern!r}; use IGNORECASE, MULTILINE, DOTALL, VERBOSE"
+                "unsupported re flags in the pattern; use IGNORECASE, MULTILINE, DOTALL, VERBOSE"
             )
         source = pattern.pattern
         if not isinstance(source, str):
             raise ValidationError("bytes patterns are not supported; use a str pattern")
         return Regex(source, letters, max_length)
     if not isinstance(pattern, str):
-        raise ValidationError(f"$regex needs a string pattern, got {pattern!r}")
+        raise ValidationError(f"$regex needs a string pattern, got {types_of(pattern)}")
     if options is None:
         options = ""
     if not isinstance(options, str):
-        raise ValidationError(f"$options must be a string such as 'i', got {options!r}")
+        raise ValidationError(f"$options must be a string such as 'i', got {types_of(options)}")
     return Regex(pattern, options, max_length)

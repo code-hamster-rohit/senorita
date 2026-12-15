@@ -101,7 +101,7 @@ def import_ndjson(
         raise ValidationError("mode must be 'insert' or 'replace'")
     for name, value in (("batch_size", batch_size), ("start_line", start_line)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            raise ValidationError(f"{name} must be a positive int, got {value!r}")
+            raise ValidationError(f"{name} must be a positive int")
 
     counts = {"inserted": 0, "replaced": 0}
     batch: list[tuple[int, dict[str, Any]]] = []

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from ..errors import ValidationError
+from ..errors import ValidationError, shown, types_of
 from ..keys import encode_key, invert
 from .builder import Descending, Field
 from .paths import resolve, split_path
@@ -38,7 +38,7 @@ def compile_projection(spec: Mapping[str, Any] | Sequence[str] | None) -> Projec
     flags: dict[tuple[str, ...], bool] = {}
     for path, flag in spec.items():
         if flag not in (0, 1) or not isinstance(flag, (bool, int)):
-            raise ValidationError(f"projection values must be 0/1 or True/False, got {flag!r}")
+            raise ValidationError("projection values must be 0/1 or True/False")
         if path == "_id":
             keep_id = bool(flag)
             continue
@@ -77,10 +77,10 @@ def _path_tree(flags: Mapping[tuple[str, ...], bool]) -> dict[str, Any]:
         for part in parts[:-1]:
             child = node.setdefault(part, {})
             if child is True:
-                raise ValidationError(f"projection paths collide at {'.'.join(parts)!r}")
+                raise ValidationError(f"projection paths collide at {shown('.'.join(parts))}")
             node = child
         if parts[-1] in node:
-            raise ValidationError(f"projection paths collide at {'.'.join(parts)!r}")
+            raise ValidationError(f"projection paths collide at {shown('.'.join(parts))}")
         node[parts[-1]] = True
     return tree
 
@@ -129,14 +129,14 @@ def normalize_sort(spec: Any, direction: int | None = None) -> list[tuple[tuple[
     elif isinstance(spec, (list, tuple)):
         items = [(s, ASC) if isinstance(s, str) else s for s in map(_plain, spec)]
     else:
-        raise ValidationError(f"invalid sort specification {spec!r}")
+        raise ValidationError(f"invalid sort specification: {types_of(spec)}")
     result = []
     for item in items:
         if not (isinstance(item, (list, tuple)) and len(item) == 2):
-            raise ValidationError(f"invalid sort item {item!r}; use (field, 1 or -1)")
+            raise ValidationError("invalid sort item; use (field, 1 or -1)")
         path, way = item
         if way not in (ASC, DESC) or isinstance(way, bool):
-            raise ValidationError(f"sort direction must be 1 or -1, got {way!r}")
+            raise ValidationError("sort direction must be 1 or -1")
         result.append((split_path(path), int(way)))
     if not result:
         raise ValidationError("sort specification is empty")

@@ -73,24 +73,30 @@ impl PyRegex {
                 'm' => builder.multi_line(true),
                 's' => builder.dot_matches_new_line(true),
                 'x' => builder.ignore_whitespace(true),
-                other => {
+                _ => {
                     return Err(senorita_error(
                         "ValidationError",
-                        format!("unknown regex option {other:?}; use i, m, s or x"),
+                        "unknown regex option; use i, m, s or x".to_string(),
                     ));
                 }
             };
         }
         let inner = builder.build().map_err(|e| {
-            let detail = match e {
+            // The pattern may be a user's input, and errors get logged, so
+            // only say what is wrong with it. A syntax error quotes it first;
+            // its last line is the reason.
+            let reason = match &e {
                 regex::Error::CompiledTooBig(_) => "pattern too complex".to_string(),
-                other => other.to_string(),
+                other => other
+                    .to_string()
+                    .rsplit_once("\nerror: ")
+                    .map_or_else(|| "syntax error".to_string(), |(_, why)| why.to_string()),
             };
             senorita_error(
                 "ValidationError",
                 format!(
-                    "invalid or unsupported regex {pattern:?}: {detail}. Senorita matches in \
-                     linear time, so backreferences and look-around are not supported"
+                    "invalid or unsupported regex: {reason}. Senorita matches in linear time, \
+                     so backreferences and look-around are not supported"
                 ),
             )
         })?;
@@ -117,7 +123,7 @@ impl PyRegex {
     }
 
     fn __repr__(&self) -> String {
-        format!("Regex({:?}, {:?})", self.pattern, self.flags)
+        "Regex(...)".to_string() // the pattern may be a user's input
     }
 }
 

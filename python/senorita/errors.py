@@ -1,5 +1,9 @@
 """Senorita exception hierarchy (readme section 15).
 
+Messages name databases, collections, indexes, fields, operators and types. They
+never show a value from a record, a filter, an update or an expression, because
+applications log them (readme 8.12). :func:`shown` writes the names.
+
 Every error carries a stable numeric ``code`` (it will be identical over the wire
 once server mode exists) and a ``retryable`` flag. Names avoid Python's built-in
 ``ConnectionError`` and ``TimeoutError`` so they never shadow them.
@@ -36,6 +40,20 @@ __all__ = [
     "ValidationError",
     "WriteConflict",
 ]
+
+
+def shown(name: object) -> str:
+    """How a message shows a name: quoted, escaped and cut short, because it can
+    come from outside, as a key in a client's JSON. Anything but text is a
+    value, so only its type is shown."""
+    if not isinstance(name, str):
+        return f"a value of type {type(name).__name__}"
+    return repr(name) if len(name) <= 80 else repr(name[:77] + "...")
+
+
+def types_of(*values: object) -> str:
+    """What a message says about values that it must not show."""
+    return " and ".join(type(value).__name__ for value in values[:4])
 
 
 class SenoritaError(Exception):

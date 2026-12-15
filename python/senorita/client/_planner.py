@@ -36,7 +36,7 @@ from time import monotonic
 from typing import Any
 
 from ..codec import NaivePolicy, decode_record
-from ..errors import ValidationError
+from ..errors import ValidationError, shown
 from ..keys import K_LIST, K_NAN, K_POS_INF, encode_key, invert
 from ..query import Predicate, compile_sort, filter_spec
 from ..query.limits import Budget
@@ -411,7 +411,7 @@ def plan_query(
             return Plan(kind="IDHACK", keys=keys) if keys is not None else collscan()
         chosen = next((s for s in ready if s.name == hint), None)
         if chosen is None:
-            raise ValidationError(f"hint {hint!r} does not name an index of this collection")
+            raise ValidationError(f"hint {shown(hint)} does not name an index of this collection")
         planned = _index_plan(chosen, found, sort_fields)
         if planned is not None:
             return planned[1]

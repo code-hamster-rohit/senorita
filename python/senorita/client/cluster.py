@@ -19,6 +19,7 @@ from ..errors import (
     InvalidOperation,
     ValidationError,
     WriteConflict,
+    shown,
 )
 from ..names import validate_database_name
 from ..storage import MemoryEngine, Snapshot, StorageEngine, TreeId, WriteBatch
@@ -175,7 +176,7 @@ class Cluster:
             if _catalog.get_db(view, name) is not None:
                 if exist_ok:
                     return
-                raise AlreadyExistsError(f"database {name!r} already exists")
+                raise AlreadyExistsError(f"database {shown(name)} already exists")
             _catalog.put_db(batch, name)
 
         self._auto.write(op)
@@ -209,7 +210,7 @@ class Cluster:
         and propagates at once.
         """
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
-            raise ValidationError(f"max_retries must be a non-negative int, got {max_retries!r}")
+            raise ValidationError("max_retries must be a non-negative int")
         attempt = 0
         while True:
             try:

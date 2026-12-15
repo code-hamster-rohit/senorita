@@ -8,7 +8,7 @@ from time import monotonic
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
-from ..errors import InvalidOperation, TransactionExpired, ValidationError
+from ..errors import InvalidOperation, TransactionExpired, ValidationError, types_of
 from ..query import compile_projection, compile_sort, filter_spec, normalize_sort
 from ..query.limits import Budget
 from . import _indexes, _paging
@@ -30,7 +30,7 @@ __all__ = ["Cursor"]
 
 def _count_arg(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValidationError(f"{name} must be a non-negative int, got {value!r}")
+        raise ValidationError(f"{name} must be a non-negative int, got {types_of(value)}")
     return value
 
 

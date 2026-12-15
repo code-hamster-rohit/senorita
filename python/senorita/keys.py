@@ -26,7 +26,7 @@ from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any
 
-from .codec import NaivePolicy, to_utc_micros
+from .codec import NaivePolicy, to_utc_micros, to_utf8
 from .errors import ResourceLimitExceeded, ValidationError
 
 __all__ = ["encode_key", "invert", "tuple_key", "type_class"]
@@ -97,10 +97,7 @@ def _key(v: Any, out: bytearray, naive: NaivePolicy, depth: int) -> None:
         _number(v, out)
     elif isinstance(v, str):
         out.append(K_STR)
-        try:
-            _escaped(v.encode("utf-8"), out)
-        except UnicodeEncodeError as exc:
-            raise ValidationError(f"string is not valid Unicode text: {exc}") from None
+        _escaped(to_utf8(v), out)
     elif isinstance(v, Mapping):
         out.append(K_DICT)
         try:
@@ -109,9 +106,9 @@ def _key(v: Any, out: bytearray, naive: NaivePolicy, depth: int) -> None:
             raise ValidationError("dict keys must be str") from None
         for name in names:
             if not isinstance(name, str):
-                raise ValidationError(f"dict keys must be str, got {name!r}")
+                raise ValidationError(f"dict keys must be str, got {type(name).__name__}")
             out.append(K_STR)
-            _escaped(name.encode("utf-8"), out)
+            _escaped(to_utf8(name), out)
             _key(v[name], out, naive, depth + 1)
         out.append(_END)
     elif isinstance(v, (list, tuple)):

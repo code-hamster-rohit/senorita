@@ -21,7 +21,7 @@ from decimal import Decimal
 from typing import Any
 
 from ..config import Config
-from ..errors import ResourceLimitExceeded, ValidationError
+from ..errors import ResourceLimitExceeded, ValidationError, shown, types_of
 from ..keys import encode_key
 from .filter import compile_filter, element_filter
 from .operators import Trusted, operators_in, unwrap
@@ -54,14 +54,21 @@ _DEFAULTS = Config()
 MAX_PADDING = 1_000
 
 
+def _shown(parts: tuple[str, ...]) -> str:
+    return shown(".".join(parts))
+
+
 def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
 
 
 def _arith(a: Any, b: Any, op: str) -> Any:
-    if isinstance(a, Decimal) or isinstance(b, Decimal):
-        a, b = Decimal(a), Decimal(b)  # exact for ints and floats
-    return a + b if op == "$inc" else a * b
+    try:
+        if isinstance(a, Decimal) or isinstance(b, Decimal):
+            a, b = Decimal(a), Decimal(b)  # exact for ints and floats
+        return a + b if op == "$inc" else a * b
+    except ArithmeticError:  # such as a Decimal past its largest exponent
+        raise ValidationError(f"the result of {op} is out of range") from None
 
 
 def compile_update(spec: Any, config: Config = _DEFAULTS) -> Updater:
@@ -72,11 +79,11 @@ def compile_update(spec: Any, config: Config = _DEFAULTS) -> Updater:
     for op in spec:
         if not (isinstance(op, str) and op.startswith("$")):
             raise ValidationError(
-                f"update key {op!r} is not an operator; use {{'$set': ...}}, or replace_one() "
+                f"update key {shown(op)} is not an operator; use {{'$set': ...}}, or replace_one() "
                 "to replace a whole record"
             )
         if op not in _OPERATORS:
-            raise ValidationError(f"unknown update operator {op!r}")
+            raise ValidationError(f"unknown update operator {shown(op)}")
 
     steps: list[_Step] = []
     seen: list[tuple[str, ...]] = []
@@ -89,7 +96,7 @@ def compile_update(spec: Any, config: Config = _DEFAULTS) -> Updater:
             shorter = min(len(other), len(parts))
             if other[:shorter] == parts[:shorter]:
                 raise ValidationError(
-                    f"conflicting update paths {'.'.join(other)!r} and {'.'.join(parts)!r}"
+                    f"conflicting update paths {_shown(other)} and {_shown(parts)}"
                 )
         seen.append(parts)
         return parts
@@ -136,7 +143,7 @@ def _compile_step(
         return lambda doc, _: _unset(doc, parts)
     if op in ("$inc", "$mul"):
         if not _is_number(arg):
-            raise ValidationError(f"{op} needs a number, got {arg!r}")
+            raise ValidationError(f"{op} needs a number, got {types_of(arg)}")
 
         def arith(doc: dict[str, Any], _: bool) -> None:
             found, current = _get(doc, parts)
@@ -145,7 +152,7 @@ def _compile_step(
             elif _is_number(current):
                 _set(doc, parts, _arith(current, arg, op))
             else:
-                raise ValidationError(f"{op} on non-number field {'.'.join(parts)!r}")
+                raise ValidationError(f"{op} on non-number field {_shown(parts)}")
 
         return arith
     if op in ("$min", "$max"):
@@ -184,7 +191,7 @@ def _compile_step(
         if not found:
             return
         if not isinstance(current, list):
-            raise ValidationError(f"$pop on non-list field {'.'.join(parts)!r}")
+            raise ValidationError(f"$pop on non-list field {_shown(parts)}")
         if current:
             current.pop(-1 if arg == 1 else 0)
 
@@ -200,7 +207,7 @@ def _compile_push(op: str, parts: tuple[str, ...], arg: Any, strict: bool) -> _S
     else:
         extra = set(modifiers) - ({"$each", "$position", "$slice"} if op == "$push" else {"$each"})
         if extra:
-            raise ValidationError(f"unsupported {op} modifiers: {sorted(extra)}")
+            raise ValidationError(f"unsupported {op} modifiers: {', '.join(map(shown, extra))}")
         each = unwrap(modifiers.get("$each"))
         if not isinstance(each, (list, tuple)):
             raise ValidationError("$each needs a list")
@@ -216,7 +223,7 @@ def _compile_push(op: str, parts: tuple[str, ...], arg: Any, strict: bool) -> _S
         if not found:
             current = []
         elif not isinstance(current, list):
-            raise ValidationError(f"{op} on non-list field {'.'.join(parts)!r}")
+            raise ValidationError(f"{op} on non-list field {_shown(parts)}")
         else:
             current = list(current)
         if op == "$addToSet":
@@ -262,7 +269,7 @@ def _compile_pull(parts: tuple[str, ...], arg: Any, config: Config) -> _Step:
         if not found:
             return
         if not isinstance(current, list):
-            raise ValidationError(f"$pull on non-list field {'.'.join(parts)!r}")
+            raise ValidationError(f"$pull on non-list field {_shown(parts)}")
         _set(doc, parts, [e for e in current if not matches(e)])
 
     return pull
@@ -331,7 +338,7 @@ def _pad(array: list[Any], index: int, parts: tuple[str, ...]) -> None:
     missing = index + 1 - len(array)
     if missing > MAX_PADDING + 1:
         raise ResourceLimitExceeded(
-            f"{'.'.join(parts)!r} is too far past the end of the array: an update may add at "
+            f"{_shown(parts)} is too far past the end of the array: an update may add at "
             f"most {MAX_PADDING} empty positions"
         )
     array.extend([None] * missing)
@@ -339,6 +346,6 @@ def _pad(array: list[Any], index: int, parts: tuple[str, ...]) -> None:
 
 def _blocked(parts: tuple[str, ...], i: int) -> ValidationError:
     return ValidationError(
-        f"cannot update {'.'.join(parts)!r}: {'.'.join(parts[:i]) or 'record'!r} "
+        f"cannot update {_shown(parts)}: {_shown(parts[:i]) if i else 'the record'} "
         "is not a dict or list"
     )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from ..errors import AlreadyExistsError, CollectionNotFound, DatabaseNotFound
+from ..errors import AlreadyExistsError, CollectionNotFound, DatabaseNotFound, shown
 from ..names import validate_collection_name, validate_database_name
 from ..storage import Snapshot, WriteBatch
 from . import _catalog
@@ -92,9 +92,9 @@ class Database:
         def op(view: Snapshot, batch: WriteBatch) -> None:
             meta = _catalog.get_db(view, self._name)
             if meta is None:
-                raise DatabaseNotFound(f"database {self._name!r} does not exist")
+                raise DatabaseNotFound(f"database {shown(self._name)} does not exist")
             if _catalog.get_db(view, new_name) is not None:
-                raise AlreadyExistsError(f"database {new_name!r} already exists")
+                raise AlreadyExistsError(f"database {shown(new_name)} already exists")
             for coll in _catalog.list_colls(view, self._name):
                 _catalog.delete_coll(batch, self._name, coll["name"])
                 _catalog.put_coll(batch, new_name, coll["name"], coll)

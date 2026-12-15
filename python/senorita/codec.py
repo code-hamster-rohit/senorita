@@ -17,7 +17,13 @@ from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any, Literal
 
-from .errors import CorruptionError, IncompatibleFormatError, ResourceLimitExceeded, ValidationError
+from .errors import (
+    CorruptionError,
+    IncompatibleFormatError,
+    ResourceLimitExceeded,
+    ValidationError,
+    shown,
+)
 
 __all__ = ["FORMAT_VERSION", "decode_record", "encode_record", "to_utc_micros"]
 
@@ -57,7 +63,7 @@ def to_utc_micros(value: _dt.datetime, naive: NaivePolicy) -> int:
     if value.tzinfo is None or value.utcoffset() is None:
         if naive == "reject":
             raise ValidationError(
-                f"naive datetime {value!r} has no timezone; use an aware datetime "
+                "a naive datetime has no timezone; use an aware datetime "
                 "(e.g. datetime.now(UTC)) or set naive_datetime='utc'"
             )
         value = value.replace(tzinfo=UTC)
@@ -77,13 +83,22 @@ _LAST_MICROS = to_utc_micros(_dt.datetime.max, "utc")
 def check_field_name(name: object) -> str:
     """Field names: non-empty str, no leading ``$``, no ``.``, no NUL."""
     if not isinstance(name, str):
-        raise ValidationError(f"field names must be str, got {type(name).__name__}: {name!r}")
+        raise ValidationError(f"field names must be str, got {type(name).__name__}")
     if not name or name.startswith("$") or "." in name or "\x00" in name:
         raise ValidationError(
-            f"invalid field name {name!r}: must be non-empty, must not start with '$' "
+            f"invalid field name {shown(name)}: must be non-empty, must not start with '$' "
             "and must not contain '.' or NUL"
         )
     return name
+
+
+def to_utf8(text: str) -> bytes:
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:  # its message and attributes hold the text
+        raise ValidationError(
+            "text holds half of a surrogate pair, which is not valid Unicode"
+        ) from None
 
 
 class _Encoder:
@@ -122,11 +137,7 @@ class _Encoder:
             out.append(T_FLOAT)
             out += _F64.pack(v)
         elif isinstance(v, str):
-            try:
-                data = v.encode("utf-8")
-            except UnicodeEncodeError as exc:
-                raise ValidationError(f"string is not valid Unicode text: {exc}") from None
-            self._text(T_STR, data)
+            self._text(T_STR, to_utf8(v))
         elif isinstance(v, (bytes, bytearray, memoryview)):
             self._text(T_BYTES, bytes(v))
         elif isinstance(v, Mapping):
@@ -137,9 +148,10 @@ class _Encoder:
                 if self.check_names:
                     check_field_name(key)
                 elif not isinstance(key, str):
-                    raise ValidationError(f"keys must be str, got {key!r}")
-                self.out += _U32.pack(len(key.encode("utf-8")))
-                self.out += key.encode("utf-8")
+                    raise ValidationError(f"keys must be str, got {type(key).__name__}")
+                data = to_utf8(key)
+                self.out += _U32.pack(len(data))
+                self.out += data
                 self.value(item, depth + 1)
         elif isinstance(v, (list, tuple)):
             self._enter(depth)

@@ -1,6 +1,6 @@
 # M4 design: security for embedded applications
 
-**Status:** steps 1 (operator injection) and 2 (limits) are implemented; the rest is design. Written 2026-12-15 from the code at the end of M3 (0499c0f). "As built" notes record where an implemented step refined the design.
+**Status:** steps 1 (operator injection), 2 (limits) and 3 (redaction) are implemented; the rest is design. Written 2026-12-15 from the code at the end of M3 (0499c0f). "As built" notes record where an implemented step refined the design.
 
 Read this with readme sections 6.7, 8.12, 10.5 and 14.
 
@@ -183,6 +183,13 @@ Applications log exceptions, so messages must not carry data. Today `DuplicateKe
 - **`Literal`, `Trusted`, `F` conditions and `Encryption`** hide their contents in `repr`.
 - **Logs:** Senorita logs nothing today. The slow-query log in M5 must follow the same rule.
 - **Test:** a suite plants a marker value, drives every error path, and fails if the marker appears in the message, the arguments or a chained exception.
+
+**As built (step 3):**
+
+- **`shown()` in `errors.py`** writes every name in a message: quoted, escaped and cut to 80 characters, because a name can come from outside too, as a key in a client's JSON. A value shows only its type.
+- **A check reads the library's own source** and fails if an error message contains a raw `{value!r}`, so a message added later cannot bring the problem back.
+- **Duplicates in one `insert_many`** are reported by position ("records 3 and 7"), which helps more than the value did. Errors for a bad regular expression still give the reason ("unclosed group"), but no longer quote the pattern.
+- **Some errors were not ours at all:** a number out of range in `$inc`, `$divide` or `$sum`, and a field name with half of a surrogate pair, raised bare Python exceptions, some of which carry the value. They are `ValidationError` now.
 
 ## 6. Encryption at rest
 

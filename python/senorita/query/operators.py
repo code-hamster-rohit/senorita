@@ -21,11 +21,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ..errors import ValidationError
+from ..errors import ValidationError, shown
 
 __all__ = ["Literal", "Trusted", "literal", "operators_in", "trusted", "unwrap"]
-
-_SHOWN = 32  # characters of an operator's name in an error: it may be outside input
 
 
 class Literal:
@@ -43,7 +41,7 @@ class Literal:
         self.value = unwrap(value)
 
     def __repr__(self) -> str:
-        return f"literal({self.value!r})"
+        return "literal(...)"  # the value may be personal data or a secret
 
 
 def literal(value: Any) -> Literal:
@@ -111,14 +109,13 @@ def operators_in(
     names = [name for name in value if _is_op(name)]
     if not names:
         return None
-    where = f"{position} {'.'.join(path)!r}"
+    where = f"{position} {shown('.'.join(path))}"
     if len(names) < len(value):
         raise ValidationError(f"{where}: cannot mix operators and field names in one dict")
     if strict:
-        name = names[0] if len(names[0]) <= _SHOWN else names[0][:_SHOWN] + "..."
         raise ValidationError(
-            f"{where}: the operator {name!r} is refused in a plain dict, which may be outside "
-            "input. If your code wrote it, use F or trusted({...}). If it is input, check its "
-            "type or wrap it in literal(). (strict_values = false accepts plain operators.)"
+            f"{where}: the operator {shown(names[0])} is refused in a plain dict, which may be "
+            "outside input. If your code wrote it, use F or trusted({...}). If it is input, check "
+            "its type or wrap it in literal(). (strict_values = false accepts plain operators.)"
         )
     return value
