@@ -2,7 +2,7 @@
 
 > A modular, lightweight, secure NoSQL database library for Python. It **creates** local databases and **manages** them for their whole life. You can embed it in your application like SQLite or run it as a small server.
 
-**Status:** milestones **M0 to M4 are implemented**: the synchronous and `asyncio` APIs for cluster, database, collection and record, on two engines, with multi-record ACID transactions (snapshot isolation), group commit and a relaxed durability mode, secondary indexes, a query planner, aggregation, encryption at rest, protection against operator injection (see the [security guide](docs/security.md)), NDJSON import/export and [benchmarks](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
+**Status:** milestones **M0 to M5 are implemented**: the synchronous and `asyncio` APIs for cluster, database, collection and record, on two engines, with multi-record ACID transactions (snapshot isolation), group commit and a relaxed durability mode, secondary indexes, a query planner, aggregation, encryption at rest, protection against operator injection (see the [security guide](docs/security.md)), online backups with restore to any moment, integrity checks, repair and salvage, compaction, records that expire, metrics, logs and migrations (see the [operations guide](docs/operations.md)), NDJSON import/export and [benchmarks](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
 
 > **Current limits:** one writing process per cluster (others get `ClusterLockedError`). One write batch or transaction can touch at most `cache_size` worth of pages. A transaction lives at most `max_txn_duration` (60 s by default), and a cursor expires after `cursor_idle_timeout` (10 min by default) without being read. An operation that looks for records may run for `query_timeout` (30 s by default), and a sort may hold `sort_memory_limit` (100 MiB). A durable commit waits for a disk sync, which commits from other threads share (group commit), so one thread's small writes go faster batched with `insert_many` or a transaction, or with `durability="relaxed"`. Queries run in Python, so they are several times slower than SQLite today, and the async API adds a thread hop to every operation, about 0.17 ms on the benchmark machine (see the benchmarks).
 
@@ -393,12 +393,22 @@ orders = client["shop"]["orders"]  # same API as embedded mode
 ### Backup, restore and maintenance
 
 ```python
-cluster.backup("./backups/full-2026-12-10")  # online and consistent; writes keep flowing
-cluster.backup(
-    "./backups/incr-2026-12-11", incremental=True
-)  # only pages changed since the last backup
-senorita.restore("./backups/full-2026-12-10", "./restored", verify=True)
+cluster.backup("E:/backups/2026-12-10")  # online and consistent; writes keep flowing
+cluster.backup("E:/backups/2026-12-11", incremental=True)  # only what changed since
+senorita.verify_backup("E:/backups/2026-12-11", drill=True)  # restore it once, and check all of it
+
+# The newest state, or with until= any moment since the first backup
+senorita.restore(
+    "E:/backups", "./restored", archive="E:/archive", until="2026-12-11T10:14:00+05:30"
+)
+
+cluster.check(deep=True)  # every page, index and record
+cluster.repair()  # whatever can be fixed without losing anything
+cluster.compact()  # make the data file smaller, online
+cluster.health(), cluster.metrics(), cluster.doctor()
 ```
+
+The [operations guide](docs/operations.md) explains all of it, with a schedule, restore drills and what to watch. The command line comes later (M8+):
 
 ```bash
 senorita shell ./data                    # interactive REPL
@@ -596,7 +606,7 @@ The **VFS (virtual file system) layer** is small but essential. Every disk opera
 
 ### 7.2 On-disk layout
 
-> **Layout today:** `data.sdb` (all pages: catalog, collections and a directory of trees), `wal/*.wal`, `LOCK` and `LOCK.owner`, plus an optional `senorita.toml`. An encrypted cluster also has `KEYS`, its keys in encrypted form, and a second copy, `KEYS.bak`. The per-database files, keys and audit directories below are the target layout for later milestones.
+> **Layout today:** `data.sdb` (all pages: catalog, collections and a directory of trees), `wal/*.wal`, `LOCK` and `LOCK.owner`, plus an optional `senorita.toml`. An encrypted cluster also has `KEYS`, its keys in encrypted form, and a second copy, `KEYS.bak`. While a cluster is being created, its data file is called `data.sdb.new`, so one that was interrupted is never mistaken for a whole one. The per-database files, keys and audit directories below are the target layout for later milestones.
 
 ```
 data/                              one cluster
@@ -782,7 +792,9 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 1. Note the current end of the WAL as the checkpoint LSN.
 2. Write every dirty page to the data file and sync it. (M1 does this in the foreground; a background, rate-limited checkpointer comes later.)
 3. Write the checkpoint LSN to **two alternating meta pages**, each with a checksum and a counter. At startup, the valid meta page with the highest counter wins. This makes the meta-page update atomic without relying on atomic sector writes.
-4. Start a fresh WAL segment and delete the older ones. Later milestones keep segments that backups, PITR or replicas still need.
+4. Start a fresh WAL segment and delete the older ones, except those that a running backup or the log archive still needs.
+
+> **Status (M5):** a checkpoint runs once the log has `checkpoint_wal_size`, or `checkpoint_interval` (5 minutes) after the last one if something was written. One that fails does not fail the commit that started it, because the log has everything: it shows in `health()` and is tried again. If *syncing the data file* fails, no checkpoint runs any more until the cluster is opened again: the next one would "succeed" and delete the log that can repair the file.
 
 **Recovery**
 1. Read the meta pages and find the last checkpoint LSN.
@@ -1044,6 +1056,8 @@ Pages and WAL records (later also temp spill files and backups)
 
 > **Status (M2):** NDJSON import and export are implemented: `collection.export_ndjson(path_or_file, filter=None)` and `collection.import_ndjson(path_or_file, batch_size=1000, mode="insert" | "replace", start_line=1)`, with the extended JSON in `senorita.ejson` (`$date`, `$dateOnly`, `$decimal`, `$binary`, `$uuid`, `$bigint`, `$float`). Exports stream in `_id` order with constant memory and are written to `<path>.partial`, then renamed, so a failed export never leaves a truncated file. Imports go in atomic batches; an error names the line and the `start_line` that resumes. An export running alongside writes sees each record exactly once but is not a point-in-time copy; that is what the backups below are for. The CLI commands come later (M8+).
 
+> **Status (M5):** backups, restore, point-in-time recovery, verification, drills and pruning are implemented as `cluster.backup()`, `senorita.restore()`, `verify_backup()`, `list_backups()` and `prune_backups()`; [docs/operations.md](docs/operations.md) shows how to use them, and the [design](docs/design/m5-reliability.md) how they work. Two things differ from the table: a backup does not need a snapshot, because the copied pages plus the log are what a crash leaves behind, and recovery makes one state of them; and an incremental one copies what changed since the *checkpoint* of the backup it builds on. The binary dump comes later.
+
 | Kind | How it works | Use it for |
 |---|---|---|
 | **Online physical backup** | Pin a snapshot, copy the data files page by page through the buffer pool, and copy the WAL from the checkpoint up to the snapshot. Writes continue throughout. | Fast full backups and restores |
@@ -1074,6 +1088,8 @@ Build this only after the single-node engine is rock solid.
 Test replication with network partitions, clock skew and process pauses, in the style of Jepsen (section 11).
 
 ### 8.16 Observability
+
+> **Status (M5):** `cluster.metrics()` and `metrics_text()` (for Prometheus), structured logs through `logging` with `senorita.JsonFormatter` and the context variable `senorita.request_id`, the log of slow operations (`senorita.slow`: the plan and the shape of the filter, but no values), `cluster.health()` and `cluster.doctor()` are implemented. Numbers per collection, connections and tracing come later. See [docs/operations.md](docs/operations.md).
 
 - **Metrics** (`cluster.stats()`, Prometheus `/metrics` in server mode):
   - throughput per operation type;
@@ -1359,7 +1375,7 @@ On 2026-12-14 the order after M3 changed to put the embedded library first: secu
 | **M2: Queries and indexes** | Filter and update operators, projection, sort, limit, keyset cursors, secondary, compound and unique indexes, rule-based planner, `explain()`, core aggregation stages, NDJSON import and export | Query-semantics suite (and optional MongoDB differential tests) green; first benchmark baseline published |
 | **M3: Transactions, MVCC, async** | Snapshot isolation, OCC, commit sequencer, vacuum, metadata locks, `run_transaction`, the full async API, cancellation safety, backpressure | Concurrent model tests and stress tests show no anomalies; async suite clean in asyncio debug mode |
 | **M4: Security for embedded apps** | Operator-injection protection; encryption at rest (pages and WAL) with envelope keys from the Windows keyring, a passphrase or an environment variable, and key rotation; resource limits; secret redaction in logs and errors | Injection test suite green; crash, recovery and model tests pass with encryption on; no stored or queried value appears in an error message. Design: [docs/design/m4-security.md](docs/design/m4-security.md) |
-| **M5: Reliability and operations** | Online and incremental backup with verification, restore, point-in-time recovery, `check`, `repair` and `salvage`, compaction, TTL collections, read-only degradation on disk full or corruption, background scrubbing, migrations, observability (metrics, structured and slow-query logs) and deployment checks (`doctor`), all as Python APIs. Backups of an encrypted cluster are encrypted | Automated restore drills in CI; repair and salvage recover data in damaged-file tests; soak test passes |
+| **M5: Reliability and operations** | Online and incremental backup with verification, restore, point-in-time recovery, `check`, `repair` and `salvage`, compaction, TTL collections, read-only degradation on disk full or corruption, background scrubbing, migrations, observability (metrics, structured and slow-query logs) and deployment checks (`doctor`), all as Python APIs. Backups of an encrypted cluster are encrypted | Automated restore drills in CI; repair and salvage recover data in damaged-file tests; soak test passes. Design: [docs/design/m5-reliability.md](docs/design/m5-reliability.md) |
 | **M6: Speed** | Per-record work in Rust (decoding, filters, projection), fast paths for `_id` reads and other simple operations, cached and cost-based query plans, smaller WAL records (changed bytes instead of whole pages), the async API's faster path without a thread hop per operation (section 8.8), allocator and PGO builds | The section 9.4 targets met; benchmarks against SQLite and MongoDB at equal durability published |
 | **M7: v1.0** | Complete docs, including a FastAPI integration guide; API and file-format freeze with an upgrade path; semantic versioning and a long-term-support policy; signed Windows wheels; a long fuzzing run over every parser of untrusted bytes, once the formats are final; then a full review and new benchmarks, the cost of encryption included | Every "industry-ready" box in section 1 is checked; fuzzing clean for the agreed time |
 | **M8+: Later** | Server mode (wire protocol, TLS 1.3, sessions, IP access list, rate limits, a connection-pooling client, `/metrics`, `/health` and `/ready`), users (Argon2id) and roles (RBAC), the audit log, and the `senorita` CLI and shell; then the LSM engine, `serializable` isolation, ODM extras, full-text search, vector search, change streams, replication and Raft failover, record-level security, client-side field encryption, and drivers for other languages | Each feature ships with its own design record (ADR) and test plan; server mode also needs protocol fuzzing, a load test that reaches the targets and a completed hardening checklist |
@@ -1377,14 +1393,19 @@ Precedence (highest first): **arguments in code → environment variables (`SENO
 engine = "auto"                  # "auto" (memory without a path, btree with one) | "memory" | "btree" | "lsm" (Later)
 page_size = "16KiB"              # fixed when the cluster is created
 cache_size = "64MiB"             # also the most one write batch can touch
+min_free_space = "256MiB"        # with less left on the disk, the cluster is read-only until there is room
+scrub_interval = "7d"            # read every page from the disk once in this time; inf turns it off
 compression = "lz4"              # "none" | "lz4" | "zstd"
 
 [durability]
 mode = "group"                   # "group" | "relaxed"
 sync_interval = "100ms"          # relaxed mode: how often the log is synced
 wal_segment_size = "64MiB"
-checkpoint_interval = "60s"
+checkpoint_interval = "5m"       # if something was written; inf: only by size
 checkpoint_wal_size = "1GiB"     # also checkpoint when this much WAL has accumulated
+
+[backup]
+# wal_archive = "E:/archive"     # unset by default; a copy of the log, for restoring to any moment
 
 [transactions]
 isolation = "snapshot"           # "snapshot" | "serializable" (Later)
@@ -1433,10 +1454,10 @@ deny = []
 trusted_proxies = []
 
 [observability]
-metrics_bind = "127.0.0.1:9707"
-slow_query_threshold = "100ms"
-log_format = "json"
-redact_literals = true
+slow_query_threshold = "100ms"   # log operations that take this long; inf: none
+redact_literals = true           # without the values of their filters
+metrics_bind = "127.0.0.1:9707"  # server mode
+log_format = "json"              # server mode; a library leaves that to the application
 ```
 
 ---
@@ -1467,7 +1488,7 @@ SenoritaError
 |   `-- TransactionExpired
 |-- ResourceLimitExceeded                   quotas, size, depth, query time, Overloaded
 |-- ClusterLockedError                      another process owns the cluster
-|-- ReadOnlyError                           read-only open, disk full or degraded mode
+|-- ReadOnlyError                           disk full, damage or a failed sync: see cluster.health()
 `-- StorageError
     |-- DiskFullError
     |-- CorruptionError                     never silently ignored
