@@ -69,6 +69,11 @@ def _from_utc_micros(micros: int) -> _dt.datetime:
     return _EPOCH + _dt.timedelta(microseconds=micros)
 
 
+#: What a datetime can hold, in UTC. One in another timezone can lie outside.
+_FIRST_MICROS = to_utc_micros(_dt.datetime.min, "utc")
+_LAST_MICROS = to_utc_micros(_dt.datetime.max, "utc")
+
+
 def check_field_name(name: object) -> str:
     """Field names: non-empty str, no leading ``$``, no ``.``, no NUL."""
     if not isinstance(name, str):
@@ -143,8 +148,14 @@ class _Encoder:
             for item in v:
                 self.value(item, depth + 1)
         elif isinstance(v, _dt.datetime):
+            micros = to_utc_micros(v, self.naive)
+            if not _FIRST_MICROS <= micros <= _LAST_MICROS:
+                # Stored, it could never be read back, nor could its record.
+                raise ValidationError(
+                    "a datetime is out of range: in UTC it is before year 1 or after year 9999"
+                )
             out.append(T_DATETIME)
-            out += _I64.pack(to_utc_micros(v, self.naive))
+            out += _I64.pack(micros)
         elif isinstance(v, _dt.date):
             out.append(T_DATE)
             out += _I32.pack(v.toordinal())

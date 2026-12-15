@@ -9,6 +9,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from senorita import F
 from senorita.codec import FORMAT_VERSION, decode_record, encode_record
 from senorita.errors import (
     CorruptionError,
@@ -16,6 +17,7 @@ from senorita.errors import (
     ResourceLimitExceeded,
     ValidationError,
 )
+from senorita.query import compile_filter
 
 field_names = st.text(min_size=1, max_size=12).filter(
     lambda s: not s.startswith("$") and "." not in s and "\x00" not in s
@@ -157,3 +159,32 @@ def test_truncation_is_detected(record: dict[str, Any], data: st.DataObject) -> 
     if cut is not None:
         with pytest.raises(CorruptionError):
             decode_record(raw[:cut])
+
+
+@given(
+    when=st.datetimes(
+        timezones=st.builds(
+            dt.timezone, st.timedeltas(dt.timedelta(hours=-23), dt.timedelta(hours=23))
+        )
+    )
+    | st.builds(
+        lambda naive, hours: naive.replace(tzinfo=dt.timezone(dt.timedelta(hours=hours))),
+        st.sampled_from([dt.datetime.min, dt.datetime.max]),
+        st.integers(-23, 23),
+    )
+)
+def test_every_datetime_that_is_stored_can_be_read_back(when: dt.datetime) -> None:
+    """``9999-12-31T23:59-05:00`` is in the year 10000 in UTC. It used to be
+    stored, and then every query that met the record failed."""
+    try:
+        raw = encode_record({"_id": 1, "t": when})
+    except ValidationError:  # refused only if UTC really has no such datetime
+        with pytest.raises(OverflowError):
+            when.astimezone(dt.UTC)
+    else:
+        assert decode_record(raw) == {"_id": 1, "t": when}
+
+
+def test_a_filter_may_compare_with_a_datetime_out_of_range() -> None:
+    end = dt.datetime.max.replace(tzinfo=dt.timezone(dt.timedelta(hours=-5)))
+    assert compile_filter(F.t <= end)({"t": dt.datetime(2026, 1, 1, tzinfo=dt.UTC)})
