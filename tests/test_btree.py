@@ -244,7 +244,13 @@ def test_killed_processes_never_lose_acknowledged_writes(tmp_path: Path, mode: s
 
 @pytest.mark.parametrize(
     ("durability", "mode"),
-    [("group", "plain"), ("relaxed", "plain"), ("relaxed", "encrypted"), ("group", "rotating")],
+    [
+        ("group", "plain"),
+        ("relaxed", "plain"),
+        ("relaxed", "encrypted"),
+        ("group", "rotating"),
+        ("group", "compacting"),
+    ],
 )
 def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes(
     tmp_path: Path, durability: str, mode: str
@@ -254,7 +260,7 @@ def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes
     lose no acknowledged write either way: a relaxed commit returns only once
     its record is in the operating system's file cache, which outlives the
     process (only a power loss could take it). "rotating": meanwhile, the data
-    key changes again and again."""
+    key changes again and again. "compacting": the file gets smaller."""
     rounds = int(os.environ.get("SENORITA_KILL_ROUNDS", "6"))
     threads = 4
     path = tmp_path / "c"
@@ -279,8 +285,8 @@ def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes
         acked.update(int(line) for line in rest.split())
         assert acked, f"round {round_no}: the worker never wrote ({err[-500:]})"
 
-        with open_disk(path, encrypted=mode != "plain") as cluster:
-            assert cluster.check()["ok"]
+        with open_disk(path, encrypted=mode in ("encrypted", "rotating")) as cluster:
+            assert cluster.check(deep=True)["ok"]
             records = cluster["crash"]["records"]
             found = records.find(F._id >= first, projection={"_id": 1})
             present = {d["_id"] for d in found}
