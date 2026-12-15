@@ -40,6 +40,8 @@ _POSITIVE_FIELDS = (
     "max_regex_length",
 )
 _DURABILITY_MODES = ("group", "relaxed")
+CIPHERS = ("aes-256-gcm", "xchacha20-poly1305")
+KEY_PROVIDERS = ("keyring", "passphrase", "env")
 _NAIVE_POLICIES = ("reject", "utc")
 _MAX_DEPTH_CAP = 500  # keeps recursive encoders well inside Python's recursion limit
 
@@ -141,6 +143,8 @@ _SCHEMA: dict[tuple[str, str], tuple[str, Callable[[Any], Any]]] = {
     ("limits", "max_regex_length"): ("max_regex_length", _parse_int),
     ("data", "naive_datetime"): ("naive_datetime", _parse_str),
     ("security", "strict_values"): ("strict_values", _parse_bool),
+    ("security", "encryption"): ("encryption", _parse_str),
+    ("security", "key_provider"): ("key_provider", _parse_str),
 }
 
 
@@ -194,6 +198,13 @@ class Config:
     #: stand, so outside input cannot become an operator. Code that means them
     #: uses ``F`` or ``trusted()``. ``False`` accepts plain operator dicts.
     strict_values: bool = True
+    #: ``"auto"``: a cluster is encrypted if a key provider is set. ``"none"``: it
+    #: never is. A cipher's name: it must be, with that cipher if it is new.
+    encryption: str = "auto"
+    #: What opens an encrypted cluster: ``"keyring"`` (this Windows account) or
+    #: ``"env"`` (``SENORITA_MASTER_KEY``). ``senorita.Encryption`` in code offers
+    #: more, and wins.
+    key_provider: str | None = None
 
     def __post_init__(self) -> None:
         if self.engine not in ENGINES:
@@ -242,6 +253,14 @@ class Config:
             raise ConfigurationError(f"naive_datetime must be one of {_NAIVE_POLICIES}")
         if not isinstance(self.strict_values, bool):  # "false" would count as true
             raise ConfigurationError("strict_values must be True or False")
+        if self.encryption not in ("auto", "none", *CIPHERS):
+            # Without the value: it may be a passphrase in the wrong place.
+            raise ConfigurationError(
+                f"encryption must be one of auto, none, {', '.join(CIPHERS)}, or a "
+                "senorita.Encryption(...) in code"
+            )
+        if self.key_provider is not None and self.key_provider not in KEY_PROVIDERS:
+            raise ConfigurationError(f"key_provider must be one of {', '.join(KEY_PROVIDERS)}")
 
     @classmethod
     def load(

@@ -25,6 +25,13 @@ from ..names import validate_database_name
 from ..storage import MemoryEngine, Snapshot, StorageEngine, TreeId, WriteBatch
 from . import _catalog
 from .database import Database
+from .encryption import (
+    ClusterEncryption,
+    Encryption,
+    NoRecoveryKeyWarning,
+    UnencryptedClusterWarning,
+    resolve,
+)
 from .transaction import AutoCommit, Transaction, _backoff, _expired_message, _Gate
 
 __all__ = ["CloudSyncWarning", "Cluster", "open_cluster"]
@@ -59,11 +66,19 @@ def _cloud_sync_root(path: Path) -> Path | None:
     return None
 
 
+def _may_exist(name: str) -> bool:
+    """Whether a file of this name may be in a directory before a cluster is
+    created there: settings, a lock file, and the key file (or its copies) if
+    a crash interrupted creating the cluster."""
+    return name == CONFIG_FILE or name.partition(".")[0] in ("LOCK", "KEYS")
+
+
 def open_cluster(
     path: str | os.PathLike[str] | None = None,
     *,
     create: bool = False,
     config: Config | None = None,
+    encryption: Encryption | str | None = None,
     **overrides: Any,
 ) -> Cluster:
     """Open a cluster.
@@ -76,7 +91,14 @@ def open_cluster(
     Configuration: ``config`` if given, otherwise ``<path>/senorita.toml`` (if
     present), environment variables (``SENORITA_<SECTION>__<KEY>``) and
     defaults; keyword overrides win.
+
+    ``encryption`` is an :class:`~senorita.Encryption`, which opens an encrypted
+    cluster and encrypts a new one, or a value of the setting of that name:
+    ``"none"`` says that a new cluster need not be encrypted.
     """
+    given = encryption if isinstance(encryption, Encryption) else None
+    if given is None and encryption is not None:
+        overrides["encryption"] = encryption
     in_memory = path is None or os.fspath(path) == MEMORY_PATH
     if config is not None:
         cfg = config.with_overrides(**overrides)
@@ -91,19 +113,22 @@ def open_cluster(
     if in_memory:
         if cfg.engine == "btree":
             raise ConfigurationError("the btree engine needs a directory: senorita.open('./data')")
+        if given is not None:
+            raise ConfigurationError("a cluster in memory has no files to encrypt")
         return Cluster(MemoryEngine(), cfg)
 
     if cfg.engine == "memory":
         raise ConfigurationError("engine='memory' keeps nothing on disk; open it without a path")
     directory = Path(os.fspath(path))  # type: ignore[arg-type]
-    if not (directory / DATA_FILE).exists():
+    key = resolve(cfg, given)
+    new = not (directory / DATA_FILE).exists()
+    if new:
         if not create:
             raise ConfigurationError(
                 f"no Senorita cluster at {directory}; pass create=True to create one"
             )
-        if directory.exists() and (
-            not directory.is_dir()
-            or any(p.name not in (CONFIG_FILE, "LOCK", "LOCK.owner") for p in directory.iterdir())
+        if directory.exists() and not (
+            directory.is_dir() and all(_may_exist(p.name) for p in directory.iterdir())
         ):
             raise ConfigurationError(
                 f"{directory} already exists and is not an empty directory or a Senorita "
@@ -120,7 +145,36 @@ def open_cluster(
         )
     from ..storage.btree import BTreeEngine
 
-    return Cluster(BTreeEngine(directory, create=create, config=cfg), cfg)
+    if new:
+        if key is None and cfg.encryption == "auto":
+            warnings.warn(
+                f"the new cluster at {directory} is not encrypted: whoever gets its files can "
+                "read them. Pass encryption=senorita.Encryption('keyring') to encrypt it, or "
+                "encryption='none' if that is fine",
+                UnencryptedClusterWarning,
+                stacklevel=2,
+            )
+        if not directory.exists():
+            directory.parent.mkdir(parents=True, exist_ok=True)
+            # On Windows, 0o700 gives access to this account, the system and
+            # administrators only. An existing directory keeps its permissions.
+            directory.mkdir(0o700, exist_ok=True)
+    cluster = Cluster(BTreeEngine(directory, create=create, config=cfg, encryption=key), cfg, key)
+    if key is not None and key.key_provider == "keyring":
+        try:
+            if not cluster.encryption.status()["recovery_key"]:
+                warnings.warn(
+                    f"the cluster at {directory} opens only for this Windows account on this "
+                    "machine. Without either, its data is lost. Call "
+                    "cluster.encryption.create_recovery_key() once, and keep the key it returns "
+                    "somewhere else",
+                    NoRecoveryKeyWarning,
+                    stacklevel=2,
+                )
+        except BaseException:  # the program turns warnings into errors
+            cluster.close()
+            raise
+    return cluster
 
 
 class Cluster:
@@ -132,9 +186,12 @@ class Cluster:
     one atomic unit with snapshot isolation.
     """
 
-    def __init__(self, engine: StorageEngine, config: Config) -> None:
+    def __init__(
+        self, engine: StorageEngine, config: Config, encryption: Encryption | None = None
+    ) -> None:
         self._engine = engine
         self._config = config
+        self._encryption = ClusterEncryption(self, encryption)
         self._gate = _Gate()
         self._auto = AutoCommit(self)
         # Every snapshot handed out, with its lease: the maintenance thread
@@ -157,6 +214,11 @@ class Cluster:
     @property
     def closed(self) -> bool:
         return self._engine.closed
+
+    @property
+    def encryption(self) -> ClusterEncryption:
+        """Encryption at rest: its state, the recovery key and changing keys."""
+        return self._encryption
 
     def database(self, name: str) -> Database:
         """A handle to a database. It is created on first write if it does not exist."""
@@ -327,7 +389,8 @@ class Cluster:
     def _maintain(self) -> None:
         """One round of upkeep (the maintenance thread calls it): expire the
         snapshots that stayed open too long (see ``_Lease``), then vacuum a
-        little if there were commits since the last complete pass."""
+        little if there were commits since the last complete pass, and go on
+        with a change of the data key that was interrupted."""
         now = time.monotonic()
         for snapshot, lease in self._open_snapshots():
             message = lease.tick(now, self._config)
@@ -338,6 +401,7 @@ class Cluster:
             commits = self._commits
             if self._engine.vacuum_step(_VACUUM_BUDGET):
                 self._vacuumed_at = commits
+        self._encryption._go_on(_REENCRYPT_SECONDS)
 
     def _ensure_collection(self, view: Snapshot, batch: WriteBatch, db: str, coll: str) -> TreeId:
         """Tree of ``db.coll``; adds catalog entries to ``batch`` when it does not exist yet."""
@@ -355,6 +419,8 @@ class Cluster:
 _VACUUM_BUDGET = 10_000
 #: Seconds between maintenance rounds.
 _MAINTENANCE_INTERVAL = 0.5
+#: Seconds one round may spend on a change of the data key.
+_REENCRYPT_SECONDS = 0.25
 
 LeaseKind = Literal["operation", "cursor", "transaction"]
 

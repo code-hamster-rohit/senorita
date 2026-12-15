@@ -13,16 +13,18 @@ import pytest
 import senorita
 from senorita import F, _core
 
-from .conftest import DISK_CONFIG
+from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
 
 
-def open_disk(path: Path, *, create: bool = False) -> senorita.Cluster:
-    return senorita.open(path, create=create, config=DISK_CONFIG)
+def open_disk(path: Path, *, create: bool = False, encrypted: bool = False) -> senorita.Cluster:
+    config = ENCRYPTED_CONFIG if encrypted else DISK_CONFIG
+    return senorita.open(path, create=create, config=config)
 
 
-def test_data_survives_close_and_reopen(tmp_path: Path) -> None:
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_data_survives_close_and_reopen(tmp_path: Path, encrypted: bool) -> None:
     path = tmp_path / "c"
-    with open_disk(path, create=True) as cluster:
+    with open_disk(path, create=True, encrypted=encrypted) as cluster:
         products = cluster["shop"]["products"]
         products.insert_many(
             [{"_id": i, "name": f"p{i}", "tags": ["x"] * (i % 3)} for i in range(500)]
@@ -30,7 +32,7 @@ def test_data_survives_close_and_reopen(tmp_path: Path) -> None:
         products.update_many(F._id < 10, {"$set": {"sale": True}})
         products.delete_one({"_id": 499})
         cluster["crm"].create_collection("leads")
-    with open_disk(path) as cluster:
+    with open_disk(path, encrypted=encrypted) as cluster:
         assert cluster.list_databases() == ["crm", "shop"]
         assert cluster["crm"].list_collections() == ["leads"]
         products = cluster["shop"]["products"]
@@ -81,7 +83,7 @@ def test_config_file_in_the_cluster_directory(tmp_path: Path) -> None:
     (path / "senorita.toml").write_text(
         '[storage]\npage_size = "8KiB"\n[limits]\nmax_nesting_depth = 7\n', encoding="utf-8"
     )
-    with senorita.open(path, create=True) as cluster:
+    with senorita.open(path, create=True, encryption="none") as cluster:
         assert cluster.config.max_nesting_depth == 7
         assert cluster._engine.stats()["page_size"] == 8192  # type: ignore[attr-defined]
 
@@ -180,8 +182,10 @@ def test_core_engine_snapshots_conflicts_and_vacuum(tmp_path: Path) -> None:
     assert not engine.release(snap)
 
 
-def test_clusters_written_by_older_builds_are_refused(tmp_path: Path) -> None:
-    """Format 1 (M1 and M2 builds) stored plain keys; this build reads only format 2."""
+@pytest.mark.parametrize("version", [1, 2])
+def test_clusters_written_by_older_builds_are_refused(tmp_path: Path, version: int) -> None:
+    """Format 1 (M1 and M2) stored plain keys, and format 2 (M3) had no room in
+    its pages for encryption; this build reads only format 3."""
     path = tmp_path / "c"
     open_disk(path, create=True).close()
     page_size = DISK_CONFIG.page_size
@@ -189,7 +193,7 @@ def test_clusters_written_by_older_builds_are_refused(tmp_path: Path) -> None:
         for slot in range(2):  # both meta pages
             f.seek(slot * page_size)
             page = bytearray(f.read(page_size))
-            page[40:44] = (1).to_bytes(4, "little")  # body offset 8: format version
+            page[40:44] = version.to_bytes(4, "little")  # body offset 8: format version
             page[0:4] = _core.crc32c(bytes(page[4:])).to_bytes(4, "little")
             f.seek(slot * page_size)
             f.write(page)
@@ -200,7 +204,8 @@ def test_clusters_written_by_older_builds_are_refused(tmp_path: Path) -> None:
 WORKER = Path(__file__).with_name("crash_worker.py")
 
 
-def test_killed_processes_never_lose_acknowledged_writes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["plain", "encrypted"])
+def test_killed_processes_never_lose_acknowledged_writes(tmp_path: Path, mode: str) -> None:
     """Kill a writing process at random moments; every acknowledged insert must
     survive, and the store must pass its integrity check every time."""
     rounds = int(os.environ.get("SENORITA_KILL_ROUNDS", "6"))
@@ -209,7 +214,7 @@ def test_killed_processes_never_lose_acknowledged_writes(tmp_path: Path) -> None
     next_id = 0
     for round_no in range(rounds):
         proc = subprocess.Popen(
-            [sys.executable, str(WORKER), str(path), str(next_id)],
+            [sys.executable, str(WORKER), str(path), str(next_id), "1", "group", mode],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -228,7 +233,7 @@ def test_killed_processes_never_lose_acknowledged_writes(tmp_path: Path) -> None
             acked = int(line)  # printed before the kill: also acknowledged
         assert acked >= next_id, f"round {round_no}: the worker never wrote ({err[-500:]})"
 
-        with open_disk(path) as cluster:
+        with open_disk(path, encrypted=mode != "plain") as cluster:
             assert cluster.check()["ok"]
             records = cluster["crash"]["records"]
             ids = [d["_id"] for d in records.find(projection={"_id": 1})]
@@ -237,15 +242,19 @@ def test_killed_processes_never_lose_acknowledged_writes(tmp_path: Path) -> None
             next_id = len(ids)
 
 
-@pytest.mark.parametrize("durability", ["group", "relaxed"])
+@pytest.mark.parametrize(
+    ("durability", "mode"),
+    [("group", "plain"), ("relaxed", "plain"), ("relaxed", "encrypted"), ("group", "rotating")],
+)
 def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes(
-    tmp_path: Path, durability: str
+    tmp_path: Path, durability: str, mode: str
 ) -> None:
     """Four threads commit at once: with group commit they share log syncs,
     relaxed ones don't wait for a sync at all. A kill at a random moment must
     lose no acknowledged write either way: a relaxed commit returns only once
     its record is in the operating system's file cache, which outlives the
-    process (only a power loss could take it)."""
+    process (only a power loss could take it). "rotating": meanwhile, the data
+    key changes again and again."""
     rounds = int(os.environ.get("SENORITA_KILL_ROUNDS", "6"))
     threads = 4
     path = tmp_path / "c"
@@ -253,7 +262,7 @@ def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes
     for round_no in range(rounds):
         first = round_no * 1_000_000  # each round its own ids
         proc = subprocess.Popen(
-            [sys.executable, str(WORKER), str(path), str(first), str(threads), durability],
+            [sys.executable, str(WORKER), str(path), str(first), str(threads), durability, mode],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -270,7 +279,7 @@ def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes
         acked.update(int(line) for line in rest.split())
         assert acked, f"round {round_no}: the worker never wrote ({err[-500:]})"
 
-        with open_disk(path) as cluster:
+        with open_disk(path, encrypted=mode != "plain") as cluster:
             assert cluster.check()["ok"]
             records = cluster["crash"]["records"]
             found = records.find(F._id >= first, projection={"_id": 1})

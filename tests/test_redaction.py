@@ -222,6 +222,8 @@ def test_reprs_hide_values() -> None:
         F.a == MARKER,
         F.a.in_([MARKER]),
         Regex(MARKER),
+        senorita.Encryption("passphrase", passphrase=MARKER),
+        senorita.Encryption("env", recovery_key=MARKER),
     ):
         assert MARKER not in repr(value)
 

@@ -5,6 +5,8 @@ Layout of a cluster directory::
     <dir>/data.sdb     pages
     <dir>/wal/*.wal    write-ahead log
     <dir>/LOCK         held (OS lock) while a process has the cluster open
+    <dir>/KEYS         the keys of an encrypted cluster, themselves encrypted
+                       (and a second copy, KEYS.bak)
 
 The engine keeps versions of every key (MVCC). A snapshot registers its
 timestamp with the engine, and every read through it sees the database as of
@@ -22,12 +24,15 @@ import os
 import socket
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from .. import _core
 from ..config import Config
 from ..errors import InvalidOperation, TransactionExpired
 from .base import CHUNK_BYTES, COUNT_SLICE, Delete, DropTree, Entry, Put, TreeId, WriteBatch
+
+if TYPE_CHECKING:
+    from ..client.encryption import Encryption
 
 __all__ = ["BTreeEngine"]
 
@@ -124,7 +129,14 @@ class _Snapshot:
 class BTreeEngine:
     name = "btree"
 
-    def __init__(self, path: str | os.PathLike[str], *, create: bool, config: Config) -> None:
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        create: bool,
+        config: Config,
+        encryption: Encryption | None = None,
+    ) -> None:
         self.path = Path(path)
         # A commit keeps every page it writes in the cache, and the pages hold
         # at least what the batch writes. Twice, because an index entry that
@@ -140,7 +152,20 @@ class BTreeEngine:
             owner=f"pid {os.getpid()} on {socket.gethostname()}",
             durability=config.durability,
             sync_interval=config.sync_interval,
+            encryption=None
+            if encryption is None
+            else (
+                encryption.key_provider,
+                encryption._secret(),
+                encryption.recovery_key,
+                encryption.cipher,
+            ),
         )
+
+    @property
+    def core(self) -> _core.BTreeEngine:
+        """The engine itself, for what only clusters on disk have."""
+        return self._core
 
     @property
     def closed(self) -> bool:

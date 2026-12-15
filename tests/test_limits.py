@@ -219,7 +219,9 @@ def test_what_need_not_be_held_is_not_limited(small: senorita.Collection) -> Non
 
 def test_big_records_are_read_a_few_at_a_time(tmp_path: Path) -> None:
     blob = b"x" * 2**20
-    with senorita.open(tmp_path / "c", create=True, cache_size="64MiB") as cluster:
+    with senorita.open(
+        tmp_path / "c", create=True, cache_size="64MiB", encryption="none"
+    ) as cluster:
         coll = cluster["db"]["c"]
         for i in range(12):
             coll.insert_one({"_id": i, "g": 1, "blob": blob})

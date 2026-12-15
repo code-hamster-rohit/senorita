@@ -22,6 +22,7 @@ from senorita.client.aggregation import AggregationCursor
 from senorita.client.aio import (
     AsyncAggregationCursor,
     AsyncCluster,
+    AsyncClusterEncryption,
     AsyncCollection,
     AsyncCursor,
     AsyncDatabase,
@@ -29,21 +30,24 @@ from senorita.client.aio import (
     _Opening,
 )
 from senorita.client.cursor import Cursor
+from senorita.client.encryption import ClusterEncryption
 
 from ._async_bridge import blocked, run_in_debug_loop
-from .conftest import DISK_CONFIG
+from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
 
 Opener = Callable[..., _Opening]
 
 
-@pytest.fixture(params=["memory", "btree"])
+@pytest.fixture(params=["memory", "btree", "encrypted"])
 def open_cluster(request: pytest.FixtureRequest, tmp_path: Path) -> Opener:
-    """``open_cluster(**overrides)`` opens an async cluster on either engine."""
+    """``open_cluster(**overrides)`` opens an async cluster on either engine,
+    and on encrypted files."""
 
     def opener(**overrides: Any) -> _Opening:
         if request.param == "memory":
             return senorita.open_async(**overrides)
-        config = DISK_CONFIG.with_overrides(**overrides)
+        config = ENCRYPTED_CONFIG if request.param == "encrypted" else DISK_CONFIG
+        config = config.with_overrides(**overrides)
         return senorita.open_async(tmp_path / "c", create=True, config=config)
 
     return opener
@@ -71,6 +75,7 @@ PAIRS = [
     (Cursor, AsyncCursor),
     (AggregationCursor, AsyncAggregationCursor),
     (senorita.Transaction, AsyncTransaction),
+    (ClusterEncryption, AsyncClusterEncryption),
 ]
 #: Async names of sync protocol methods.
 DUNDERS = {

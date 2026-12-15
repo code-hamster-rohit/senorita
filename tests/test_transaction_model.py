@@ -21,7 +21,7 @@ from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 import senorita
 from senorita import F, Transaction, WriteConflict
 
-from .conftest import DISK_CONFIG
+from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
 
 KEYS = st.integers(0, 3)
 VALUES = st.integers(0, 2)
@@ -162,19 +162,32 @@ class SnapshotIsolation(RuleBasedStateMachine):
 
 
 class SnapshotIsolationOnDisk(SnapshotIsolation):
+    config = DISK_CONFIG
+
     def make_cluster(self) -> senorita.Cluster:
         self.directory = Path(tempfile.mkdtemp(prefix="senorita-model-"))
-        return senorita.open(self.directory / "c", create=True, config=DISK_CONFIG)
+        return senorita.open(self.directory / "c", create=True, config=self.config)
 
     def teardown(self) -> None:
         super().teardown()
         shutil.rmtree(self.directory, ignore_errors=True)
 
 
+class SnapshotIsolationEncrypted(SnapshotIsolationOnDisk):
+    """With changes of the data key in between, which no transaction may notice."""
+
+    config = ENCRYPTED_CONFIG
+
+    @rule()
+    def rotate_data_key(self) -> None:
+        self.cluster.encryption.rotate_data_key()
+
+
 TestSnapshotIsolation = SnapshotIsolation.TestCase
 TestSnapshotIsolation.settings = settings(settings.default, stateful_step_count=40, deadline=None)
 TestSnapshotIsolationOnDisk = SnapshotIsolationOnDisk.TestCase
-TestSnapshotIsolationOnDisk.settings = settings(
+TestSnapshotIsolationEncrypted = SnapshotIsolationEncrypted.TestCase
+TestSnapshotIsolationOnDisk.settings = TestSnapshotIsolationEncrypted.settings = settings(
     settings.default,
     max_examples=min(settings.default.max_examples, 30),
     stateful_step_count=40,
@@ -183,14 +196,18 @@ TestSnapshotIsolationOnDisk.settings = settings(
 
 
 @pytest.mark.parametrize("seed", range(4))
-@pytest.mark.parametrize("machine_class", [SnapshotIsolation, SnapshotIsolationOnDisk])
+@pytest.mark.parametrize(
+    "machine_class", [SnapshotIsolation, SnapshotIsolationOnDisk, SnapshotIsolationEncrypted]
+)
 def test_long_random_interleavings(machine_class: type[SnapshotIsolation], seed: int) -> None:
     """The same rules, driven by a weighted random walk: long histories with
     up to four open transactions and many conflicts."""
     rng = random.Random(seed)
     machine = machine_class()
     try:
-        for _ in range(400):
+        for step in range(400):
+            if step % 40 == 39 and isinstance(machine, SnapshotIsolationEncrypted):
+                machine.rotate_data_key()
             open_now = machine.open
             roll = rng.random()
             key, value = rng.randrange(4), rng.randrange(3)

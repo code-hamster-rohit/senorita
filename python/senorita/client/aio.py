@@ -46,12 +46,14 @@ from .cluster import Cluster, open_cluster
 from .collection import Collection, Filter, Projection, Timeout
 from .cursor import Cursor
 from .database import Database
+from .encryption import PAUSE, Encryption
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
 from .transaction import Transaction, _backoff_delay
 
 __all__ = [
     "AsyncAggregationCursor",
     "AsyncCluster",
+    "AsyncClusterEncryption",
     "AsyncCollection",
     "AsyncCursor",
     "AsyncDatabase",
@@ -148,6 +150,7 @@ def open_async(
     *,
     create: bool = False,
     config: Config | None = None,
+    encryption: Encryption | str | None = None,
     **overrides: Any,
 ) -> _Opening:
     """Open a cluster for ``asyncio``; the arguments are those of :func:`senorita.open`.
@@ -161,7 +164,9 @@ def open_async(
 
     Opening, which may replay the write-ahead log, runs off the event loop.
     """
-    opener = functools.partial(open_cluster, path, create=create, config=config, **overrides)
+    opener = functools.partial(
+        open_cluster, path, create=create, config=config, encryption=encryption, **overrides
+    )
     return _Opening(opener)
 
 
@@ -231,6 +236,11 @@ class AsyncCluster:
     @property
     def closed(self) -> bool:
         return self._sync.closed
+
+    @property
+    def encryption(self) -> AsyncClusterEncryption:
+        """Encryption at rest: its state, the recovery key and changing keys."""
+        return AsyncClusterEncryption(self)
 
     def database(self, name: str) -> AsyncDatabase:
         """A handle to a database. It is created on first write if it does not exist."""
@@ -311,6 +321,47 @@ class AsyncCluster:
 
     async def _run(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
         return await self._runner.run(fn, *args, **kwargs)
+
+
+class AsyncClusterEncryption:
+    """The async counterpart of :class:`ClusterEncryption`."""
+
+    def __init__(self, cluster: AsyncCluster) -> None:
+        self._cluster = cluster
+        self._sync = cluster.sync.encryption
+
+    @property
+    def enabled(self) -> bool:
+        return self._sync.enabled
+
+    async def status(self) -> dict[str, Any]:
+        return await self._cluster._run(self._sync.status)
+
+    async def create_recovery_key(self) -> str:
+        return await self._cluster._run(self._sync.create_recovery_key)
+
+    async def change_provider(self, encryption: Encryption) -> None:
+        await self._cluster._run(self._sync.change_provider, encryption)
+
+    async def rotate_master_key(self, encryption: Encryption | None = None) -> str | None:
+        return await self._cluster._run(self._sync.rotate_master_key, encryption)
+
+    async def rotate_data_key(self) -> None:
+        await self._cluster._run(self._sync._start_rotation)
+        await self._finish()
+
+    async def enable(self, encryption: Encryption) -> None:
+        await self._cluster._run(self._sync._start_enabling, encryption)
+        await self._finish()
+
+    async def _finish(self) -> None:
+        """Step by step, so it neither keeps a thread nor delays a cancelled
+        caller. After a cancellation, the cluster goes on in the background."""
+        while not await self._cluster._run(self._sync._step):
+            await asyncio.sleep(PAUSE)
+
+    def __repr__(self) -> str:
+        return _async_repr(self._sync)
 
 
 class AsyncDatabase:

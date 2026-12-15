@@ -21,8 +21,11 @@ settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
 
 #: Small on-disk settings, so tests create clusters quickly.
 DISK_CONFIG = senorita.Config().with_overrides(
-    page_size=4096, cache_size="8MiB", wal_segment_size="1MiB"
+    page_size=4096, cache_size="8MiB", wal_segment_size="1MiB", encryption="none"
 )
+#: The same, encrypted. The key is in the environment, also for child processes.
+ENCRYPTED_CONFIG = DISK_CONFIG.with_overrides(encryption="auto", key_provider="env")
+os.environ["SENORITA_MASTER_KEY"] = senorita.generate_key()
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -43,11 +46,11 @@ def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> bool | None:
     return True
 
 
-@pytest.fixture(params=["memory", "btree", "memory-async", "btree-async"])
+@pytest.fixture(params=["memory", "btree", "encrypted", "memory-async", "btree-async"])
 def cluster(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[senorita.Cluster]:
-    """Every test using this fixture runs on both engines, through the sync
-    API and through the async one (driven by ``tests/_async_bridge.py``), so
-    the two cannot drift apart."""
+    """Every test using this fixture runs on both engines, on encrypted files,
+    and through the async API too (driven by ``tests/_async_bridge.py``), so
+    none of them can drift apart."""
     engine, _, api = request.param.partition("-")
     if api:
         if request.node.get_closest_marker("sync_only"):
@@ -58,7 +61,8 @@ def cluster(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[senorita
     if engine == "memory":
         c = senorita.open(config=senorita.Config())
     else:
-        c = senorita.open(tmp_path / "cluster", create=True, config=DISK_CONFIG)
+        config = ENCRYPTED_CONFIG if engine == "encrypted" else DISK_CONFIG
+        c = senorita.open(tmp_path / "cluster", create=True, config=config)
     with c:
         yield c
 

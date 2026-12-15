@@ -43,22 +43,35 @@ def test_harness_runs_every_workload_on_every_system(
     systems = {r.system for r in report.results}
     assert systems == {
         "senorita-btree",
+        "senorita-btree-encrypted",
         "senorita-btree-relaxed",
         "senorita-memory",
         "sqlite",
         "sqlite-normal",
     }
-    senoritas = {s for s in systems if s.startswith("senorita-")}
-    workloads = {r.workload for r in report.results if not r.workload.startswith("async: ")}
-    asyncs = {r.workload for r in report.results if r.workload.startswith("async: ")}
+    runs: dict[str, dict[str, int]] = {}  # workload -> system -> how often it ran
+    for r in report.results:
+        of = runs.setdefault(r.workload, {})
+        of[r.system] = of.get(r.system, 0) + 1
+    uncached = {w for w in runs if w.startswith("uncached: ")}
+    asyncs = {w for w in runs if w.startswith("async: ")}
+    rotation = {"change the data key (pages)"}
+    everywhere = runs.keys() - uncached - asyncs - rotation
     # On every system: eight single-threaded workloads, and one per concurrent
-    # thread count. On Senorita's, through the async API: three, and one per
-    # concurrent task count.
-    assert len(workloads) == 8 + len(bench.CONCURRENT_THREADS)
+    # thread count. Through the async API: three, and one per concurrent task
+    # count.
+    assert len(everywhere) == 8 + len(bench.CONCURRENT_THREADS)
     assert len(asyncs) == 3 + len(bench.CONCURRENT_TASKS)
-    assert {r.system for r in report.results if r.workload in asyncs} == senoritas
-    runs = len(systems) * len(workloads) + len(senoritas) * len(asyncs)
-    assert len(report.results) == runs * 2
+    assert len(uncached) == 2
+    encrypted = {"senorita-btree-encrypted"}
+    for names, where in (
+        (everywhere, systems),
+        (asyncs, {"senorita-btree", "senorita-btree-relaxed", "senorita-memory"}),
+        (uncached, {"senorita-btree", *encrypted}),
+        (rotation, encrypted),
+    ):
+        for name in names:
+            assert runs[name] == dict.fromkeys(where, 2), name
     assert all(r.ops > 0 and r.ops_per_sec > 0 for r in report.results)
     assert out.exists() and '"environment"' in out.read_text(encoding="utf-8")
     assert "| Workload |" in capsys.readouterr().out
