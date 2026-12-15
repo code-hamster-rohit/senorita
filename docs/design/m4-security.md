@@ -1,6 +1,6 @@
 # M4 design: security for embedded applications
 
-**Status:** steps 1 (operator injection), 2 (limits), 3 (redaction) and 4 (the crypto core) are implemented; the rest is design. Written 2026-12-15 from the code at the end of M3 (0499c0f). "As built" notes record where an implemented step refined the design.
+**Status:** implemented. Written 2026-12-15 from the code at the end of M3 (0499c0f). "As built" notes record where an implemented step refined the design.
 
 Read this with readme sections 6.7, 8.12, 10.5 and 14.
 
@@ -16,11 +16,12 @@ Read this with readme sections 6.7, 8.12, 10.5 and 14.
 1. The injection suite is green.
 2. The crash, recovery and model tests pass with encryption on.
 3. The redaction suite finds no planted value in any error message.
-4. The cost of encryption is measured and published in `docs/benchmarks.md`.
+4. ~~The cost of encryption is measured and published in `docs/benchmarks.md`.~~ Moved to after v1.0, with the other benchmarks.
 
 **Changed from the original roadmap (decided 2026-12-15):**
 
 - **Fuzzing moves to M7,** when every file format and parser is final. M4 keeps ordinary tests with damaged input, which run in seconds as part of the suite.
+- **Benchmarks move to after v1.0,** when the whole library is reviewed once more. The harness can measure encrypted clusters already.
 - **The external security review is no longer required.** The readme and `SECURITY.md` state instead that the library has had no independent review and is used at the reader's own discretion.
 
 **Out of scope:** users, roles, the audit log and TLS (M8+); encrypted backups (M5, with backups themselves); field-level encryption; KMS plugins.
@@ -250,9 +251,16 @@ P-48..P   nonce (24) | tag (16) | key number (4) | reserved (4)
 - **The same layout for plaintext clusters** costs 0.3% of space and lets an existing cluster be encrypted in place (section 6.6).
 - **Version 2 clusters are refused,** as in M3: export with the old build and import with the new one. There is no released version yet.
 
+**As built (step 5):**
+
+- **Writing always works on a copy of the page,** also without a key. A first version copied only if there was a key, and a key that appeared in between would have encrypted the page in the cache. Next to writing the page, the copy costs little.
+- **The checksum uses the processor's instruction** (SSE4.2) if there is one: 2 µs for a page of 16 KiB instead of 12 with the table it falls back to. It runs over every page beside the encryption.
+- **One damaged meta page is survived in more cases:** damage that happened to hit its version number kept the cluster from opening, although the other copy was good.
+- **Tests:** the test files of the log, the store and the engine are compiled twice, for plain and for encrypted files, so every crash, torn-write and recovery test runs on both.
+
 ### 6.4 The WAL (version 2)
 
-The record header gains a key number. When it isn't 0, the payload is `nonce | ciphertext | tag`, and the CRC covers the stored bytes.
+The record header gains a key number. When it isn't 0, the payload is `nonce | tag | ciphertext`, and the CRC covers the stored bytes.
 
 - **Recovery:** a bad CRC in the newest segment is a torn tail, as today. A good CRC with a bad tag cannot come from a crash, so it is reported as corruption and the cluster doesn't open.
 - **`append` returns the record's end.** The store computes it from the payload length today, which encryption changes.
@@ -278,6 +286,13 @@ cluster = senorita.open("./data", create=True, encryption=senorita.Encryption("k
 - `KEYS` is written and synced before `data.sdb`. If creation crashes in between, the next `create=True` reuses the file if it unlocks and refuses otherwise. It never overwrites it.
 - **Folder permissions:** when Senorita creates the folder, only the current account, administrators and the system get access. Existing folders are left alone.
 
+**As built (step 6):**
+
+- **`client/encryption.py`** has `Encryption`, which decides nothing: it only says where the key comes from. The table above is `resolve()` for the settings and `unlock()` in the engine's `keys.rs` for the files.
+- **`UnencryptedClusterWarning` comes before anything is created,** so a program that turns it into an error leaves no cluster behind.
+- **A wrong setting is never repeated in the error:** whoever writes `encryption="my passphrase"` by mistake would find it in their logs.
+- **A passphrase is compared in one Unicode form** (NFC), because keyboards and systems write letters such as "é" in two ways.
+
 ### 6.6 Rotation, and encrypting an existing cluster
 
 All of these are methods of `cluster.encryption`, with async versions:
@@ -300,6 +315,16 @@ A crash leaves the old key marked as retiring, and the next open continues the w
 
 **Limits to document:** old copies of the folder still open with the old keys, and an SSD may keep old blocks until it erases them.
 
+**After a leak, the order matters:** first a new master key, then a new data key. Whoever has the old master key could open a data key wrapped with it later.
+
+**As built (step 7):**
+
+- **The engine works in steps** (`Engine::reencrypt_step`) of up to 64 pages, one transaction each, with a pause of 1 ms in between. `rotate_data_key()` and `enable()` call them until all is done. The async versions await each step, so they keep no thread, and a cancelled one returns at once.
+- **What was interrupted goes on by itself:** the maintenance thread gives it a quarter of a second in each of its half-second rounds.
+- **Step 3 is two checkpoints,** because each writes one of the two meta pages. Step 4 reads the key number of every page on the disk, and starts again at step 2 if one is old.
+- **Adding a key and forgetting the old ones exclude each other.** Without that, a change begun at the very end of another one would have made the cluster forget the key in use. A review found this; the tests had not.
+- **Tests:** a simulated crash at each of 900 moments of a change, then a check that nothing is lost and the change can be finished. Processes are also killed at random while the key changes and four threads write.
+
 ## 7. Steps
 
 Each step ends with every check green, a commit and a push. The pull request opens after step 1.
@@ -311,7 +336,7 @@ Each step ends with every check green, a commit and a push. The pull request ope
 5. **Encrypted pages and WAL:** format 3 and WAL version 2. The Rust crash, torn-write and recovery tests run in both modes.
 6. **Python API:** `Encryption`, providers, the recovery key, the table in 6.5, warnings and folder permissions. The model, transaction, async and process-kill tests gain an encrypted variant.
 7. **Rotation and `enable()`**, with crashes injected at every stage.
-8. **Benchmarks and documents:** encryption cost, a security guide with the threat model, and `SECURITY.md`.
+8. **Documents:** a [security guide](../security.md) with the threat model, and [`SECURITY.md`](../../SECURITY.md). The benchmark harness has an encrypted system and reads that miss the cache; running it waits until after v1.0.
 
 **Tests for steps 5 to 7** also include: flip any byte of a page, record or key file and get a clean error; swap two pages; open with a wrong key; lose `KEYS` and recover from `KEYS.bak`; and search all files for a planted value and find nothing.
 
@@ -321,7 +346,7 @@ Each step ends with every check green, a commit and a push. The pull request ope
 |---|---|
 | Strict mode breaks every query with plain operators | There is no release yet, so now is the cheapest time. The error message says how to fix the call, and one setting turns it off |
 | Lost key means lost data | Recovery key, a repeated warning until one exists, and two copies of the key file |
-| Encryption slows the engine | Pages are encrypted only when they reach or leave the disk, so cached reads cost nothing extra. Commits encrypt their WAL record inside the latch: measured in step 5, and smaller records follow in M6 |
+| Encryption slows the engine | Pages are encrypted only when they reach or leave the disk, so cached reads cost nothing extra. Commits encrypt their WAL record inside the latch; smaller records follow in M6 |
 | DPAPI behaves differently under a service account | Tested under the account that runs CI; the guide explains how to test the real one, and the recovery key covers a failure |
 | `unsafe` code for the Windows calls | One small module, the only exception to the workspace's `unsafe_code = "deny"` |
 | A 30-second query limit breaks long jobs | The limit is per operation, can be raised per call, and the error names the setting |
