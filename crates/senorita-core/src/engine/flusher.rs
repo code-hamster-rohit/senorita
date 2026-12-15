@@ -54,9 +54,12 @@ impl Shared {
     fn run(&self, wal: &Wal, interval: Duration) {
         let mut stopping = lock(&self.stopping);
         loop {
+            // Looks before it waits: the engine may have been dropped before
+            // this thread got here, or during a sync, when nobody was waiting
+            // to be woken. Closing would then take a whole interval.
             stopping = self
                 .wake
-                .wait_timeout(stopping, interval)
+                .wait_timeout_while(stopping, interval, |stopping| !*stopping)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
             if *stopping {
@@ -82,5 +85,34 @@ impl Drop for Flusher {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::crypto::KeyRing;
+    use crate::vfs::MemVfs;
+    use crate::wal::WalOptions;
+
+    #[test]
+    fn it_stops_at_once_even_if_told_before_it_waits() {
+        let vfs = Arc::new(MemVfs::new());
+        let keys = KeyRing::new(None);
+        let wal = Wal::create(vfs, Path::new("wal"), WalOptions::default(), 0, keys).unwrap();
+        let shared = Shared {
+            stopping: Mutex::new(true), // nobody was waiting when this was set
+            wake: Condvar::new(),
+            wanted: AtomicBool::new(false),
+        };
+        let (stopped, wait) = mpsc::channel();
+        std::thread::spawn(move || {
+            shared.run(&wal, Duration::from_secs(3600));
+            stopped.send(()).unwrap();
+        });
+        wait.recv_timeout(Duration::from_secs(60)).unwrap();
     }
 }
