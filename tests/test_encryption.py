@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import os
+import ctypes
 import re
 import subprocess
 import threading
@@ -609,15 +609,20 @@ async def test_a_cancelled_change_goes_on_in_the_background(
 
 def permissions(path: Path) -> str:
     """Who may access ``path``, in Windows' own notation (the same in every language)."""
-    command = "(Get-Acl -LiteralPath $env:TARGET).GetSecurityDescriptorSddlForm('Access')"
-    done = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
-        env={**os.environ, "TARGET": str(path)},
-        capture_output=True,
-        text=True,
-        check=True,
+    advapi, kernel = ctypes.WinDLL("advapi32"), ctypes.WinDLL("kernel32")
+    a_file, access_list, version = 1, 4, 1
+    found, text = ctypes.c_void_p(), ctypes.c_void_p()
+    assert not advapi.GetNamedSecurityInfoW(
+        str(path), a_file, access_list, None, None, None, None, ctypes.byref(found)
     )
-    return done.stdout.strip()
+    assert advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        found, version, access_list, ctypes.byref(text), None
+    )
+    assert text.value is not None
+    result = ctypes.wstring_at(text.value)
+    kernel.LocalFree(text)
+    kernel.LocalFree(found)
+    return result
 
 
 def test_a_new_folder_is_private(tmp_path: Path) -> None:
