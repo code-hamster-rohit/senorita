@@ -143,22 +143,20 @@ def _project(spec: Any) -> Stage:
             (include if value else exclude).append(path)
         else:
             computed[path] = compile_expr(value)
-    if [p for p in exclude if p != "_id"]:
-        if include or computed:
-            raise ValidationError("$project cannot mix exclusion with inclusion or new fields")
+    kept = include or computed
+    if kept and [p for p in exclude if p != "_id"]:
+        raise ValidationError("$project cannot mix exclusion with inclusion or new fields")
+    if not kept:
         project = compile_projection(dict.fromkeys(exclude, 0))
         assert project is not None
         return lambda docs: (project(d) for d in docs)
-    keep_id = "_id" not in exclude
-    base = compile_projection([p for p in include if p != "_id"]) if include else None
+    base = compile_projection([p for p in include if p != "_id"])
+    assert base is not None
 
     def apply(doc: Doc) -> Doc:
-        if base is not None:
-            out = base(doc)
-            if not keep_id:
-                out.pop("_id", None)
-        else:
-            out = {"_id": doc["_id"]} if keep_id and "_id" in doc else {}
+        out = base(doc)
+        if exclude:  # only "_id" can be
+            out.pop("_id", None)
         values = {path: expr(doc) for path, expr in computed.items()}
         for path, value in values.items():
             if value is not MISSING:

@@ -165,6 +165,19 @@ def test_projection_modes(stocked: senorita.Collection) -> None:
         stocked.find({}, {"name": 1, "price": 0})
 
 
+def test_a_projection_of_only_the_id(stocked: senorita.Collection) -> None:
+    whole = stocked.find_one({"_id": 1})
+    assert whole is not None and len(whole) > 2
+    for only_id in ({"_id": 1}, {"_id": True}, ["_id"], []):
+        assert stocked.find_one({"_id": 1}, only_id) == {"_id": 1}
+        assert stocked.find({}, only_id, sort="_id").to_list() == [{"_id": i} for i in (1, 2, 3)]
+    assert stocked.find_one({"_id": 1}, {"_id": 0}) == {
+        k: v for k, v in whole.items() if k != "_id"
+    }
+    for everything in (None, {}):
+        assert stocked.find_one({"_id": 1}, everything) == whole
+
+
 def test_nested_projection(coll: senorita.Collection) -> None:
     coll.insert_one({"_id": 1, "a": {"b": 1, "c": 2}, "items": [{"x": 1, "y": 2}, {"x": 3}]})
     assert coll.find_one({}, {"a.b": 1, "items.x": 1}) == {

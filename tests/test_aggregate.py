@@ -221,6 +221,12 @@ def test_project_add_fields_unset(orders: senorita.Collection) -> None:
     assert run(orders, [*first, {"$project": {"items": 0, "status": 0}}]) == [
         {"_id": 1, "user": "a", "total": 10}
     ]
+    whole = run(orders, first)[0]
+    assert run(orders, [*first, {"$project": {"_id": 1}}]) == [{"_id": 1}]
+    assert run(orders, [*first, {"$project": {"_id": 0}}]) == [
+        {k: v for k, v in whole.items() if k != "_id"}
+    ]
+    assert run(orders, [*first, {"$project": {"_id": 0, "x": {"$add": [1, 2]}}}]) == [{"x": 3}]
     added = run(orders, [*first, {"$set": {"meta.n": {"$size": "$items"}, "total": "$missing"}}])
     assert added[0]["meta"] == {"n": 2} and "total" not in added[0]
     assert "status" not in run(orders, [*first, {"$unset": ["status", "items"]}])[0]

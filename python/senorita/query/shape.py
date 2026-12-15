@@ -25,10 +25,11 @@ SortKey = Callable[[Mapping[str, Any]], tuple[bytes, ...]]
 def compile_projection(spec: Mapping[str, Any] | Sequence[str] | None) -> Projector | None:
     """``{"name": 1, "price": 1}`` keeps fields; ``{"secret": 0}`` drops them.
 
-    ``_id`` is kept unless ``{"_id": 0}``. A list of names means inclusion.
-    Inclusion and exclusion cannot be mixed (except for ``_id``).
+    ``_id`` is kept unless ``{"_id": 0}``, and ``{"_id": 1}`` keeps only that.
+    A list of names means inclusion, also an empty one. Inclusion and exclusion
+    cannot be mixed (except for ``_id``).
     """
-    if spec is None:
+    if spec is None or spec == {}:
         return None
     if isinstance(spec, (list, tuple)):
         spec = dict.fromkeys(spec, 1)
@@ -49,7 +50,7 @@ def compile_projection(spec: Mapping[str, Any] | Sequence[str] | None) -> Projec
     tree = _path_tree(flags)
     if not flags:
         if keep_id:
-            return None
+            return lambda doc: {k: v for k, v in doc.items() if k == "_id"}
         return lambda doc: {k: v for k, v in doc.items() if k != "_id"}
     if modes == {True}:
 
