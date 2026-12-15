@@ -199,6 +199,23 @@ fn one_good_copy_is_enough_and_repairs_the_other() {
 }
 
 #[test]
+fn the_newer_of_two_copies_wins() {
+    let source = passphrase("p");
+    for outdated in [KEY_FILE, KEY_BACKUP] {
+        let (vfs, mut keys) = stored(&source);
+        let old = read_file(&vfs, &dir().join(outdated)).unwrap();
+        keys.create_recovery_key().unwrap();
+        keys.save(&vfs, dir()).unwrap();
+        write_file_atomic(&vfs, &dir().join(outdated), &old).unwrap();
+        for _ in 0..2 {
+            assert!(load(&vfs, &source).unwrap().has_recovery_key());
+        }
+        let copies = [KEY_FILE, KEY_BACKUP].map(|name| read_file(&vfs, &dir().join(name)).unwrap());
+        assert!(copies[0] == copies[1] && copies[0] != old);
+    }
+}
+
+#[test]
 fn a_crash_while_saving_leaves_keys_that_open() {
     let mut completed = false;
     for stop in 0..30 {

@@ -25,10 +25,14 @@ mod kdf;
 mod keyfile;
 mod memory;
 mod recovery;
+mod ring;
 
 pub use cipher::{Cipher, Sealer};
 pub use kdf::Cost;
 pub use keyfile::{KEY_BACKUP, KEY_FILE, KeySource, Keys, Unlock};
+pub use ring::{KeyRing, Place, Refused, Stamp};
+/// Wiped when dropped. For callers that pass secrets in.
+pub use zeroize::Zeroizing;
 
 use memory::Guarded;
 

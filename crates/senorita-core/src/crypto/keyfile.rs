@@ -106,6 +106,7 @@ fn damaged(what: &str) -> Error {
 }
 
 /// A key encrypted with another one.
+#[derive(Clone)]
 struct Wrapped {
     nonce: [u8; NONCE_LEN],
     key: [u8; KEY_LEN],
@@ -132,6 +133,7 @@ impl Wrapped {
 }
 
 /// One way to open the cluster.
+#[derive(Clone)]
 struct Slot {
     kind: Kind,
     /// What is needed besides the secret: a salt and a cost, or DPAPI's output.
@@ -333,6 +335,31 @@ impl Keys {
             data: vec![DataKey::new(1, cipher, &cluster_id, &master)?],
             master,
         })
+    }
+
+    /// A copy, to change and store before it takes the place of this one.
+    #[must_use]
+    pub fn duplicate(&self) -> Self {
+        Self {
+            generation: self.generation,
+            cluster_id: self.cluster_id,
+            page_size: self.page_size,
+            cipher: self.cipher,
+            has_plaintext: self.has_plaintext,
+            slots: self.slots.clone(),
+            data: self
+                .data
+                .iter()
+                .map(|key| DataKey {
+                    number: key.number,
+                    retiring: key.retiring,
+                    key: Secret::new(*key.key.expose()),
+                    wrapped: key.wrapped.clone(),
+                    sealer: Arc::clone(&key.sealer),
+                })
+                .collect(),
+            master: Secret::new(*self.master.expose()),
+        }
     }
 
     /// Whether the cluster in `dir` has a key file: whether it is encrypted.

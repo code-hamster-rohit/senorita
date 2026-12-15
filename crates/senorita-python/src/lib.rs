@@ -14,7 +14,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use senorita_core::Error;
-use senorita_core::engine::{Durability, Engine, EngineOptions, KeyRange, Op, Reader};
+use senorita_core::crypto::{Cipher, Cost, KeySource, Secret, Zeroizing};
+use senorita_core::engine::{Durability, Engine, EngineOptions, KeyOptions, KeyRange, Op, Reader};
 use senorita_core::pager::PagerOptions;
 use senorita_core::store::StoreOptions;
 use senorita_core::vfs::OsVfs;
@@ -225,6 +226,41 @@ fn parse_durability(name: &str) -> PyResult<Durability> {
     }
 }
 
+/// What opens a cluster, as Python sends it: the provider's name, and the
+/// passphrase or the key if it has one.
+fn key_source(provider: &str, secret: Option<&[u8]>) -> PyResult<KeySource> {
+    let missing = || senorita_error("EncryptionKeyError", format!("{provider} needs a secret"));
+    Ok(match provider {
+        "keyring" => KeySource::Account,
+        "passphrase" => KeySource::Passphrase {
+            text: secret.ok_or_else(missing)?.to_vec().into(),
+            cost: Cost::default(),
+        },
+        "env" => KeySource::Key(Secret::new(
+            secret.and_then(|s| s.try_into().ok()).ok_or_else(missing)?,
+        )),
+        other => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unknown key provider {other:?}"
+            )));
+        }
+    })
+}
+
+fn parse_cipher(name: &str) -> PyResult<Cipher> {
+    match name {
+        "auto" => Ok(Cipher::best()),
+        "aes-256-gcm" => Ok(Cipher::Aes256Gcm),
+        "xchacha20-poly1305" => Ok(Cipher::XChaCha20Poly1305),
+        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "unknown cipher {other:?}"
+        ))),
+    }
+}
+
+/// (provider, secret, recovery key, cipher).
+type RawKey = (String, Option<Vec<u8>>, Option<String>, String);
+
 fn small_limit(limit: Option<usize>) -> bool {
     limit.is_some_and(|n| n <= SMALL_READ)
 }
@@ -242,7 +278,7 @@ impl PyEngine {
     #[new]
     #[pyo3(signature = (
         path, *, create, page_size, cache_pages, wal_segment_size, checkpoint_wal_size, owner,
-        durability = "group", sync_interval = 0.1,
+        durability = "group", sync_interval = 0.1, encryption = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -256,6 +292,7 @@ impl PyEngine {
         owner: String,
         durability: &str,
         sync_interval: f64,
+        encryption: Option<RawKey>,
     ) -> PyResult<Self> {
         let durability = parse_durability(durability)?;
         let sync_interval = std::time::Duration::try_from_secs_f64(sync_interval)
@@ -280,8 +317,21 @@ impl PyEngine {
             durability,
             sync_interval,
         };
+        let key = encryption
+            .map(|(provider, secret, recovery, cipher)| {
+                let secret = secret.map(Zeroizing::new);
+                PyResult::Ok(KeyOptions {
+                    source: key_source(&provider, secret.as_ref().map(|s| s.as_slice()))?,
+                    recovery: recovery.map(Zeroizing::new),
+                    cipher: parse_cipher(&cipher)?,
+                })
+            })
+            .transpose()?;
         let engine = py
-            .detach(|| Engine::open(Arc::new(OsVfs::new()), &path, options, create, &owner))
+            .detach(|| {
+                let vfs = Arc::new(OsVfs::new());
+                Engine::open(vfs, &path, options, create, &owner, key.as_ref())
+            })
             .map_err(to_py)?;
         Ok(Self {
             inner: RwLock::new(Some(Arc::new(engine))),
@@ -498,6 +548,88 @@ impl PyEngine {
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
         let engine = self.engine()?;
         py.detach(|| engine.checkpoint()).map_err(to_py)
+    }
+
+    /// How the cluster is encrypted, or None if it is not.
+    fn encryption<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(info) = self.engine()?.encryption() else {
+            return Ok(None);
+        };
+        let out = PyDict::new(py);
+        let cipher = match info.cipher {
+            Cipher::Aes256Gcm => "aes-256-gcm",
+            Cipher::XChaCha20Poly1305 => "xchacha20-poly1305",
+        };
+        out.set_item("cipher", cipher)?;
+        out.set_item("key_provider", info.provider)?;
+        out.set_item("recovery_key", info.has_recovery_key)?;
+        out.set_item("data_key", info.data_key)?;
+        out.set_item("rotating", info.rotating)?;
+        Ok(Some(out))
+    }
+
+    /// Open the cluster with this provider from now on.
+    #[pyo3(signature = (provider, secret))]
+    fn set_key_source(
+        &self,
+        py: Python<'_>,
+        provider: &str,
+        secret: Option<&[u8]>,
+    ) -> PyResult<()> {
+        let (engine, source) = (self.engine()?, key_source(provider, secret)?);
+        py.detach(|| engine.set_key_source(&source)).map_err(to_py)
+    }
+
+    /// A new recovery key, as text.
+    fn create_recovery_key(&self, py: Python<'_>) -> PyResult<String> {
+        let engine = self.engine()?;
+        let key = py.detach(|| engine.create_recovery_key()).map_err(to_py)?;
+        Ok(key.to_string())
+    }
+
+    /// Replace the master key; returns a new recovery key if there was one.
+    #[pyo3(signature = (provider, secret))]
+    fn rotate_master_key(
+        &self,
+        py: Python<'_>,
+        provider: &str,
+        secret: Option<&[u8]>,
+    ) -> PyResult<Option<String>> {
+        let (engine, source) = (self.engine()?, key_source(provider, secret)?);
+        let key = py.detach(|| engine.rotate_master_key(&source));
+        Ok(key.map_err(to_py)?.map(|key| key.to_string()))
+    }
+
+    /// Write with a new data key from now on; `reencrypt_step` does the rest.
+    fn rotate_data_key(&self, py: Python<'_>) -> PyResult<()> {
+        let engine = self.engine()?;
+        py.detach(|| engine.rotate_data_key()).map_err(to_py)
+    }
+
+    /// Start to encrypt a plain cluster; `reencrypt_step` does the rest.
+    #[pyo3(signature = (provider, secret, cipher))]
+    fn enable_encryption(
+        &self,
+        py: Python<'_>,
+        provider: &str,
+        secret: Option<&[u8]>,
+        cipher: &str,
+    ) -> PyResult<()> {
+        let engine = self.engine()?;
+        let key = KeyOptions {
+            source: key_source(provider, secret)?,
+            recovery: None,
+            cipher: parse_cipher(cipher)?,
+        };
+        py.detach(|| engine.enable_encryption(&key)).map_err(to_py)
+    }
+
+    /// Write up to `budget` more pages with the active data key. Returns
+    /// (pages looked at, all pages, whether nothing needs an older key now).
+    fn reencrypt_step(&self, py: Python<'_>, budget: usize) -> PyResult<(u64, u64, bool)> {
+        let engine = self.engine()?;
+        let step = py.detach(|| engine.reencrypt_step(budget)).map_err(to_py)?;
+        Ok((step.done, step.total, step.finished))
     }
 
     /// Verify every tree; returns {tree: entry count}.

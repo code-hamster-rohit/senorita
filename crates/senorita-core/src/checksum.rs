@@ -3,9 +3,9 @@
 //! CRC32C (Castagnoli), the checksum used by iSCSI, ext4, Btrfs and many
 //! databases. It detects torn writes and bit rot (readme section 8.4).
 //!
-//! This is a portable table-driven implementation ("slicing-by-8"). A
-//! hardware-accelerated path (SSE4.2 / ARMv8 CRC instructions) can replace it
-//! later without changing the result.
+//! x86-64 processors have an instruction for it (SSE4.2), about six times as
+//! fast as the portable table-driven implementation ("slicing-by-8") used
+//! elsewhere. Both give the same result.
 
 const POLY: u32 = 0x82F6_3B78; // reversed Castagnoli polynomial
 
@@ -46,6 +46,46 @@ const fn build_tables() -> [[u32; 256]; 8] {
 /// `crc32c_append(crc32c(a), b) == crc32c(a ++ b)`.
 #[must_use]
 pub fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(crc) = hardware::append(crc, data) {
+        return crc;
+    }
+    portable(crc, data)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod hardware {
+    #![allow(unsafe_code)]
+
+    use std::arch::is_x86_feature_detected;
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+
+    /// The checksum, if this processor has the instruction.
+    pub fn append(crc: u32, data: &[u8]) -> Option<u32> {
+        if is_x86_feature_detected!("sse4.2") {
+            // SAFETY: the processor has SSE4.2, all that `run` needs.
+            Some(unsafe { run(crc, data) })
+        } else {
+            None
+        }
+    }
+
+    #[target_feature(enable = "sse4.2")]
+    fn run(crc: u32, data: &[u8]) -> u32 {
+        let (chunks, remainder) = data.as_chunks::<8>();
+        let mut wide = u64::from(!crc);
+        for chunk in chunks {
+            wide = _mm_crc32_u64(wide, u64::from_le_bytes(*chunk));
+        }
+        let mut crc = wide as u32; // the upper half is always zero
+        for &byte in remainder {
+            crc = _mm_crc32_u8(crc, byte);
+        }
+        !crc
+    }
+}
+
+fn portable(crc: u32, data: &[u8]) -> u32 {
     let mut crc = !crc;
     let (chunks, remainder) = data.as_chunks::<8>();
     for chunk in chunks {
@@ -107,6 +147,19 @@ mod tests {
         assert_eq!(crc32c(&ascending), 0x46DD_794E);
         let descending: Vec<u8> = (0u8..32).rev().collect();
         assert_eq!(crc32c(&descending), 0x113F_DB5C);
+    }
+
+    #[test]
+    fn both_implementations_agree() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i * 31 % 251) as u8).collect();
+        for start in 0..9 {
+            for length in [0, 1, 7, 8, 9, 63, 64, 1000, 4096] {
+                let part = &data[start..start + length];
+                for crc in [0, 1, u32::MAX, 0xE306_9283] {
+                    assert_eq!(crc32c_append(crc, part), portable(crc, part));
+                }
+            }
+        }
     }
 
     #[test]

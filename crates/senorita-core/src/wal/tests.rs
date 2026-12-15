@@ -1,7 +1,8 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::*;
+use crate::crypto::{Cipher, KeySource, Keys, Secret};
 use crate::vfs::{Crash, Faults, MemVfs, OpenMode};
 
 fn dir() -> &'static Path {
@@ -12,9 +13,22 @@ fn small() -> WalOptions {
     WalOptions { segment_size: 4096 }
 }
 
+/// The keys of the files in these tests. This file is compiled twice: as
+/// `tests`, without encryption, and as `encrypted_tests`.
+fn ring() -> Arc<KeyRing> {
+    static RING: OnceLock<Arc<KeyRing>> = OnceLock::new();
+    let ring = RING.get_or_init(|| {
+        let encrypted = module_path!().ends_with("encrypted_tests");
+        let source = KeySource::Key(Secret::new([7; 32]));
+        let keys = encrypted.then(|| Keys::create(Cipher::best(), 4096, &source).unwrap());
+        KeyRing::new(keys.as_ref())
+    });
+    Arc::clone(ring)
+}
+
 fn recover_all(vfs: &MemVfs, from: Lsn) -> (Wal, WalRecovery, Vec<Record>) {
     let mut records = Vec::new();
-    let (wal, report) = Wal::recover(Arc::new(vfs.clone()), dir(), small(), from, |r| {
+    let (wal, report) = Wal::recover(Arc::new(vfs.clone()), dir(), small(), from, ring(), |r| {
         records.push(r);
         Ok(())
     })
@@ -30,7 +44,7 @@ fn payload(i: u32) -> Vec<u8> {
 #[test]
 fn commit_and_recover_roundtrip_across_segments() {
     let vfs = MemVfs::new();
-    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0).unwrap();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
     let mut lsns = Vec::new();
     for i in 0..100 {
         lsns.push(wal.commit(KIND_COMMIT, &payload(i)).unwrap());
@@ -58,7 +72,7 @@ fn commit_and_recover_roundtrip_across_segments() {
 #[test]
 fn recovery_skips_records_before_the_checkpoint() {
     let vfs = MemVfs::new();
-    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0).unwrap();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
     let mut lsns = Vec::new();
     for i in 0..40 {
         lsns.push(wal.commit(KIND_COMMIT, &payload(i)).unwrap());
@@ -73,7 +87,7 @@ fn recovery_skips_records_before_the_checkpoint() {
 fn unsynced_tail_is_dropped_and_synced_records_always_survive() {
     for seed in 0..100 {
         let vfs = MemVfs::new();
-        let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0).unwrap();
+        let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
         for i in 0..20 {
             wal.commit(KIND_COMMIT, &payload(i)).unwrap();
         }
@@ -102,18 +116,15 @@ fn unsynced_tail_is_dropped_and_synced_records_always_survive() {
 #[test]
 fn torn_tail_is_reported() {
     let vfs = MemVfs::new();
-    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0).unwrap();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
     wal.commit(KIND_COMMIT, b"good").unwrap();
     let tail = wal.next_lsn();
     drop(wal);
     // Write half a record by hand after the end of the log.
     let file = vfs.open(&segment_path(dir(), 0), OpenMode::Open).unwrap();
-    let record = encode_record(tail, KIND_COMMIT, &[7u8; 100]).unwrap();
-    file.write_all_at(
-        &record[..60],
-        SEGMENT_HEADER as u64 + (RECORD_HEADER + 4) as u64,
-    )
-    .unwrap();
+    let record = encode_record(tail, KIND_COMMIT, &[7u8; 100], &ring()).unwrap();
+    file.write_all_at(&record[..60], SEGMENT_HEADER as u64 + tail)
+        .unwrap();
     let (_, report, records) = recover_all(&vfs, 0);
     assert_eq!(records.len(), 1);
     assert!(report.trailing_garbage > 0, "{report:?}");
@@ -122,7 +133,7 @@ fn torn_tail_is_reported() {
 #[test]
 fn damage_before_a_newer_segment_is_corruption() {
     let vfs = MemVfs::new();
-    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0).unwrap();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
     for i in 0..60 {
         wal.commit(KIND_COMMIT, &payload(i)).unwrap();
     }
@@ -131,20 +142,65 @@ fn damage_before_a_newer_segment_is_corruption() {
     let file = vfs.open(&segment_path(dir(), 0), OpenMode::Open).unwrap();
     file.write_all_at(&[0xEE; 4], SEGMENT_HEADER as u64 + 200)
         .unwrap();
-    let err = Wal::recover(Arc::new(vfs.clone()), dir(), small(), 0, |_| Ok(())).unwrap_err();
+    let err =
+        Wal::recover(Arc::new(vfs.clone()), dir(), small(), 0, ring(), |_| Ok(())).unwrap_err();
     assert!(
         matches!(&err, Error::Corruption(m) if m.contains("newer segments")),
         "{err}"
     );
 }
 
+/// Change one byte of the first record and make its checksum fit again.
+fn tamper(vfs: &MemVfs, at: usize) {
+    let file = vfs.open(&segment_path(dir(), 0), OpenMode::Open).unwrap();
+    let mut head = [0; RECORD_HEADER];
+    file.read_exact_at(&mut head, SEGMENT_HEADER as u64)
+        .unwrap();
+    let len = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
+    let mut record = vec![0; RECORD_HEADER + len];
+    file.read_exact_at(&mut record, SEGMENT_HEADER as u64)
+        .unwrap();
+    record[at] ^= 1;
+    let (head, payload) = record.split_at(RECORD_HEADER);
+    let crc = record_crc(head, payload);
+    record[4..8].copy_from_slice(&crc.to_le_bytes());
+    file.write_all_at(&record, SEGMENT_HEADER as u64).unwrap();
+}
+
+#[test]
+fn a_record_changed_on_purpose_is_corruption() {
+    if ring().active_key() == 0 {
+        return; // nothing protects a plain log from that
+    }
+    // Its kind, its key number, and then the nonce, the tag and the payload.
+    for at in [16, 17, 20, 21, 40, 45, 60, 61, 64] {
+        let vfs = MemVfs::new();
+        let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
+        wal.commit(KIND_COMMIT, b"good").unwrap();
+        drop(wal);
+        tamper(&vfs, at);
+        // Never taken for the torn end of the log, which is cut off silently.
+        let opened = Wal::recover(Arc::new(vfs), dir(), small(), 0, ring(), |_| Ok(()));
+        let err = opened.unwrap_err();
+        assert!(matches!(&err, Error::Corruption(_)), "byte {at}: {err}");
+    }
+}
+
 #[test]
 fn missing_segments_are_corruption() {
     let vfs = MemVfs::new();
-    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 1000).unwrap();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 1000, ring()).unwrap();
     wal.commit(KIND_COMMIT, b"x").unwrap();
     drop(wal);
-    let err = Wal::recover(Arc::new(vfs.clone()), dir(), small(), 10, |_| Ok(())).unwrap_err();
+    let err = Wal::recover(
+        Arc::new(vfs.clone()),
+        dir(),
+        small(),
+        10,
+        ring(),
+        |_| Ok(()),
+    )
+    .unwrap_err();
     assert!(
         matches!(&err, Error::Corruption(m) if m.contains("missing")),
         "{err}"
@@ -154,7 +210,7 @@ fn missing_segments_are_corruption() {
 #[test]
 fn torn_segment_header_on_the_newest_segment_is_discarded() {
     let vfs = MemVfs::new();
-    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0).unwrap();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
     wal.commit(KIND_COMMIT, b"kept").unwrap();
     drop(wal);
     // A crash while the next segment was being created: junk header.
@@ -171,7 +227,7 @@ fn torn_segment_header_on_the_newest_segment_is_discarded() {
 #[test]
 fn checkpoint_removes_old_segments() {
     let vfs = MemVfs::new();
-    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0).unwrap();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
     for i in 0..60 {
         wal.commit(KIND_COMMIT, &payload(i)).unwrap();
     }
@@ -189,7 +245,7 @@ fn checkpoint_removes_old_segments() {
 #[test]
 fn failed_fsync_is_fatal() {
     let vfs = MemVfs::new();
-    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0).unwrap();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
     wal.commit(KIND_COMMIT, b"ok").unwrap();
     vfs.set_faults(Faults {
         fail_syncs: 1,
@@ -212,6 +268,7 @@ fn group_commit_from_many_threads() {
             segment_size: 1 << 20,
         },
         0,
+        ring(),
     )
     .unwrap();
     let mut all: Vec<(Lsn, Vec<u8>)> = std::thread::scope(|s| {
@@ -248,7 +305,7 @@ fn group_commit_from_many_threads() {
 #[test]
 fn a_record_larger_than_a_segment_still_fits() {
     let vfs = MemVfs::new();
-    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0).unwrap();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
     let big = vec![5u8; 20_000];
     wal.commit(KIND_COMMIT, b"before").unwrap();
     wal.commit(KIND_COMMIT, &big).unwrap();

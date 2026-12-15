@@ -26,6 +26,9 @@
 //!   at least every [`EngineOptions::sync_interval`].
 //! * The cluster directory is locked with an OS lock for as long as the
 //!   engine is open.
+//! * An **encrypted** cluster has a key file beside its data (`keys.rs`). Pages
+//!   and log records are encrypted below the buffer pool, so nothing in this
+//!   module sees the difference.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,6 +41,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use crate::btree::BTree;
+use crate::crypto::{KEY_FILE, KeyRing, Keys};
 use crate::error::{Error, Result};
 use crate::mvcc::{self, SUFFIX_LEN, VersionedTree};
 use crate::pager::{Lsn, PageId, Pager, PoolStats};
@@ -45,9 +49,17 @@ use crate::store::{DATA_FILE, Recovery, Store, StoreOptions};
 use crate::vfs::{Vfs, VfsLock};
 
 pub use crate::mvcc::Ts;
+pub use keys::{EncryptionInfo, KeyOptions, Reencryption};
 pub use vacuum::VacuumReport;
 
+/// The same tests again, on encrypted files.
+#[cfg(test)]
+#[path = "tests.rs"]
+mod encrypted_tests;
 mod flusher;
+mod keys;
+#[cfg(test)]
+mod keys_tests;
 #[cfg(test)]
 mod tests;
 mod vacuum;
@@ -254,7 +266,13 @@ pub struct Engine {
     max_stored_key: usize,
     options: EngineOptions,
     recovery: Recovery,
+    vfs: Arc<dyn Vfs>,
     dir: PathBuf,
+    /// The keys of an encrypted cluster, and what the store uses of them.
+    keys: Mutex<Option<Keys>>,
+    ring: Arc<KeyRing>,
+    /// Where re-encrypting after a change of the data key goes on.
+    reencrypt_at: Mutex<keys::Phase>,
     _lock: Box<dyn VfsLock>,
 }
 
@@ -323,12 +341,15 @@ impl Engine {
     /// Open the cluster in `dir`, or create it when `create` is true and
     /// there is none. Creating refuses a directory that already holds other
     /// files, so a cluster never scatters into a folder of the user's.
+    ///
+    /// `key` opens an encrypted cluster, and encrypts a new one.
     pub fn open(
         vfs: Arc<dyn Vfs>,
         dir: &Path,
-        options: EngineOptions,
+        mut options: EngineOptions,
         create: bool,
         owner: &str,
+        key: Option<&KeyOptions>,
     ) -> Result<Self> {
         let exists = vfs.exists(&dir.join(DATA_FILE))?;
         if !exists {
@@ -342,9 +363,14 @@ impl Engine {
                 && vfs
                     .list_dir(dir)?
                     .iter()
-                    // A lock file or a prepared senorita.toml may already be there.
+                    // A lock file or a prepared senorita.toml may already be there,
+                    // and the key file if a crash interrupted creating the cluster.
                     .any(|name| {
-                        name != LOCK_FILE && !name.starts_with("LOCK.") && name != CONFIG_FILE
+                        name != CONFIG_FILE
+                            && ![LOCK_FILE, KEY_FILE].iter().any(|&known| {
+                                name.strip_prefix(known)
+                                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                            })
                     })
             {
                 return Err(Error::InvalidArgument(format!(
@@ -356,10 +382,16 @@ impl Engine {
         }
         let lock = vfs.try_lock(&dir.join(LOCK_FILE), owner)?;
 
+        let page_size = options.store.pager.page_size;
+        let keys = keys::unlock(vfs.as_ref(), dir, exists, page_size, key)?;
+        if let Some(keys) = &keys {
+            options.store.pager.page_size = keys.page_size();
+        }
+        let ring = KeyRing::new(keys.as_ref());
         let (store, recovery) = if exists {
-            Store::open(Arc::clone(&vfs), dir, options.store)?
+            Store::open(Arc::clone(&vfs), dir, options.store, Arc::clone(&ring))?
         } else {
-            let store = Store::create(Arc::clone(&vfs), dir, options.store)?;
+            let store = Store::create(Arc::clone(&vfs), dir, options.store, Arc::clone(&ring))?;
             {
                 let txn = store.begin()?;
                 let directory = VersionedTree::create(Arc::clone(txn.pager()))?;
@@ -391,7 +423,11 @@ impl Engine {
             max_stored_key,
             options,
             recovery,
+            vfs,
             dir: dir.to_path_buf(),
+            keys: Mutex::new(keys),
+            ring,
+            reencrypt_at: Mutex::new(keys::Phase::START),
             _lock: lock,
         })
     }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
+use crate::crypto::{Cipher, KeySource, Secret};
 use crate::pager::PagerOptions;
 use crate::vfs::{Crash, Faults, MemVfs, OpenMode, Vfs};
 use crate::wal::WalOptions;
@@ -29,8 +30,20 @@ fn options() -> EngineOptions {
     }
 }
 
+/// This file is compiled twice: as `tests`, without encryption, and as
+/// `encrypted_tests`, where every cluster has this key.
+fn key() -> Option<KeyOptions> {
+    let encrypted = module_path!().ends_with("encrypted_tests");
+    encrypted.then(|| KeyOptions {
+        source: KeySource::Key(Secret::new([7; 32])),
+        recovery: None,
+        cipher: Cipher::best(),
+    })
+}
+
 fn open(vfs: &MemVfs, create: bool) -> Result<Engine> {
-    Engine::open(Arc::new(vfs.clone()), dir(), options(), create, "test")
+    let vfs = Arc::new(vfs.clone());
+    Engine::open(vfs, dir(), options(), create, "test", key().as_ref())
 }
 
 fn put(tree: TreeId, key: &str, value: &str) -> Op {
@@ -1387,7 +1400,15 @@ fn checkpoints_run_while_commits_sync() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("cluster");
     let vfs: Arc<dyn Vfs> = Arc::new(crate::vfs::OsVfs::new());
-    let engine = Engine::open(Arc::clone(&vfs), &path, options(), true, "test").unwrap();
+    let engine = Engine::open(
+        Arc::clone(&vfs),
+        &path,
+        options(),
+        true,
+        "test",
+        key().as_ref(),
+    )
+    .unwrap();
     let done = AtomicU64::new(0);
     std::thread::scope(|s| {
         for t in 0..4 {
@@ -1417,7 +1438,7 @@ fn checkpoints_run_while_commits_sync() {
     assert_eq!(keys(&engine, 1).len(), 600);
     engine.check().unwrap();
     engine.close().unwrap();
-    let engine = Engine::open(vfs, &path, options(), false, "test").unwrap();
+    let engine = Engine::open(vfs, &path, options(), false, "test", key().as_ref()).unwrap();
     assert_eq!(keys(&engine, 1).len(), 600);
 }
 
@@ -1473,7 +1494,8 @@ fn relaxed() -> EngineOptions {
 }
 
 fn open_with(vfs: &MemVfs, options: EngineOptions) -> Engine {
-    Engine::open(Arc::new(vfs.clone()), dir(), options, true, "test").unwrap()
+    let vfs = Arc::new(vfs.clone());
+    Engine::open(vfs, dir(), options, true, "test", key().as_ref()).unwrap()
 }
 
 #[test]
