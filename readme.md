@@ -1433,6 +1433,7 @@ Every exception carries a stable numeric `.code` (identical over the wire) and a
 ```
 SenoritaError
 |-- ConfigurationError
+|   `-- EncryptionKeyError                  the key is wrong or missing; the files may be fine
 |-- InvalidOperation                        closed cluster, cursor changed after iteration started
 |-- NetworkError
 |   |-- OperationTimeout                   retryable

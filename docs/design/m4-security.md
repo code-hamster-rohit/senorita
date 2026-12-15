@@ -1,6 +1,6 @@
 # M4 design: security for embedded applications
 
-**Status:** steps 1 (operator injection), 2 (limits) and 3 (redaction) are implemented; the rest is design. Written 2026-12-15 from the code at the end of M3 (0499c0f). "As built" notes record where an implemented step refined the design.
+**Status:** steps 1 (operator injection), 2 (limits), 3 (redaction) and 4 (the crypto core) are implemented; the rest is design. Written 2026-12-15 from the code at the end of M3 (0499c0f). "As built" notes record where an implemented step refined the design.
 
 Read this with readme sections 6.7, 8.12, 10.5 and 14.
 
@@ -225,6 +225,14 @@ The middle layer is what lets a data key be rotated without asking for the recov
 - **AES-256-GCM** with a 192-bit nonce, following the published XAES-256-GCM construction, when the CPU has AES instructions. **XChaCha20-Poly1305** otherwise. Both can be chosen explicitly. The construction is checked against its published test vectors.
 - **Why not the readme's counter:** restoring an old copy of the folder also restores the counter. The next writes would then reuse nonces with the same key, which breaks AES-GCM. Random 192-bit nonces need no durable state and make a repeat practically impossible, whatever is copied or restored.
 - **Bound to position:** each ciphertext is authenticated together with the cluster id, its key number and the page id, or the LSN and record kind. A page or record moved elsewhere fails. The page's LSN sits inside the encrypted part, so it is authenticated too.
+
+**As built (step 4):** `crates/senorita-core/src/crypto/`.
+
+- **Both ciphers match their published test vectors.** Sealing a 16 KiB page takes 10 µs with AES and 16 µs with XChaCha20 on the development laptop, close to the 12 µs of the page checksum.
+- **The key file** is refused if any byte of it changes, also when the checksum is fixed to match. A simulated crash at every moment of a save leaves keys that open, either the old or the new.
+- **Passphrases** cost 64 MiB, 3 passes and 4 lanes of Argon2id, the second choice of RFC 9106: 0.13 s for each guess, and once for each open. The file stores the cost, so it can be raised later, and absurd values in a changed file are refused.
+- **The recovery key** has 28 characters in groups of four. A checksum tells a typing mistake from a wrong key.
+- **Secrets** are in memory pages of their own, locked against paging, and wiped when dropped. Windows calls are the crate's only `unsafe` code, in `memory.rs`.
 
 ### 6.3 Pages (format version 3)
 

@@ -8,6 +8,7 @@
 
 pub mod btree;
 pub mod checksum;
+pub mod crypto;
 pub mod engine;
 pub mod error;
 pub mod mvcc;

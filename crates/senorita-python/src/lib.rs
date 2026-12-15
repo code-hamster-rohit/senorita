@@ -154,6 +154,7 @@ fn to_py(e: Error) -> PyErr {
                 .to_string(),
         ),
         Error::WriteConflict(m) => ("WriteConflict", m.clone()),
+        Error::Key(m) => ("EncryptionKeyError", m.clone()),
         Error::SnapshotTooOld(_) => ("InvalidOperation", e.to_string()),
         Error::Io(io) => match io.kind() {
             ErrorKind::WouldBlock => ("ClusterLockedError", io.to_string()),

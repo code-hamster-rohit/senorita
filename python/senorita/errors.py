@@ -24,6 +24,7 @@ __all__ = [
     "DatabaseNotFound",
     "DiskFullError",
     "DuplicateKeyError",
+    "EncryptionKeyError",
     "IncompatibleFormatError",
     "InvalidOperation",
     "NetworkError",
@@ -70,6 +71,13 @@ class SenoritaError(Exception):
 
 class ConfigurationError(SenoritaError):
     code = 10
+
+
+class EncryptionKeyError(ConfigurationError):
+    """The cluster is encrypted, and the key given does not open it, or none was
+    given. Its files may be fine."""
+
+    code = 12
 
 
 class InvalidOperation(SenoritaError):
