@@ -7,6 +7,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
 from ..names import validate_collection_name
+from ..query import trusted
 from ..query.aggregate import Doc, compile_stages, split_pipeline
 from .cursor import close_generator
 
@@ -28,8 +29,10 @@ class AggregationCursor:
     def __init__(self, collection: Collection, pipeline: Any, hint: str | None = None) -> None:
         self._collection = collection
         push, rest = split_pipeline(pipeline)
-        naive = collection.database.cluster.config.naive_datetime
-        self._stages = compile_stages(rest, naive, self._lookup)
+        config = collection.database.cluster.config
+        self._stages = compile_stages(
+            rest, config.naive_datetime, config.strict_values, self._lookup
+        )
         self._find = collection.find(
             push.filter, sort=push.sort, skip=push.skip, limit=push.limit, hint=hint
         )
@@ -38,7 +41,7 @@ class AggregationCursor:
 
     def _lookup(self, name: str, field: str, values: list[Any]) -> list[Doc]:
         other = self._collection.database[validate_collection_name(name)]
-        return other.find({field: {"$in": values}}).to_list()
+        return other.find({field: trusted({"$in": values})}).to_list()
 
     def _run(self) -> Generator[Doc]:
         docs: Iterator[Doc] = iter(self._find)

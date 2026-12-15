@@ -11,6 +11,7 @@ import pytest
 import senorita
 from senorita import (
     DuplicateKeyError,
+    F,
     InvalidOperation,
     Transaction,
     TransactionTooLarge,
@@ -97,7 +98,7 @@ def test_reads_see_the_transactions_own_writes(accounts: senorita.Collection) ->
         mine.delete_one({"_id": "bob"})
         assert balances(mine) == {"alice": 1, "carol": 100, "dave": 7}
         assert mine.count() == 3
-        assert mine.count({"balance": {"$lt": 50}}) == 2
+        assert mine.count(F.balance < 50) == 2
         assert mine.find_one({"_id": "bob"}) is None
         assert [d["_id"] for d in mine.find(sort="balance", limit=2)] == ["alice", "dave"]
         assert mine.distinct("balance") == [1, 7, 100]

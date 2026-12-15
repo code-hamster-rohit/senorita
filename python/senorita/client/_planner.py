@@ -32,8 +32,8 @@ from typing import Any
 from ..codec import NaivePolicy, decode_record
 from ..errors import ValidationError
 from ..keys import K_LIST, K_NAN, K_POS_INF, encode_key, invert
-from ..query import Literal, Predicate, compile_sort
-from ..query.filter import is_operator_dict
+from ..query import Predicate, compile_sort, filter_spec
+from ..query.operators import operators_in, unwrap
 from ..query.shape import SortKey
 from ..storage import Snapshot, TreeId
 from ._indexes import ID_INDEX, IndexSpec
@@ -153,7 +153,10 @@ def _is_listy(value: Any) -> bool:
 
 
 def extract_bounds(spec: Mapping[str, Any] | None, naive: NaivePolicy) -> dict[str, _Bounds]:
-    """Per-field equality points and ranges from the top level and ``$and``."""
+    """Per-field equality points and ranges from the top level and ``$and``.
+
+    ``spec`` has been through ``compile_filter()``, which refuses operators
+    that the cluster's ``strict_values`` does not allow."""
     out: dict[str, _Bounds] = {}
 
     def bounds(path: str) -> _Bounds:
@@ -169,41 +172,40 @@ def extract_bounds(spec: Mapping[str, Any] | None, naive: NaivePolicy) -> dict[s
         for name, cond in node.items():
             if name == "$and":
                 for sub in cond:
-                    visit(sub)
+                    visit(filter_spec(sub))
                 continue
             if name.startswith("$"):
                 continue  # $or / $nor: not used for bounds in M2
-            if isinstance(cond, Literal):
-                equal(name, cond.value)
-            elif is_operator_dict(cond):
-                for op, arg in cond.items():
-                    value = arg.value if isinstance(arg, Literal) else arg
-                    if op == "$eq":
-                        equal(name, value)
-                    elif op == "$in":
-                        values = list(value)
-                        if not any(_is_listy(v) for v in values):
-                            bounds(name).add_points({encode_key(v, naive): v for v in values})
-                            bounds(name).display.setdefault("in", []).extend(values)
-                    elif op in ("$gt", "$gte", "$lt", "$lte"):
-                        key = encode_key(value, naive)
-                        if key[0] != K_LIST:
-                            bounds(name).add_range(op, key)
-                            bounds(name).display[op.lstrip("$")] = value
-            else:
-                equal(name, cond)
+            ops = operators_in(cond)
+            if ops is None:
+                equal(name, unwrap(cond))
+                continue
+            for op, arg in ops.items():
+                value = unwrap(arg)
+                if op == "$eq":
+                    equal(name, value)
+                elif op == "$in":
+                    values = [unwrap(v) for v in value]
+                    if not any(_is_listy(v) for v in values):
+                        bounds(name).add_points({encode_key(v, naive): v for v in values})
+                        bounds(name).display.setdefault("in", []).extend(values)
+                elif op in ("$gt", "$gte", "$lt", "$lte"):
+                    key = encode_key(value, naive)
+                    if key[0] != K_LIST:
+                        bounds(name).add_range(op, key)
+                        bounds(name).display[op.lstrip("$")] = value
 
     if spec:
         visit(spec)
     return out
 
 
-def id_keys(spec: Mapping[str, Any] | None, naive: NaivePolicy) -> list[bytes] | None:
+def id_keys(found: dict[str, _Bounds]) -> list[bytes] | None:
     """Sorted primary keys when the filter pins ``_id`` to points, else ``None``."""
-    found = extract_bounds(spec, naive).get("_id")
-    if found is None or found.points is None:
+    on_id = found.get("_id")
+    if on_id is None or on_id.points is None:
         return None
-    return sorted(k for k in found.points if not found.has_range or found.in_range(k))
+    return sorted(k for k in on_id.points if not on_id.has_range or on_id.in_range(k))
 
 
 # --- plans ------------------------------------------------------------------------------
@@ -387,7 +389,7 @@ def plan_query(
         if hint == HINT_NATURAL:
             return collscan(use_bounds=False)  # a plain full scan
         if hint == ID_INDEX:
-            keys = id_keys(spec, naive)
+            keys = id_keys(found)
             return Plan(kind="IDHACK", keys=keys) if keys is not None else collscan()
         chosen = next((s for s in ready if s.name == hint), None)
         if chosen is None:
@@ -397,7 +399,7 @@ def plan_query(
             return planned[1]
         return Plan(kind="IXSCAN", index=chosen, ranges=[(None, None)])
 
-    keys = id_keys(spec, naive)
+    keys = id_keys(found)
     if keys is not None:
         return Plan(kind="IDHACK", keys=keys, bounds={"_id": found["_id"].display})
 

@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 import senorita
+from senorita import F, trusted
 from senorita.query import aggregate as agg_module
 from senorita.query.expr import MISSING, compile_expr
 
@@ -287,7 +288,7 @@ def test_leading_stages_are_pushed_down_to_an_index(orders: senorita.Collection)
     cursor = orders.aggregate(
         [
             {"$match": {"status": "paid"}},
-            {"$match": {"total": {"$gt": 2}}},
+            {"$match": F.total > 2},
             {"$sort": {"_id": -1}},
             {"$limit": 5},
             {"$project": {"total": 1}},
@@ -323,7 +324,10 @@ def test_group_limit(orders: senorita.Collection, monkeypatch: pytest.MonkeyPatc
         ([{"$lookup": {"from": "u", "as": "x"}}], "exactly"),
         ([{"$unwind": "items"}], "'\\$tags'"),
         ([{"$count": ""}], "field name"),
-        ([{"$match": {"a": {"$bogus": 1}}}], "unknown operator"),
+        ([{"$match": {"a": trusted({"$bogus": 1})}}], "unknown operator"),
+        ([{"$match": {"a": {"$gt": 1}}}], "refused in a plain dict"),
+        ([{"$match": None}], "must be a dict"),
+        ([{"$skip": 1}, {"$match": None}], "must be a dict"),
     ],
 )
 def test_invalid_pipelines_fail_before_running(

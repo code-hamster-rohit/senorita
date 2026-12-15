@@ -7,6 +7,7 @@ from typing import Any
 
 from ..errors import ValidationError
 from ..keys import encode_key, invert
+from .builder import Descending, Field
 from .paths import resolve, split_path
 
 __all__ = ["ASC", "DESC", "Projector", "SortKey", "compile_projection", "compile_sort"]
@@ -113,8 +114,10 @@ def _exclude(value: Any, tree: dict[str, Any]) -> Any:
 
 
 def normalize_sort(spec: Any, direction: int | None = None) -> list[tuple[tuple[str, ...], int]]:
-    """Accepts ``"price"``, ``("price", -1)``, ``[("a", 1), ("b", -1)]`` or ``{"a": 1}``."""
+    """Accepts ``"price"``, ``("price", -1)``, ``[("a", 1), ("b", -1)]`` or ``{"a": 1}``,
+    and with ``F``: ``F.price``, ``-F.price`` or ``[F.city, -F.price]``."""
     items: list[Any]
+    spec = _plain(spec)
     if isinstance(spec, str):
         items = [(spec, ASC if direction is None else direction)]
     elif direction is not None:
@@ -124,7 +127,7 @@ def normalize_sort(spec: Any, direction: int | None = None) -> list[tuple[tuple[
     elif isinstance(spec, tuple) and len(spec) == 2 and isinstance(spec[0], str):
         items = [spec]
     elif isinstance(spec, (list, tuple)):
-        items = [(s, ASC) if isinstance(s, str) else s for s in spec]
+        items = [(s, ASC) if isinstance(s, str) else s for s in map(_plain, spec)]
     else:
         raise ValidationError(f"invalid sort specification {spec!r}")
     result = []
@@ -138,6 +141,19 @@ def normalize_sort(spec: Any, direction: int | None = None) -> list[tuple[tuple[
     if not result:
         raise ValidationError("sort specification is empty")
     return result
+
+
+def _plain(item: Any) -> Any:
+    """A sort key built with ``F``, as a field name or a (field name, direction) pair."""
+    if isinstance(item, Field):
+        return str(item)
+    if isinstance(item, Descending):
+        return str(item.field), DESC
+    if isinstance(item, (tuple, list)) and len(item) == 2:
+        field, way = item
+        if isinstance(field, Field) and isinstance(way, int):
+            return str(field), way
+    return item
 
 
 _NULL_KEY = encode_key(None)

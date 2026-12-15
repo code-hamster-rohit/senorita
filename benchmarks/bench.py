@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import senorita
+from senorita import F
 
 CITIES = ["Pune", "Goa", "Delhi", "Mumbai", "Chennai", "Kolkata", "Jaipur", "Agra"]
 #: Thread counts of the concurrent insert workloads.
@@ -134,10 +135,10 @@ class SenoritaSystem:
         return len(self.coll.find({"city": city}).to_list())
 
     def age_range(self, low: int) -> int:
-        return len(self.coll.find({"age": {"$gte": low}}, sort=[("age", 1)], limit=50).to_list())
+        return len(self.coll.find(F.age >= low, sort=[("age", 1)], limit=50).to_list())
 
     def scan_filter(self, threshold: float) -> int:
-        return len(self.coll.find({"score": {"$gt": threshold}}).to_list())
+        return len(self.coll.find(F.score > threshold).to_list())
 
     def group_by_city(self) -> int:
         out = self.coll.aggregate(

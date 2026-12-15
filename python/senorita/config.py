@@ -94,6 +94,16 @@ def _parse_int(value: Any) -> int:
         raise ConfigurationError(f"expected an integer, got {value!r}") from None
 
 
+def _parse_bool(value: Any) -> bool:
+    """``true`` or ``false``, also as text (environment variables). Anything
+    else is an error: a mistyped security setting must not be guessed."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and (text := value.strip().lower()) in ("true", "false"):
+        return text == "true"
+    raise ConfigurationError(f"expected true or false, got {value!r}")
+
+
 def _parse_str(value: Any) -> str:
     if not isinstance(value, str):
         raise ConfigurationError(f"expected a string, got {value!r}")
@@ -116,6 +126,7 @@ _SCHEMA: dict[tuple[str, str], tuple[str, Callable[[Any], Any]]] = {
     ("limits", "cursor_idle_timeout"): ("cursor_idle_timeout", parse_duration),
     ("limits", "max_concurrent_ops"): ("max_concurrent_ops", _parse_int),
     ("data", "naive_datetime"): ("naive_datetime", _parse_str),
+    ("security", "strict_values"): ("strict_values", _parse_bool),
 }
 
 
@@ -153,6 +164,10 @@ class Config:
     #: more callers wait their turn (backpressure).
     max_concurrent_ops: int = 1024
     naive_datetime: Literal["reject", "utc"] = "reject"
+    #: Refuse operators such as ``{"$gt": 1}`` in plain dicts where a value could
+    #: stand, so outside input cannot become an operator. Code that means them
+    #: uses ``F`` or ``trusted()``. ``False`` accepts plain operator dicts.
+    strict_values: bool = True
 
     def __post_init__(self) -> None:
         if self.engine not in ENGINES:
@@ -196,6 +211,8 @@ class Config:
             )
         if self.naive_datetime not in _NAIVE_POLICIES:
             raise ConfigurationError(f"naive_datetime must be one of {_NAIVE_POLICIES}")
+        if not isinstance(self.strict_values, bool):  # "false" would count as true
+            raise ConfigurationError("strict_values must be True or False")
 
     @classmethod
     def load(

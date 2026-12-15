@@ -22,7 +22,7 @@ from typing import IO, TYPE_CHECKING, Any
 from .. import ejson
 from ..codec import decode_record
 from ..errors import SenoritaError, ValidationError
-from ..query import compile_filter, literal
+from ..query import literal
 
 if TYPE_CHECKING:
     from .collection import Collection
@@ -67,7 +67,7 @@ def _reader(source: Target) -> Iterator[IO[str]]:
 
 def export_ndjson(coll: Collection, target: Target, filter: Any = None) -> int:
     """Write matching records as NDJSON in ``_id`` order; returns how many."""
-    pred = compile_filter(filter, naive=coll._naive)
+    pred = coll._compile_filter(filter)
     written = 0
     with _writer(target) as out:
         lo: bytes | None = None

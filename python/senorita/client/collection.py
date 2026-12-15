@@ -23,8 +23,15 @@ from ..errors import (
 )
 from ..ids import uuid7
 from ..keys import encode_key
-from ..query import Literal, Predicate, compile_filter, compile_update, normalize_sort
-from ..query.filter import is_operator_dict
+from ..query import (
+    Condition,
+    Predicate,
+    compile_filter,
+    compile_update,
+    filter_spec,
+    normalize_sort,
+)
+from ..query.operators import operators_in, unwrap
 from ..query.paths import resolve, split_path
 from ..query.shape import compile_projection
 from ..query.update import _set
@@ -40,7 +47,7 @@ if TYPE_CHECKING:
 
 __all__ = ["Collection"]
 
-Filter = Mapping[str, Any] | None
+Filter = Mapping[str, Any] | Condition | None
 Projection = Mapping[str, Any] | Sequence[str] | None
 _ID_TYPES = (str, int, float, Decimal, bytes, uuid.UUID, _dt.date)
 
@@ -149,6 +156,10 @@ class Collection:
     ) -> Cursor:
         """Return a lazy cursor over matching records (``limit=0`` means no limit).
 
+        ``filter`` is a dict (``{"status": "new"}``) or a condition built with
+        ``F`` (``F.price < 100``). Operators in a dict need ``trusted()``, so
+        that outside input cannot become one (``strict_values``).
+
         ``hint`` forces a plan: an index name, ``"_id_"`` or ``"$natural"``.
         ``after`` continues from a previous page's ``cursor.last_token``.
         Without ``sort`` the order is unspecified (pages go in ``_id`` order).
@@ -200,9 +211,9 @@ class Collection:
         with self._ctx.read() as view:
             tree = self._tree(view)
             if tree is None:
-                compile_filter(filter)  # still report an invalid filter
+                self._compile_filter(filter)  # still report an invalid filter
                 return 0
-            if not filter:
+            if filter is None or not filter_spec(filter):
                 return view.count(tree)
         return sum(1 for _ in self.find(filter))
 
@@ -281,7 +292,8 @@ class Collection:
     def _update(
         self, filter: Filter, update: Mapping[str, Any], *, many: bool, upsert: bool, sort: Any
     ) -> _Outcome:
-        updater = compile_update(update, naive=self._naive)
+        config = self._db.cluster.config
+        updater = compile_update(update, naive=config.naive_datetime, strict=config.strict_values)
 
         def transform(doc: dict[str, Any]) -> dict[str, Any]:
             updater(doc, False)
@@ -317,11 +329,11 @@ class Collection:
     def _delete(self, filter: Filter, *, many: bool, sort: Any) -> list[dict[str, Any]]:
         if filter is None:
             raise ValidationError("delete needs a filter; use {} to match every record")
-        pred = compile_filter(filter, naive=self._naive)
+        spec, pred = filter_spec(filter), self._compile_filter(filter)
 
         def op(view: Snapshot, batch: WriteBatch) -> list[dict[str, Any]]:
             tree = self._tree(view)
-            matches = self._matches(view, filter, pred, sort, None if many else 1)
+            matches = self._matches(view, spec, pred, sort, None if many else 1)
             if matches:
                 writer, _ = self._index_writer(view, batch)
                 for key, _, doc in matches:
@@ -527,6 +539,11 @@ class Collection:
     def _naive(self) -> Any:
         return self._db.cluster.config.naive_datetime
 
+    def _compile_filter(self, filter: Filter) -> Predicate:
+        """Validate ``filter`` by the cluster's rules. Every filter goes through here."""
+        config = self._db.cluster.config
+        return compile_filter(filter, naive=config.naive_datetime, strict=config.strict_values)
+
     @property
     def _ctx(self) -> Context:
         return self._db._ctx
@@ -549,14 +566,19 @@ class Collection:
         return None if meta is None else int(meta["tree"])
 
     def _matches(
-        self, view: Snapshot, filter: Filter, pred: Predicate, sort: Any, limit: int | None
+        self,
+        view: Snapshot,
+        spec: Mapping[str, Any],
+        pred: Predicate,
+        sort: Any,
+        limit: int | None,
     ) -> list[_planner.Match]:
         """Matching records for a write, chosen by the planner."""
         meta = self._meta(view)
         if meta is None:
             return []
         sort_fields = normalize_sort(sort) if sort is not None else None
-        plan = _planner.plan_query(filter, _indexes.specs_of(meta), sort_fields, self._naive)
+        plan = _planner.plan_query(spec, _indexes.specs_of(meta), sort_fields, self._naive)
         return list(_planner.execute(view, int(meta["tree"]), plan, pred, sort_fields, 0, limit))
 
     def _index_writer(
@@ -608,12 +630,12 @@ class Collection:
         """Select, transform and write back atomically; insert ``build()`` when nothing matched."""
         if filter is None:
             raise ValidationError("update needs a filter; use {} to match every record")
-        pred = compile_filter(filter, naive=self._naive)
+        spec, pred = filter_spec(filter), self._compile_filter(filter)
         cluster = self._db.cluster
 
         def op(view: Snapshot, batch: WriteBatch) -> _Outcome:
             tree = self._tree(view)
-            matches = self._matches(view, filter, pred, sort, None if many else 1)
+            matches = self._matches(view, spec, pred, sort, None if many else 1)
             writer, finished_meta = self._index_writer(view, batch)
             modified = 0
             before = after = None
@@ -667,23 +689,18 @@ def _upsert_seed(filter: Filter) -> dict[str, Any]:
         for name, cond in spec.items():
             if name == "$and":
                 for sub in cond:
-                    visit(sub)
+                    visit(filter_spec(sub))
                 continue
             if name.startswith("$"):
                 continue
             if isinstance(cond, re.Pattern):
                 continue  # a pattern is a condition, not a value to store
-            if isinstance(cond, Literal):
-                value = cond.value
-            elif is_operator_dict(cond):
-                if "$eq" not in cond:
-                    continue
-                value = cond["$eq"]
-                value = value.value if isinstance(value, Literal) else value
-            else:
-                value = cond
+            ops = operators_in(cond)
+            if ops is not None and "$eq" not in ops:
+                continue
+            value = unwrap(cond if ops is None else ops["$eq"])
             _set(seed, split_path(name), copy.deepcopy(value))
 
-    if filter:
-        visit(filter)
+    if filter is not None:
+        visit(filter_spec(filter))
     return seed

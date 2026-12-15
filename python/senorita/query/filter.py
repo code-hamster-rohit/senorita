@@ -12,6 +12,11 @@ record. Supported:
   a query (no ReDoS); backreferences and look-around are not supported.
 
 Comparisons use type bracketing: ``{"age": {"$gt": 5}}`` only matches numbers.
+
+A filter may also be a :class:`~.builder.Condition` built with ``F``. With
+``strict``, the default, a plain dict of operators is refused wherever a value
+could stand: see ``operators.py``. ``$and``, ``$or`` and ``$nor`` as keys of a
+filter are not: no value could stand there.
 """
 
 from __future__ import annotations
@@ -26,14 +31,17 @@ from typing import Any
 from ..codec import NaivePolicy
 from ..errors import ResourceLimitExceeded, ValidationError
 from ..keys import encode_key, type_class
+from .builder import Condition, Field
+from .operators import Trusted, operators_in, unwrap
 from .paths import candidates, resolve, split_path
 
-__all__ = ["Literal", "Predicate", "compile_filter", "literal"]
+__all__ = ["Predicate", "compile_filter", "element_filter", "filter_spec"]
 
 Predicate = Callable[[Mapping[str, Any]], bool]
 
 _MAX_FILTER_DEPTH = 100
 _MAX_IN_VALUES = 100_000
+_LOGICAL = ("$and", "$or", "$nor")
 _LATER = {
     "$text": "a later milestone (full-text search)",
     "$near": "a later milestone (geospatial)",
@@ -68,31 +76,52 @@ _TYPE_CHECKS |= {
 }
 
 
-class Literal:
-    """A value that is always compared for equality, never read as operators.
+def filter_spec(filter: Any) -> Mapping[str, Any]:
+    """``filter`` as a dict: a condition built with ``F`` is the dict it stands for."""
+    if isinstance(filter, Condition):
+        return filter.spec
+    if isinstance(filter, Mapping):
+        return filter
+    if isinstance(filter, Field):
+        raise ValidationError(
+            f"{filter!r} is a field, not a filter: compare it, e.g. {filter!r} == 1"
+        )
+    if isinstance(filter, Trusted):
+        raise ValidationError(
+            "a filter must be a dict of fields; trusted() marks the operators of one field, "
+            "e.g. {'age': trusted({'$gt': 18})}"
+        )
+    raise ValidationError(
+        f"a filter must be a dict or a condition built with F, got {type(filter).__name__}"
+    )
 
-    Use it for untrusted input: ``find({"password": literal(user_input)})`` cannot
-    be turned into ``{"$ne": ""}`` by an attacker (operator injection).
-    """
 
-    __slots__ = ("value",)
+def element_filter(value: Any) -> Mapping[str, Any] | None:
+    """The filter that ``value`` puts on array elements that are dicts, such as
+    ``{"sku": "x"}`` or ``{"$or": [...]}``. ``None`` if it is not a filter: a
+    value, or operators on the element itself (``{"$gt": 5}``)."""
+    if isinstance(value, Condition):
+        return value.spec
+    if isinstance(value, Trusted):
+        value = value.operators
+    if not isinstance(value, Mapping):
+        return None
+    for name in value:
+        if isinstance(name, str) and name.startswith("$") and name not in _LOGICAL:
+            return None
+    return value
 
-    def __init__(self, value: Any) -> None:
-        self.value = value
 
-    def __repr__(self) -> str:
-        return f"literal({self.value!r})"
-
-
-def literal(value: Any) -> Literal:
-    return Literal(value)
-
-
-def compile_filter(spec: Mapping[str, Any] | None, *, naive: NaivePolicy = "reject") -> Predicate:
+def compile_filter(
+    spec: Mapping[str, Any] | Condition | None,
+    *,
+    naive: NaivePolicy = "reject",
+    strict: bool = True,
+) -> Predicate:
     """Validate ``spec`` and return a predicate over records."""
     if spec is None:
         return _always
-    return _Compiler(naive).filter(spec, 0)
+    return _Compiler(naive, strict).filter(spec, 0)
 
 
 def _always(doc: Mapping[str, Any]) -> bool:
@@ -107,35 +136,36 @@ def _all_of(preds: list[Predicate]) -> Predicate:
     return lambda doc: all(p(doc) for p in preds)
 
 
-def is_operator_dict(value: Any) -> bool:
-    """True for ``{"$gt": 1, ...}``; raises when operators and fields are mixed."""
-    if not isinstance(value, Mapping) or not value:
-        return False
-    flags = {isinstance(k, str) and k.startswith("$") for k in value}
-    if flags == {True}:
-        return True
-    if flags == {True, False}:
-        raise ValidationError(f"cannot mix operators and field names in {dict(value)!r}")
-    return False
-
-
 class _Compiler:
-    def __init__(self, naive: NaivePolicy, *, traverse: bool = True) -> None:
+    def __init__(
+        self, naive: NaivePolicy, strict: bool, *, element_of: tuple[str, ...] | None = None
+    ) -> None:
         self.naive = naive
-        # Values a comparison looks at: with ``traverse``, a field holding an
-        # array also offers its elements (``{"a": 1}`` matches ``[1, 2]``).
-        self.expand: Callable[[list[Any]], Iterator[Any]] = candidates if traverse else iter
+        self.strict = strict
+        # Set while testing the elements of this field one by one ($elemMatch).
+        self.element_of = element_of
+        # The values a comparison looks at: a field that holds an array also
+        # offers its elements (``{"a": 1}`` matches ``[1, 2]``). An element is
+        # one value: if it is itself an array, its elements are not searched.
+        self.expand: Callable[[list[Any]], Iterator[Any]] = (
+            candidates if element_of is None else iter
+        )
 
     def key(self, value: Any) -> bytes:
-        return encode_key(value, self.naive)
+        return encode_key(unwrap(value), self.naive)
 
-    def filter(self, spec: Any, depth: int) -> Predicate:
+    def shown(self, parts: tuple[str, ...]) -> tuple[str, ...]:
+        """The path that errors show for the field at ``parts``."""
+        return parts if self.element_of is None else self.element_of
+
+    def check_depth(self, depth: int) -> None:
         if depth > _MAX_FILTER_DEPTH:
             raise ResourceLimitExceeded("filter is nested too deeply")
-        if not isinstance(spec, Mapping):
-            raise ValidationError(f"a filter must be a dict, got {type(spec).__name__}")
+
+    def filter(self, spec: Any, depth: int) -> Predicate:
+        self.check_depth(depth)
         preds: list[Predicate] = []
-        for name, cond in spec.items():
+        for name, cond in filter_spec(spec).items():
             if not isinstance(name, str):
                 raise ValidationError(f"filter keys must be str, got {name!r}")
             if name.startswith("$"):
@@ -145,7 +175,7 @@ class _Compiler:
         return _all_of(preds)
 
     def logical(self, op: str, cond: Any, depth: int) -> Predicate:
-        if op not in ("$and", "$or", "$nor"):
+        if op not in _LOGICAL:
             raise self.unknown(op)
         if not isinstance(cond, (list, tuple)) or not cond:
             raise ValidationError(f"{op} needs a non-empty list of filters")
@@ -164,23 +194,31 @@ class _Compiler:
         return ValidationError(f"unknown operator {op!r}")
 
     def field(self, parts: tuple[str, ...], cond: Any, depth: int) -> Predicate:
-        if isinstance(cond, Literal):
-            return self.eq(parts, cond.value)
         if isinstance(cond, re.Pattern):
             return self.regex(parts, compile_regex(cond))
-        if is_operator_dict(cond):
-            preds = []
-            if "$regex" in cond:
-                preds.append(self.regex(parts, compile_regex(cond["$regex"], cond.get("$options"))))
-            elif "$options" in cond:
-                raise ValidationError("$options needs a $regex next to it")
-            preds += [
-                self.operator(parts, op, arg, depth)
-                for op, arg in cond.items()
-                if op not in ("$regex", "$options")
-            ]
-            return _all_of(preds)
-        return self.eq(parts, cond)
+        if isinstance(cond, Condition):
+            raise ValidationError(
+                f"field {'.'.join(parts)!r} got a condition built with F, which is a whole "
+                "filter: pass it as the filter, or combine conditions with &, | and ~"
+            )
+        ops = operators_in(cond, self.strict, "field", parts)
+        return self.eq(parts, cond) if ops is None else self.operators(parts, ops, depth)
+
+    def operators(self, parts: tuple[str, ...], ops: Mapping[str, Any], depth: int) -> Predicate:
+        """Every operator of one dict, applied to the field at ``parts``."""
+        self.check_depth(depth)
+        preds = []
+        if "$regex" in ops:
+            pattern, options = unwrap(ops["$regex"]), unwrap(ops.get("$options"))
+            preds.append(self.regex(parts, compile_regex(pattern, options)))
+        elif "$options" in ops:
+            raise ValidationError("$options needs a $regex next to it")
+        preds += [
+            self.operator(parts, op, arg, depth)
+            for op, arg in ops.items()
+            if op not in ("$regex", "$options")
+        ]
+        return _all_of(preds)
 
     def regex(self, parts: tuple[str, ...], pattern: Any) -> Predicate:
         """Strings (and string elements of arrays) the pattern matches anywhere."""
@@ -191,8 +229,13 @@ class _Compiler:
         )
 
     def operator(self, parts: tuple[str, ...], op: str, arg: Any, depth: int) -> Predicate:
-        if isinstance(arg, Literal):
-            arg = arg.value
+        # These two take a condition, so their operand is not unwrapped: a
+        # literal() there must not turn back into operators.
+        if op == "$not":
+            return self.not_(parts, arg, depth)
+        if op == "$elemMatch":
+            return self.elem_match(parts, arg, depth)
+        arg = unwrap(arg)
         if op == "$eq":
             return self.eq(parts, arg)
         if op == "$ne":
@@ -210,11 +253,6 @@ class _Compiler:
             return lambda doc: bool(resolve(doc, parts)) == want
         if op == "$type":
             return self.type_(parts, arg)
-        if op == "$not":
-            if not is_operator_dict(arg):
-                raise ValidationError("$not needs an operator dict, e.g. {'$not': {'$gt': 5}}")
-            inner = self.field(parts, arg, depth + 1)
-            return lambda doc: not inner(doc)
         if op == "$all":
             if not isinstance(arg, (list, tuple)):
                 raise ValidationError("$all needs a list")
@@ -228,12 +266,18 @@ class _Compiler:
             return lambda doc: any(
                 isinstance(v, list) and len(v) == arg for v in resolve(doc, parts)
             )
-        if op == "$elemMatch":
-            return self.elem_match(parts, arg, depth)
         raise self.unknown(op)
 
+    def not_(self, parts: tuple[str, ...], arg: Any, depth: int) -> Predicate:
+        ops = operators_in(arg, self.strict, "$not on", self.shown(parts))
+        if ops is None:
+            raise ValidationError("$not needs an operator dict, e.g. {'$not': {'$gt': 5}}")
+        inner = self.operators(parts, ops, depth + 1)
+        return lambda doc: not inner(doc)
+
     def eq(self, parts: tuple[str, ...], target: Any) -> Predicate:
-        tkey = self.key(target)
+        target = unwrap(target)
+        tkey = encode_key(target, self.naive)
         match_missing = target is None
         expand = self.expand
 
@@ -251,7 +295,7 @@ class _Compiler:
         if len(arg) > _MAX_IN_VALUES:
             raise ResourceLimitExceeded(f"{op} accepts at most {_MAX_IN_VALUES} values")
         tkeys = {self.key(v) for v in arg}
-        match_missing = any(v is None for v in arg)
+        match_missing = any(unwrap(v) is None for v in arg)
         expand = self.expand
 
         def pred(doc: Mapping[str, Any]) -> bool:
@@ -294,20 +338,24 @@ class _Compiler:
         return lambda doc: any(check(v) for v in expand(resolve(doc, parts)) for check in checks)
 
     def elem_match(self, parts: tuple[str, ...], arg: Any, depth: int) -> Predicate:
-        if not isinstance(arg, Mapping) or not arg:
-            raise ValidationError("$elemMatch needs a non-empty dict")
-        if is_operator_dict(arg):
-            # Each element is one value: an element that is itself an array
-            # is not searched (MongoDB: [[1, 2]] has no element equal to 2).
-            inner = _Compiler(self.naive, traverse=False).field(("e",), arg, depth + 1)
-
-            def element_ok(element: Any) -> bool:
-                return inner({"e": element})
-        else:
-            sub = self.filter(arg, depth + 1)
+        spec = element_filter(arg)
+        if spec:
+            # A filter on the fields of each element, with the rules of any filter.
+            sub = _Compiler(self.naive, self.strict).filter(spec, depth + 1)
 
             def element_ok(element: Any) -> bool:
                 return isinstance(element, Mapping) and sub(element)
+        else:
+            ops = operators_in(arg, self.strict, "$elemMatch on", self.shown(parts))
+            if ops is None:
+                raise ValidationError("$elemMatch needs a non-empty filter or dict of operators")
+            # Each element is one value: an element that is itself an array
+            # is not searched (MongoDB: [[1, 2]] has no element equal to 2).
+            tester = _Compiler(self.naive, self.strict, element_of=self.shown(parts))
+            inner = tester.operators(("e",), ops, depth + 1)
+
+            def element_ok(element: Any) -> bool:
+                return inner({"e": element})
 
         return lambda doc: any(
             isinstance(v, list) and any(element_ok(e) for e in v) for v in resolve(doc, parts)

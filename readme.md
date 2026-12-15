@@ -178,6 +178,7 @@ pip install "senorita[server]"  # extras for server mode (TLS, metrics endpoint)
 
 ```python
 import senorita
+from senorita import F
 
 # Creates ./data if missing (create=True), otherwise opens it.
 with senorita.open("./data", create=True) as cluster:
@@ -197,11 +198,7 @@ with senorita.open("./data", create=True) as cluster:
 
     # Read
     laptop = products.find_one({"name": "Laptop"})
-    cheap = (
-        products.find({"price": {"$lt": 100}}, projection={"name": 1, "price": 1})
-        .sort("price")
-        .limit(10)
-    )
+    cheap = products.find(F.price < 100, projection={"name": 1, "price": 1}).sort("price").limit(10)
     for record in cheap:
         print(record)
 
@@ -223,13 +220,38 @@ plan = products.find({"tags": "tech"}).sort("price", -1).explain()
 print(plan.winning_index, plan.keys_examined, plan.records_examined)
 ```
 
-### Pythonic query builder (same engine, no dict syntax)
+### Filters: `F`, dicts and outside input
+
+`F` writes a filter as a Python expression. A dict works too, and both run the same way.
 
 ```python
-from senorita import F
+from senorita import F, trusted
 
 products.find((F.price < 100) & F.tags.contains("tech")).sort(-F.price)
+products.find(F.status.in_(["new", "paid"]) & ~F.deleted_at.exists())
+products.find(F.items.elem_match((F.sku == "A1") & (F.qty > 1)))
+
+# As a dict. Operators in a dict need trusted().
+products.find({"price": trusted({"$lt": 100}), "tags": "tech"})
 ```
+
+Combine conditions with `&`, `|` and `~`, each side in parentheses. `and`, `or`, `not` and `1 < F.n < 5` raise an error, because Python would silently drop part of the condition.
+
+**Why operators need a mark.** Take `users.find_one({"name": name, "code": code})`, where a client sends both values. If the client sends `{"$ne": ""}` as the code, a database that reads it as an operator matches any code. Senorita refuses it: a plain dict is never read as operators unless your code says so.
+
+| Where the value goes | What to write |
+|---|---|
+| A plain filter, or any value compared with `F` | Nothing: `{"code": code}` and `F.code == code` are safe as they are |
+| An operator you wrote yourself | `F`, or `trusted({"$gt": 18})` around that one dict. A value inside it may still come from outside |
+| `$push`, `$addToSet` or `$pull` in an update | The same: `trusted({"$each": [...]})`. For a value from outside, `literal(value)` |
+| An aggregation expression such as `$addFields` | **Always `literal(value)`** for outside input: there, the text `"$code"` means the field `code` |
+
+This covers operators only, so check outside input as usual:
+
+- Validate types, for example with Pydantic. `None` matches records that do not have the field.
+- Don't let a client choose field names or sort keys, or send a whole filter or update.
+
+`strict_values = false` (section 14) accepts plain operator dicts everywhere, for example while moving code from MongoDB.
 
 ### Async API (same semantics as sync)
 
@@ -420,7 +442,7 @@ Tiers: **MVP** is the first usable release, **v1.0** is industry-ready, **Later*
 | **Record** | `insert_one`, `insert_many`, upsert | `find`, `find_one`, `count`, `distinct`, `aggregate` | `update_one`, `update_many`, `replace_one`, `find_one_and_update` | `delete_one`, `delete_many`, `find_one_and_delete` | MVP |
 | **Bulk** | `bulk_write([...])`: mixed operations in one round trip, ordered or unordered | | | | v1.0 |
 
-**Query operators (MVP):** comparison `$eq $ne $gt $gte $lt $lte $in $nin`; logical `$and $or $not $nor`; element `$exists $type`; array `$all $elemMatch $size`; `$regex` (linear-time engine, no ReDoS); dot notation for nested fields (`"address.city"`).
+**Query operators (MVP):** comparison `$eq $ne $gt $gte $lt $lte $in $nin`; logical `$and $or $not $nor`; element `$exists $type`; array `$all $elemMatch $size`; `$regex` (linear-time engine, no ReDoS); dot notation for nested fields (`"address.city"`). In a dict, operators on a field need `trusted()`; `F` writes them for you (section 5).
 
 **Update operators (MVP):** `$set $unset $inc $mul $min $max $rename $currentDate`, plus arrays `$push $pull $addToSet $pop` (with `$each`, `$slice`, `$position`).
 
@@ -844,7 +866,7 @@ Rules that keep it correct:
 
 **Pipeline:** parse → validate → normalise → plan → execute.
 
-1. **Parse and validate** the filter dict into a typed AST. Reject unknown operators, values of the wrong type, and too much nesting. A `$` key in a value position is an error unless the query is explicitly marked as trusted (see operator injection in section 8.12).
+1. **Parse and validate** the filter dict into a typed AST. Reject unknown operators, values of the wrong type, and too much nesting. A `$` key where a value could stand is an error unless the code wrote it with `F` or marked it with `trusted()` (see operator injection in section 8.12).
 2. **Normalise:** flatten nested `$and`, push `$not` inward, turn a one-element `$in` into `$eq`, and merge range conditions on the same field (`$gt: 5` plus `$lt: 10` become one range).
 3. **Plan:**
    - **v1, rule-based:** equality on a unique index, then equality on any index, then a range on an index, then an index that provides the requested sort, then a collection scan.
@@ -962,9 +984,11 @@ Pages, WAL records, temp spill files, backups
 
 - **No code execution:** no `pickle`, `eval`, `exec`, `$where` or server-side scripts anywhere.
 - **Operator injection:** this is the NoSQL version of SQL injection. Given `find({"user": name, "password": pw})`, an attacker sends `pw = {"$ne": ""}` and logs in without a password. Defences:
-  1. With a strict-values setting, dicts that contain `$` keys are refused in value positions.
-  2. `senorita.literal(value)` marks a value as plain data.
+  1. With `strict_values`, the default, a plain dict with `$` keys is refused wherever a value could stand. Code that means an operator writes it with `F` or marks it with `trusted()` (section 5).
+  2. `senorita.literal(value)` marks a value as plain data. Aggregation expressions need it for outside input: `"$name"` is a field there, so strict mode cannot help.
   3. Typed models (Pydantic, msgspec) reject a dict where a string is expected.
+
+  > **Status (M4):** implemented. `tests/test_injection.py` sends attacks through every method that takes a filter or an update, and fails if a new method is not covered.
 - **Resource limits:** maximum record size, nesting depth, `$in` length, regex length, query time, result batch size, connections and request size. Every limit has a safe default.
 - **File safety:** create directories and files owner-only, warn when the data directory is world-writable, and refuse to follow symlinks out of the data directory.
 - **Secrets:** never log passwords, keys or tokens. Connection strings are redacted in logs and exception messages (`senorita://alice:****@host`).
@@ -1204,7 +1228,7 @@ The problems this project will hit, and how to solve each one.
 | Challenge | Why it happens | Solution |
 |---|---|---|
 | RBAC can be bypassed in embedded mode | Code in the same process can read the files directly | Be explicit about it; OS permissions, encryption at rest, server mode for real isolation |
-| NoSQL operator injection | User input arrives as a dict such as `{"$ne": ""}` | Strict value mode, `literal()`, typed models; never build queries from untrusted dicts |
+| NoSQL operator injection | User input arrives as a dict such as `{"$ne": ""}` | Strict values by default, `F`, `trusted()` and `literal()`, typed models; never accept a whole filter from outside |
 | Brute-force logins | Password guessing over the network | Argon2id, backoff and lockout, rate limits, audit alerts |
 | Nonce reuse destroys AES-GCM | Pages are rewritten very often | Counter-based nonces reserved durably, or XChaCha20-Poly1305 |
 | Page swap or replay attacks | An attacker moves encrypted pages around | Location and LSN as associated data; later, a Merkle root to detect rollback |
@@ -1365,7 +1389,7 @@ naive_datetime = "reject"        # "reject" | "utc": how datetimes without a tim
 
 [security]
 auth = true                      # always on in server mode
-strict_values = true             # refuse "$" operators in value positions
+strict_values = true             # refuse operators in plain dicts; code uses F or trusted()
 encryption = "auto"              # "none" | "auto" (on when a key provider is set) | "aes-256-gcm" | "xchacha20-poly1305"
 # key_provider = "keyring"       # unset by default; "keyring" | "passphrase" | "env" | "kms:<plugin>" (Later)
 password_hash = "argon2id"

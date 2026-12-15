@@ -24,7 +24,7 @@ from ..codec import NaivePolicy, check_field_name
 from ..errors import ResourceLimitExceeded, ValidationError
 from ..keys import encode_key
 from .expr import MISSING, Expr, compile_expr
-from .filter import compile_filter
+from .filter import compile_filter, filter_spec
 from .paths import candidates, resolve, split_path
 from .shape import compile_projection, compile_sort, normalize_sort
 from .update import _set, _unset
@@ -99,9 +99,7 @@ def split_pipeline(pipeline: Any) -> tuple[Pushdown, list[tuple[str, Any]]]:
     push = Pushdown()
     i = 0
     while i < len(parts) and parts[i][0] == "$match":
-        if not isinstance(parts[i][1], Mapping):
-            raise ValidationError("$match needs a filter dict")
-        push.filters.append(parts[i][1])
+        push.filters.append(filter_spec(parts[i][1]))
         i += 1
     if i < len(parts) and parts[i][0] == "$sort":
         push.sort = _sort_spec(parts[i][1])
@@ -124,10 +122,8 @@ def _sort_spec(spec: Any) -> Any:
 # --- stage builders ---------------------------------------------------------------------
 
 
-def _match(spec: Any, naive: NaivePolicy) -> Stage:
-    if not isinstance(spec, Mapping):
-        raise ValidationError("$match needs a filter dict")
-    pred = compile_filter(spec, naive=naive)
+def _match(spec: Any, naive: NaivePolicy, strict: bool) -> Stage:
+    pred = compile_filter(filter_spec(spec), naive=naive, strict=strict)
     return lambda docs: (d for d in docs if pred(d))
 
 
@@ -139,7 +135,7 @@ def _project(spec: Any) -> Stage:
     computed: dict[str, Expr] = {}
     for path, value in spec.items():
         split_path(path)
-        if value in (0, 1) and isinstance(value, (bool, int)):
+        if isinstance(value, (bool, int)) and value in (0, 1):
             (include if value else exclude).append(path)
         else:
             computed[path] = compile_expr(value)
@@ -412,13 +408,13 @@ def _lookup(spec: Any, lookup: Lookup) -> Stage:
 
 
 def compile_stages(
-    parts: list[tuple[str, Any]], naive: NaivePolicy, lookup: Lookup
+    parts: list[tuple[str, Any]], naive: NaivePolicy, strict: bool, lookup: Lookup
 ) -> list[tuple[str, Stage]]:
     """Validate and compile the stages that run after the pushed-down find()."""
     stages: list[tuple[str, Stage]] = []
     for name, spec in parts:
         if name == "$match":
-            stage = _match(spec, naive)
+            stage = _match(spec, naive, strict)
         elif name == "$project":
             stage = _project(spec)
         elif name in ("$addFields", "$set"):

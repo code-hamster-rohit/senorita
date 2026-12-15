@@ -6,6 +6,11 @@ and the array operators ``$push`` (with ``$each``, ``$position``, ``$slice``),
 
 ``compile_update`` validates the whole update once and returns a function that
 applies it to a decoded record in place.
+
+The update operators themselves are structure that the application writes. But
+``$push``, ``$addToSet`` and ``$pull`` take a value that may also be a dict of
+operators (``$each``, or a condition). There ``strict``, the default, refuses
+operators in a plain dict, as in filters: see ``operators.py``.
 """
 
 from __future__ import annotations
@@ -18,7 +23,8 @@ from typing import Any
 from ..codec import NaivePolicy
 from ..errors import ValidationError
 from ..keys import encode_key
-from .filter import Literal, compile_filter, is_operator_dict
+from .filter import compile_filter, element_filter
+from .operators import Trusted, operators_in, unwrap
 from .paths import split_path
 
 __all__ = ["Updater", "compile_update"]
@@ -55,7 +61,7 @@ def _arith(a: Any, b: Any, op: str) -> Any:
     return a + b if op == "$inc" else a * b
 
 
-def compile_update(spec: Any, *, naive: NaivePolicy = "reject") -> Updater:
+def compile_update(spec: Any, *, naive: NaivePolicy = "reject", strict: bool = True) -> Updater:
     if not isinstance(spec, Mapping) or not spec:
         raise ValidationError(
             "an update must be a non-empty dict of operators, e.g. {'$set': {...}}"
@@ -90,7 +96,7 @@ def compile_update(spec: Any, *, naive: NaivePolicy = "reject") -> Updater:
             raise ValidationError(f"{op} needs a non-empty dict of field paths")
         for path, arg in args.items():
             parts = claim(path)
-            steps.append(_compile_step(op, parts, arg, naive, claim))
+            steps.append(_compile_step(op, parts, arg, naive, strict, claim))
 
     def apply(doc: dict[str, Any], is_insert: bool) -> None:
         for step in steps:
@@ -104,10 +110,18 @@ def _compile_step(
     parts: tuple[str, ...],
     arg: Any,
     naive: NaivePolicy,
+    strict: bool,
     claim: Callable[[Any], tuple[str, ...]],
 ) -> _Step:
-    if isinstance(arg, Literal):
-        arg = arg.value
+    # These three read operators in their operand, so they look at it as it
+    # was given: a literal() there must not turn back into operators.
+    if op in ("$push", "$addToSet"):
+        return _compile_push(op, parts, arg, strict)
+    if op == "$pull":
+        return _compile_pull(parts, arg, naive, strict)
+    if isinstance(arg, Trusted) and op != "$currentDate":
+        raise ValidationError(f"{op} takes a value, not operators: remove trusted()")
+    arg = arg.operators if isinstance(arg, Trusted) else unwrap(arg)
     if op in ("$set", "$setOnInsert"):
         only_insert = op == "$setOnInsert"
 
@@ -159,10 +173,6 @@ def _compile_step(
         if arg is not True and arg != {"$type": "datetime"}:
             raise ValidationError("$currentDate needs true or {'$type': 'datetime'}")
         return lambda doc, _: _set(doc, parts, _dt.datetime.now(_dt.UTC))
-    if op in ("$push", "$addToSet"):
-        return _compile_push(op, parts, arg)
-    if op == "$pull":
-        return _compile_pull(parts, arg, naive)
     # $pop
     if arg not in (1, -1) or isinstance(arg, bool):
         raise ValidationError("$pop needs 1 (remove last) or -1 (remove first)")
@@ -179,25 +189,25 @@ def _compile_step(
     return pop
 
 
-def _compile_push(op: str, parts: tuple[str, ...], arg: Any) -> _Step:
+def _compile_push(op: str, parts: tuple[str, ...], arg: Any, strict: bool) -> _Step:
     position: int | None = None
     slice_: int | None = None
-    if isinstance(arg, Mapping) and "$each" in arg:
-        allowed = {"$each", "$position", "$slice"} if op == "$push" else {"$each"}
-        extra = set(arg) - allowed
+    modifiers = operators_in(arg, strict, f"{op} on", parts)
+    if modifiers is None:
+        items = [unwrap(arg)]
+    else:
+        extra = set(modifiers) - ({"$each", "$position", "$slice"} if op == "$push" else {"$each"})
         if extra:
             raise ValidationError(f"unsupported {op} modifiers: {sorted(extra)}")
-        items = arg["$each"]
-        if not isinstance(items, (list, tuple)):
+        each = unwrap(modifiers.get("$each"))
+        if not isinstance(each, (list, tuple)):
             raise ValidationError("$each needs a list")
-        items = list(items)
-        position = arg.get("$position")
-        slice_ = arg.get("$slice")
+        items = [unwrap(item) for item in each]
+        position = unwrap(modifiers.get("$position"))
+        slice_ = unwrap(modifiers.get("$slice"))
         for name, value in (("$position", position), ("$slice", slice_)):
             if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
                 raise ValidationError(f"{name} needs an int")
-    else:
-        items = [arg]
 
     def push(doc: dict[str, Any], _: bool) -> None:
         found, current = _get(doc, parts)
@@ -226,19 +236,21 @@ def _compile_push(op: str, parts: tuple[str, ...], arg: Any) -> _Step:
     return push
 
 
-def _compile_pull(parts: tuple[str, ...], arg: Any, naive: NaivePolicy) -> _Step:
-    if is_operator_dict(arg):
-        cond = compile_filter({"e": arg}, naive=naive)
-
-        def matches(element: Any) -> bool:
-            return cond({"e": element})
-    elif isinstance(arg, Mapping):
-        sub = compile_filter(arg, naive=naive)
+def _compile_pull(parts: tuple[str, ...], arg: Any, naive: NaivePolicy, strict: bool) -> _Step:
+    ops = operators_in(arg, strict, "$pull on", parts)
+    spec = element_filter(arg)
+    if spec is not None:  # a filter on the fields of each element
+        sub = compile_filter(spec, naive=naive, strict=strict)
 
         def matches(element: Any) -> bool:
             return isinstance(element, Mapping) and sub(element)
+    elif ops is not None:  # operators on the element itself
+        cond = compile_filter({"e": Trusted(ops)}, naive=naive, strict=strict)
+
+        def matches(element: Any) -> bool:
+            return cond({"e": element})
     else:
-        target = encode_key(arg, naive)
+        target = encode_key(unwrap(arg), naive)
 
         def matches(element: Any) -> bool:
             return encode_key(element, "utc") == target

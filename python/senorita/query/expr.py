@@ -5,7 +5,9 @@ An expression is compiled once into a function of a record:
 * ``"$a.b"``: a field value; a path that crosses an array yields an array
 * ``"$$ROOT"``: the whole record
 * literals: numbers, strings that do not start with ``$``, ``None``, booleans
-* ``{"$literal": value}``: ``value`` as is, even ``"$not-a-field"``
+* ``{"$literal": value}`` or ``literal(value)``: ``value`` as is, even
+  ``"$not-a-field"``. Outside input needs one of them: here a ``$`` is part of
+  the language, so ``strict_values`` cannot tell input from a field reference.
 * ``{"a": expr, ...}``: a dict of expressions; ``[expr, ...]``: a list
 * operators: ``$add $subtract $multiply $divide $mod $abs``,
   ``$concat $toLower $toUpper``, ``$cond $ifNull``,
@@ -19,12 +21,15 @@ null or missing value give ``None``, as in MongoDB. Truthiness is MongoDB's:
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping
 from decimal import Decimal
 from typing import Any
 
 from ..errors import ValidationError
 from ..keys import encode_key
+from .builder import Condition, Field
+from .operators import Literal, Trusted, unwrap
 from .paths import split_path
 
 __all__ = ["MISSING", "Expr", "compile_expr", "is_missing", "truthy"]
@@ -101,6 +106,13 @@ def _key(value: Any) -> bytes:
     return encode_key(None if value is MISSING else value, "utc")
 
 
+def _constant(value: Any) -> Expr:
+    if isinstance(value, (Mapping, list, tuple, bytearray)):
+        # A copy for each record: a later stage may change it in place.
+        return lambda doc: copy.deepcopy(value)
+    return lambda doc: value
+
+
 class _Compiler:
     def compile(self, spec: Any, depth: int = 0) -> Expr:
         if depth > _MAX_DEPTH:
@@ -129,6 +141,13 @@ class _Compiler:
                 return out
 
             return build
+        if isinstance(spec, Literal):
+            return _constant(spec.value)
+        if isinstance(spec, (Field, Condition, Trusted)):
+            raise ValidationError(
+                "F and trusted() are for filters: in an expression, write a field as '$name' "
+                "and an operator as a plain dict"
+            )
         return lambda doc: spec  # numbers, None, booleans, dates, ...
 
     def args(self, op: str, arg: Any, depth: int, count: int | None = None) -> list[Expr]:
@@ -139,7 +158,7 @@ class _Compiler:
 
     def operator(self, op: str, arg: Any, depth: int) -> Expr:
         if op == "$literal":
-            return lambda doc: arg
+            return _constant(unwrap(arg))
         if op in ("$add", "$multiply"):
             terms = self.args(op, arg, depth)
 

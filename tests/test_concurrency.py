@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable
 
 import senorita
+from senorita import F
 
 from .test_indexes import assert_consistent
 
@@ -151,7 +152,7 @@ def test_concurrent_transfers_keep_every_snapshot_consistent(cluster: senorita.C
         assert sum(d["balance"] for d in accounts.find()) == n * 100
         with cluster.transaction() as txn:
             mine = txn["bank"]["accounts"]
-            assert sum(d["balance"] for d in mine.find({"balance": {"$gte": 0}})) == n * 100
+            assert sum(d["balance"] for d in mine.find(F.balance >= 0)) == n * 100
 
     run_with_readers(4, write, 2, read)
     assert sum(d["balance"] for d in accounts.find()) == n * 100
@@ -215,7 +216,7 @@ def test_indexes_are_built_online_while_writes_go_on(cluster: senorita.Cluster) 
     assert not errors, errors
     assert [i["name"] for i in coll.list_indexes()] == ["_id_", "n_1", "tags_1", "email_1"]
     assert_consistent(coll)
-    for filter in ({"n": 7}, {"tags": 4}, {"n": {"$gte": 30}}):
+    for filter in ({"n": 7}, {"tags": 4}, F.n >= 30):
         indexed = [d["_id"] for d in coll.find(filter)]
         scanned = {d["_id"] for d in coll.find(filter).hint("$natural")}
         assert len(indexed) == len(scanned) and set(indexed) == scanned, filter

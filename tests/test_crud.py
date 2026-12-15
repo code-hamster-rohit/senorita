@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 import senorita
-from senorita import ReturnDocument
+from senorita import F, ReturnDocument, trusted
 from senorita.errors import DuplicateKeyError, InvalidOperation, ValidationError
 
 
@@ -102,7 +102,7 @@ def test_limits_come_from_config() -> None:
 
 
 def test_find_filter_projection_sort_limit(stocked: senorita.Collection) -> None:
-    cheap = stocked.find({"price": {"$lt": 300}}, projection={"name": 1, "price": 1})
+    cheap = stocked.find(F.price < 300, projection={"name": 1, "price": 1})
     assert cheap.sort("price").limit(10).to_list() == [
         {"_id": 2, "name": "Mouse", "price": 19.9},
         {"_id": 3, "name": "Desk", "price": 249.0},
@@ -150,7 +150,7 @@ def test_find_one_count_distinct(stocked: senorita.Collection) -> None:
     assert stocked.count() == 3
     assert stocked.count({"tags": "tech"}) == 2
     assert stocked.distinct("tags") == ["home", "tech"]
-    assert stocked.distinct("stock", {"stock": {"$gt": 0}}) == [5, 50]
+    assert stocked.distinct("stock", {"stock": trusted({"$gt": 0})}) == [5, 50]
 
 
 def test_projection_modes(stocked: senorita.Collection) -> None:
@@ -212,7 +212,8 @@ def test_update_with_sort_picks_first(stocked: senorita.Collection) -> None:
 
 
 def test_upsert(coll: senorita.Collection) -> None:
-    res = coll.update_one({"sku": "A1", "size": {"$eq": "L"}}, {"$inc": {"qty": 2}}, upsert=True)
+    spec = {"sku": "A1", "size": trusted({"$eq": "L"})}
+    res = coll.update_one(spec, {"$inc": {"qty": 2}}, upsert=True)
     assert res.matched_count == 0 and res.upserted_id is not None
     doc = coll.find_one({"_id": res.upserted_id})
     assert doc is not None and doc["sku"] == "A1" and doc["size"] == "L" and doc["qty"] == 2
@@ -279,7 +280,7 @@ def test_find_one_and_update(stocked: senorita.Collection) -> None:
 def test_delete(stocked: senorita.Collection) -> None:
     assert stocked.delete_one({"tags": "tech"}).deleted_count == 1
     assert stocked.find_one({"_id": 1}) is None
-    assert stocked.delete_many({"price": {"$gt": 0}}).deleted_count == 2
+    assert stocked.delete_many(F.price > 0).deleted_count == 2
     assert stocked.count() == 0
     assert stocked.delete_many({}).deleted_count == 0
 
@@ -297,6 +298,6 @@ def test_find_one_and_delete(stocked: senorita.Collection) -> None:
 
 
 def test_point_lookups_by_id(stocked: senorita.Collection) -> None:
-    assert names(stocked.find({"_id": {"$in": [3, 1, 42]}})) == ["Laptop", "Desk"]
+    assert names(stocked.find({"_id": trusted({"$in": [3, 1, 42]})})) == ["Laptop", "Desk"]
     assert stocked.find_one({"_id": 2.0})["name"] == "Mouse"  # type: ignore[index]
     assert stocked.find_one({"_id": senorita.literal(2), "stock": 0}) is None

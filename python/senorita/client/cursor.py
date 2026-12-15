@@ -8,12 +8,12 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
 from ..errors import InvalidOperation, TransactionExpired, ValidationError
-from ..query import compile_filter, compile_projection, compile_sort, normalize_sort
+from ..query import compile_projection, compile_sort, filter_spec, normalize_sort
 from . import _indexes, _paging
 from ._planner import Explain, Plan, SortFields, execute, explain_of, plan_query
 
 if TYPE_CHECKING:
-    from .collection import Collection
+    from .collection import Collection, Filter
 
 __all__ = ["Cursor"]
 
@@ -50,7 +50,7 @@ class Cursor:
     def __init__(
         self,
         collection: Collection,
-        filter: Mapping[str, Any] | None,
+        filter: Filter,
         projection: Mapping[str, Any] | Sequence[str] | None,
         sort: Any,
         skip: int,
@@ -60,8 +60,8 @@ class Cursor:
     ) -> None:
         self._collection = collection
         self._naive = collection.database.cluster.config.naive_datetime
-        self._filter = filter
-        self._pred = compile_filter(filter, naive=self._naive)
+        self._filter = None if filter is None else filter_spec(filter)
+        self._pred = collection._compile_filter(self._filter)
         self._project = compile_projection(projection)
         self._hint = hint
         self._after = after

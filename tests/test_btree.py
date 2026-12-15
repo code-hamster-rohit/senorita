@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import senorita
-from senorita import _core
+from senorita import F, _core
 
 from .conftest import DISK_CONFIG
 
@@ -27,7 +27,7 @@ def test_data_survives_close_and_reopen(tmp_path: Path) -> None:
         products.insert_many(
             [{"_id": i, "name": f"p{i}", "tags": ["x"] * (i % 3)} for i in range(500)]
         )
-        products.update_many({"_id": {"$lt": 10}}, {"$set": {"sale": True}})
+        products.update_many(F._id < 10, {"$set": {"sale": True}})
         products.delete_one({"_id": 499})
         cluster["crm"].create_collection("leads")
     with open_disk(path) as cluster:
@@ -273,7 +273,7 @@ def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes
         with open_disk(path) as cluster:
             assert cluster.check()["ok"]
             records = cluster["crash"]["records"]
-            found = records.find({"_id": {"$gte": first}}, projection={"_id": 1})
+            found = records.find(F._id >= first, projection={"_id": 1})
             present = {d["_id"] for d in found}
             lost = sorted(acked - present)
             assert not lost, f"round {round_no}: acknowledged writes lost: {lost[:5]}"

@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 import senorita
-from senorita import ASC, DESC
+from senorita import ASC, DESC, F
 from senorita.client import _catalog, _indexes
 from senorita.codec import decode_record
 
@@ -232,7 +232,7 @@ def test_failed_build_leaves_nothing_behind(coll: senorita.Collection) -> None:
     with pytest.raises(senorita.DuplicateKeyError):
         coll.create_index("email", unique=True)  # duplicates appear in the second chunk
     assert [i["name"] for i in coll.list_indexes()] == ["_id_"]
-    coll.delete_many({"_id": {"$gte": 600}})
+    coll.delete_many(F._id >= 600)
     coll.create_index("email", unique=True)
     assert_consistent(coll)
 

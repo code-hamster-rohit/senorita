@@ -1,6 +1,6 @@
 # M4 design: security for embedded applications
 
-**Status:** design, written 2026-12-15 from the code at the end of M3 (0499c0f). Nothing here is implemented yet. "As built" notes will record where a step refines the design.
+**Status:** step 1 (operator injection) is implemented; the rest is design. Written 2026-12-15 from the code at the end of M3 (0499c0f). "As built" notes record where an implemented step refined the design.
 
 Read this with readme sections 6.7, 8.12, 10.5 and 14.
 
@@ -63,7 +63,7 @@ Checked against the M3 build:
 | `update_one(f, {"$push": {"tags": t}})` | `t = {"$each": [...]}` | Adds many items instead of one |
 | `aggregate([{"$addFields": {"label": s}}])` | `s = "$secret"` | Copies another field into the output |
 
-`literal()` protects filters and updates, but it doesn't work in aggregation expressions: the `Literal` object itself ends up in the result. That is a bug, fixed in step 1.
+`literal()`, the protection M2 offered, has holes of its own. In `$pull`, `$push`, `$addToSet`, `$not` and `$elemMatch` it is unwrapped too early, so `literal({"$ne": ""})` is still read as an operator. In aggregation expressions the `Literal` object itself ends up in the result. Step 1 fixes both, in strict mode or not.
 
 ### 4.2 Strict values
 
@@ -83,33 +83,53 @@ users.find({"password": user_input})  # a dict with "$" keys raises
 
 ### 4.3 `trusted()`
 
-`trusted({...})` accepts only a dict whose keys are all operators and covers everything inside it, so a nested `$elemMatch` needs one call. It refuses a whole filter such as `trusted({"user": u, "password": p})`, because that would reopen the hole for every value in it.
+`trusted({...})` accepts only a dict whose keys are all operators. It covers those operators and nothing inside them: a dict of operators further in needs its own mark.
+
+```python
+{"items": trusted({"$elemMatch": {"sku": sku, "qty": trusted({"$gt": 1})}})}
+```
+
+The first draft let one mark cover everything inside it. That would have reopened the hole for `sku` here, which may well come from outside. For the same reason it refuses a whole filter such as `trusted({"user": u, "password": p})`.
 
 ### 4.4 The `F` builder
 
 `F` is a first version of the builder in readme section 5: `== != < <= > >=`, `in_`, `not_in`, `contains`, `exists`, `matches`, `elem_match`, combined with `& | ~`, plus `F.price` and `-F.price` as sort keys. Every operand is treated as a literal, so `F.password == user_input` is always an equality test.
 
+`and`, `or`, `not`, `in` and chained comparisons (`1 < F.n < 5`) cannot be overloaded in Python and would silently drop a condition, so they raise `TypeError`.
+
 ### 4.5 Aggregation expressions
 
-`"$price"` is a legitimate field reference, so strict mode cannot tell it from hostile input. Untrusted strings in expressions need `literal()`, which step 1 makes work there. The docs say so next to the aggregation examples.
+`"$price"` is a legitimate field reference, so strict mode cannot tell it from hostile input. Untrusted strings in expressions need `literal()`, which step 1 makes work there. The readme says so in section 5.
+
+### 4.6 As built (step 1)
+
+- **Code:** `query/operators.py` holds `Literal`, `Trusted` and `operators_in()`, the one function that decides whether a dict is operators. `query/builder.py` holds `F`. A condition is a filter dict with its operators marked and its operands as literals, so the planner, upserts and the async API needed almost no change, and conditions use indexes like any dict.
+- **One entry point:** every filter of a collection goes through `Collection._compile_filter`, which applies the cluster's setting. The compiler functions themselves default to strict, so a caller that forgets the setting fails safe.
+- **`F.tags.contains(x)`** means an array with that element. It uses an index on the field, and unlike `{"tags": x}` it leaves out records whose field is the value itself.
+- **`$and`, `$or` and `$nor` inside `$elemMatch`** now work, as in MongoDB: `F` needs them for `elem_match((F.a == 1) | (F.b == 2))`.
+- **Also fixed on the way:** the nesting limit now covers `$not` and `$elemMatch` chains, which could end in a `RecursionError`. A `$literal` list was shared between output records, so a later stage could change records it had already returned. `count()` ignored `naive_datetime` on a missing collection.
+- **Not covered, and documented:** a client that chooses field names or sort keys, or sends a whole filter or update. `None` still matches a missing field.
+- **Speed:** compiling an equality filter takes 0.3 to 0.5 µs longer, and a range marked with `trusted()` about 1.2 µs. The planner used to read each filter twice and now reads it once, so `find_one` by `_id` on the memory engine went from 84 to 78 µs.
+- **Tests:** `tests/test_injection.py` sends 27 hostile values through every method that takes a filter or an update, on both engines and both APIs, and fails if a method is missing from it. A control shows that the attacks work with strict mode off. Property tests check that any JSON value is either refused or compared as plain data. 18 deliberate breakages of the protections each made the suite fail. The existing operator tests run in both modes and must agree.
 
 ## 5. Limits and redaction
 
 ### 5.1 Limits
 
-Already in place: record size, nesting depth, filter depth, 100,000 values per `$in`, 1,000,000 groups, write-set size, transaction and cursor lifetimes. New ones, all in `[limits]` and all raising `ResourceLimitExceeded`:
+Already in place: record size, nesting depth, filter depth, 100,000 values per `$in`, 1,000,000 groups, write-set size, transaction and cursor lifetimes. The ones to add or make configurable, all in `[limits]` and all raising `ResourceLimitExceeded`:
 
 | Setting | Default | Covers |
 |---|---|---|
 | `query_timeout` | `30s` | Time spent executing one operation. A cursor's idle time doesn't count. Also a `timeout=` argument per call |
 | `sort_memory_limit` | `100MiB` | In-memory sorts, and the data `$group` collects |
-| `max_regex_length` | `4096` | Characters in a pattern |
+| `max_regex_length` | `4096` | Bytes in a pattern: today's fixed limit, now configurable |
 | `max_in_values` | `100000` | Today's fixed limit, now configurable |
 
 - **How time is checked:** Python checks a deadline between chunks and every few hundred records. `count()` walks a whole tree in one Rust call, so the deadline is passed down to it.
 - **Sort size** is estimated from encoded record sizes. Sorts over the limit fail rather than spill to disk, so no temp files exist in M4. If spilling is added later, its files must be encrypted.
 - **List growth:** `{"$set": {"tags.999999999": 1}}` pads the list with that many `None` values today, which can exhaust memory. An update may pad a list by at most 1,000 positions.
-- **A related bug:** a path part such as `²` counts as a digit and then raises a bare `ValueError`. Only ASCII digits will count as list positions.
+- **Related bugs:** a path part such as `²` counts as a digit and then raises a bare `ValueError`. Only ASCII digits will count as list positions. Extended JSON whose top level is a single typed value, such as `{"$date": "..."}`, raises a bare `AssertionError` instead of a `ValidationError`.
+- **A filter dict changed after `find()`** but before the cursor is read can give wrong results: the records are checked against the old filter, but the index range comes from the new one. Both will come from the filter as it was passed in.
 
 ### 5.2 Redaction
 

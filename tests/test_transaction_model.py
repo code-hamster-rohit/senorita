@@ -19,7 +19,7 @@ from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 
 import senorita
-from senorita import Transaction, WriteConflict
+from senorita import F, Transaction, WriteConflict
 
 from .conftest import DISK_CONFIG
 
@@ -100,7 +100,7 @@ class SnapshotIsolation(RuleBasedStateMachine):
     def read_all(self, o: Open) -> None:
         if o.done:
             return
-        docs = {d["_id"]: d["v"] for d in o.txn["db"]["c"].find({"v": {"$gte": 0}})}
+        docs = {d["_id"]: d["v"] for d in o.txn["db"]["c"].find(F.v >= 0)}
         assert docs == {k: v for k in range(4) if (v := self.visible(o, k)) is not None}
 
     @rule(o=txns, key=KEYS, value=VALUES)
@@ -157,7 +157,7 @@ class SnapshotIsolation(RuleBasedStateMachine):
 
     @invariant()
     def committed_state_matches(self) -> None:
-        docs = {d["_id"]: d["v"] for d in self.coll.find({"v": {"$gte": 0}})}
+        docs = {d["_id"]: d["v"] for d in self.coll.find(F.v >= 0)}
         assert docs == self.history[-1]
 
 
