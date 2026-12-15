@@ -70,7 +70,7 @@ When two goals conflict, the higher one wins. A fast database that loses data is
 | # | Goal | What it means in practice |
 |---|------|---------------------------|
 | 1 | **Correct and durable** | A committed write survives a process crash or power loss. Corruption is always detected and never silently ignored. |
-| 2 | **Secure by default** | Nothing is network-exposed, unauthenticated or unencrypted unless you explicitly opt out. |
+| 2 | **Secure by default** | Nothing is network-exposed or unauthenticated unless you explicitly opt out. Untrusted input cannot become a query operator. Encryption at rest is on when you configure a key, and a new cluster without one warns you. |
 | 3 | **Fast** | Matches or beats the best embedded engines **at equal durability settings**, with published and reproducible benchmarks. |
 | 4 | **Modular** | Storage engine, codec, auth provider, key provider and transport each sit behind an interface and can be swapped or extended with plugins. |
 | 5 | **Lightweight** | `pip install senorita`, no mandatory runtime dependencies besides the compiled core, and a cluster is just a directory you can copy (while it is closed). |
@@ -923,6 +923,8 @@ deny  = ["10.13.0.0/16"]           # deny always wins over allow
 
 #### Encryption at rest
 
+> **Status:** being built in M4. Where [docs/design/m4-security.md](docs/design/m4-security.md) differs from this section, the design document is current: one data key per cluster for now, and random 192-bit nonces instead of a counter.
+
 **Key hierarchy (envelope encryption):**
 
 ```
@@ -1316,10 +1318,10 @@ On 2026-12-14 the order after M3 changed to put the embedded library first: secu
 | **M1: Durable embedded engine** | VFS, pager, buffer pool, B+tree, redo WAL, group commit, checkpoints, recovery, checksums, file lock, format versioning (or the LMDB fast track from section 8.1) | 10,000 random-kill crash tests with zero lost acknowledged commits; fault-injection suite green |
 | **M2: Queries and indexes** | Filter and update operators, projection, sort, limit, keyset cursors, secondary, compound and unique indexes, rule-based planner, `explain()`, core aggregation stages, NDJSON import and export | Query-semantics suite (and optional MongoDB differential tests) green; first benchmark baseline published |
 | **M3: Transactions, MVCC, async** | Snapshot isolation, OCC, commit sequencer, vacuum, metadata locks, `run_transaction`, the full async API, cancellation safety, backpressure | Concurrent model tests and stress tests show no anomalies; async suite clean in asyncio debug mode |
-| **M4: Security for embedded apps** | Operator-injection protection; encryption at rest (pages, WAL, temp files, backups) with envelope keys from the Windows keyring, a passphrase or an environment variable, and key rotation; resource limits; secret redaction in logs and errors | Injection test suite green; crash, recovery and model tests pass with encryption on; fuzzing clean for an agreed number of CPU-hours; an external security review done |
-| **M5: Reliability and operations** | Online and incremental backup with verification, restore, point-in-time recovery, `check`, `repair` and `salvage`, compaction, TTL collections, read-only degradation on disk full or corruption, background scrubbing, migrations, observability (metrics, structured and slow-query logs) and deployment checks (`doctor`), all as Python APIs | Automated restore drills in CI; repair and salvage recover data in damaged-file tests; soak test passes |
+| **M4: Security for embedded apps** | Operator-injection protection; encryption at rest (pages and WAL) with envelope keys from the Windows keyring, a passphrase or an environment variable, and key rotation; resource limits; secret redaction in logs and errors | Injection test suite green; crash, recovery and model tests pass with encryption on; no stored or queried value appears in an error message; the cost of encryption published. Design: [docs/design/m4-security.md](docs/design/m4-security.md) |
+| **M5: Reliability and operations** | Online and incremental backup with verification, restore, point-in-time recovery, `check`, `repair` and `salvage`, compaction, TTL collections, read-only degradation on disk full or corruption, background scrubbing, migrations, observability (metrics, structured and slow-query logs) and deployment checks (`doctor`), all as Python APIs. Backups of an encrypted cluster are encrypted | Automated restore drills in CI; repair and salvage recover data in damaged-file tests; soak test passes |
 | **M6: Speed** | Per-record work in Rust (decoding, filters, projection), fast paths for `_id` reads and other simple operations, cached and cost-based query plans, smaller WAL records (changed bytes instead of whole pages), the async API's faster path without a thread hop per operation (section 8.8), allocator and PGO builds | The section 9.4 targets met; benchmarks against SQLite and MongoDB at equal durability published |
-| **M7: v1.0** | Complete docs, including a FastAPI integration guide; API and file-format freeze with an upgrade path; semantic versioning and a long-term-support policy; signed Windows wheels | Every "industry-ready" box in section 1 is checked |
+| **M7: v1.0** | Complete docs, including a FastAPI integration guide; API and file-format freeze with an upgrade path; semantic versioning and a long-term-support policy; signed Windows wheels; a long fuzzing run over every parser of untrusted bytes, once the formats are final | Every "industry-ready" box in section 1 is checked; fuzzing clean for the agreed time |
 | **M8+: Later** | Server mode (wire protocol, TLS 1.3, sessions, IP access list, rate limits, a connection-pooling client, `/metrics`, `/health` and `/ready`), users (Argon2id) and roles (RBAC), the audit log, and the `senorita` CLI and shell; then the LSM engine, `serializable` isolation, ODM extras, full-text search, vector search, change streams, replication and Raft failover, record-level security, client-side field encryption, and drivers for other languages | Each feature ships with its own design record (ADR) and test plan; server mode also needs protocol fuzzing, a load test that reaches the targets and a completed hardening checklist |
 
 ---
@@ -1364,8 +1366,8 @@ naive_datetime = "reject"        # "reject" | "utc": how datetimes without a tim
 [security]
 auth = true                      # always on in server mode
 strict_values = true             # refuse "$" operators in value positions
-encryption = "auto"              # "none" | "auto" | "aes-256-gcm" | "xchacha20-poly1305"
-key_provider = "keyring"         # "keyring" | "passphrase" | "env" | "kms:<plugin>"
+encryption = "auto"              # "none" | "auto" (on when a key provider is set) | "aes-256-gcm" | "xchacha20-poly1305"
+# key_provider = "keyring"       # unset by default; "keyring" | "passphrase" | "env" | "kms:<plugin>" (Later)
 password_hash = "argon2id"
 
 [audit]
@@ -1441,6 +1443,8 @@ SenoritaError
 - **Unsafe Rust** is allowed only in small, documented modules that Miri and the fuzzers cover.
 
 **Security policy**
+
+**No independent review:** Senorita has not been reviewed by outside security experts. Its security features are described and tested openly, but you decide, at your own discretion, whether they are enough for your data.
 
 Report vulnerabilities privately as described in `SECURITY.md` (a private security advisory or a dedicated email address), never in a public issue. The policy should include acknowledgement and fix-time targets, a supported-versions table and coordinated disclosure through CVEs.
 
