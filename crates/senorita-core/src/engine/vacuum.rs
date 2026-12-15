@@ -4,7 +4,7 @@
 use std::ops::Bound;
 use std::sync::atomic::Ordering;
 
-use super::{Engine, TreeId, dir_key, lock, parse_root, tree_number, write};
+use super::{Engine, TreeId, dir_key, lock, parse_root, tree_number};
 use crate::error::Result;
 use crate::mvcc::{self, Group, StoredVersion, Ts, Version, VersionedTree, garbage_from};
 use crate::pager::PageId;
@@ -61,7 +61,7 @@ impl Engine {
     /// record, and the write-ahead rule keeps its pages out of the data file
     /// until then.
     pub fn vacuum(&self, budget: usize) -> Result<VacuumReport> {
-        let _w = write(&self.latch);
+        let _w = self.exclusive();
         // `visible_ts` is read under the registry lock, like in `snapshot()`,
         // so a snapshot being registered can never fall behind `oldest`.
         let oldest = lock(&self.snapshots)

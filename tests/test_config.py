@@ -31,6 +31,21 @@ def test_defaults() -> None:
     assert cfg.max_record_size == 16 * 2**20
     assert cfg.max_nesting_depth == 100
     assert cfg.naive_datetime == "reject"
+    assert (cfg.strict_values, cfg.encryption, cfg.key_provider) == (True, "auto", None)
+
+
+def test_encryption_settings(tmp_path: Path) -> None:
+    toml = tmp_path / "senorita.toml"
+    toml.write_text(
+        '[security]\nencryption = "xchacha20-poly1305"\nkey_provider = "keyring"\n',
+        encoding="utf-8",
+    )
+    cfg = Config.load(toml, env={"SENORITA_SECURITY__KEY_PROVIDER": "env"})
+    assert (cfg.encryption, cfg.key_provider) == ("xchacha20-poly1305", "env")
+    for bad in ({"encryption": "a passphrase"}, {"key_provider": "a passphrase"}):
+        with pytest.raises(ConfigurationError, match="must be one of") as caught:
+            Config().with_overrides(**bad)
+        assert "a passphrase" not in str(caught.value)  # it may be a real one
 
 
 def test_planned_engine_gives_a_clear_error() -> None:

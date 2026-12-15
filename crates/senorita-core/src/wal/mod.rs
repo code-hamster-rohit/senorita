@@ -7,9 +7,12 @@
 //! ```text
 //! segment header (32 bytes): magic "SNRTAWAL" | u32 version | u32 crc
 //!                            | u64 segment number | u64 LSN of its first record
-//! record: u32 payload length | u32 crc | u64 LSN | u8 kind | payload
-//!         (the crc covers length, LSN, kind and payload)
+//! record: u32 payload length | u32 crc | u64 LSN | u8 kind | u32 data key
+//!         | payload   (the crc covers everything but itself)
 //! ```
+//!
+//! With a data key other than 0, the payload is encrypted: it is a nonce (24
+//! bytes), a tag (16) and the ciphertext, and its length counts all three.
 //!
 //! * **Group commit:** [`Wal::sync`] makes one thread the leader; it syncs
 //!   once for every record appended so far, and the others wait for it.
@@ -20,34 +23,45 @@
 //! * **Recovery** reads forward from the checkpoint and stops at the first
 //!   record that is incomplete or damaged: a crash can tear the unsynced
 //!   tail. If a later segment exists, the earlier one was fully synced before
-//!   it was created, so damage there is reported as corruption instead.
+//!   it was created, so damage there is reported as corruption instead. So is
+//!   a record with the right checksum that does not decrypt: no crash makes
+//!   one.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use crate::checksum::crc32c;
+use crate::checksum::{crc32c, crc32c_append};
+use crate::crypto::{KeyRing, NONCE_LEN, Place, Stamp, TAG_LEN};
 use crate::error::{Error, Result};
 use crate::pager::{LogSync, Lsn};
 use crate::vfs::{OpenMode, Vfs, VfsFile};
 
+/// The same tests again, on encrypted files.
+#[cfg(test)]
+#[path = "tests.rs"]
+mod encrypted_tests;
 #[cfg(test)]
 mod tests;
 
-pub const RECORD_HEADER: usize = 17;
+pub const RECORD_HEADER: usize = 21;
+/// What encryption adds to a payload: the nonce and the tag before it.
+const SEAL_LEN: usize = NONCE_LEN + TAG_LEN;
 const SEGMENT_HEADER: usize = 32;
 const SEGMENT_MAGIC: &[u8; 8] = b"SNRTAWAL";
-const WAL_VERSION: u32 = 1;
+/// Version 2 (M4): records name their data key, and can be encrypted.
+const WAL_VERSION: u32 = 2;
 
 /// Record kind for a transaction commit.
 pub const KIND_COMMIT: u8 = 1;
 
-/// The LSN just past a record that starts at `lsn` with a payload of
-/// `payload_len` bytes: sync up to it to make the record durable.
-#[must_use]
-pub fn record_end(lsn: Lsn, payload_len: usize) -> Lsn {
-    lsn + (RECORD_HEADER + payload_len) as u64
+/// Where a record was appended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Appended {
+    pub lsn: Lsn,
+    /// The LSN just past the record: sync up to it to make it durable.
+    pub end: Lsn,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -118,6 +132,7 @@ pub struct Wal {
     vfs: Arc<dyn Vfs>,
     dir: PathBuf,
     options: WalOptions,
+    keys: Arc<KeyRing>,
     writer: Mutex<Writer>,
     sync_state: Mutex<SyncState>,
     synced: Condvar,
@@ -170,9 +185,15 @@ fn parse_segment_header(h: &[u8]) -> Result<Option<(u64, Lsn)>> {
         return Ok(None);
     }
     let version = u32::from_le_bytes(h[8..12].try_into().expect("4 bytes"));
-    if version > WAL_VERSION {
+    if version != WAL_VERSION {
+        let age = if version > WAL_VERSION {
+            "a newer"
+        } else {
+            "an older"
+        };
         return Err(Error::Format(format!(
-            "WAL written by a newer Senorita (WAL version {version}; this build reads up to {WAL_VERSION})"
+            "WAL written by {age} Senorita (WAL version {version}; this build reads only \
+             version {WAL_VERSION})"
         )));
     }
     let crc = u32::from_le_bytes(h[12..16].try_into().expect("4 bytes"));
@@ -184,27 +205,49 @@ fn parse_segment_header(h: &[u8]) -> Result<Option<(u64, Lsn)>> {
     Ok(Some((number, first)))
 }
 
-fn record_crc(len: &[u8], lsn: &[u8], kind: u8, payload: &[u8]) -> u32 {
-    let crc = crate::checksum::crc32c_append(crc32c(len), lsn);
-    crate::checksum::crc32c_append(crate::checksum::crc32c_append(crc, &[kind]), payload)
+/// The checksum of a whole record: of everything but the checksum itself.
+fn record_crc(head: &[u8], payload: &[u8]) -> u32 {
+    let crc = crc32c_append(crc32c(&head[..4]), &head[8..]);
+    crc32c_append(crc, payload)
 }
 
-fn encode_record(lsn: Lsn, kind: u8, payload: &[u8]) -> Result<Vec<u8>> {
-    let len = u32::try_from(payload.len())
-        .map_err(|_| Error::InvalidArgument("WAL record larger than 4 GiB".into()))?
-        .to_le_bytes();
-    let lsn_bytes = lsn.to_le_bytes();
-    let mut out = Vec::with_capacity(RECORD_HEADER + payload.len());
-    out.extend_from_slice(&len);
-    out.extend_from_slice(&record_crc(&len, &lsn_bytes, kind, payload).to_le_bytes());
-    out.extend_from_slice(&lsn_bytes);
-    out.push(kind);
-    out.extend_from_slice(payload);
+/// The bytes of a record, encrypted if the cluster is.
+fn encode_record(lsn: Lsn, kind: u8, payload: &[u8], keys: &KeyRing) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(RECORD_HEADER + SEAL_LEN + payload.len());
+    out.resize(RECORD_HEADER, 0);
+    if keys.active_key() == 0 {
+        out.extend_from_slice(payload);
+    } else {
+        out.resize(RECORD_HEADER + SEAL_LEN, 0);
+        out.extend_from_slice(payload);
+        let (head, data) = out.split_at_mut(RECORD_HEADER + SEAL_LEN);
+        let stamp = keys.seal(Place::Record { lsn, kind }, data)?;
+        head[17..21].copy_from_slice(&stamp.key.to_le_bytes());
+        head[RECORD_HEADER..][..NONCE_LEN].copy_from_slice(&stamp.nonce);
+        head[RECORD_HEADER + NONCE_LEN..].copy_from_slice(&stamp.tag);
+    }
+    let len = u32::try_from(out.len() - RECORD_HEADER)
+        .map_err(|_| Error::InvalidArgument("WAL record larger than 4 GiB".into()))?;
+    out[0..4].copy_from_slice(&len.to_le_bytes());
+    out[8..16].copy_from_slice(&lsn.to_le_bytes());
+    out[16] = kind;
+    let (head, stored) = out.split_at(RECORD_HEADER);
+    let crc = record_crc(head, stored);
+    out[4..8].copy_from_slice(&crc.to_le_bytes());
     Ok(out)
 }
 
+/// A record as it was read, and the LSN just past it.
+type Found = (Record, Lsn);
+
 /// Read the record at `pos` if it is valid and has LSN `expect`.
-fn read_record(file: &dyn VfsFile, size: u64, pos: u64, expect: Lsn) -> Result<Option<Record>> {
+fn read_record(
+    file: &dyn VfsFile,
+    size: u64,
+    pos: u64,
+    expect: Lsn,
+    keys: &KeyRing,
+) -> Result<Option<Found>> {
     if pos + RECORD_HEADER as u64 > size {
         return Ok(None);
     }
@@ -219,10 +262,27 @@ fn read_record(file: &dyn VfsFile, size: u64, pos: u64, expect: Lsn) -> Result<O
     }
     let mut payload = vec![0u8; len as usize];
     file.read_exact_at(&mut payload, pos + RECORD_HEADER as u64)?;
-    if crc != record_crc(&head[0..4], &head[8..16], kind, &payload) {
+    if crc != record_crc(&head, &payload) {
         return Ok(None);
     }
-    Ok(Some(Record { lsn, kind, payload }))
+    let end = lsn + RECORD_HEADER as u64 + u64::from(len);
+    let mut stamp = Stamp {
+        key: u32::from_le_bytes(head[17..21].try_into().expect("4 bytes")),
+        ..Stamp::PLAIN
+    };
+    let refused = |why: String| Error::Corruption(format!("the WAL record at LSN {lsn} {why}"));
+    if stamp.key != 0 {
+        if payload.len() < SEAL_LEN {
+            return Err(refused("is too short to be encrypted".into()));
+        }
+        let data = payload.split_off(SEAL_LEN);
+        stamp.nonce.copy_from_slice(&payload[..NONCE_LEN]);
+        stamp.tag.copy_from_slice(&payload[NONCE_LEN..]);
+        payload = data;
+    }
+    keys.open(Place::Record { lsn, kind }, &stamp, &mut payload)
+        .map_err(|why| refused(why.to_string()))?;
+    Ok(Some((Record { lsn, kind, payload }, end)))
 }
 
 /// Count non-zero bytes in `file[from..size]`.
@@ -252,12 +312,14 @@ impl Wal {
         Ok((file, sync_handle(self.vfs.as_ref(), &self.dir, number)?))
     }
 
-    /// Create an empty log whose first record will get LSN `start_lsn`.
+    /// Create an empty log whose first record will get LSN `start_lsn`, and
+    /// whose records `keys` encrypts.
     pub fn create(
         vfs: Arc<dyn Vfs>,
         dir: &Path,
         options: WalOptions,
         start_lsn: Lsn,
+        keys: Arc<KeyRing>,
     ) -> Result<Self> {
         vfs.create_dir_all(dir)?;
         let file = create_segment(vfs.as_ref(), dir, &options, 0, start_lsn)?;
@@ -266,6 +328,7 @@ impl Wal {
             vfs,
             dir,
             options,
+            keys,
             Writer {
                 file,
                 sync_file,
@@ -280,12 +343,19 @@ impl Wal {
         ))
     }
 
-    fn assemble(vfs: Arc<dyn Vfs>, dir: &Path, options: WalOptions, writer: Writer) -> Self {
+    fn assemble(
+        vfs: Arc<dyn Vfs>,
+        dir: &Path,
+        options: WalOptions,
+        keys: Arc<KeyRing>,
+        writer: Writer,
+    ) -> Self {
         let durable = writer.next_lsn;
         Self {
             vfs,
             dir: dir.to_path_buf(),
             options,
+            keys,
             writer: Mutex::new(writer),
             sync_state: Mutex::new(SyncState {
                 durable,
@@ -304,6 +374,7 @@ impl Wal {
         dir: &Path,
         options: WalOptions,
         from_lsn: Lsn,
+        keys: Arc<KeyRing>,
         mut apply: impl FnMut(Record) -> Result<()>,
     ) -> Result<(Self, WalRecovery)> {
         vfs.create_dir_all(dir)?;
@@ -351,7 +422,7 @@ impl Wal {
             ..WalRecovery::default()
         };
         if segments.is_empty() {
-            let wal = Self::create(vfs, dir, options, from_lsn)?;
+            let wal = Self::create(vfs, dir, options, from_lsn, keys)?;
             return Ok((wal, report));
         }
         let Some(start) = segments
@@ -375,14 +446,15 @@ impl Wal {
                 )));
             }
             let mut pos = SEGMENT_HEADER as u64;
-            while let Some(record) = read_record(file.as_ref(), *size, pos, expect)? {
-                let length = (RECORD_HEADER + record.payload.len()) as u64;
+            while let Some((record, record_end)) =
+                read_record(file.as_ref(), *size, pos, expect, &keys)?
+            {
                 if record.lsn >= from_lsn {
                     report.records += 1;
                     apply(record)?;
                 }
-                pos += length;
-                expect += length;
+                pos += record_end - expect;
+                expect = record_end;
             }
             end = (index, pos);
             if index + 1 < segments.len() {
@@ -421,7 +493,7 @@ impl Wal {
                 })
                 .collect(),
         };
-        Ok((Self::assemble(vfs, dir, options, writer), report))
+        Ok((Self::assemble(vfs, dir, options, keys, writer), report))
     }
 
     /// LSN the next record will get (= end of the log).
@@ -462,20 +534,23 @@ impl Wal {
         Error::Io(io::Error::other(msg))
     }
 
-    /// Append a record; returns its LSN. Not durable until [`Wal::sync`].
-    pub fn append(&self, kind: u8, payload: &[u8]) -> Result<Lsn> {
+    /// Append a record. Not durable until [`Wal::sync`].
+    pub fn append(&self, kind: u8, payload: &[u8]) -> Result<Appended> {
         self.check_failed()?;
         let mut w = lock(&self.writer);
-        let length = (RECORD_HEADER + payload.len()) as u64;
+        let record = encode_record(w.next_lsn, kind, payload, &self.keys)?;
+        let length = record.len() as u64;
         if w.offset > SEGMENT_HEADER as u64 && w.offset + length > self.options.segment_size {
             self.rotate(&mut w)?;
         }
         let lsn = w.next_lsn;
-        let record = encode_record(lsn, kind, payload)?;
         w.file.write_all_at(&record, w.offset)?;
         w.offset += length;
         w.next_lsn += length;
-        Ok(lsn)
+        Ok(Appended {
+            lsn,
+            end: w.next_lsn,
+        })
     }
 
     /// Start a new segment. The old one is synced first, which is what lets
@@ -536,9 +611,9 @@ impl Wal {
 
     /// Append a record and wait until it is durable.
     pub fn commit(&self, kind: u8, payload: &[u8]) -> Result<Lsn> {
-        let lsn = self.append(kind, payload)?;
-        self.sync(record_end(lsn, payload.len()))?;
-        Ok(lsn)
+        let record = self.append(kind, payload)?;
+        self.sync(record.end)?;
+        Ok(record.lsn)
     }
 
     /// After a checkpoint at `lsn`: start a fresh segment and delete every

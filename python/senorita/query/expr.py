@@ -5,7 +5,9 @@ An expression is compiled once into a function of a record:
 * ``"$a.b"``: a field value; a path that crosses an array yields an array
 * ``"$$ROOT"``: the whole record
 * literals: numbers, strings that do not start with ``$``, ``None``, booleans
-* ``{"$literal": value}``: ``value`` as is, even ``"$not-a-field"``
+* ``{"$literal": value}`` or ``literal(value)``: ``value`` as is, even
+  ``"$not-a-field"``. Outside input needs one of them: here a ``$`` is part of
+  the language, so ``strict_values`` cannot tell input from a field reference.
 * ``{"a": expr, ...}``: a dict of expressions; ``[expr, ...]``: a list
 * operators: ``$add $subtract $multiply $divide $mod $abs``,
   ``$concat $toLower $toUpper``, ``$cond $ifNull``,
@@ -19,12 +21,15 @@ null or missing value give ``None``, as in MongoDB. Truthiness is MongoDB's:
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping
 from decimal import Decimal
 from typing import Any
 
-from ..errors import ValidationError
+from ..errors import ValidationError, shown, types_of
 from ..keys import encode_key
+from .builder import Condition, Field
+from .operators import Literal, Trusted, unwrap
 from .paths import split_path
 
 __all__ = ["MISSING", "Expr", "compile_expr", "is_missing", "truthy"]
@@ -101,6 +106,18 @@ def _key(value: Any) -> bytes:
     return encode_key(None if value is MISSING else value, "utc")
 
 
+def _constant(value: Any) -> Expr:
+    if isinstance(value, (Mapping, list, tuple, bytearray)):
+        # A copy for each record: a later stage may change it in place.
+        return lambda doc: copy.deepcopy(value)
+    return lambda doc: value
+
+
+def _out_of_range(op: str) -> ValidationError:
+    """For numbers too big to divide as floats, or past Decimal's exponents."""
+    return ValidationError(f"the result of {op} is out of range")
+
+
 class _Compiler:
     def compile(self, spec: Any, depth: int = 0) -> Expr:
         if depth > _MAX_DEPTH:
@@ -117,7 +134,8 @@ class _Compiler:
             if len(keys) == 1 and isinstance(keys[0], str) and keys[0].startswith("$"):
                 return self.operator(keys[0], spec[keys[0]], depth)
             if any(isinstance(k, str) and k.startswith("$") for k in keys):
-                raise ValidationError(f"an operator must be the only key in {dict(spec)!r}")
+                found = ", ".join(shown(k) for k in keys[:5])
+                raise ValidationError(f"an operator must be the only key in its dict: {found}")
             fields = {k: self.compile(v, depth + 1) for k, v in spec.items()}
 
             def build(doc: Mapping[str, Any]) -> dict[str, Any]:
@@ -129,6 +147,13 @@ class _Compiler:
                 return out
 
             return build
+        if isinstance(spec, Literal):
+            return _constant(spec.value)
+        if isinstance(spec, (Field, Condition, Trusted)):
+            raise ValidationError(
+                "F and trusted() are for filters: in an expression, write a field as '$name' "
+                "and an operator as a plain dict"
+            )
         return lambda doc: spec  # numbers, None, booleans, dates, ...
 
     def args(self, op: str, arg: Any, depth: int, count: int | None = None) -> list[Expr]:
@@ -139,7 +164,7 @@ class _Compiler:
 
     def operator(self, op: str, arg: Any, depth: int) -> Expr:
         if op == "$literal":
-            return lambda doc: arg
+            return _constant(unwrap(arg))
         if op in ("$add", "$multiply"):
             terms = self.args(op, arg, depth)
 
@@ -148,11 +173,14 @@ class _Compiler:
                 if any(_nullish(v) for v in values):
                     return None
                 if not all(_is_number(v) for v in values):
-                    raise ValidationError(f"{op} needs numbers, got {values!r}")
+                    raise ValidationError(f"{op} needs numbers, got {types_of(*values)}")
                 total: Any = 0 if op == "$add" else 1
-                for v in values:
-                    total, v = _numeric(total, v)
-                    total = total + v if op == "$add" else total * v
+                try:
+                    for v in values:
+                        total, v = _numeric(total, v)
+                        total = total + v if op == "$add" else total * v
+                except ArithmeticError:
+                    raise _out_of_range(op) from None
                 return total
 
             return fold
@@ -164,13 +192,16 @@ class _Compiler:
                 if _nullish(a) or _nullish(b):
                     return None
                 if not (_is_number(a) and _is_number(b)):
-                    raise ValidationError(f"{op} needs numbers, got {a!r} and {b!r}")
-                a, b = _numeric(a, b)
-                if op == "$subtract":
-                    return a - b
-                if b == 0:
+                    raise ValidationError(f"{op} needs numbers, got {types_of(a, b)}")
+                if op != "$subtract" and b == 0:
                     raise ValidationError(f"{op} by zero")
-                return a / b if op == "$divide" else a % b
+                try:
+                    a, b = _numeric(a, b)
+                    if op == "$subtract":
+                        return a - b
+                    return a / b if op == "$divide" else a % b
+                except ArithmeticError:
+                    raise _out_of_range(op) from None
 
             return binary
         if op == "$abs":
@@ -181,7 +212,7 @@ class _Compiler:
                 if _nullish(v):
                     return None
                 if not _is_number(v):
-                    raise ValidationError(f"$abs needs a number, got {v!r}")
+                    raise ValidationError(f"$abs needs a number, got {types_of(v)}")
                 return abs(v)
 
             return absolute
@@ -193,7 +224,7 @@ class _Compiler:
                 if any(_nullish(v) for v in values):
                     return None
                 if not all(isinstance(v, str) for v in values):
-                    raise ValidationError(f"$concat needs strings, got {values!r}")
+                    raise ValidationError(f"$concat needs strings, got {types_of(*values)}")
                 return "".join(values)
 
             return concat
@@ -252,7 +283,7 @@ class _Compiler:
             def size(doc: Mapping[str, Any]) -> int:
                 v = inner(doc)
                 if not isinstance(v, list):
-                    raise ValidationError(f"$size needs an array, got {v!r}")
+                    raise ValidationError(f"$size needs an array, got {types_of(v)}")
                 return len(v)
 
             return size
@@ -274,12 +305,14 @@ class _Compiler:
             def contains(doc: Mapping[str, Any]) -> bool:
                 a = array(doc)
                 if not isinstance(a, list):
-                    raise ValidationError(f"$in needs an array as its second argument, got {a!r}")
+                    raise ValidationError(
+                        f"$in needs an array as its second argument, got {types_of(a)}"
+                    )
                 k = _key(value(doc))
                 return any(_key(x) == k for x in a)
 
             return contains
-        raise ValidationError(f"unknown expression operator {op!r}")
+        raise ValidationError(f"unknown expression operator {shown(op)}")
 
 
 def _none_if_missing(value: Any) -> Any:

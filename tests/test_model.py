@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
 import senorita
+from senorita import F
 
 ids = st.integers(0, 15)
 small = st.integers(-5, 5)
@@ -53,7 +54,7 @@ class CollectionMachine(RuleBasedStateMachine):
 
     @rule(threshold=small, flag=st.booleans())
     def set_many(self, threshold: int, flag: bool) -> None:
-        res = self.coll.update_many({"a": {"$gte": threshold}}, {"$set": {"flag": flag}})
+        res = self.coll.update_many(F.a >= threshold, {"$set": {"flag": flag}})
         matched = [d for d in self.model.values() if d["a"] >= threshold]
         changed = [d for d in matched if d.get("flag") is not flag]
         assert (res.matched_count, res.modified_count) == (len(matched), len(changed))
@@ -80,7 +81,7 @@ class CollectionMachine(RuleBasedStateMachine):
 
     @rule(threshold=small)
     def delete_many(self, threshold: int) -> None:
-        res = self.coll.delete_many({"a": {"$lt": threshold}})
+        res = self.coll.delete_many(F.a < threshold)
         doomed = [k for k, d in self.model.items() if d["a"] < threshold]
         assert res.deleted_count == len(doomed)
         for k in doomed:

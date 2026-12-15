@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Generator, Iterator
-from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self
+from time import monotonic
+from typing import TYPE_CHECKING, Any
 
 from ..names import validate_collection_name
+from ..query import trusted
 from ..query.aggregate import Doc, compile_stages, split_pipeline
-from .cursor import close_generator
+from ..query.limits import Budget
+from .cursor import Cursor, Results
 
 if TYPE_CHECKING:
     from .collection import Collection
@@ -16,66 +18,67 @@ if TYPE_CHECKING:
 __all__ = ["AggregationCursor"]
 
 
-class AggregationCursor:
+class AggregationCursor(Results):
     """Iterates over a pipeline's output.
 
     The pipeline is validated when the cursor is created. Its leading
     ``$match``/``$sort``/``$skip``/``$limit`` stages run as one ``find()``
     through the planner, so they use indexes; ``explain()`` shows that part.
-    Without a ``$sort``, output order is unspecified.
+    Without a ``$sort``, output order is unspecified. The whole pipeline,
+    its lookups included, shares one time limit.
     """
 
-    def __init__(self, collection: Collection, pipeline: Any, hint: str | None = None) -> None:
-        self._collection = collection
+    def __init__(
+        self, collection: Collection, pipeline: Any, hint: str | None, budget: Budget
+    ) -> None:
+        super().__init__(collection, budget)
         push, rest = split_pipeline(pipeline)
-        naive = collection.database.cluster.config.naive_datetime
-        self._stages = compile_stages(rest, naive, self._lookup)
-        self._find = collection.find(
-            push.filter, sort=push.sort, skip=push.skip, limit=push.limit, hint=hint
+        config = collection.database.cluster.config
+        self._stages = compile_stages(rest, config, budget, self._lookup)
+        self._find = Cursor(
+            collection,
+            push.filter,
+            sort=push.sort,
+            skip=push.skip,
+            limit=push.limit,
+            hint=hint,
+            budget=budget,
+            running=True,
         )
-        self._iter: Generator[Doc] | None = None
-        self._closed = False
 
     def _lookup(self, name: str, field: str, values: list[Any]) -> list[Doc]:
         other = self._collection.database[validate_collection_name(name)]
-        return other.find({field: {"$in": values}}).to_list()
+        filter = {field: trusted({"$in": values})}
+        found = Cursor(other, filter, budget=self._budget, running=True)
+        docs, held = [], 0
+        for doc in found._resume():
+            held += found.last_size
+            if held > self._budget.memory:
+                raise self._budget.out_of_memory("one $lookup result")
+            docs.append(doc)
+        return docs
 
-    def _run(self) -> Generator[Doc]:
-        docs: Iterator[Doc] = iter(self._find)
-        for _, stage in self._stages:
+    def _execute(self) -> Generator[Doc]:
+        docs = self._find._resume()
+        for name, stage in self._stages:
             docs = stage(docs)
+            if name in ("$unwind", "$group", "$sort"):
+                # These hand out many records for each one, or none, that they
+                # read. Everywhere else the find() below checks the time.
+                docs = self._checked(docs)
         yield from docs
 
-    def __iter__(self) -> Self:
-        return self
-
-    def __next__(self) -> Doc:
-        if self._closed:
-            raise StopIteration
-        if self._iter is None:
-            self._iter = self._run()
-        return next(self._iter)
-
-    def to_list(self) -> list[Doc]:
-        return list(self)
+    def _checked(self, docs: Iterator[Doc]) -> Iterator[Doc]:
+        budget = self._budget
+        for doc in docs:
+            if monotonic() > budget.deadline:
+                raise budget.out_of_time()
+            yield doc
 
     def close(self) -> None:
         """Stop iterating and release the snapshot the pushed-down find() reads, at once."""
-        self._closed = True
-        gen, self._iter = self._iter, None
-        close_generator(gen)
+        super().close()
         self._find.close()
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
     def explain(self) -> dict[str, Any]:
         """The plan of the pushed-down find() and the stages that follow it."""

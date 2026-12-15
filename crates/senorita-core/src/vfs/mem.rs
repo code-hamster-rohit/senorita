@@ -42,6 +42,10 @@ pub struct Faults {
     pub fail_writes: u32,
     /// Total bytes all files may hold; growing past it fails with `StorageFull`.
     pub space_limit: Option<u64>,
+    /// Let this many more changes through (writes, syncs, creates, renames,
+    /// removals), then fail every one. Followed by [`MemVfs::crash`], this is
+    /// a crash at a chosen moment.
+    pub stop_after: Option<u32>,
 }
 
 /// What a simulated crash keeps.
@@ -368,7 +372,20 @@ impl MemVfs {
 }
 
 impl State {
+    /// Called before every change to the disk.
+    fn change(&mut self) -> io::Result<()> {
+        match &mut self.faults.stop_after {
+            Some(0) => Err(io::Error::other("injected stop")),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
     fn take_sync_fault(&mut self) -> io::Result<()> {
+        self.change()?;
         if self.faults.fail_syncs > 0 {
             self.faults.fail_syncs -= 1;
             return Err(io::Error::other("injected fsync failure"));
@@ -446,6 +463,7 @@ impl VfsFile for MemFile {
 
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         self.with_inode(|st| {
+            st.change()?;
             if st.faults.fail_writes > 0 {
                 st.faults.fail_writes -= 1;
                 return Err(io::Error::other("injected write failure"));
@@ -472,6 +490,7 @@ impl VfsFile for MemFile {
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.with_inode(|st| {
             let new_len = to_usize(len)?;
+            st.change()?;
             st.check_space(self.inode, len)?;
             let inode = st.inodes.get_mut(&self.inode).expect("open inode exists");
             inode.current.resize(new_len, 0);
@@ -539,6 +558,7 @@ impl Vfs for MemVfs {
             (Some(inode), _) => inode,
             (None, OpenMode::Open) => return Err(not_found("file")),
             (None, _) => {
+                st.change()?;
                 st.next_inode += 1;
                 let inode = st.next_inode;
                 st.inodes.insert(inode, Inode::default());
@@ -564,6 +584,7 @@ impl Vfs for MemVfs {
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         let key = key(path)?;
         let mut st = self.state();
+        st.change()?;
         if st.current_ns.files.remove(&key).is_none() {
             return Err(not_found("file"));
         }
@@ -577,6 +598,7 @@ impl Vfs for MemVfs {
         if !st.current_ns.is_dir(parent(&to)) {
             return Err(not_found("target directory"));
         }
+        st.change()?;
         let Some(inode) = st.current_ns.files.remove(&from) else {
             return Err(not_found("file"));
         };

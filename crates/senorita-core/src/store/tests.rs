@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::*;
 use crate::btree::BTree;
+use crate::crypto::{Cipher, KeySource, Keys, Secret};
 use crate::pager::{FIRST_DATA_PAGE, PageType};
 use crate::vfs::{Crash, Faults, MemVfs, Vfs};
 
@@ -25,16 +26,29 @@ fn options() -> StoreOptions {
     }
 }
 
+/// The keys of the files in these tests. This file is compiled twice: as
+/// `tests`, without encryption, and as `encrypted_tests`.
+fn ring() -> Arc<KeyRing> {
+    static RING: OnceLock<Arc<KeyRing>> = OnceLock::new();
+    let ring = RING.get_or_init(|| {
+        let encrypted = module_path!().ends_with("encrypted_tests");
+        let source = KeySource::Key(Secret::new([7; 32]));
+        let keys = encrypted.then(|| Keys::create(Cipher::best(), 4096, &source).unwrap());
+        KeyRing::new(keys.as_ref())
+    });
+    Arc::clone(ring)
+}
+
 fn vfs_arc(vfs: &MemVfs) -> Arc<dyn Vfs> {
     Arc::new(vfs.clone())
 }
 
 fn create(vfs: &MemVfs) -> Store {
-    Store::create(vfs_arc(vfs), dir(), options()).unwrap()
+    Store::create(vfs_arc(vfs), dir(), options(), ring()).unwrap()
 }
 
 fn reopen(vfs: &MemVfs) -> (Store, Recovery) {
-    Store::open(vfs_arc(vfs), dir(), options()).unwrap()
+    Store::open(vfs_arc(vfs), dir(), options(), ring()).unwrap()
 }
 
 /// Create a store with an empty tree whose root is in root slot 0.
@@ -170,6 +184,7 @@ fn a_transaction_larger_than_the_cache_fails_cleanly() {
             },
             ..options()
         },
+        ring(),
     )
     .unwrap();
     let txn = store.begin().unwrap();

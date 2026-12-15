@@ -21,6 +21,9 @@ pub enum Error {
     /// was taken (first committer wins). Retryable: run the work again on a
     /// new snapshot.
     WriteConflict(String),
+    /// The key given does not open the cluster, or none was given. The
+    /// files may be fine: never reported as corruption.
+    Key(String),
     /// A read or commit used a timestamp that vacuum may already have
     /// cleaned up: its snapshot was released, or never registered.
     SnapshotTooOld(String),
@@ -40,6 +43,7 @@ impl fmt::Display for Error {
                 "buffer pool exhausted: every frame is pinned; increase cache_size"
             ),
             Self::WriteConflict(msg) => write!(f, "write conflict: {msg}"),
+            Self::Key(msg) => f.write_str(msg),
             Self::SnapshotTooOld(msg) => write!(f, "snapshot too old: {msg}"),
         }
     }

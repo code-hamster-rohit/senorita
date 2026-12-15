@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 
-from .errors import ValidationError
+from .errors import ValidationError, shown
 
 __all__ = ["validate_collection_name", "validate_database_name"]
 
@@ -29,12 +29,12 @@ _WINDOWS_DEVICES = {
 def validate_database_name(name: object) -> str:
     if not isinstance(name, str) or not _DB_RE.fullmatch(name):
         raise ValidationError(
-            f"invalid database name {name!r}: use 1-64 characters from A-Z, a-z, 0-9, '_' "
+            f"invalid database name {shown(name)}: use 1-64 characters from A-Z, a-z, 0-9, '_' "
             "and '-', not starting with '-'"
         )
     lowered = name.lower()
     if lowered in _RESERVED_DB or lowered in _WINDOWS_DEVICES:
-        raise ValidationError(f"database name {name!r} is reserved")
+        raise ValidationError(f"database name {shown(name)} is reserved")
     return name
 
 
@@ -46,9 +46,11 @@ def validate_collection_name(name: object) -> str:
         or ".." in name
     ):
         raise ValidationError(
-            f"invalid collection name {name!r}: use 1-120 characters from A-Z, a-z, 0-9, "
+            f"invalid collection name {shown(name)}: use 1-120 characters from A-Z, a-z, 0-9, "
             "'_', '-' and '.', not starting with '-' or '.', without '..' or a trailing '.'"
         )
     if name.lower().startswith("system."):
-        raise ValidationError(f"collection names starting with 'system.' are reserved: {name!r}")
+        raise ValidationError(
+            f"collection names starting with 'system.' are reserved: {shown(name)}"
+        )
     return name

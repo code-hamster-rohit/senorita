@@ -26,18 +26,22 @@
 //!   at least every [`EngineOptions::sync_interval`].
 //! * The cluster directory is locked with an OS lock for as long as the
 //!   engine is open.
+//! * An **encrypted** cluster has a key file beside its data (`keys.rs`). Pages
+//!   and log records are encrypted below the buffer pool, so nothing in this
+//!   module sees the difference.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::btree::BTree;
+use crate::crypto::{KEY_FILE, KeyRing, Keys};
 use crate::error::{Error, Result};
 use crate::mvcc::{self, SUFFIX_LEN, VersionedTree};
 use crate::pager::{Lsn, PageId, Pager, PoolStats};
@@ -45,9 +49,17 @@ use crate::store::{DATA_FILE, Recovery, Store, StoreOptions};
 use crate::vfs::{Vfs, VfsLock};
 
 pub use crate::mvcc::Ts;
+pub use keys::{EncryptionInfo, KeyOptions, Reencryption};
 pub use vacuum::VacuumReport;
 
+/// The same tests again, on encrypted files.
+#[cfg(test)]
+#[path = "tests.rs"]
+mod encrypted_tests;
 mod flusher;
+mod keys;
+#[cfg(test)]
+mod keys_tests;
 #[cfg(test)]
 mod tests;
 mod vacuum;
@@ -225,6 +237,9 @@ struct DirEntry {
     root: Option<PageId>,
 }
 
+/// How long one of several reads in a row lets waiting commits go first.
+const PATIENCE: Duration = Duration::from_millis(2);
+
 const NO_TREE: DirEntry = DirEntry { ts: 0, root: None };
 
 pub struct Engine {
@@ -234,6 +249,8 @@ pub struct Engine {
     /// Structure latch: reads share it; commits, vacuum and checkpoints hold
     /// it alone while they change pages.
     latch: RwLock<()>,
+    /// Threads waiting to hold the latch alone ([`Engine::exclusive`]).
+    waiting: AtomicUsize,
     /// Newest directory version per tree, filled on first use.
     directory_cache: Mutex<HashMap<TreeId, DirEntry>>,
     last_ts: AtomicU64,
@@ -249,7 +266,13 @@ pub struct Engine {
     max_stored_key: usize,
     options: EngineOptions,
     recovery: Recovery,
+    vfs: Arc<dyn Vfs>,
     dir: PathBuf,
+    /// The keys of an encrypted cluster, and what the store uses of them.
+    keys: Mutex<Option<Keys>>,
+    ring: Arc<KeyRing>,
+    /// Where re-encrypting after a change of the data key goes on.
+    reencrypt_at: Mutex<keys::Phase>,
     _lock: Box<dyn VfsLock>,
 }
 
@@ -318,12 +341,15 @@ impl Engine {
     /// Open the cluster in `dir`, or create it when `create` is true and
     /// there is none. Creating refuses a directory that already holds other
     /// files, so a cluster never scatters into a folder of the user's.
+    ///
+    /// `key` opens an encrypted cluster, and encrypts a new one.
     pub fn open(
         vfs: Arc<dyn Vfs>,
         dir: &Path,
-        options: EngineOptions,
+        mut options: EngineOptions,
         create: bool,
         owner: &str,
+        key: Option<&KeyOptions>,
     ) -> Result<Self> {
         let exists = vfs.exists(&dir.join(DATA_FILE))?;
         if !exists {
@@ -337,9 +363,14 @@ impl Engine {
                 && vfs
                     .list_dir(dir)?
                     .iter()
-                    // A lock file or a prepared senorita.toml may already be there.
+                    // A lock file or a prepared senorita.toml may already be there,
+                    // and the key file if a crash interrupted creating the cluster.
                     .any(|name| {
-                        name != LOCK_FILE && !name.starts_with("LOCK.") && name != CONFIG_FILE
+                        name != CONFIG_FILE
+                            && ![LOCK_FILE, KEY_FILE].iter().any(|&known| {
+                                name.strip_prefix(known)
+                                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                            })
                     })
             {
                 return Err(Error::InvalidArgument(format!(
@@ -351,10 +382,16 @@ impl Engine {
         }
         let lock = vfs.try_lock(&dir.join(LOCK_FILE), owner)?;
 
+        let page_size = options.store.pager.page_size;
+        let keys = keys::unlock(vfs.as_ref(), dir, exists, page_size, key)?;
+        if let Some(keys) = &keys {
+            options.store.pager.page_size = keys.page_size();
+        }
+        let ring = KeyRing::new(keys.as_ref());
         let (store, recovery) = if exists {
-            Store::open(Arc::clone(&vfs), dir, options.store)?
+            Store::open(Arc::clone(&vfs), dir, options.store, Arc::clone(&ring))?
         } else {
-            let store = Store::create(Arc::clone(&vfs), dir, options.store)?;
+            let store = Store::create(Arc::clone(&vfs), dir, options.store, Arc::clone(&ring))?;
             {
                 let txn = store.begin()?;
                 let directory = VersionedTree::create(Arc::clone(txn.pager()))?;
@@ -375,6 +412,7 @@ impl Engine {
             flusher,
             store,
             latch: RwLock::new(()),
+            waiting: AtomicUsize::new(0),
             directory_cache: Mutex::new(HashMap::new()),
             last_ts: AtomicU64::new(last),
             visible_ts: AtomicU64::new(last),
@@ -385,7 +423,11 @@ impl Engine {
             max_stored_key,
             options,
             recovery,
+            vfs,
             dir: dir.to_path_buf(),
+            keys: Mutex::new(keys),
+            ring,
+            reencrypt_at: Mutex::new(keys::Phase::START),
             _lock: lock,
         })
     }
@@ -508,6 +550,37 @@ impl Engine {
     // older timestamps need. The reads themselves are [`Reader`] methods; the
     // `Engine` ones below wait for the structure latch, then read.
 
+    /// Hold the structure latch alone, once every reader is done.
+    fn exclusive(&self) -> RwLockWriteGuard<'_, ()> {
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        let latch = write(&self.latch);
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        latch
+    }
+
+    /// A [`Reader`] for one of several reads in a row, such as the slices of
+    /// a count: commits that wait for the latch go first.
+    ///
+    /// The locks of Windows are not fair. A thread that takes the latch again
+    /// right after releasing it gets in before a commit that was already
+    /// waiting, and can keep it out until its last read.
+    pub fn next_reader(&self) -> Reader<'_> {
+        self.let_writers_in(PATIENCE);
+        self.reader()
+    }
+
+    /// Wait until no thread waits for the latch, for `patience` at most: under
+    /// a steady stream of commits there is always one.
+    fn let_writers_in(&self, patience: Duration) {
+        if self.waiting.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let start = Instant::now();
+        while self.waiting.load(Ordering::Acquire) > 0 && start.elapsed() < patience {
+            std::thread::yield_now(); // the latch is free: one takes it within microseconds
+        }
+    }
+
     /// A [`Reader`], once no commit, vacuum or checkpoint holds the
     /// structure latch.
     pub fn reader(&self) -> Reader<'_> {
@@ -544,14 +617,14 @@ impl Engine {
         self.reader().scan(tree, lo, hi, reverse, limit, ts)
     }
 
-    /// [`Reader::get_many`] as soon as the latch is free.
+    /// [`Reader::get_many`] as soon as the latch is free, without a size limit.
     pub fn get_many(
         &self,
         tree: TreeId,
         keys: &[Vec<u8>],
         ts: Option<Ts>,
     ) -> Result<Vec<Option<Vec<u8>>>> {
-        self.reader().get_many(tree, keys, ts)
+        self.reader().get_many(tree, keys, usize::MAX, ts)
     }
 
     /// [`Reader::index_fetch`] as soon as the latch is free.
@@ -615,7 +688,7 @@ impl Engine {
         read_ts: Option<Ts>,
         durability: Durability,
     ) -> Result<Ts> {
-        let latch = write(&self.latch);
+        let latch = self.exclusive();
         if let Some(read_ts) = read_ts {
             self.check_ts(read_ts)?;
         }
@@ -846,7 +919,7 @@ impl Engine {
     /// Checkpoint if it is due. Takes the latch, so call it without.
     fn maybe_checkpoint(&self) -> Result<()> {
         if self.checkpoint_due() {
-            let _w = write(&self.latch);
+            let _w = self.exclusive();
             self.maybe_checkpoint_locked()?;
         }
         Ok(())
@@ -861,7 +934,7 @@ impl Engine {
     }
 
     pub fn checkpoint(&self) -> Result<()> {
-        let _w = write(&self.latch);
+        let _w = self.exclusive();
         self.store.checkpoint()
     }
 
@@ -995,22 +1068,55 @@ impl Reader<'_> {
         limit: Option<usize>,
         ts: Option<Ts>,
     ) -> Result<Rows> {
-        let engine = self.engine;
-        let ts = engine.read_ts(ts)?;
-        let Some(root) = engine.root_at(tree, ts)? else {
-            return Ok(Vec::new());
-        };
-        let tree = engine.tree(root)?;
-        tree.scan(lo, hi, reverse, ts)?
-            .take(limit.unwrap_or(usize::MAX))
-            .collect()
+        let limit = limit.unwrap_or(usize::MAX);
+        Ok(self.chunk(tree, lo, hi, reverse, limit, usize::MAX, ts)?.0)
     }
 
-    /// Several point reads at one timestamp.
+    /// [`Reader::scan`], stopping once the entries read hold `max_bytes`:
+    /// however big the values are, a chunk holds at most one entry more than
+    /// that. Also returns whether it stopped early, so that entries may be
+    /// left after the last one returned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn chunk(
+        &self,
+        tree: TreeId,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        reverse: bool,
+        limit: usize,
+        max_bytes: usize,
+        ts: Option<Ts>,
+    ) -> Result<(Rows, bool)> {
+        let engine = self.engine;
+        let ts = engine.read_ts(ts)?;
+        let mut rows = Vec::new();
+        if limit == 0 {
+            return Ok((rows, true));
+        }
+        let Some(root) = engine.root_at(tree, ts)? else {
+            return Ok((rows, false));
+        };
+        let tree = engine.tree(root)?;
+        let mut bytes = 0;
+        for row in tree.scan(lo, hi, reverse, ts)? {
+            let row = row?;
+            bytes += row.0.len() + row.1.len();
+            rows.push(row);
+            if rows.len() >= limit || bytes >= max_bytes {
+                return Ok((rows, true));
+            }
+        }
+        Ok((rows, false))
+    }
+
+    /// Several point reads at one timestamp, in the order of `keys`. Stops
+    /// once the values read hold `max_bytes`, after at least one key: the
+    /// result then covers only the first keys.
     pub fn get_many(
         &self,
         tree: TreeId,
         keys: &[Vec<u8>],
+        max_bytes: usize,
         ts: Option<Ts>,
     ) -> Result<Vec<Option<Vec<u8>>>> {
         let engine = self.engine;
@@ -1019,7 +1125,17 @@ impl Reader<'_> {
             return Ok(vec![None; keys.len()]);
         };
         let tree = engine.tree(root)?;
-        keys.iter().map(|key| tree.get(key, ts)).collect()
+        let mut values = Vec::new();
+        let mut bytes = 0;
+        for key in keys {
+            let value = tree.get(key, ts)?;
+            bytes += value.as_ref().map_or(0, Vec::len);
+            values.push(value);
+            if bytes >= max_bytes {
+                break;
+            }
+        }
+        Ok(values)
     }
 
     /// Read index entries in `ranges` and fetch the record each one points
@@ -1083,6 +1199,28 @@ impl Reader<'_> {
         match engine.root_at(tree, ts)? {
             Some(root) => engine.tree(root)?.count(ts),
             None => Ok(0),
+        }
+    }
+
+    /// Part of [`Reader::count`]: the keys from `from` on, until about
+    /// `budget` versions were examined. Also returns the key to go on from,
+    /// or `None` at the end.
+    ///
+    /// Counting a big tree takes long, and commits wait while a reader lives:
+    /// count it in slices, each with a reader from [`Engine::next_reader`], at
+    /// one registered `ts`.
+    pub fn count_from(
+        &self,
+        tree: TreeId,
+        from: Option<&[u8]>,
+        budget: usize,
+        ts: Option<Ts>,
+    ) -> Result<(u64, Option<Vec<u8>>)> {
+        let engine = self.engine;
+        let ts = engine.read_ts(ts)?;
+        match engine.root_at(tree, ts)? {
+            Some(root) => engine.tree(root)?.count_from(from, budget, ts),
+            None => Ok((0, None)),
         }
     }
 }

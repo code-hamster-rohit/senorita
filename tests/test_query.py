@@ -9,9 +9,13 @@ from typing import Any
 import pytest
 
 import senorita
+from senorita.config import Config
 from senorita.errors import ResourceLimitExceeded, ValidationError
-from senorita.query import compile_filter, literal
+from senorita.query import compile_filter, literal, trusted
 
+from ._operators import mark
+
+LAX = Config(strict_values=False)
 DOCS: list[dict[str, Any]] = [
     {"_id": 1, "name": "ann", "age": 30, "tags": ["a", "b"], "addr": {"city": "Pune"}},
     {"_id": 2, "name": "bob", "age": 25.5, "tags": ["b"], "addr": {"city": "Goa"}, "vip": True},
@@ -32,8 +36,10 @@ DOCS: list[dict[str, Any]] = [
 
 
 def ids(spec: Any) -> list[int]:
-    pred = compile_filter(spec)
-    return [d["_id"] for d in DOCS if pred(d)]
+    """The matches of ``spec``, with its operators marked and, in lax mode, as they are."""
+    strict, lax = compile_filter(mark(spec)), compile_filter(spec, LAX)
+    assert [strict(d) for d in DOCS] == [lax(d) for d in DOCS]
+    return [d["_id"] for d in DOCS if strict(d)]
 
 
 @pytest.mark.parametrize(
@@ -93,6 +99,12 @@ def test_operators(spec: Any, expected: list[int]) -> None:
         ({"a": {"$gt": 1}}, {"a": [[1, 2]]}, False),
         # Paths inside the document form still look into arrays.
         ({"a": {"$elemMatch": {"b": 1}}}, {"a": [{"b": [1, 2]}]}, True),
+        ({"a": {"$elemMatch": {"$elemMatch": {"b": 1}}}}, {"a": [[{"b": [1, 2]}]]}, True),
+        # $and, $or and $nor inside $elemMatch are about each element's fields.
+        ({"a": {"$elemMatch": {"$or": [{"b": 1}, {"c": 1}]}}}, {"a": [{"c": 1}]}, True),
+        ({"a": {"$elemMatch": {"$or": [{"b": 1}, {"c": 1}]}}}, {"a": [{"d": 1}]}, False),
+        ({"a": {"$elemMatch": {"$nor": [{"b": 1}], "c": 1}}}, {"a": [{"c": 1}]}, True),
+        ({"a": {"$elemMatch": {"$nor": [{"b": 1}], "c": 1}}}, {"a": [{"c": 1, "b": 1}]}, False),
         # MongoDB's $type names work too.
         ({"a": {"$type": "array"}}, {"a": [1]}, True),
         ({"a": {"$type": "object"}}, {"a": {"b": 1}}, True),
@@ -102,7 +114,8 @@ def test_operators(spec: Any, expected: list[int]) -> None:
     ],
 )
 def test_array_and_type_semantics_follow_mongodb(spec: Any, doc: Any, matches: bool) -> None:
-    assert compile_filter(spec)(doc) is matches
+    assert compile_filter(mark(spec))(doc) is matches
+    assert compile_filter(spec, LAX)(doc) is matches
 
 
 @pytest.mark.parametrize(
@@ -120,33 +133,66 @@ def test_array_and_type_semantics_follow_mongodb(spec: Any, doc: Any, matches: b
         ({"a": {"$not": 5}}, "operator dict"),
         ({"a..b": 1}, "invalid field path"),
         ({"a": {"$exists": "yes"}}, "true or false"),
+        ({"a": {"$elemMatch": 5}}, "\\$elemMatch needs"),
+        ({"a": {"$elemMatch": {}}}, "\\$elemMatch needs"),
+        ({"$and": [None]}, "must be a dict"),
+        ({1: 2}, "must be str"),
     ],
 )
 def test_invalid_filters(spec: Any, message: str) -> None:
     with pytest.raises(ValidationError, match=message):
-        compile_filter(spec)
+        compile_filter(mark(spec))
+    with pytest.raises(ValidationError, match=message):
+        compile_filter(spec, LAX)
 
 
-def test_filter_depth_limit() -> None:
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda spec: {"$and": [spec]},
+        lambda spec: {"a": {"$elemMatch": spec}},
+        lambda spec: {"a": {"$not": {"$elemMatch": spec}}},
+    ],
+)
+def test_filter_depth_limit(wrap: Any) -> None:
     spec: dict[str, Any] = {"a": 1}
     for _ in range(150):
-        spec = {"$and": [spec]}
+        spec = wrap(spec)
     with pytest.raises(ResourceLimitExceeded):
-        compile_filter(spec)
+        compile_filter(mark(spec))
+    with pytest.raises(ResourceLimitExceeded):
+        compile_filter(spec, LAX)
+
+
+def test_operators_cannot_nest_without_end() -> None:
+    for op in ("$not", "$elemMatch"):
+        ops: Any = {"$gt": 1}
+        for _ in range(150):
+            ops = {op: ops}
+        with pytest.raises(ResourceLimitExceeded):
+            compile_filter({"a": ops}, LAX)
 
 
 def test_naive_datetime_in_query_follows_policy() -> None:
     with pytest.raises(ValidationError):
         compile_filter({"t": dt.datetime(2026, 1, 1)})
-    pred = compile_filter({"t": dt.datetime(2026, 1, 1)}, naive="utc")
+    pred = compile_filter({"t": dt.datetime(2026, 1, 1)}, Config(naive_datetime="utc"))
     assert pred({"t": dt.datetime(2026, 1, 1, tzinfo=dt.UTC)})
 
 
-def test_operator_injection_with_and_without_literal(coll: senorita.Collection) -> None:
+def test_operator_injection_is_refused(coll: senorita.Collection) -> None:
     # A login-style lookup: user name plus an invite code supplied by the client.
+    # (test_injection.py tries many more.)
     coll.insert_one({"user": "ann", "invite_code": "example-code"})
     attacker_input: Any = {"$ne": ""}
-    # The unsafe pattern matches any code:
-    assert coll.find_one({"user": "ann", "invite_code": attacker_input}) is not None
-    # literal() turns the input back into a plain value:
+    with pytest.raises(ValidationError, match="refused in a plain dict"):
+        coll.find_one({"user": "ann", "invite_code": attacker_input})
+    # Code that means the operator says so:
+    assert coll.find_one({"user": "ann", "invite_code": trusted({"$ne": ""})}) is not None
+    # literal() makes the input a plain value, which no record holds:
     assert coll.find_one({"user": "ann", "invite_code": literal(attacker_input)}) is None
+
+
+def test_count_follows_the_datetime_policy_on_a_missing_collection() -> None:
+    with senorita.open(naive_datetime="utc") as cluster:
+        assert cluster["db"]["none"].count({"t": dt.datetime(2026, 1, 1)}) == 0

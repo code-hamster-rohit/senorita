@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Protocol, Self, TypeVar
 
 from ..errors import InvalidOperation, TransactionExpired, TransactionTooLarge, WriteConflict
 from ..names import validate_database_name
-from ..storage import Check, Delete, DropTree, Put, Snapshot, TreeId, WriteBatch
+from ..storage import CHUNK_BYTES, Check, Delete, DropTree, Snapshot, TreeId, WriteBatch
 from ..storage._pmap import SortedMap
 from . import _catalog
 
@@ -72,6 +72,13 @@ def _expired_message(limit: float) -> str:
     return (
         f"the transaction was open longer than max_txn_duration ({limit:g}s) and was "
         "rolled back; keep transactions short, or raise the limit"
+    )
+
+
+def _too_large(limit: int) -> Exception:
+    return TransactionTooLarge(
+        f"the transaction would stage more than max_write_set ({limit} bytes) of "
+        "writes; commit in smaller transactions, or raise the limit"
     )
 
 
@@ -190,7 +197,7 @@ class AutoCommit:
 
     def _attempt(self, op: Operation[T]) -> T:
         with self._cluster._snapshot() as view:
-            batch = WriteBatch()
+            batch = WriteBatch(self._cluster._engine.max_batch_bytes)
             result = op(view, batch)
             if batch.writes:
                 self._cluster._engine.commit(batch, view.ts)
@@ -273,6 +280,19 @@ class _TxnView:
                 return None
         return self._snapshot.get(tree, key)
 
+    def get_many(self, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
+        if self._tree(tree) is None:
+            return self._snapshot.get_many(tree, keys)
+        values: list[bytes | None] = []
+        size = 0
+        for key in keys:
+            value = self.get(tree, key)
+            values.append(value)
+            size += 0 if value is None else len(value)
+            if size >= CHUNK_BYTES:
+                break
+        return values
+
     def scan(
         self,
         tree: TreeId,
@@ -295,12 +315,37 @@ class _TxnView:
             base = self._snapshot.scan(tree, lo, hi, reverse=reverse, limit=base_limit)
         return islice(_merge(base, overlay, reverse), limit)
 
-    def count(self, tree: TreeId) -> int:
+    def chunk(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+    ) -> tuple[list[tuple[bytes, bytes]], bytes | None]:
         writes = self._tree(tree)
         if writes is None:
-            return self._snapshot.count(tree)
-        count = 0 if writes.dropped else self._snapshot.count(tree)
+            return self._snapshot.chunk(tree, lo, hi, reverse=reverse, limit=limit)
+        base: list[tuple[bytes, bytes]] = []
+        resume: bytes | None = None
+        if not writes.dropped:
+            base, resume = self._snapshot.chunk(tree, lo, hi, reverse=reverse, limit=limit)
+        # The snapshot's chunk decides how far this one goes: the rest of the
+        # write set belongs to the next one.
+        if resume is not None:
+            lo, hi = (resume, hi) if reverse else (lo, resume)
+        overlay = list(writes.entries.scan(lo, hi, reverse))
+        return list(_merge(iter(base), overlay, reverse)), resume
+
+    def count(self, tree: TreeId, check: Callable[[], None] | None = None) -> int:
+        writes = self._tree(tree)
+        if writes is None:
+            return self._snapshot.count(tree, check)
+        count = 0 if writes.dropped else self._snapshot.count(tree, check)
         for key, value in writes.entries.scan():
+            if check is not None:
+                check()
             existed = not writes.dropped and self._snapshot.get(tree, key) is not None
             if isinstance(value, _Deleted):
                 count -= existed
@@ -445,7 +490,8 @@ class Transaction:
         try:
             self._check_active()
             # Nothing is staged while ``op`` runs, so it can read the live write set.
-            batch = WriteBatch()
+            limit = self._cluster.config.max_write_set
+            batch = WriteBatch(limit - self._size, lambda: _too_large(limit))
             result = op(_TxnView(self, self._snapshot, self._writes), batch)
             self._stage(batch)
             return result
@@ -481,23 +527,11 @@ class Transaction:
                 self._user = None
 
     def _stage(self, batch: WriteBatch) -> None:
-        """Add an operation's batch to the write set: all of it, or (when it
-        would exceed ``max_write_set``) none of it."""
+        """Add an operation's batch to the write set."""
         # Every staged write counts, rewrites of a key included: a bound on
-        # the memory the write set can take, not its exact size.
-        added = 0
-        for op in batch:
-            if isinstance(op, Put):
-                added += len(op.key) + len(op.value)
-            elif isinstance(op, Delete):
-                added += len(op.key)
-        limit = self._cluster.config.max_write_set
-        if self._size + added > limit:
-            raise TransactionTooLarge(
-                f"the transaction would stage more than max_write_set ({limit} bytes) of "
-                "writes; commit in smaller transactions, or raise the limit"
-            )
-        self._size += added
+        # the memory the write set can take, not its exact size. The batch
+        # itself refused to grow past what ``max_write_set`` leaves.
+        self._size += batch.size
         token = self._token
         for op in batch:
             if isinstance(op, Check):

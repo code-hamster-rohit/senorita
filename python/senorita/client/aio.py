@@ -31,26 +31,29 @@ import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from itertools import islice
 from types import TracebackType
 from typing import Any, Self, TypeVar
 
 from ..config import Config
 from ..errors import InvalidOperation, ValidationError, WriteConflict
+from ..query.limits import size_of
+from ..storage import CHUNK_BYTES
 from ._ndjson import ImportResult
 from ._paging import Position
 from ._planner import Explain
 from .aggregation import AggregationCursor
 from .cluster import Cluster, open_cluster
-from .collection import Collection, Filter, Projection
+from .collection import Collection, Filter, Projection, Timeout
 from .cursor import Cursor
 from .database import Database
+from .encryption import PAUSE, Encryption
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
 from .transaction import Transaction, _backoff_delay
 
 __all__ = [
     "AsyncAggregationCursor",
     "AsyncCluster",
+    "AsyncClusterEncryption",
     "AsyncCollection",
     "AsyncCursor",
     "AsyncDatabase",
@@ -147,6 +150,7 @@ def open_async(
     *,
     create: bool = False,
     config: Config | None = None,
+    encryption: Encryption | str | None = None,
     **overrides: Any,
 ) -> _Opening:
     """Open a cluster for ``asyncio``; the arguments are those of :func:`senorita.open`.
@@ -160,7 +164,9 @@ def open_async(
 
     Opening, which may replay the write-ahead log, runs off the event loop.
     """
-    opener = functools.partial(open_cluster, path, create=create, config=config, **overrides)
+    opener = functools.partial(
+        open_cluster, path, create=create, config=config, encryption=encryption, **overrides
+    )
     return _Opening(opener)
 
 
@@ -231,6 +237,11 @@ class AsyncCluster:
     def closed(self) -> bool:
         return self._sync.closed
 
+    @property
+    def encryption(self) -> AsyncClusterEncryption:
+        """Encryption at rest: its state, the recovery key and changing keys."""
+        return AsyncClusterEncryption(self)
+
     def database(self, name: str) -> AsyncDatabase:
         """A handle to a database. It is created on first write if it does not exist."""
         return AsyncDatabase(self, self._sync.database(name))
@@ -269,7 +280,7 @@ class AsyncCluster:
         and propagates at once.
         """
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
-            raise ValidationError(f"max_retries must be a non-negative int, got {max_retries!r}")
+            raise ValidationError("max_retries must be a non-negative int")
         attempt = 0
         while True:
             try:
@@ -310,6 +321,47 @@ class AsyncCluster:
 
     async def _run(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
         return await self._runner.run(fn, *args, **kwargs)
+
+
+class AsyncClusterEncryption:
+    """The async counterpart of :class:`ClusterEncryption`."""
+
+    def __init__(self, cluster: AsyncCluster) -> None:
+        self._cluster = cluster
+        self._sync = cluster.sync.encryption
+
+    @property
+    def enabled(self) -> bool:
+        return self._sync.enabled
+
+    async def status(self) -> dict[str, Any]:
+        return await self._cluster._run(self._sync.status)
+
+    async def create_recovery_key(self) -> str:
+        return await self._cluster._run(self._sync.create_recovery_key)
+
+    async def change_provider(self, encryption: Encryption) -> None:
+        await self._cluster._run(self._sync.change_provider, encryption)
+
+    async def rotate_master_key(self, encryption: Encryption | None = None) -> str | None:
+        return await self._cluster._run(self._sync.rotate_master_key, encryption)
+
+    async def rotate_data_key(self) -> None:
+        await self._cluster._run(self._sync._start_rotation)
+        await self._finish()
+
+    async def enable(self, encryption: Encryption) -> None:
+        await self._cluster._run(self._sync._start_enabling, encryption)
+        await self._finish()
+
+    async def _finish(self) -> None:
+        """Step by step, so it neither keeps a thread nor delays a cancelled
+        caller. After a cancellation, the cluster goes on in the background."""
+        while not await self._cluster._run(self._sync._step):
+            await asyncio.sleep(PAUSE)
+
+    def __repr__(self) -> str:
+        return _async_repr(self._sync)
 
 
 class AsyncDatabase:
@@ -400,28 +452,48 @@ class AsyncCollection:
         limit: int = 0,
         hint: str | None = None,
         after: str | None = None,
+        timeout: Timeout = None,
     ) -> AsyncCursor:
         """An async cursor over matching records: ``async for record in coll.find(...)``."""
         cursor = self._sync.find(
-            filter, projection, sort=sort, skip=skip, limit=limit, hint=hint, after=after
+            filter,
+            projection,
+            sort=sort,
+            skip=skip,
+            limit=limit,
+            hint=hint,
+            after=after,
+            timeout=timeout,
         )
         return AsyncCursor(self._runner, cursor)
 
     async def find_one(
-        self, filter: Filter = None, projection: Projection = None, *, sort: Any = None
+        self,
+        filter: Filter = None,
+        projection: Projection = None,
+        *,
+        sort: Any = None,
+        timeout: Timeout = None,
     ) -> dict[str, Any] | None:
-        return await self._run(self._sync.find_one, filter, projection, sort=sort)
+        return await self._run(self._sync.find_one, filter, projection, sort=sort, timeout=timeout)
 
     def aggregate(
-        self, pipeline: Sequence[Mapping[str, Any]], *, hint: str | None = None
+        self,
+        pipeline: Sequence[Mapping[str, Any]],
+        *,
+        hint: str | None = None,
+        timeout: Timeout = None,
     ) -> AsyncAggregationCursor:
-        return AsyncAggregationCursor(self._runner, self._sync.aggregate(pipeline, hint=hint))
+        cursor = self._sync.aggregate(pipeline, hint=hint, timeout=timeout)
+        return AsyncAggregationCursor(self._runner, cursor)
 
-    async def count(self, filter: Filter = None) -> int:
-        return await self._run(self._sync.count, filter)
+    async def count(self, filter: Filter = None, *, timeout: Timeout = None) -> int:
+        return await self._run(self._sync.count, filter, timeout=timeout)
 
-    async def distinct(self, field: str, filter: Filter = None) -> list[Any]:
-        return await self._run(self._sync.distinct, field, filter)
+    async def distinct(
+        self, field: str, filter: Filter = None, *, timeout: Timeout = None
+    ) -> list[Any]:
+        return await self._run(self._sync.distinct, field, filter, timeout=timeout)
 
     # --- writes -----------------------------------------------------------------------
 
@@ -438,24 +510,43 @@ class AsyncCollection:
         *,
         upsert: bool = False,
         sort: Any = None,
+        timeout: Timeout = None,
     ) -> UpdateResult:
-        return await self._run(self._sync.update_one, filter, update, upsert=upsert, sort=sort)
+        return await self._run(
+            self._sync.update_one, filter, update, upsert=upsert, sort=sort, timeout=timeout
+        )
 
     async def update_many(
-        self, filter: Filter, update: Mapping[str, Any], *, upsert: bool = False
+        self,
+        filter: Filter,
+        update: Mapping[str, Any],
+        *,
+        upsert: bool = False,
+        timeout: Timeout = None,
     ) -> UpdateResult:
-        return await self._run(self._sync.update_many, filter, update, upsert=upsert)
+        return await self._run(
+            self._sync.update_many, filter, update, upsert=upsert, timeout=timeout
+        )
 
     async def replace_one(
-        self, filter: Filter, replacement: Mapping[str, Any], *, upsert: bool = False
+        self,
+        filter: Filter,
+        replacement: Mapping[str, Any],
+        *,
+        upsert: bool = False,
+        timeout: Timeout = None,
     ) -> UpdateResult:
-        return await self._run(self._sync.replace_one, filter, replacement, upsert=upsert)
+        return await self._run(
+            self._sync.replace_one, filter, replacement, upsert=upsert, timeout=timeout
+        )
 
-    async def delete_one(self, filter: Filter, *, sort: Any = None) -> DeleteResult:
-        return await self._run(self._sync.delete_one, filter, sort=sort)
+    async def delete_one(
+        self, filter: Filter, *, sort: Any = None, timeout: Timeout = None
+    ) -> DeleteResult:
+        return await self._run(self._sync.delete_one, filter, sort=sort, timeout=timeout)
 
-    async def delete_many(self, filter: Filter) -> DeleteResult:
-        return await self._run(self._sync.delete_many, filter)
+    async def delete_many(self, filter: Filter, *, timeout: Timeout = None) -> DeleteResult:
+        return await self._run(self._sync.delete_many, filter, timeout=timeout)
 
     async def find_one_and_update(
         self,
@@ -466,6 +557,7 @@ class AsyncCollection:
         sort: Any = None,
         upsert: bool = False,
         return_document: ReturnDocument = ReturnDocument.BEFORE,
+        timeout: Timeout = None,
     ) -> dict[str, Any] | None:
         return await self._run(
             self._sync.find_one_and_update,
@@ -475,13 +567,23 @@ class AsyncCollection:
             sort=sort,
             upsert=upsert,
             return_document=return_document,
+            timeout=timeout,
         )
 
     async def find_one_and_delete(
-        self, filter: Filter, *, projection: Projection = None, sort: Any = None
+        self,
+        filter: Filter,
+        *,
+        projection: Projection = None,
+        sort: Any = None,
+        timeout: Timeout = None,
     ) -> dict[str, Any] | None:
         return await self._run(
-            self._sync.find_one_and_delete, filter, projection=projection, sort=sort
+            self._sync.find_one_and_delete,
+            filter,
+            projection=projection,
+            sort=sort,
+            timeout=timeout,
         )
 
     # --- indexes and the collection itself ------------------------------------------
@@ -551,7 +653,8 @@ class AsyncCollection:
 class _Fetching:
     """What the async cursors share: records come from a sync iterator in
     batches fetched in the thread pool. While the caller works through one
-    batch, the next is fetched; at most those two batches are held."""
+    batch, the next is fetched; at most those two batches are held, and a
+    batch of big records ends early (``CHUNK_BYTES``)."""
 
     def __init__(self, runner: _Runner) -> None:
         self._runner = runner
@@ -563,8 +666,9 @@ class _Fetching:
         self._done = False  # no fetch after the last one started
         self._position: Position | None = None  # of the last record returned
 
-    def _rows(self, n: int) -> list[Row]:
-        """Up to ``n`` records from the sync iterator. Runs in the pool."""
+    def _rows(self, n: int) -> tuple[list[Row], bool]:
+        """The next batch, up to ``n`` records or ``CHUNK_BYTES``, and whether
+        it is the last. Runs in the pool."""
         raise NotImplementedError
 
     def _close_sync(self) -> None:
@@ -574,14 +678,14 @@ class _Fetching:
         if self._started:
             raise InvalidOperation("cannot change a cursor after iteration has started")
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
-            raise ValidationError(f"batch_size must be a positive int, got {count!r}")
+            raise ValidationError("batch_size must be a positive int")
         self._size = count
         self._grow = False
 
     async def _fetch(self, n: int) -> list[Row]:
-        rows = await self._runner.run(self._rows, n)
-        if len(rows) < n:
-            self._done = True  # the sync iterator is exhausted
+        rows, last = await self._runner.run(self._rows, n)
+        if last:
+            self._done = True
         return rows
 
     def _start_fetch(self) -> asyncio.Task[list[Row]]:
@@ -701,9 +805,17 @@ class AsyncCursor(_Fetching):
     def __repr__(self) -> str:
         return _async_repr(self._sync)
 
-    def _rows(self, n: int) -> list[Row]:
+    def _rows(self, n: int) -> tuple[list[Row], bool]:
         cursor = self._sync
-        return [(doc, cursor._last) for doc in islice(cursor, n)]
+        rows: list[Row] = []
+        size = 0
+        for doc in cursor._resume():
+            rows.append((doc, cursor._last))
+            size += cursor.last_size
+            if len(rows) >= n or size >= CHUNK_BYTES:
+                cursor._pause()
+                return rows, False
+        return rows, True
 
     def _close_sync(self) -> None:
         self._sync.close()
@@ -735,8 +847,16 @@ class AsyncAggregationCursor(_Fetching):
     async def __anext__(self) -> Doc:
         return await self._next_row()
 
-    def _rows(self, n: int) -> list[Row]:
-        return [(doc, None) for doc in islice(self._sync, n)]
+    def _rows(self, n: int) -> tuple[list[Row], bool]:
+        rows: list[Row] = []
+        size = 0
+        for doc in self._sync._resume():
+            rows.append((doc, None))
+            size += size_of(doc)
+            if len(rows) >= n or size >= CHUNK_BYTES:
+                self._sync._pause()
+                return rows, False
+        return rows, True
 
     def _close_sync(self) -> None:
         self._sync.close()

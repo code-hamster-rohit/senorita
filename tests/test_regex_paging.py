@@ -9,7 +9,9 @@ from typing import Any
 import pytest
 
 import senorita
-from senorita import DESC, _core
+from senorita import DESC, F, _core, trusted
+
+from ._operators import mark
 
 # --- $regex -----------------------------------------------------------------------
 
@@ -47,7 +49,7 @@ def ids(cursor: Any) -> list[int]:
     ],
 )
 def test_regex_operator(names: senorita.Collection, spec: Any, expected: list[int]) -> None:
-    assert ids(names.find({"n": spec})) == expected
+    assert ids(names.find(mark({"n": spec}))) == expected
 
 
 def test_compiled_python_patterns(names: senorita.Collection) -> None:
@@ -57,8 +59,8 @@ def test_compiled_python_patterns(names: senorita.Collection) -> None:
 
 def test_regex_with_other_conditions_and_indexes(names: senorita.Collection) -> None:
     names.create_index("n")
-    assert ids(names.find({"n": {"$regex": "^b", "$in": ["bob", "Anna"]}})) == [2]
-    assert ids(names.find({"_id": {"$gt": 1}, "n": re.compile("a", re.I)})) == [3, 5]
+    assert ids(names.find({"n": trusted({"$regex": "^b", "$in": ["bob", "Anna"]})})) == [2]
+    assert ids(names.find({"_id": trusted({"$gt": 1}), "n": re.compile("a", re.I)})) == [3, 5]
 
 
 @pytest.mark.parametrize(
@@ -81,7 +83,7 @@ def test_regex_errors(
     names: senorita.Collection, spec: Any, error: type[Exception], message: str
 ) -> None:
     with pytest.raises(error, match=message):
-        names.find({"n": spec})
+        names.find(mark({"n": spec}))
 
 
 def test_unsupported_python_flags() -> None:
@@ -94,7 +96,7 @@ def test_regex_cannot_freeze_a_query(names: senorita.Collection) -> None:
     # Python's re would take far longer than the age of the universe here.
     names.insert_one({"_id": 99, "n": "a" * 50_000 + "!"})
     start = time.perf_counter()
-    assert ids(names.find({"n": {"$regex": "^(a+)+$"}})) == []
+    assert ids(names.find(F.n.matches("^(a+)+$"))) == []
     assert time.perf_counter() - start < 2
 
 
@@ -153,8 +155,8 @@ def test_id_order_pages_seek_instead_of_rescanning(items: senorita.Collection) -
 
 @pytest.mark.parametrize("sort", [[("g", 1)], [("g", -1)], [("s", -1), ("g", 1)], [("_id", -1)]])
 def test_pages_with_ties_match_one_big_query(items: senorita.Collection, sort: Any) -> None:
-    whole = [d["_id"] for d in items.find({"g": {"$ne": 3}}, sort=sort)]
-    pages = paginate(items, 17, filter={"g": {"$ne": 3}}, sort=sort)
+    whole = [d["_id"] for d in items.find(F.g != 3, sort=sort)]
+    pages = paginate(items, 17, filter=F.g != 3, sort=sort)
     assert [i for page in pages for i in page] == whole
 
 

@@ -25,7 +25,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
-from ..errors import DuplicateKeyError, ValidationError
+from ..errors import DuplicateKeyError, ValidationError, shown
 from ..keys import encode_key, invert
 from ..query.paths import resolve, split_path
 from ..query.shape import normalize_sort
@@ -122,7 +122,7 @@ def default_name(fields: Fields) -> str:
 
 def validate_name(name: object) -> str:
     if not isinstance(name, str) or not name or len(name) > _NAME_MAX or "\x00" in name:
-        raise ValidationError(f"invalid index name {name!r}")
+        raise ValidationError(f"invalid index name {shown(name)}")
     return name
 
 
@@ -154,7 +154,8 @@ def index_keys(spec: IndexSpec, doc: Mapping[str, Any], pk: bytes) -> tuple[set[
         per_field.append(sorted(invert(k) if direction < 0 else k for k in encoded))
     if len(multikey_fields) > 1:
         raise ValidationError(
-            f"cannot index parallel arrays {multikey_fields} in index {spec.name!r}: "
+            f"cannot index parallel arrays {', '.join(map(shown, multikey_fields))} in index "
+            f"{shown(spec.name)}: "
             "a compound index may hold at most one array field per record"
         )
     keys = {b"".join(combo) for combo in itertools.product(*per_field)}
@@ -228,8 +229,8 @@ class IndexWriter:
                         assert new is not None
                         values = _display(spec, new)
                         raise DuplicateKeyError(
-                            f"duplicate key {values!r} in unique index {spec.name!r} "
-                            f"of {self._collection}",
+                            f"duplicate key in unique index {shown(spec.name)} of "
+                            f"{self._collection}; the key attribute holds it",
                             key=values,
                         )
                 self._batch.put(spec.tree, key, pk)

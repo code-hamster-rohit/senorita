@@ -61,7 +61,7 @@ STALL_LIMIT = 1.0
 LOOP_ENGINE_CALLS: list[str] = []
 
 _ENGINE_METHODS = ("snapshot", "commit", "vacuum", "vacuum_step", "checkpoint", "check", "stats")
-_SNAPSHOT_METHODS = ("get", "scan", "count", "get_many")
+_SNAPSHOT_METHODS = ("get", "scan", "chunk", "count", "get_many")
 
 
 def _guard(cls: type, name: str) -> None:

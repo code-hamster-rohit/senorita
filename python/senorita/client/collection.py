@@ -6,29 +6,40 @@ import copy
 import datetime as _dt
 import re
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..codec import decode_record, encode_record
+from ..config import parse_duration
 from ..errors import (
     AlreadyExistsError,
     CollectionNotFound,
+    ConfigurationError,
     DuplicateKeyError,
     InvalidOperation,
     NotFound,
     ResourceLimitExceeded,
     ValidationError,
+    shown,
 )
 from ..ids import uuid7
 from ..keys import encode_key
-from ..query import Literal, Predicate, compile_filter, compile_update, normalize_sort
-from ..query.filter import is_operator_dict
+from ..query import (
+    Condition,
+    Predicate,
+    compile_filter,
+    compile_update,
+    filter_spec,
+    normalize_sort,
+)
+from ..query.limits import Budget
+from ..query.operators import operators_in, unwrap
 from ..query.paths import resolve, split_path
 from ..query.shape import compile_projection
 from ..query.update import _set
-from ..storage import Snapshot, TreeId, WriteBatch
+from ..storage import CHUNK_BYTES, Snapshot, TreeId, WriteBatch
 from . import _catalog, _indexes, _ndjson, _planner
 from .aggregation import AggregationCursor
 from .cursor import Cursor
@@ -40,8 +51,9 @@ if TYPE_CHECKING:
 
 __all__ = ["Collection"]
 
-Filter = Mapping[str, Any] | None
+Filter = Mapping[str, Any] | Condition | None
 Projection = Mapping[str, Any] | Sequence[str] | None
+Timeout = float | str | None
 _ID_TYPES = (str, int, float, Decimal, bytes, uuid.UUID, _dt.date)
 
 
@@ -65,6 +77,11 @@ class Collection:
 
     Every single-record operation is atomic. ``insert_many`` and the ``*_many``
     writes are atomic too: they apply all of their changes or none.
+
+    ``timeout`` limits the time of one call, in seconds or as ``"5s"``
+    (``float("inf")``: no limit). Without it, ``query_timeout`` applies. An
+    operation that runs out of time raises ``ResourceLimitExceeded``, and a
+    write has then written nothing.
     """
 
     def __init__(self, database: Database, name: str) -> None:
@@ -111,13 +128,14 @@ class Collection:
 
     def _insert(self, records: list[Mapping[str, Any]]) -> list[Any]:
         prepared = [self._prepare(r) for r in records]  # encode outside the lock
-        seen: set[bytes] = set()
-        for p in prepared:
-            if p.key in seen:
+        seen: dict[bytes, int] = {}
+        for i, p in enumerate(prepared):
+            first = seen.setdefault(p.key, i)
+            if first != i:
                 raise DuplicateKeyError(
-                    f"duplicate _id {p.record_id!r} in the batch", key=p.record_id
+                    f"duplicate _id in the batch: records {first} and {i} (counted from 0)",
+                    key=p.record_id,
                 )
-            seen.add(p.key)
         if not prepared:
             return []
         cluster = self._db.cluster
@@ -146,35 +164,59 @@ class Collection:
         limit: int = 0,
         hint: str | None = None,
         after: str | None = None,
+        timeout: Timeout = None,
     ) -> Cursor:
         """Return a lazy cursor over matching records (``limit=0`` means no limit).
+
+        ``filter`` is a dict (``{"status": "new"}``) or a condition built with
+        ``F`` (``F.price < 100``). Operators in a dict need ``trusted()``, so
+        that outside input cannot become one (``strict_values``).
 
         ``hint`` forces a plan: an index name, ``"_id_"`` or ``"$natural"``.
         ``after`` continues from a previous page's ``cursor.last_token``.
         Without ``sort`` the order is unspecified (pages go in ``_id`` order).
         """
-        return Cursor(self, filter, projection, sort, skip, limit, hint, after)
+        return Cursor(
+            self,
+            filter,
+            projection,
+            sort=sort,
+            skip=skip,
+            limit=limit,
+            hint=hint,
+            after=after,
+            budget=self._budget(timeout),
+        )
 
     def find_one(
-        self, filter: Filter = None, projection: Projection = None, *, sort: Any = None
+        self,
+        filter: Filter = None,
+        projection: Projection = None,
+        *,
+        sort: Any = None,
+        timeout: Timeout = None,
     ) -> dict[str, Any] | None:
-        with self.find(filter, projection, sort=sort, limit=1) as cursor:
+        with self.find(filter, projection, sort=sort, limit=1, timeout=timeout) as cursor:
             return next(cursor, None)
 
     def aggregate(
-        self, pipeline: Sequence[Mapping[str, Any]], *, hint: str | None = None
+        self,
+        pipeline: Sequence[Mapping[str, Any]],
+        *,
+        hint: str | None = None,
+        timeout: Timeout = None,
     ) -> AggregationCursor:
         """Run an aggregation pipeline; see ``senorita.query.aggregate``.
 
         Leading ``$match``/``$sort``/``$skip``/``$limit`` stages use indexes.
         """
-        return AggregationCursor(self, pipeline, hint)
+        return AggregationCursor(self, pipeline, hint, self._budget(timeout))
 
     def export_ndjson(self, target: Any, filter: Filter = None) -> int:
         """Write matching records as NDJSON (extended JSON) in ``_id`` order.
 
-        ``target`` is a file path or a text file. Memory use stays constant.
-        Returns the number of records written.
+        ``target`` is a file path or a text file. Memory use stays constant,
+        and there is no time limit. Returns the number of records written.
         """
         return _ndjson.export_ndjson(self, target, filter)
 
@@ -196,43 +238,70 @@ class Collection:
             self, source, batch_size=batch_size, mode=mode, start_line=start_line
         )
 
-    def count(self, filter: Filter = None) -> int:
+    def count(self, filter: Filter = None, *, timeout: Timeout = None) -> int:
+        budget = self._budget(timeout)
+        budget.start()
         with self._ctx.read() as view:
             tree = self._tree(view)
             if tree is None:
-                compile_filter(filter)  # still report an invalid filter
+                self._compile_filter(filter)  # still report an invalid filter
                 return 0
-            if not filter:
-                return view.count(tree)
-        return sum(1 for _ in self.find(filter))
+            if filter is None or not filter_spec(filter):
+                return view.count(tree, budget.check)
+        cursor = Cursor(self, filter, budget=budget, running=True)
+        return sum(1 for _ in cursor._resume())
 
-    def distinct(self, field: str, filter: Filter = None) -> list[Any]:
+    def distinct(self, field: str, filter: Filter = None, *, timeout: Timeout = None) -> list[Any]:
         """Distinct values of ``field`` (array elements counted one by one), in sort order."""
         parts = split_path(field)
         values: dict[bytes, Any] = {}
-        for doc in self.find(filter):
+        budget = self._budget(timeout)
+        budget.start()
+        held = 0
+        cursor = Cursor(self, filter, budget=budget, running=True)
+        for doc in cursor._resume():
             for value in resolve(doc, parts):
-                items = value if isinstance(value, list) else [value]
-                for item in items:
-                    values.setdefault(encode_key(item, "utc"), item)
+                for item in value if isinstance(value, list) else [value]:
+                    key = encode_key(item, "utc")
+                    if key not in values:
+                        values[key] = item
+                        held += 2 * len(key)  # the key, and the value it stands for
+                        if held > budget.memory:
+                            raise budget.out_of_memory("distinct()")
         return [values[k] for k in sorted(values)]
 
     # --- update ---------------------------------------------------------------------
 
     def update_one(
-        self, filter: Filter, update: Mapping[str, Any], *, upsert: bool = False, sort: Any = None
+        self,
+        filter: Filter,
+        update: Mapping[str, Any],
+        *,
+        upsert: bool = False,
+        sort: Any = None,
+        timeout: Timeout = None,
     ) -> UpdateResult:
-        out = self._update(filter, update, many=False, upsert=upsert, sort=sort)
+        out = self._update(filter, update, many=False, upsert=upsert, sort=sort, timeout=timeout)
         return UpdateResult(out.matched, out.modified, out.upserted_id)
 
     def update_many(
-        self, filter: Filter, update: Mapping[str, Any], *, upsert: bool = False
+        self,
+        filter: Filter,
+        update: Mapping[str, Any],
+        *,
+        upsert: bool = False,
+        timeout: Timeout = None,
     ) -> UpdateResult:
-        out = self._update(filter, update, many=True, upsert=upsert, sort=None)
+        out = self._update(filter, update, many=True, upsert=upsert, sort=None, timeout=timeout)
         return UpdateResult(out.matched, out.modified, out.upserted_id)
 
     def replace_one(
-        self, filter: Filter, replacement: Mapping[str, Any], *, upsert: bool = False
+        self,
+        filter: Filter,
+        replacement: Mapping[str, Any],
+        *,
+        upsert: bool = False,
+        timeout: Timeout = None,
     ) -> UpdateResult:
         """Replace a whole record, keeping its ``_id``."""
         if not isinstance(replacement, Mapping):
@@ -256,7 +325,12 @@ class Collection:
             return new
 
         out = self._modify(
-            filter, transform, many=False, sort=None, build=build if upsert else None
+            filter,
+            transform,
+            many=False,
+            sort=None,
+            build=build if upsert else None,
+            timeout=timeout,
         )
         return UpdateResult(out.matched, out.modified, out.upserted_id)
 
@@ -269,19 +343,27 @@ class Collection:
         sort: Any = None,
         upsert: bool = False,
         return_document: ReturnDocument = ReturnDocument.BEFORE,
+        timeout: Timeout = None,
     ) -> dict[str, Any] | None:
         """Atomically update one record and return it (before or after the update)."""
         project = compile_projection(projection)
-        out = self._update(filter, update, many=False, upsert=upsert, sort=sort)
+        out = self._update(filter, update, many=False, upsert=upsert, sort=sort, timeout=timeout)
         doc = out.after if return_document is ReturnDocument.AFTER else out.before
         if doc is None:
             return None
         return project(doc) if project is not None else doc
 
     def _update(
-        self, filter: Filter, update: Mapping[str, Any], *, many: bool, upsert: bool, sort: Any
+        self,
+        filter: Filter,
+        update: Mapping[str, Any],
+        *,
+        many: bool,
+        upsert: bool,
+        sort: Any,
+        timeout: Timeout,
     ) -> _Outcome:
-        updater = compile_update(update, naive=self._naive)
+        updater = compile_update(update, self._db.cluster.config)
 
         def transform(doc: dict[str, Any]) -> dict[str, Any]:
             updater(doc, False)
@@ -293,42 +375,63 @@ class Collection:
             return seed
 
         return self._modify(
-            filter, transform, many=many, sort=sort, build=build if upsert else None
+            filter,
+            transform,
+            many=many,
+            sort=sort,
+            build=build if upsert else None,
+            timeout=timeout,
         )
 
     # --- delete ---------------------------------------------------------------------
 
-    def delete_one(self, filter: Filter, *, sort: Any = None) -> DeleteResult:
-        return DeleteResult(len(self._delete(filter, many=False, sort=sort)))
+    def delete_one(
+        self, filter: Filter, *, sort: Any = None, timeout: Timeout = None
+    ) -> DeleteResult:
+        return DeleteResult(self._delete(filter, many=False, sort=sort, timeout=timeout)[0])
 
-    def delete_many(self, filter: Filter) -> DeleteResult:
-        """Delete every matching record. ``delete_many({})`` empties the collection."""
-        return DeleteResult(len(self._delete(filter, many=True, sort=None)))
+    def delete_many(self, filter: Filter, *, timeout: Timeout = None) -> DeleteResult:
+        """Delete every matching record. ``delete_many({})`` empties the collection
+        (``truncate()`` does it at once, whatever its size)."""
+        return DeleteResult(self._delete(filter, many=True, sort=None, timeout=timeout)[0])
 
     def find_one_and_delete(
-        self, filter: Filter, *, projection: Projection = None, sort: Any = None
+        self,
+        filter: Filter,
+        *,
+        projection: Projection = None,
+        sort: Any = None,
+        timeout: Timeout = None,
     ) -> dict[str, Any] | None:
         project = compile_projection(projection)
-        deleted = self._delete(filter, many=False, sort=sort)
-        if not deleted:
+        _, deleted = self._delete(filter, many=False, sort=sort, timeout=timeout)
+        if deleted is None:
             return None
-        return project(deleted[0]) if project is not None else deleted[0]
+        return project(deleted) if project is not None else deleted
 
-    def _delete(self, filter: Filter, *, many: bool, sort: Any) -> list[dict[str, Any]]:
+    def _delete(
+        self, filter: Filter, *, many: bool, sort: Any, timeout: Timeout
+    ) -> tuple[int, dict[str, Any] | None]:
+        """Delete one or all matches; returns how many, and the last one deleted."""
         if filter is None:
             raise ValidationError("delete needs a filter; use {} to match every record")
-        pred = compile_filter(filter, naive=self._naive)
+        query = self._query(filter, sort, None if many else 1)
+        budget = self._budget(timeout)
 
-        def op(view: Snapshot, batch: WriteBatch) -> list[dict[str, Any]]:
+        def op(view: Snapshot, batch: WriteBatch) -> tuple[int, dict[str, Any] | None]:
             tree = self._tree(view)
-            matches = self._matches(view, filter, pred, sort, None if many else 1)
-            if matches:
-                writer, _ = self._index_writer(view, batch)
-                for key, _, doc in matches:
-                    batch.delete(tree, key)  # type: ignore[arg-type]
-                    writer.change(key, doc, None)
-            return [doc for _, _, doc in matches]
+            writer: _indexes.IndexWriter | None = None
+            deleted, last = 0, None
+            # As they are found: the matches may not all fit in memory.
+            for key, _, doc in query(view, budget):
+                if writer is None:
+                    writer, _ = self._index_writer(view, batch)
+                batch.delete(tree, key)  # type: ignore[arg-type]
+                writer.change(key, doc, None)
+                deleted, last = deleted + 1, doc
+            return deleted, last
 
+        budget.start()
         return self._ctx.write(op)
 
     # --- indexes ----------------------------------------------------------------------
@@ -346,7 +449,7 @@ class Collection:
             return _indexes.ID_INDEX  # the primary tree already is this index
         name = _indexes.validate_name(name or _indexes.default_name(fields))
         if name == _indexes.ID_INDEX:
-            raise ValidationError(f"index name {name!r} is reserved")
+            raise ValidationError(f"index name {shown(name)} is reserved")
         self._no_index_changes_in_transactions()
         auto = self._db.cluster._auto
         self._db.create_collection(self._name, exist_ok=True)
@@ -364,11 +467,11 @@ class Collection:
                     if same:
                         return None
                     raise AlreadyExistsError(
-                        f"index {name!r} already exists on {self.full_name} with other keys"
+                        f"index {shown(name)} already exists on {self.full_name} with other keys"
                     )
                 if spec.fields == fields:
                     raise AlreadyExistsError(
-                        f"index {spec.name!r} on {self.full_name} already has these keys"
+                        f"index {shown(spec.name)} on {self.full_name} already has these keys"
                     )
             if len(specs) >= _indexes.MAX_INDEXES:
                 raise ResourceLimitExceeded(
@@ -400,7 +503,7 @@ class Collection:
             meta = self._meta(view)
             current = _indexes.specs_of(meta)
             if meta is None or not any(s.tree == spec.tree for s in current):
-                raise InvalidOperation(f"index {name!r} was dropped while it was being built")
+                raise InvalidOperation(f"index {shown(name)} was dropped while it was being built")
             done = [
                 replace(s, state="ready", multikey=s.multikey or multikey)
                 if s.tree == spec.tree
@@ -428,25 +531,26 @@ class Collection:
         multikey = False
         lo: bytes | None = None
 
-        def chunk(view: Snapshot, batch: WriteBatch) -> tuple[list[bytes], bool]:
+        def chunk(view: Snapshot, batch: WriteBatch) -> tuple[bytes | None, bool]:
             if not any(s.tree == spec.tree for s in _indexes.specs_of(self._meta(view))):
-                raise InvalidOperation(f"index {spec.name!r} was dropped while it was being built")
+                raise InvalidOperation(
+                    f"index {shown(spec.name)} was dropped while it was being built"
+                )
             _catalog.check_coll(batch, self._db.name, self._name)
-            rows = list(view.scan(tree, lo, None, limit=_BUILD_CHUNK))
+            rows, resume = view.chunk(tree, lo, None, limit=_BUILD_CHUNK)
             writer = _indexes.IndexWriter(self.full_name, view, batch, [spec])
             for key, raw in rows:
                 writer.change(key, None, decode_record(raw))
                 # The entries come from this version of the record: conflict
                 # if a writer changed or deleted it since the snapshot.
                 batch.check(tree, key)
-            return [key for key, _ in rows], bool(writer.became_multikey)
+            return resume, bool(writer.became_multikey)
 
         while True:
-            keys, became_multikey = auto.write(chunk)
+            lo, became_multikey = auto.write(chunk)
             multikey = multikey or became_multikey
-            if len(keys) < _BUILD_CHUNK:
+            if lo is None:
                 return multikey
-            lo = keys[-1] + b"\x00"  # the smallest key after the last one
 
     def _remove_index(self, name: str) -> bool:
         def op(view: Snapshot, batch: WriteBatch) -> bool:
@@ -467,7 +571,7 @@ class Collection:
             raise ValidationError("the _id index cannot be dropped")
         self._no_index_changes_in_transactions()
         if not self._remove_index(name):
-            raise NotFound(f"index {name!r} not found on {self.full_name}")
+            raise NotFound(f"index {shown(name)} not found on {self.full_name}")
 
     def drop_indexes(self) -> None:
         """Drop every index except the one on ``_id``."""
@@ -515,17 +619,37 @@ class Collection:
             tree = self._tree(view)
             if tree is None:
                 return {"name": self.full_name, "records": 0, "size_bytes": 0}
-            return {
-                "name": self.full_name,
-                "records": view.count(tree),
-                "size_bytes": sum(len(raw) for _, raw in view.scan(tree)),
-            }
+            size = 0
+            lo: bytes | None = None
+            while True:
+                rows, lo = view.chunk(tree, lo, limit=1000)
+                size += sum(len(raw) for _, raw in rows)
+                if lo is None:
+                    break
+            return {"name": self.full_name, "records": view.count(tree), "size_bytes": size}
 
     # --- internals --------------------------------------------------------------------
 
     @property
     def _naive(self) -> Any:
         return self._db.cluster.config.naive_datetime
+
+    def _compile_filter(self, filter: Filter) -> Predicate:
+        """Validate ``filter`` by the cluster's rules. Every filter goes through here."""
+        return compile_filter(filter, self._db.cluster.config)
+
+    def _budget(self, timeout: Timeout) -> Budget:
+        """The limits of one operation."""
+        config = self._db.cluster.config
+        seconds = config.query_timeout
+        if timeout is not None:
+            try:
+                seconds = parse_duration(timeout)
+            except ConfigurationError:
+                raise ValidationError(
+                    "timeout must be a positive number of seconds, or text such as '5s' or 'inf'"
+                ) from None
+        return Budget(seconds, config.sort_memory_limit)
 
     @property
     def _ctx(self) -> Context:
@@ -548,16 +672,27 @@ class Collection:
         meta = self._meta(view)
         return None if meta is None else int(meta["tree"])
 
-    def _matches(
-        self, view: Snapshot, filter: Filter, pred: Predicate, sort: Any, limit: int | None
-    ) -> list[_planner.Match]:
-        """Matching records for a write, chosen by the planner."""
-        meta = self._meta(view)
-        if meta is None:
-            return []
+    def _query(
+        self, filter: Filter, sort: Any, limit: int | None
+    ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
+        """Validate the query of a write. The function returned runs it on a
+        view, with the planner, and yields the matching records one by one."""
+        pred = self._compile_filter(filter)
+        bounds = _planner.extract_bounds(
+            None if filter is None else filter_spec(filter), self._naive
+        )
         sort_fields = normalize_sort(sort) if sort is not None else None
-        plan = _planner.plan_query(filter, _indexes.specs_of(meta), sort_fields, self._naive)
-        return list(_planner.execute(view, int(meta["tree"]), plan, pred, sort_fields, 0, limit))
+
+        def run(view: Snapshot, budget: Budget) -> Iterator[_planner.Match]:
+            meta = self._meta(view)
+            if meta is None:
+                return iter(())
+            plan = _planner.plan_query(bounds, _indexes.specs_of(meta), sort_fields)
+            tree = int(meta["tree"])
+            found = _planner.execute(view, tree, plan, pred, sort_fields, 0, limit, budget)
+            return found if limit == 1 else _several_at_a_time(found)
+
+        return run
 
     def _index_writer(
         self, view: Snapshot, batch: WriteBatch
@@ -593,7 +728,7 @@ class Collection:
     def _check_unique(self, view: Snapshot, tree: TreeId, p: _Prepared) -> None:
         if view.get(tree, p.key) is not None:
             raise DuplicateKeyError(
-                f"duplicate _id {p.record_id!r} in {self.full_name}", key=p.record_id
+                f"duplicate _id in {self.full_name}; the key attribute holds it", key=p.record_id
             )
 
     def _modify(
@@ -604,21 +739,24 @@ class Collection:
         many: bool,
         sort: Any,
         build: Callable[[], dict[str, Any]] | None,
+        timeout: Timeout,
     ) -> _Outcome:
         """Select, transform and write back atomically; insert ``build()`` when nothing matched."""
         if filter is None:
             raise ValidationError("update needs a filter; use {} to match every record")
-        pred = compile_filter(filter, naive=self._naive)
+        query = self._query(filter, sort, None if many else 1)
+        budget = self._budget(timeout)
         cluster = self._db.cluster
 
         def op(view: Snapshot, batch: WriteBatch) -> _Outcome:
             tree = self._tree(view)
-            matches = self._matches(view, filter, pred, sort, None if many else 1)
             writer, finished_meta = self._index_writer(view, batch)
-            modified = 0
+            matched = modified = 0
             before = after = None
             upserted_id = None
-            for key, raw, doc in matches:
+            # As they are found: the matches may not all fit in memory.
+            for key, raw, doc in query(view, budget):
+                matched += 1
                 old = decode_record(raw) if (writer.active or not many) else None
                 if not many:
                     before = old  # an independent copy
@@ -630,7 +768,7 @@ class Collection:
                     modified += 1
                 if not many:
                     after = decode_record(new_raw)
-            if not matches and build is not None:
+            if not matched and build is not None:
                 p = self._prepare(build())
                 tree = cluster._ensure_collection(view, batch, self._db.name, self._name)
                 self._check_unique(view, tree, p)
@@ -639,12 +777,28 @@ class Collection:
                 upserted_id = p.record_id
                 after = decode_record(p.raw)
             self._store_meta(batch, finished_meta())
-            return _Outcome(len(matches), modified, upserted_id, before, after)
+            return _Outcome(matched, modified, upserted_id, before, after)
 
+        budget.start()
         return self._ctx.write(op)
 
 
 _BUILD_CHUNK = 500  # records per batch while building an index
+
+
+def _several_at_a_time(found: Iterator[_planner.Match]) -> Iterator[_planner.Match]:
+    """The same matches, read ahead a few at a time. Finding one and changing
+    it in turns is about 8% slower: the processor's caches like one kind of
+    work at a time. Big records end a group early."""
+    group: list[_planner.Match] = []
+    size = 0
+    for match in found:
+        group.append(match)
+        size += len(match[1])
+        if len(group) >= 64 or size >= CHUNK_BYTES:
+            yield from group
+            group, size = [], 0
+    yield from group
 
 
 def _check_id(record_id: Any) -> None:
@@ -667,23 +821,18 @@ def _upsert_seed(filter: Filter) -> dict[str, Any]:
         for name, cond in spec.items():
             if name == "$and":
                 for sub in cond:
-                    visit(sub)
+                    visit(filter_spec(sub))
                 continue
             if name.startswith("$"):
                 continue
             if isinstance(cond, re.Pattern):
                 continue  # a pattern is a condition, not a value to store
-            if isinstance(cond, Literal):
-                value = cond.value
-            elif is_operator_dict(cond):
-                if "$eq" not in cond:
-                    continue
-                value = cond["$eq"]
-                value = value.value if isinstance(value, Literal) else value
-            else:
-                value = cond
+            ops = operators_in(cond)
+            if ops is not None and "$eq" not in ops:
+                continue
+            value = unwrap(cond if ops is None else ops["$eq"])
             _set(seed, split_path(name), copy.deepcopy(value))
 
-    if filter:
-        visit(filter)
+    if filter is not None:
+        visit(filter_spec(filter))
     return seed

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
+use crate::crypto::{Cipher, KeySource, Keys, Secret};
 use crate::vfs::{Crash, MemVfs, OpenMode, Vfs};
 
 const PS: usize = 4096;
@@ -81,7 +82,7 @@ fn page_size_is_detected_on_open() {
         drop(pager);
         let pager = Pager::open(&vfs, db(), opts(8)).unwrap();
         assert_eq!(pager.page_size(), size);
-        assert_eq!(pager.body_size(), size - HEADER_SIZE);
+        assert_eq!(pager.body_size(), size - HEADER_SIZE - TRAILER_SIZE);
         check(&pager, &ids);
     }
 }
@@ -136,7 +137,7 @@ fn set_format_version(vfs: &MemVfs, version: u32) {
         let mut buf = vec![0u8; PS];
         file.read_exact_at(&mut buf, slot * PS as u64).unwrap();
         page::write_u32(&mut buf, HEADER_SIZE + M_VERSION, version);
-        page::seal(&mut buf, slot);
+        page::seal(&mut buf, slot, &KeyRing::new(None)).unwrap();
         file.write_all_at(&buf, slot * PS as u64).unwrap();
     }
 }
@@ -155,15 +156,28 @@ fn newer_format_version_is_refused() {
 
 #[test]
 fn older_format_version_is_refused() {
-    // Format 1 (M1/M2) stored plain keys; this build reads only versioned ones.
+    // Formats 1 (M1/M2: plain keys) and 2 (M3: pages without a trailer).
     let vfs = MemVfs::new();
     Pager::create(&vfs, db(), opts(8)).unwrap();
-    set_format_version(&vfs, 1);
-    let err = Pager::open(&vfs, db(), opts(8)).unwrap_err();
-    assert!(
-        matches!(&err, Error::Format(m) if m.contains("older") && m.contains("Export")),
-        "{err}"
-    );
+    for version in [1, 2] {
+        set_format_version(&vfs, version);
+        let err = Pager::open(&vfs, db(), opts(8)).unwrap_err();
+        assert!(
+            matches!(&err, Error::Format(m) if m.contains("older") && m.contains("Export")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn a_damaged_version_number_in_one_meta_page_does_no_harm() {
+    let version = (HEADER_SIZE + 8) as u64;
+    let vfs = MemVfs::new();
+    Pager::create(&vfs, db(), opts(8)).unwrap();
+    corrupt(&vfs, version, &[0x40]); // one page only, and its checksum shows it
+    Pager::open(&vfs, db(), opts(8)).unwrap();
+    corrupt(&vfs, PS as u64 + version, &[0x40]);
+    assert!(Pager::open(&vfs, db(), opts(8)).is_err());
 }
 
 #[test]
@@ -201,6 +215,58 @@ fn misdirected_write_is_detected() {
         matches!(&err, Error::Corruption(m) if m.contains("misdirected")),
         "{err}"
     );
+}
+
+fn encrypted() -> Arc<KeyRing> {
+    let source = KeySource::Key(Secret::new([1; 32]));
+    let keys = Keys::create(Cipher::best(), PS, &source).unwrap();
+    KeyRing::new(Some(&keys))
+}
+
+fn page_nine() -> Vec<u8> {
+    let mut page = vec![0; PS];
+    page::set_page_type(&mut page, PageType::Raw);
+    page::set_id(&mut page, 9);
+    page
+}
+
+#[test]
+fn writing_a_page_leaves_it_as_it_was_in_memory() {
+    // Not even its checksum is filled in. A key can appear at any moment, and
+    // whatever is done to a page on its way out is then encryption.
+    for keys in [KeyRing::new(None), encrypted()] {
+        let vfs = MemVfs::new();
+        let disk = Disk {
+            file: vfs.open(db(), OpenMode::CreateNew).unwrap(),
+            page_size: PS,
+            log: Box::new(NoLog),
+            keys,
+        };
+        let mut page = page_nine();
+        disk.write_page(9, &mut page).unwrap();
+        assert!(page == page_nine());
+        let mut read = vec![0; PS];
+        disk.read_page(9, &mut read).unwrap();
+        assert!(read[4..] == page[4..]);
+    }
+}
+
+#[test]
+fn a_change_to_any_byte_of_an_encrypted_page_is_refused() {
+    let ring = encrypted();
+    let mut page = page_nine();
+    page::seal(&mut page, 9, &ring).unwrap();
+    page::open(&mut page.clone(), 9, &ring).unwrap();
+    for at in 4..PS {
+        let mut changed = page.clone();
+        changed[at] ^= 0x10;
+        // As by somebody who knows the format, not by a damaged disk.
+        let crc = crate::checksum::crc32c(&changed[4..]);
+        changed[..4].copy_from_slice(&crc.to_le_bytes());
+        let opened = page::open(&mut changed, 9, &ring);
+        // The last four bytes are reserved, and nothing reads them.
+        assert_eq!(opened.is_err(), at < PS - 4, "byte {at}");
+    }
 }
 
 #[test]

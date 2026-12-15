@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 import senorita
-from senorita import TransactionExpired
+from senorita import F, TransactionExpired
 from senorita.client.cluster import _Lease
 from senorita.config import Config
 
@@ -53,7 +53,7 @@ def test_cursors_stream_one_snapshot_and_release_it(cluster: senorita.Cluster) -
     assert next(cursor)["_id"] == 0
     assert open_snapshots(cluster) == 1
     # Writes after the cursor started, ahead of it and behind it, are not seen.
-    coll.delete_many({"_id": {"$gte": 400}})
+    coll.delete_many(F._id >= 400)
     coll.insert_many([{"_id": i} for i in range(1000, 1100)])
     assert [d["_id"] for d in cursor] == list(range(1, 500))
     assert open_snapshots(cluster) == 0  # exhausted: released

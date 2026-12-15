@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from senorita import Encryption
 from senorita.errors import InvalidOperation, ValidationError, WriteConflict
 from senorita.storage import MemoryEngine, Snapshot, StorageEngine, WriteBatch
 from senorita.storage.btree import BTreeEngine
@@ -55,13 +56,15 @@ def batch(*ops: Op) -> WriteBatch:
     return b
 
 
-@pytest.fixture(params=["memory", "btree"])
+@pytest.fixture(params=["memory", "btree", "encrypted"])
 def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[StorageEngine]:
     e: StorageEngine
     if request.param == "memory":
         e = MemoryEngine()
     else:
-        e = BTreeEngine(tmp_path / "engine", create=True, config=DISK_CONFIG)
+        key = Encryption("env") if request.param == "encrypted" else None
+        path = tmp_path / "engine"
+        e = BTreeEngine(path, create=True, config=DISK_CONFIG, encryption=key)
     yield e
     e.close()
 

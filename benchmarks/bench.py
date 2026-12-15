@@ -8,6 +8,7 @@ Runs the same workloads on:
                       commits return once written and are synced every
                       100 ms (a process crash loses nothing, a power loss
                       up to about 100 ms)
+* ``senorita-btree-encrypted`` the durable engine on an encrypted cluster
 * ``senorita-memory`` the in-memory engine (the Python query layer alone)
 * ``sqlite``          stdlib sqlite3, records stored as JSON text, secondary
                       indexes as expression indexes on json_extract(...);
@@ -25,6 +26,11 @@ The "async:" workloads repeat some of them through Senorita's asyncio API
 (``senorita.open_async``), on a fresh cluster loaded the same way: each
 operation awaited in a running event loop, as a request handler would, and
 inserts from many tasks of one event loop at once.
+
+The "uncached:" workloads show what reading a page costs, with and without
+encryption: the cluster is opened again with a cache of 1 MiB, less than its
+data. The operating system still has the files in memory, so the disk itself
+is not measured.
 
 Usage::
 
@@ -59,6 +65,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import senorita
+from senorita import F
 
 CITIES = ["Pune", "Goa", "Delhi", "Mumbai", "Chennai", "Kolkata", "Jaipur", "Agra"]
 #: Thread counts of the concurrent insert workloads.
@@ -134,10 +141,10 @@ class SenoritaSystem:
         return len(self.coll.find({"city": city}).to_list())
 
     def age_range(self, low: int) -> int:
-        return len(self.coll.find({"age": {"$gte": low}}, sort=[("age", 1)], limit=50).to_list())
+        return len(self.coll.find(F.age >= low, sort=[("age", 1)], limit=50).to_list())
 
     def scan_filter(self, threshold: float) -> int:
-        return len(self.coll.find({"score": {"$gt": threshold}}).to_list())
+        return len(self.coll.find(F.score > threshold).to_list())
 
     def group_by_city(self) -> int:
         out = self.coll.aggregate(
@@ -510,6 +517,37 @@ async def run_async_workloads(
     return results
 
 
+# --- what encryption costs ----------------------------------------------------------------
+
+
+def run_uncached_workloads(
+    name: str,
+    path: Path,
+    encryption: senorita.Encryption | str,
+    size: int,
+    queries: int,
+    seed: int,
+) -> list[Result]:
+    """Reads that miss the cache, on a cluster that the other workloads filled
+    (and, if it is encrypted, a change of its data key)."""
+    rng = random.Random(seed)
+    ids = [rng.randrange(size) for _ in range(queries)]
+    with senorita.open(path, cache_size="1MiB", encryption=encryption) as cluster:
+        coll = cluster["bench"]["people"]
+        reads = [lambda i=i: coll.find_one({"_id": i}) for i in ids]
+        counts = [coll.count for _ in range(max(3, queries // 100))]
+        results = [
+            measure(name, "uncached: point read by _id", reads),
+            measure(name, "uncached: count every record", counts),
+        ]
+    if encryption != "none":
+        with senorita.open(path, encryption=encryption) as cluster:
+            pages = cluster._engine.stats()["page_count"]  # type: ignore[attr-defined]
+            rotate = cluster.encryption.rotate_data_key
+            results.append(measure(name, "change the data key (pages)", [rotate], pages))
+    return results
+
+
 def environment(directory: Path) -> dict[str, Any]:
     return {
         "platform": platform.platform(),
@@ -549,18 +587,28 @@ def main(argv: list[str] | None = None) -> Report:
             "senorita_durability": "group: durable on return, syncs shared; relaxed: 100 ms",
             "sqlite_durability": "journal_mode=WAL, synchronous=FULL (sqlite) or NORMAL",
             "async": "senorita.open_async, one event loop, default max_concurrent_ops",
+            "encryption": "AES-256-GCM if the CPU has instructions for it",
         },
     )
+    os.environ.setdefault("SENORITA_MASTER_KEY", senorita.generate_key())
+    key = senorita.Encryption("env")
     for run in range(args.repeat):
         with tempfile.TemporaryDirectory(dir=args.dir) as tmp:
             base = Path(tmp)
             systems: list[Callable[[], System]] = [
                 lambda base=base: SenoritaSystem(
-                    "senorita-btree", senorita.open(base / "senorita", create=True)
+                    "senorita-btree",
+                    senorita.open(base / "senorita", create=True, encryption="none"),
+                ),
+                lambda base=base: SenoritaSystem(
+                    "senorita-btree-encrypted",
+                    senorita.open(base / "encrypted", create=True, encryption=key),
                 ),
                 lambda base=base: SenoritaSystem(
                     "senorita-btree-relaxed",
-                    senorita.open(base / "relaxed", create=True, durability="relaxed"),
+                    senorita.open(
+                        base / "relaxed", create=True, durability="relaxed", encryption="none"
+                    ),
                 ),
                 lambda: SenoritaSystem("senorita-memory", senorita.open()),
                 lambda base=base: SqliteSystem(base / "sqlite.db"),
@@ -576,16 +624,23 @@ def main(argv: list[str] | None = None) -> Report:
                         report.results.append(result)
                 finally:
                     sut.close()
-            open_async = senorita.open_async
+            for name, folder, encryption in (
+                ("senorita-btree", "senorita", "none"),
+                ("senorita-btree-encrypted", "encrypted", key),
+            ):
+                for result in run_uncached_workloads(
+                    name, base / folder, encryption, args.size, args.queries, args.seed
+                ):
+                    result.run = run
+                    report.results.append(result)
+            open_async = functools.partial(senorita.open_async, create=True, encryption="none")
             asyncs: list[tuple[str, Callable[[], Any]]] = [
-                ("senorita-btree", functools.partial(open_async, base / "async", create=True)),
+                ("senorita-btree", functools.partial(open_async, base / "async")),
                 (
                     "senorita-btree-relaxed",
-                    functools.partial(
-                        open_async, base / "relaxed-async", create=True, durability="relaxed"
-                    ),
+                    functools.partial(open_async, base / "relaxed-async", durability="relaxed"),
                 ),
-                ("senorita-memory", open_async),
+                ("senorita-memory", senorita.open_async),
             ]
             for name, opening in asyncs:
                 for result in asyncio.run(

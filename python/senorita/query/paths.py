@@ -5,19 +5,26 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from typing import Any
 
-from ..errors import ValidationError
+from ..errors import ValidationError, shown
 
-__all__ = ["candidates", "resolve", "split_path"]
+__all__ = ["candidates", "position", "resolve", "split_path"]
 
 
 def split_path(path: object) -> tuple[str, ...]:
     if not isinstance(path, str) or not path:
-        raise ValidationError(f"field path must be a non-empty str, got {path!r}")
+        raise ValidationError(f"field path must be a non-empty str, got {shown(path)}")
     parts = tuple(path.split("."))
     for part in parts:
         if not part or part.startswith("$"):
-            raise ValidationError(f"invalid field path {path!r}")
+            raise ValidationError(f"invalid field path {shown(path)}")
     return parts
+
+
+def position(part: str) -> int | None:
+    """The array position that a path part names (``"0"``, ``"12"``), or ``None``."""
+    # isdigit() alone also accepts digits that int() refuses, such as "²", and
+    # int() refuses numbers of thousands of digits. No array is that long.
+    return int(part) if len(part) <= 9 and part.isascii() and part.isdigit() else None
 
 
 def resolve(doc: Any, parts: tuple[str, ...]) -> list[Any]:
@@ -40,10 +47,9 @@ def _walk(value: Any, parts: tuple[str, ...], i: int, found: list[Any]) -> None:
         if part in value:
             _walk(value[part], parts, i + 1, found)
     elif isinstance(value, list):
-        if part.isdigit():
-            index = int(part)
-            if index < len(value):
-                _walk(value[index], parts, i + 1, found)
+        index = position(part)
+        if index is not None and index < len(value):
+            _walk(value[index], parts, i + 1, found)
         for element in value:
             if isinstance(element, Mapping):
                 _walk(element, parts, i, found)

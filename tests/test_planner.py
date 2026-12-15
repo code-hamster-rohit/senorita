@@ -10,7 +10,9 @@ from typing import Any
 import pytest
 
 import senorita
-from senorita import ASC, DESC
+from senorita import ASC, DESC, F, trusted
+
+from ._operators import mark
 
 
 @pytest.fixture
@@ -35,13 +37,13 @@ def people(coll: senorita.Collection) -> senorita.Collection:
 
 
 def test_id_lookups_use_the_primary_tree(people: senorita.Collection) -> None:
-    plan = people.find({"_id": {"$in": [5, 7, 999]}}).explain()
+    plan = people.find({"_id": trusted({"$in": [5, 7, 999]})}).explain()
     assert (plan.plan, plan.winning_index) == ("IDHACK", "_id_")
     assert (plan.keys_examined, plan.records_examined, plan.returned) == (3, 2, 2)
 
 
 def test_id_ranges_scan_only_that_slice(people: senorita.Collection) -> None:
-    plan = people.find({"_id": {"$gte": 290}}).explain()
+    plan = people.find(F._id >= 290).explain()
     assert plan.plan == "COLLSCAN"
     assert plan.records_examined == plan.returned == 10
 
@@ -59,7 +61,7 @@ def test_longest_equality_prefix_wins(people: senorita.Collection) -> None:
 
 
 def test_range_scan(people: senorita.Collection) -> None:
-    plan = people.find({"age": {"$gte": 45, "$lt": 48}}).explain()
+    plan = people.find({"age": trusted({"$gte": 45, "$lt": 48})}).explain()
     assert plan.winning_index == "age_1"
     assert plan.records_examined == plan.returned == 18
     assert plan.bounds == {"age": {"gte": 45, "lt": 48}}
@@ -96,7 +98,7 @@ def test_no_usable_index_is_a_full_scan(people: senorita.Collection) -> None:
 
 
 def test_contradictory_conditions_examine_nothing(people: senorita.Collection) -> None:
-    plan = people.find({"age": {"$gt": 10, "$lt": 5}}).explain()
+    plan = people.find((F.age > 10) & (F.age < 5)).explain()
     assert (plan.winning_index, plan.records_examined, plan.returned) == ("age_1", 0, 0)
 
 
@@ -112,13 +114,13 @@ def test_explain_on_a_missing_collection(cluster: senorita.Cluster) -> None:
 
 
 def test_writes_use_the_planner_too(people: senorita.Collection) -> None:
-    assert people.update_many({"age": {"$lt": 2}}, {"$set": {"young": True}}).matched_count == 12
+    assert people.update_many(F.age < 2, {"$set": {"young": True}}).matched_count == 12
     assert people.delete_one({"email": "u9@x"}).deleted_count == 1
     assert people.count({"young": True}) == 12
 
 
 def test_limit_without_sort_returns_any_matching_records(people: senorita.Collection) -> None:
-    docs = people.find({"age": {"$lt": 10}}, limit=5).to_list()
+    docs = people.find(F.age < 10, limit=5).to_list()
     assert len(docs) == 5
     assert all(d["age"] < 10 for d in docs)
 
@@ -172,7 +174,8 @@ def _filter(rng: random.Random) -> dict[str, Any]:
         spec["$and"] = [{rng.choice(fields[:3]): _condition(rng)}]
     if rng.random() < 0.1:
         spec["$or"] = [{"a": 1}, {"b": "a"}]
-    return spec
+    marked: dict[str, Any] = mark(spec)
+    return marked
 
 
 def _sort(rng: random.Random) -> list[tuple[str, int]] | None:

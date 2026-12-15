@@ -306,26 +306,50 @@ impl VersionedTree {
 
     /// Number of keys that have a value as of `ts`. Reads no values.
     pub fn count(&self, ts: Ts) -> Result<u64> {
+        Ok(self.count_from(None, usize::MAX, ts)?.0)
+    }
+
+    /// Part of [`VersionedTree::count`]: the keys from `from` on (`None`:
+    /// from the first). Stops at the first new key after examining `budget`
+    /// versions, and returns that key: pass it as `from` to go on counting.
+    pub fn count_from(
+        &self,
+        from: Option<&[u8]>,
+        budget: usize,
+        ts: Ts,
+    ) -> Result<(u64, Option<Vec<u8>>)> {
+        let from = from.map(escape);
         let mut count = 0;
-        // The key whose visible version was found; empty until the first one
-        // (an escaped key never is: it ends with the terminator).
-        let mut decided = Vec::new();
-        for entry in self
-            .tree
-            .range_raw(Bound::Unbounded, Bound::Unbounded, false)?
-        {
+        // The key being read; empty until the first one (an escaped key never
+        // is: it ends with the terminator). `decided` once its visible
+        // version, the newest one at or before `ts`, was seen.
+        let mut current = Vec::new();
+        let mut decided = false;
+        let range = self.tree.range_raw(
+            from.as_deref().map_or(Bound::Unbounded, Bound::Included),
+            Bound::Unbounded,
+            false,
+        )?;
+        for (examined, entry) in range.enumerate() {
             let (stored, value) = entry?;
             let (escaped, version_ts) = split_version(&stored)?;
-            if version_ts > ts || escaped == decided.as_slice() {
+            if escaped != current.as_slice() {
+                if examined >= budget {
+                    return Ok((count, Some(unescape(escaped)?)));
+                }
+                current.clear();
+                current.extend_from_slice(escaped);
+                decided = false;
+            }
+            if decided || version_ts > ts {
                 continue;
             }
-            decided.clear();
-            decided.extend_from_slice(escaped);
+            decided = true;
             if !is_tombstone(&value)? {
                 count += 1;
             }
         }
-        Ok(count)
+        Ok((count, None))
     }
 
     /// Every stored version, grouped by user key, in key order. `from` bounds

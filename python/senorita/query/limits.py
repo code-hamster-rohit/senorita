@@ -1,0 +1,68 @@
+"""What one operation may take: time, and memory for what it has to hold
+(readme 8.10; M4 design 5.1)."""
+
+from __future__ import annotations
+
+import math
+from time import monotonic
+from typing import Any
+
+from ..errors import ResourceLimitExceeded
+
+__all__ = ["Budget", "size_of"]
+
+
+class Budget:
+    """The time and memory limits of one operation.
+
+    Loops over records compare the clock with ``deadline`` every few records.
+    They write the comparison out, because a method call costs twice as much::
+
+        if monotonic() > budget.deadline:
+            raise budget.out_of_time()
+
+    A cursor moves ``deadline`` back by the time its reader takes between two
+    records: only the operation's own time counts.
+    """
+
+    __slots__ = ("deadline", "memory", "timeout")
+
+    def __init__(self, timeout: float, memory: int) -> None:
+        self.timeout = timeout  # seconds
+        #: Bytes that one sort or group may hold, counted as in storage. The
+        #: Python objects take several times as much.
+        self.memory = memory
+        self.deadline = math.inf  # on the clock of ``monotonic()``
+
+    def start(self) -> None:
+        self.deadline = monotonic() + self.timeout
+
+    def check(self) -> None:
+        """Raise if the time is up."""
+        if monotonic() > self.deadline:
+            raise self.out_of_time()
+
+    def out_of_time(self) -> ResourceLimitExceeded:
+        return ResourceLimitExceeded(
+            f"the operation took longer than its time limit ({self.timeout:g}s) and was "
+            "stopped. An index, a narrower filter or a limit may help; timeout= for one "
+            "call, or [limits] query_timeout, allows more time"
+        )
+
+    def out_of_memory(self, what: str) -> ResourceLimitExceeded:
+        return ResourceLimitExceeded(
+            f"{what} would hold more than sort_memory_limit ({self.memory} bytes) in memory. "
+            "Narrow the filter or add a limit, sort in the order of an index, or raise "
+            "[limits] sort_memory_limit"
+        )
+
+
+def size_of(value: Any) -> int:
+    """About the size of ``value`` in a stored record, without encoding it."""
+    if isinstance(value, (str, bytes)):
+        return 5 + len(value)
+    if isinstance(value, dict):
+        return 5 + sum(5 + len(name) + size_of(item) for name, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return 5 + sum(map(size_of, value))
+    return 9

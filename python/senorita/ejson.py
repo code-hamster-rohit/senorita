@@ -28,7 +28,7 @@ from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from .errors import ValidationError
+from .errors import ValidationError, shown
 
 __all__ = ["dumps", "from_json", "loads", "to_json"]
 
@@ -70,13 +70,13 @@ def to_json(value: Any) -> Any:
     raise ValidationError(f"cannot convert {type(value).__name__} to extended JSON")
 
 
-def _bad(kind: str, raw: Any) -> ValidationError:
-    return ValidationError(f"invalid {kind} value {raw!r} in extended JSON")
+def _bad(kind: str) -> ValidationError:
+    return ValidationError(f"invalid {shown(kind)} value in extended JSON")
 
 
 def _special(key: str, raw: Any) -> Any:
     if not isinstance(raw, str):
-        raise _bad(key, raw)
+        raise _bad(key)
     try:
         if key == "$date":
             if not raw.endswith("Z"):
@@ -97,9 +97,9 @@ def _special(key: str, raw: Any) -> Any:
             if raw not in ("NaN", "Infinity", "-Infinity"):
                 raise ValueError("expected NaN, Infinity or -Infinity")
             return float(raw.lower().replace("infinity", "inf"))
-    except (ValueError, InvalidOperation, binascii.Error) as exc:
-        raise _bad(key, raw) from exc
-    raise ValidationError(f"unknown extended JSON type {key!r}")
+    except ValueError, InvalidOperation, binascii.Error:
+        raise _bad(key) from None  # the original error quotes the value
+    raise ValidationError(f"unknown extended JSON type {shown(key)}")
 
 
 def from_json(value: Any) -> Any:
@@ -123,13 +123,16 @@ def dumps(record: Mapping[str, Any]) -> str:
 def loads(text: str) -> dict[str, Any]:
     """Parse one line of extended JSON into a record."""
     try:
-        parsed = json.loads(text, parse_constant=_reject_constant)
+        record = from_json(json.loads(text, parse_constant=_reject_constant))
     except json.JSONDecodeError as exc:
         raise ValidationError(f"invalid JSON: {exc.msg} at column {exc.colno}") from None
-    if not isinstance(parsed, dict):
-        raise ValidationError(f"each line must be a JSON object, got {type(parsed).__name__}")
-    record = from_json(parsed)
-    assert isinstance(record, dict)
+    except RecursionError:
+        raise ValidationError("the JSON is nested too deeply") from None
+    except ValueError:  # Python refuses to read numbers of thousands of digits
+        raise ValidationError("a number in the JSON has too many digits") from None
+    if not isinstance(record, dict):
+        kind = type(record).__name__
+        raise ValidationError(f"each line must be a JSON object (one record), got {kind}")
     return record
 
 

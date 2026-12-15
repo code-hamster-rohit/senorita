@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from ..errors import ValidationError
+from ..errors import ValidationError, shown, types_of
 from ..keys import encode_key, invert
+from .builder import Descending, Field
 from .paths import resolve, split_path
 
 __all__ = ["ASC", "DESC", "Projector", "SortKey", "compile_projection", "compile_sort"]
@@ -24,10 +25,11 @@ SortKey = Callable[[Mapping[str, Any]], tuple[bytes, ...]]
 def compile_projection(spec: Mapping[str, Any] | Sequence[str] | None) -> Projector | None:
     """``{"name": 1, "price": 1}`` keeps fields; ``{"secret": 0}`` drops them.
 
-    ``_id`` is kept unless ``{"_id": 0}``. A list of names means inclusion.
-    Inclusion and exclusion cannot be mixed (except for ``_id``).
+    ``_id`` is kept unless ``{"_id": 0}``, and ``{"_id": 1}`` keeps only that.
+    A list of names means inclusion, also an empty one. Inclusion and exclusion
+    cannot be mixed (except for ``_id``).
     """
-    if spec is None:
+    if spec is None or spec == {}:
         return None
     if isinstance(spec, (list, tuple)):
         spec = dict.fromkeys(spec, 1)
@@ -37,7 +39,7 @@ def compile_projection(spec: Mapping[str, Any] | Sequence[str] | None) -> Projec
     flags: dict[tuple[str, ...], bool] = {}
     for path, flag in spec.items():
         if flag not in (0, 1) or not isinstance(flag, (bool, int)):
-            raise ValidationError(f"projection values must be 0/1 or True/False, got {flag!r}")
+            raise ValidationError("projection values must be 0/1 or True/False")
         if path == "_id":
             keep_id = bool(flag)
             continue
@@ -48,7 +50,7 @@ def compile_projection(spec: Mapping[str, Any] | Sequence[str] | None) -> Projec
     tree = _path_tree(flags)
     if not flags:
         if keep_id:
-            return None
+            return lambda doc: {k: v for k, v in doc.items() if k == "_id"}
         return lambda doc: {k: v for k, v in doc.items() if k != "_id"}
     if modes == {True}:
 
@@ -76,10 +78,10 @@ def _path_tree(flags: Mapping[tuple[str, ...], bool]) -> dict[str, Any]:
         for part in parts[:-1]:
             child = node.setdefault(part, {})
             if child is True:
-                raise ValidationError(f"projection paths collide at {'.'.join(parts)!r}")
+                raise ValidationError(f"projection paths collide at {shown('.'.join(parts))}")
             node = child
         if parts[-1] in node:
-            raise ValidationError(f"projection paths collide at {'.'.join(parts)!r}")
+            raise ValidationError(f"projection paths collide at {shown('.'.join(parts))}")
         node[parts[-1]] = True
     return tree
 
@@ -113,8 +115,10 @@ def _exclude(value: Any, tree: dict[str, Any]) -> Any:
 
 
 def normalize_sort(spec: Any, direction: int | None = None) -> list[tuple[tuple[str, ...], int]]:
-    """Accepts ``"price"``, ``("price", -1)``, ``[("a", 1), ("b", -1)]`` or ``{"a": 1}``."""
+    """Accepts ``"price"``, ``("price", -1)``, ``[("a", 1), ("b", -1)]`` or ``{"a": 1}``,
+    and with ``F``: ``F.price``, ``-F.price`` or ``[F.city, -F.price]``."""
     items: list[Any]
+    spec = _plain(spec)
     if isinstance(spec, str):
         items = [(spec, ASC if direction is None else direction)]
     elif direction is not None:
@@ -124,20 +128,33 @@ def normalize_sort(spec: Any, direction: int | None = None) -> list[tuple[tuple[
     elif isinstance(spec, tuple) and len(spec) == 2 and isinstance(spec[0], str):
         items = [spec]
     elif isinstance(spec, (list, tuple)):
-        items = [(s, ASC) if isinstance(s, str) else s for s in spec]
+        items = [(s, ASC) if isinstance(s, str) else s for s in map(_plain, spec)]
     else:
-        raise ValidationError(f"invalid sort specification {spec!r}")
+        raise ValidationError(f"invalid sort specification: {types_of(spec)}")
     result = []
     for item in items:
         if not (isinstance(item, (list, tuple)) and len(item) == 2):
-            raise ValidationError(f"invalid sort item {item!r}; use (field, 1 or -1)")
+            raise ValidationError("invalid sort item; use (field, 1 or -1)")
         path, way = item
         if way not in (ASC, DESC) or isinstance(way, bool):
-            raise ValidationError(f"sort direction must be 1 or -1, got {way!r}")
+            raise ValidationError("sort direction must be 1 or -1")
         result.append((split_path(path), int(way)))
     if not result:
         raise ValidationError("sort specification is empty")
     return result
+
+
+def _plain(item: Any) -> Any:
+    """A sort key built with ``F``, as a field name or a (field name, direction) pair."""
+    if isinstance(item, Field):
+        return str(item)
+    if isinstance(item, Descending):
+        return str(item.field), DESC
+    if isinstance(item, (tuple, list)) and len(item) == 2:
+        field, way = item
+        if isinstance(field, Field) and isinstance(way, int):
+            return str(field), way
+    return item
 
 
 _NULL_KEY = encode_key(None)

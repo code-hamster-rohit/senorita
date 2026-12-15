@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 from decimal import Decimal
 from typing import Any
 
 import pytest
 
+from senorita.config import Config
 from senorita.errors import ValidationError
 from senorita.query import compile_update
 
+from ._operators import mark_update
+
+LAX = Config(strict_values=False)
+
 
 def apply(doc: dict[str, Any], spec: Any, *, insert: bool = False) -> dict[str, Any]:
-    compile_update(spec)(doc, insert)
+    """``spec`` with its operators marked and, in lax mode, as they are: both must agree."""
+    lax = copy.deepcopy(doc)
+    compile_update(mark_update(spec))(doc, insert)
+    compile_update(spec, LAX)(lax, insert)
+    assert lax == doc or "$currentDate" in spec
     return doc
 
 
@@ -43,6 +53,8 @@ def apply(doc: dict[str, Any], spec: Any, *, insert: bool = False) -> dict[str, 
         ({"l": [1, 2, 1, 3]}, {"$pull": {"l": 1}}, {"l": [2, 3]}),
         ({"l": [1, 5, 9]}, {"$pull": {"l": {"$gte": 5}}}, {"l": [1]}),
         ({"l": [{"k": 1}, {"k": 2}]}, {"$pull": {"l": {"k": 2}}}, {"l": [{"k": 1}]}),
+        ({"l": [{"k": 1}, {"k": 2}]}, {"$pull": {"l": {"k": {"$gt": 1}}}}, {"l": [{"k": 1}]}),
+        ({"l": [1, {"k": 1}, {}]}, {"$pull": {"l": {}}}, {"l": [1]}),  # as in MongoDB
         ({"l": [1, 2, 3]}, {"$pop": {"l": 1}}, {"l": [1, 2]}),
         ({"l": [1, 2, 3]}, {"$pop": {"l": -1}}, {"l": [2, 3]}),
     ],
@@ -98,4 +110,6 @@ def test_type_errors_at_apply_time(doc: dict[str, Any], spec: Any) -> None:
 )
 def test_invalid_updates(spec: Any) -> None:
     with pytest.raises(ValidationError):
-        compile_update(spec)
+        compile_update(mark_update(spec))
+    with pytest.raises(ValidationError):
+        compile_update(spec, LAX)

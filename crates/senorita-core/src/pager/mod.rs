@@ -10,13 +10,17 @@
 //! page. Until the WAL exists (M1 step 5), changes made after the last flush
 //! are lost in a crash, and a page overwritten in place can be torn; the WAL's
 //! full page images fix that.
+//!
+//! Encryption happens here, between the buffer pool and the file: everything
+//! above works on plain pages ([`Disk`]).
 
 use std::fmt;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLockReadGuard, RwLockWriteGuard};
 
+use crate::crypto::KeyRing;
 use crate::error::{Error, Result};
 use crate::vfs::{OpenMode, Vfs, VfsFile};
 
@@ -25,15 +29,16 @@ mod pool;
 #[cfg(test)]
 mod tests;
 
-pub use page::{DEFAULT_PAGE_SIZE, HEADER_SIZE, Lsn, PageId, PageType};
+pub use page::{DEFAULT_PAGE_SIZE, HEADER_SIZE, Lsn, PageId, PageType, TRAILER_SIZE};
 use page::{MAX_PAGE_SIZE, MIN_PAGE_SIZE};
 pub use pool::PoolStats;
 use pool::{Load, Pool};
 
 /// Version of the on-disk format. Version 2 (M3): every B+tree holds
 /// multi-version keys, and root slot 1 holds the last commit timestamp.
-/// Files of any other version are refused.
-pub const FORMAT_VERSION: u32 = 2;
+/// Version 3 (M4): pages end with a trailer for encryption. Files of any other
+/// version are refused.
+pub const FORMAT_VERSION: u32 = 3;
 const MAGIC: &[u8; 8] = b"SENORITA";
 /// Number of root page slots in the meta page (catalog, free-space map...).
 pub const ROOT_SLOTS: usize = 8;
@@ -80,11 +85,13 @@ impl Default for PagerOptions {
     }
 }
 
-/// Raw page I/O: what the buffer pool reads from and writes to.
+/// Raw page I/O: what the buffer pool reads from and writes to. Pages are
+/// encrypted on the way out and decrypted on the way in.
 pub(crate) struct Disk {
     file: Box<dyn VfsFile>,
     page_size: usize,
     log: Box<dyn LogSync>,
+    keys: Arc<KeyRing>,
 }
 
 impl Disk {
@@ -94,7 +101,7 @@ impl Disk {
 
     pub(crate) fn read_page(&self, id: PageId, buf: &mut [u8]) -> Result<()> {
         match self.file.read_exact_at(buf, self.offset(id)) {
-            Ok(()) => page::verify(buf, id),
+            Ok(()) => page::open(buf, id, &self.keys),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(Error::Corruption(format!(
                 "page {id} is past the end of the file"
             ))),
@@ -107,12 +114,31 @@ impl Disk {
         self.log.durable_lsn()
     }
 
-    /// Enforce the write-ahead rule, stamp the checksum, write the page.
+    /// Enforce the write-ahead rule, then write the page.
     pub(crate) fn write_page(&self, id: PageId, buf: &mut [u8]) -> Result<()> {
         self.log.flush_to(page::lsn(buf))?;
-        page::seal(buf, id);
-        self.file.write_all_at(buf, self.offset(id))?;
+        self.put(id, buf)
+    }
+
+    /// Finish the page ([`page::seal`]) and write it.
+    fn put(&self, id: PageId, buf: &mut [u8]) -> Result<()> {
+        page::set_id(buf, id);
+        // Always a copy: the page in memory must stay readable. Looking first
+        // whether there is a key would not do, as one can appear at any moment
+        // (`Engine::enable_encryption`).
+        let mut sealed = buf.to_vec();
+        page::seal(&mut sealed, id, &self.keys)?;
+        self.file.write_all_at(&sealed, self.offset(id))?;
         Ok(())
+    }
+
+    /// The data key that protects page `id` on disk; 0 for none. Reads only
+    /// the end of the page, and checks nothing.
+    pub(crate) fn key_of(&self, id: PageId) -> Result<u32> {
+        let mut trailer = [0; TRAILER_SIZE];
+        let at = self.offset(id + 1) - TRAILER_SIZE as u64;
+        self.file.read_exact_at(&mut trailer, at)?;
+        Ok(page::stamp(&trailer).key)
     }
 }
 
@@ -138,7 +164,7 @@ const M_CHECKPOINT: usize = 48;
 const M_ROOTS: usize = 56;
 
 impl Meta {
-    fn encode(&self, page_size: usize, slot: PageId) -> Vec<u8> {
+    fn encode(&self, page_size: usize) -> Vec<u8> {
         let mut buf = vec![0u8; page_size];
         page::set_page_type(&mut buf, PageType::Meta);
         let body = &mut buf[HEADER_SIZE..];
@@ -157,17 +183,13 @@ impl Meta {
         for (i, root) in self.roots.iter().enumerate() {
             page::write_u64(body, M_ROOTS + i * 8, *root);
         }
-        page::seal(&mut buf, slot);
         buf
     }
 
-    /// Decode a meta page read with page size `page_size` at `slot`.
-    /// `Ok(None)` means "not a valid meta page at this size".
-    fn decode(buf: &[u8], page_size: usize, slot: PageId) -> Result<Option<Self>> {
+    /// Refuse a file of another format version. Its checksums or encryption
+    /// may differ, so this looks at a page that did not pass the checks too.
+    fn check_version(buf: &[u8]) -> Result<()> {
         let body = &buf[HEADER_SIZE..];
-        if &body[M_MAGIC..M_MAGIC + 8] != MAGIC {
-            return Ok(None);
-        }
         let version = page::read_u32(body, M_VERSION);
         if version > FORMAT_VERSION {
             return Err(Error::Format(format!(
@@ -181,24 +203,31 @@ impl Meta {
                  (NDJSON), then import it into a new cluster with this one"
             )));
         }
-        if page::verify(buf, slot).is_err()
+        Ok(())
+    }
+
+    /// Decode a meta page that passed the checks of [`page::open`]. `None`
+    /// means "not a meta page at this page size".
+    fn decode(buf: &[u8], page_size: usize) -> Option<Self> {
+        let body = &buf[HEADER_SIZE..];
+        if &body[M_MAGIC..M_MAGIC + 8] != MAGIC
             || page::page_type(buf) != Some(PageType::Meta)
             || page::read_u32(body, M_PAGE_SIZE) as usize != page_size
         {
-            return Ok(None);
+            return None;
         }
         let mut roots = [0; ROOT_SLOTS];
         for (i, root) in roots.iter_mut().enumerate() {
             *root = page::read_u64(body, M_ROOTS + i * 8);
         }
-        Ok(Some(Self {
+        Some(Self {
             counter: page::read_u64(body, M_COUNTER),
             page_count: page::read_u64(body, M_PAGE_COUNT),
             free_head: page::read_u64(body, M_FREE_HEAD),
             free_count: page::read_u64(body, M_FREE_COUNT),
             checkpoint_lsn: page::read_u64(body, M_CHECKPOINT),
             roots,
-        }))
+        })
     }
 }
 
@@ -257,8 +286,18 @@ impl fmt::Debug for Pager {
 }
 
 impl Pager {
-    /// Create a new database file. Fails if `path` already exists.
+    /// Create a new database file, not encrypted. Fails if `path` already exists.
     pub fn create(vfs: &dyn Vfs, path: &Path, options: PagerOptions) -> Result<Self> {
+        Self::create_with_keys(vfs, path, options, KeyRing::new(None))
+    }
+
+    /// Create a new database file whose pages `keys` encrypts.
+    pub fn create_with_keys(
+        vfs: &dyn Vfs,
+        path: &Path,
+        options: PagerOptions,
+        keys: Arc<KeyRing>,
+    ) -> Result<Self> {
         page::validate_page_size(options.page_size)?;
         let file = vfs.open(path, OpenMode::CreateNew)?;
         let meta = Meta {
@@ -269,37 +308,47 @@ impl Pager {
             checkpoint_lsn: 0,
             roots: [0; ROOT_SLOTS],
         };
-        file.write_all_at(&meta.encode(options.page_size, 0), 0)?;
-        let older = Meta { counter: 0, ..meta };
-        file.write_all_at(
-            &older.encode(options.page_size, 1),
-            options.page_size as u64,
-        )?;
-        file.sync_all()?;
-        vfs.sync_dir(path.parent().unwrap_or_else(|| Path::new("")))?;
-        Ok(Self::assemble(
+        let disk = Disk {
             file,
-            options.page_size,
-            options.cache_pages,
-            meta,
-        ))
+            page_size: options.page_size,
+            log: Box::new(NoLog),
+            keys,
+        };
+        disk.put(0, &mut meta.encode(options.page_size))?;
+        let older = Meta { counter: 0, ..meta };
+        disk.put(1, &mut older.encode(options.page_size))?;
+        disk.file.sync_all()?;
+        vfs.sync_dir(path.parent().unwrap_or_else(|| Path::new("")))?;
+        Ok(Self::assemble(disk, options.cache_pages, meta))
     }
 
-    /// Open an existing database file.
+    /// Open an existing database file that is not encrypted.
     pub fn open(vfs: &dyn Vfs, path: &Path, options: PagerOptions) -> Result<Self> {
-        let file = vfs.open(path, OpenMode::Open)?;
-        let (page_size, meta) = Self::read_meta(file.as_ref())?;
-        Ok(Self::assemble(file, page_size, options.cache_pages, meta))
+        Self::open_with_keys(vfs, path, options, KeyRing::new(None))
     }
 
-    fn assemble(file: Box<dyn VfsFile>, page_size: usize, cache_pages: usize, meta: Meta) -> Self {
+    /// Open an existing database file that `keys` decrypts.
+    pub fn open_with_keys(
+        vfs: &dyn Vfs,
+        path: &Path,
+        options: PagerOptions,
+        keys: Arc<KeyRing>,
+    ) -> Result<Self> {
+        let file = vfs.open(path, OpenMode::Open)?;
+        let (page_size, meta) = Self::read_meta(file.as_ref(), &keys)?;
+        let disk = Disk {
+            file,
+            page_size,
+            log: Box::new(NoLog),
+            keys,
+        };
+        Ok(Self::assemble(disk, options.cache_pages, meta))
+    }
+
+    fn assemble(disk: Disk, cache_pages: usize, meta: Meta) -> Self {
         Self {
-            disk: Disk {
-                file,
-                page_size,
-                log: Box::new(NoLog),
-            },
-            pool: Pool::new(cache_pages, page_size),
+            pool: Pool::new(cache_pages, disk.page_size),
+            disk,
             meta: Mutex::new(meta),
             flush_lock: Mutex::new(()),
             batch: Mutex::new(Batch::default()),
@@ -308,9 +357,13 @@ impl Pager {
 
     /// Find the newest valid meta page. The page size is not known yet, so
     /// try every legal size.
-    fn read_meta(file: &dyn VfsFile) -> Result<(usize, Meta)> {
+    fn read_meta(file: &dyn VfsFile, keys: &KeyRing) -> Result<(usize, Meta)> {
         let mut best: Option<(usize, Meta)> = None;
         let mut saw_magic = false;
+        // Why there is none, if a page says: one with the right checksum that
+        // does not open (it is encrypted and the key is missing, or somebody
+        // changed it), or one that seems to be of another version.
+        let mut refused = None;
         let mut size = MIN_PAGE_SIZE;
         while size <= MAX_PAGE_SIZE {
             let mut buf = vec![0u8; size];
@@ -318,21 +371,47 @@ impl Pager {
                 if file.read_exact_at(&mut buf, slot * size as u64).is_err() {
                     continue;
                 }
-                saw_magic |= &buf[HEADER_SIZE..HEADER_SIZE + 8] == MAGIC;
-                if let Some(meta) = Meta::decode(&buf, size, slot)?
-                    && best.is_none_or(|(_, b)| meta.counter > b.counter)
-                {
-                    best = Some((size, meta));
+                let intact = page::check_crc(&buf, slot).is_ok();
+                let encrypted = intact && page::stamp(&buf).key != 0;
+                let opened = page::open(&mut buf, slot, keys);
+                if &buf[HEADER_SIZE..HEADER_SIZE + 8] == MAGIC {
+                    saw_magic = true;
+                    if let Err(e) = Meta::check_version(&buf) {
+                        if intact {
+                            return Err(e);
+                        }
+                        // Or this page is damaged just there, and the other
+                        // one is good.
+                        refused = Some(e);
+                        continue;
+                    }
+                }
+                match opened {
+                    Ok(()) => {
+                        if let Some(meta) = Meta::decode(&buf, size)
+                            && best.is_none_or(|(_, b)| meta.counter > b.counter)
+                        {
+                            best = Some((size, meta));
+                        }
+                    }
+                    Err(_) if encrypted && keys.active_key() == 0 => {
+                        refused = Some(Error::Key(
+                            "this cluster is encrypted, but its key file (KEYS) is missing".into(),
+                        ));
+                    }
+                    Err(e) if intact => refused = Some(e),
+                    Err(_) => {} // damaged, or not this page size
                 }
             }
             size *= 2;
         }
-        best.ok_or_else(|| {
-            if saw_magic {
+        best.ok_or_else(|| match refused {
+            Some(e) => e,
+            // With a key file beside it, it can only be a Senorita database.
+            None if saw_magic || keys.active_key() != 0 => {
                 Error::Corruption("both meta pages are corrupt".into())
-            } else {
-                Error::Format("not a Senorita database file".into())
             }
+            None => Error::Format("not a Senorita database file".into()),
         })
     }
 
@@ -348,10 +427,15 @@ impl Pager {
         self.disk.page_size
     }
 
-    /// Usable bytes per page after the header.
+    /// Usable bytes per page, between the header and the trailer.
     #[must_use]
     pub fn body_size(&self) -> usize {
-        self.disk.page_size - HEADER_SIZE
+        self.disk.page_size - HEADER_SIZE - TRAILER_SIZE
+    }
+
+    /// The data key that protects page `id` on disk ([`Disk::key_of`]).
+    pub fn key_on_disk(&self, id: PageId) -> Result<u32> {
+        self.disk.key_of(id)
     }
 
     /// Pages in use, including the two meta pages and free pages.
@@ -528,8 +612,8 @@ impl Pager {
             *meta
         };
         let slot = snapshot.counter % 2;
-        let buf = snapshot.encode(self.disk.page_size, slot);
-        self.disk.file.write_all_at(&buf, self.disk.offset(slot))?;
+        self.disk
+            .put(slot, &mut snapshot.encode(self.disk.page_size))?;
         self.disk.file.sync_data()?;
         Ok(())
     }
@@ -664,6 +748,10 @@ impl Pager {
     }
 }
 
+fn body_of(buf: &[u8]) -> &[u8] {
+    &buf[HEADER_SIZE..buf.len() - TRAILER_SIZE]
+}
+
 /// A pinned page, readable. Several readers can hold the same page.
 pub struct PageRef<'a> {
     pager: &'a Pager,
@@ -694,7 +782,7 @@ impl PageRef<'_> {
 
     #[must_use]
     pub fn body(&self) -> &[u8] {
-        &self.bytes()[HEADER_SIZE..]
+        body_of(self.bytes())
     }
 }
 
@@ -749,11 +837,13 @@ impl PageMut<'_> {
 
     #[must_use]
     pub fn body(&self) -> &[u8] {
-        &self.bytes()[HEADER_SIZE..]
+        body_of(self.bytes())
     }
 
     pub fn body_mut(&mut self) -> &mut [u8] {
-        &mut self.guard_mut()[HEADER_SIZE..]
+        let buf = self.guard_mut();
+        let end = buf.len() - TRAILER_SIZE;
+        &mut buf[HEADER_SIZE..end]
     }
 }
 

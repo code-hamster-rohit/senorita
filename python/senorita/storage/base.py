@@ -20,11 +20,14 @@ shared test suite (``tests/test_engine.py``), so they cannot drift apart.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Protocol, Self, runtime_checkable
 
+from ..errors import ResourceLimitExceeded
+
 __all__ = [
+    "CHUNK_BYTES",
     "Check",
     "Delete",
     "DropTree",
@@ -37,6 +40,14 @@ __all__ = [
 ]
 
 TreeId = int
+Entry = tuple[bytes, bytes]
+"""A key and its value."""
+
+#: A chunk of entries ends once it holds this much (see ``Snapshot.chunk``),
+#: so reading a collection of big records takes no more memory than others.
+CHUNK_BYTES = 4 * 2**20
+#: Stored versions a count looks at before it lets commits in.
+COUNT_SLICE = 4_096
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,21 +81,48 @@ class Check:
 WriteOp = Put | Delete | DropTree | Check
 
 
+def _too_big_to_commit() -> Exception:
+    return ResourceLimitExceeded(
+        "the operation writes more than one commit can hold; change fewer records at a "
+        "time, or raise cache_size"
+    )
+
+
 class WriteBatch:
-    """An ordered list of writes that an engine applies atomically: all or nothing."""
+    """An ordered list of writes that an engine applies atomically: all or nothing.
 
-    __slots__ = ("ops", "writes")
+    With ``max_bytes``, a write that makes the batch bigger raises
+    ``too_big()``: an operation that could never commit then stops before it
+    has read everything.
+    """
 
-    def __init__(self) -> None:
+    __slots__ = ("_max_bytes", "_too_big", "ops", "size", "writes")
+
+    def __init__(
+        self,
+        max_bytes: int | None = None,
+        too_big: Callable[[], Exception] = _too_big_to_commit,
+    ) -> None:
         self.ops: list[WriteOp] = []
         #: Whether the batch changes anything (holds an op other than a check).
         self.writes = False
+        #: Bytes of keys and values written; a key written twice counts twice.
+        self.size = 0
+        self._max_bytes = max_bytes
+        self._too_big = too_big
+
+    def _grow(self, size: int) -> None:
+        self.size += size
+        if self._max_bytes is not None and self.size > self._max_bytes:
+            raise self._too_big()
 
     def put(self, tree: TreeId, key: bytes, value: bytes) -> None:
+        self._grow(len(key) + len(value))
         self.ops.append(Put(tree, key, value))
         self.writes = True
 
     def delete(self, tree: TreeId, key: bytes) -> None:
+        self._grow(len(key))
         self.ops.append(Delete(tree, key))
         self.writes = True
 
@@ -106,15 +144,20 @@ class WriteBatch:
 class Snapshot(Protocol):
     """The database as of commit timestamp ``ts``.
 
-    In ``scan``, ``lo`` is inclusive and ``hi`` exclusive; ``None`` means
-    unbounded, and ``limit`` caps how many entries are returned (``None``:
-    all). Reading a released snapshot raises ``InvalidOperation``.
+    In ``scan`` and ``chunk``, ``lo`` is inclusive and ``hi`` exclusive;
+    ``None`` means unbounded. Reading a released snapshot raises
+    ``InvalidOperation``.
     """
 
     @property
     def ts(self) -> int: ...
 
     def get(self, tree: TreeId, key: bytes) -> bytes | None: ...
+
+    def get_many(self, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
+        """The values of the first ``keys``: all of them, or fewer once those
+        read hold ``CHUNK_BYTES``, but at least one."""
+        ...
 
     def scan(
         self,
@@ -124,9 +167,30 @@ class Snapshot(Protocol):
         *,
         reverse: bool = False,
         limit: int | None = None,
-    ) -> Iterator[tuple[bytes, bytes]]: ...
+    ) -> Iterator[Entry]:
+        """The entries in order, at most ``limit`` of them. It may read them
+        all at once: use it only where they are known to be few."""
+        ...
 
-    def count(self, tree: TreeId) -> int: ...
+    def chunk(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+    ) -> tuple[list[Entry], bytes | None]:
+        """The first entries, about ``limit`` of them, or fewer if they are
+        big (``CHUNK_BYTES``), and where the next chunk starts: pass that as
+        ``lo``, or as ``hi`` when ``reverse``. ``None`` means this was the
+        last one. A chunk can be empty without being the last."""
+        ...
+
+    def count(self, tree: TreeId, check: Callable[[], None] | None = None) -> int:
+        """Keys in ``tree``. A long count calls ``check`` now and then, which
+        may raise to stop it."""
+        ...
 
     @property
     def released(self) -> bool: ...
@@ -148,6 +212,9 @@ class Snapshot(Protocol):
 @runtime_checkable
 class StorageEngine(Protocol):
     name: str
+    #: A batch with more bytes than this cannot be committed (``None``: no
+    #: such limit). A smaller one may still be too big.
+    max_batch_bytes: int | None
 
     def snapshot(self) -> Snapshot:
         """Register a snapshot of the newest committed state."""

@@ -1,6 +1,7 @@
 """Pluggable storage engines."""
 
 from .base import (
+    CHUNK_BYTES,
     Check,
     Delete,
     DropTree,
@@ -14,6 +15,7 @@ from .base import (
 from .memory import MemoryEngine
 
 __all__ = [
+    "CHUNK_BYTES",
     "Check",
     "Delete",
     "DropTree",

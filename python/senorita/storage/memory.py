@@ -19,13 +19,13 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from itertools import islice
 from typing import Self
 
 from ..errors import InvalidOperation, TransactionExpired, ValidationError, WriteConflict
 from ._pmap import SortedMap
-from .base import Check, Delete, DropTree, Put, TreeId, WriteBatch
+from .base import Check, Delete, DropTree, Entry, Put, TreeId, WriteBatch
 
 __all__ = ["MemoryEngine"]
 
@@ -65,6 +65,10 @@ class _Snapshot:
         t = self._tree(tree)
         return None if t is None else t.get(key)
 
+    def get_many(self, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
+        t = self._tree(tree)
+        return [None] * len(keys) if t is None else list(map(t.get, keys))  # nothing is copied
+
     def scan(
         self,
         tree: TreeId,
@@ -73,15 +77,31 @@ class _Snapshot:
         *,
         reverse: bool = False,
         limit: int | None = None,
-    ) -> Iterator[tuple[bytes, bytes]]:
+    ) -> Iterator[Entry]:
         t = self._tree(tree)
         if t is None:
             return iter(())
         return islice(t.scan(lo, hi, reverse), limit)
 
-    def count(self, tree: TreeId) -> int:
+    def chunk(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+    ) -> tuple[list[Entry], bytes | None]:
+        # Nothing is copied, so big values need no limit of their own.
+        rows = list(self.scan(tree, lo, hi, reverse=reverse, limit=limit))
+        if len(rows) < limit:
+            return rows, None
+        last = rows[-1][0]
+        return rows, last if reverse else last + b"\x00"  # the smallest key after it
+
+    def count(self, tree: TreeId, check: Callable[[], None] | None = None) -> int:
         t = self._tree(tree)
-        return 0 if t is None else len(t)
+        return 0 if t is None else len(t)  # no walk, so nothing to check
 
     @property
     def released(self) -> bool:
@@ -112,6 +132,7 @@ class MemoryEngine:
     name = "memory"
 
     def __init__(self) -> None:
+        self.max_batch_bytes: int | None = None
         self._lock = threading.Lock()
         self._trees: dict[TreeId, SortedMap[bytes]] = {}
         self._ts = 0

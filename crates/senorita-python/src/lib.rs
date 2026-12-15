@@ -14,7 +14,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use senorita_core::Error;
-use senorita_core::engine::{Durability, Engine, EngineOptions, KeyRange, Op, Reader};
+use senorita_core::crypto::{Cipher, Cost, KeySource, Secret, Zeroizing};
+use senorita_core::engine::{Durability, Engine, EngineOptions, KeyOptions, KeyRange, Op, Reader};
 use senorita_core::pager::PagerOptions;
 use senorita_core::store::StoreOptions;
 use senorita_core::vfs::OsVfs;
@@ -39,8 +40,6 @@ fn crc32c(py: Python<'_>, data: Cow<'_, [u8]>, crc: u32) -> u32 {
     }
 }
 
-/// Longest pattern `Regex` accepts, in bytes.
-const MAX_PATTERN_LEN: usize = 4096;
 /// Memory a compiled pattern may use.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
@@ -59,12 +58,12 @@ struct PyRegex {
 #[pymethods]
 impl PyRegex {
     #[new]
-    #[pyo3(signature = (pattern, flags = ""))]
-    fn new(pattern: &str, flags: &str) -> PyResult<Self> {
-        if pattern.len() > MAX_PATTERN_LEN {
+    #[pyo3(signature = (pattern, flags = "", max_length = 4096))]
+    fn new(pattern: &str, flags: &str, max_length: usize) -> PyResult<Self> {
+        if pattern.len() > max_length {
             return Err(senorita_error(
                 "ResourceLimitExceeded",
-                format!("regex pattern longer than {MAX_PATTERN_LEN} bytes"),
+                format!("regex pattern longer than max_regex_length ({max_length} bytes)"),
             ));
         }
         let mut builder = regex::RegexBuilder::new(pattern);
@@ -75,24 +74,30 @@ impl PyRegex {
                 'm' => builder.multi_line(true),
                 's' => builder.dot_matches_new_line(true),
                 'x' => builder.ignore_whitespace(true),
-                other => {
+                _ => {
                     return Err(senorita_error(
                         "ValidationError",
-                        format!("unknown regex option {other:?}; use i, m, s or x"),
+                        "unknown regex option; use i, m, s or x".to_string(),
                     ));
                 }
             };
         }
         let inner = builder.build().map_err(|e| {
-            let detail = match e {
+            // The pattern may be a user's input, and errors get logged, so
+            // only say what is wrong with it. A syntax error quotes it first;
+            // its last line is the reason.
+            let reason = match &e {
                 regex::Error::CompiledTooBig(_) => "pattern too complex".to_string(),
-                other => other.to_string(),
+                other => other
+                    .to_string()
+                    .rsplit_once("\nerror: ")
+                    .map_or_else(|| "syntax error".to_string(), |(_, why)| why.to_string()),
             };
             senorita_error(
                 "ValidationError",
                 format!(
-                    "invalid or unsupported regex {pattern:?}: {detail}. Senorita matches in \
-                     linear time, so backreferences and look-around are not supported"
+                    "invalid or unsupported regex: {reason}. Senorita matches in linear time, \
+                     so backreferences and look-around are not supported"
                 ),
             )
         })?;
@@ -119,7 +124,7 @@ impl PyRegex {
     }
 
     fn __repr__(&self) -> String {
-        format!("Regex({:?}, {:?})", self.pattern, self.flags)
+        "Regex(...)".to_string() // the pattern may be a user's input
     }
 }
 
@@ -150,6 +155,7 @@ fn to_py(e: Error) -> PyErr {
                 .to_string(),
         ),
         Error::WriteConflict(m) => ("WriteConflict", m.clone()),
+        Error::Key(m) => ("EncryptionKeyError", m.clone()),
         Error::SnapshotTooOld(_) => ("InvalidOperation", e.to_string()),
         Error::Io(io) => match io.kind() {
             ErrorKind::WouldBlock => ("ClusterLockedError", io.to_string()),
@@ -220,6 +226,41 @@ fn parse_durability(name: &str) -> PyResult<Durability> {
     }
 }
 
+/// What opens a cluster, as Python sends it: the provider's name, and the
+/// passphrase or the key if it has one.
+fn key_source(provider: &str, secret: Option<&[u8]>) -> PyResult<KeySource> {
+    let missing = || senorita_error("EncryptionKeyError", format!("{provider} needs a secret"));
+    Ok(match provider {
+        "keyring" => KeySource::Account,
+        "passphrase" => KeySource::Passphrase {
+            text: secret.ok_or_else(missing)?.to_vec().into(),
+            cost: Cost::default(),
+        },
+        "env" => KeySource::Key(Secret::new(
+            secret.and_then(|s| s.try_into().ok()).ok_or_else(missing)?,
+        )),
+        other => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unknown key provider {other:?}"
+            )));
+        }
+    })
+}
+
+fn parse_cipher(name: &str) -> PyResult<Cipher> {
+    match name {
+        "auto" => Ok(Cipher::best()),
+        "aes-256-gcm" => Ok(Cipher::Aes256Gcm),
+        "xchacha20-poly1305" => Ok(Cipher::XChaCha20Poly1305),
+        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "unknown cipher {other:?}"
+        ))),
+    }
+}
+
+/// (provider, secret, recovery key, cipher).
+type RawKey = (String, Option<Vec<u8>>, Option<String>, String);
+
 fn small_limit(limit: Option<usize>) -> bool {
     limit.is_some_and(|n| n <= SMALL_READ)
 }
@@ -237,7 +278,7 @@ impl PyEngine {
     #[new]
     #[pyo3(signature = (
         path, *, create, page_size, cache_pages, wal_segment_size, checkpoint_wal_size, owner,
-        durability = "group", sync_interval = 0.1,
+        durability = "group", sync_interval = 0.1, encryption = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -251,6 +292,7 @@ impl PyEngine {
         owner: String,
         durability: &str,
         sync_interval: f64,
+        encryption: Option<RawKey>,
     ) -> PyResult<Self> {
         let durability = parse_durability(durability)?;
         let sync_interval = std::time::Duration::try_from_secs_f64(sync_interval)
@@ -275,8 +317,21 @@ impl PyEngine {
             durability,
             sync_interval,
         };
+        let key = encryption
+            .map(|(provider, secret, recovery, cipher)| {
+                let secret = secret.map(Zeroizing::new);
+                PyResult::Ok(KeyOptions {
+                    source: key_source(&provider, secret.as_ref().map(|s| s.as_slice()))?,
+                    recovery: recovery.map(Zeroizing::new),
+                    cipher: parse_cipher(&cipher)?,
+                })
+            })
+            .transpose()?;
         let engine = py
-            .detach(|| Engine::open(Arc::new(OsVfs::new()), &path, options, create, &owner))
+            .detach(|| {
+                let vfs = Arc::new(OsVfs::new());
+                Engine::open(vfs, &path, options, create, &owner, key.as_ref())
+            })
             .map_err(to_py)?;
         Ok(Self {
             inner: RwLock::new(Some(Arc::new(engine))),
@@ -328,18 +383,48 @@ impl PyEngine {
         bytes_list(py, rows)
     }
 
-    /// Several point reads at one timestamp; missing keys give None.
-    #[pyo3(signature = (tree, keys, ts = None))]
+    /// Like `scan`, stopping once the entries read hold `max_bytes` (at most
+    /// one entry more than that). Returns (entries, whether it stopped early).
+    #[pyo3(signature = (tree, lo, hi, reverse, limit, max_bytes, ts = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn chunk<'py>(
+        &self,
+        py: Python<'py>,
+        tree: u64,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        reverse: bool,
+        limit: usize,
+        max_bytes: usize,
+        ts: Option<u64>,
+    ) -> PyResult<(Bound<'py, PyList>, bool)> {
+        let engine = self.engine()?;
+        let (rows, more) = read(py, &engine, limit <= SMALL_READ, |r| {
+            r.chunk(tree, lo, hi, reverse, limit, max_bytes, ts)
+        })
+        .map_err(to_py)?;
+        Ok((bytes_list(py, rows)?, more))
+    }
+
+    /// Several point reads at one timestamp; missing keys give None. With
+    /// `max_bytes`, stops once the values hold that much, after at least one
+    /// key: the list is then shorter than `keys`.
+    #[pyo3(signature = (tree, keys, ts = None, max_bytes = None))]
     fn get_many<'py>(
         &self,
         py: Python<'py>,
         tree: u64,
         keys: Vec<Vec<u8>>,
         ts: Option<u64>,
+        max_bytes: Option<usize>,
     ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
         let engine = self.engine()?;
         let small = keys.len() <= SMALL_READ;
-        let values = read(py, &engine, small, |r| r.get_many(tree, &keys, ts)).map_err(to_py)?;
+        let max_bytes = max_bytes.unwrap_or(usize::MAX);
+        let values = read(py, &engine, small, |r| {
+            r.get_many(tree, &keys, max_bytes, ts)
+        })
+        .map_err(to_py)?;
         Ok(values
             .into_iter()
             .map(|v| v.map(|v| PyBytes::new(py, &v)))
@@ -373,6 +458,28 @@ impl PyEngine {
     fn count(&self, py: Python<'_>, tree: u64, ts: Option<u64>) -> PyResult<u64> {
         let engine = self.engine()?;
         py.detach(|| engine.count(tree, ts)).map_err(to_py)
+    }
+
+    /// Part of `count`: the keys from `start` on, until about `budget`
+    /// versions were examined. Returns (count, key to go on from, or None at
+    /// the end). Commits get their turn between two calls.
+    #[pyo3(signature = (tree, start, budget, ts = None))]
+    fn count_from<'py>(
+        &self,
+        py: Python<'py>,
+        tree: u64,
+        start: Option<&[u8]>,
+        budget: usize,
+        ts: Option<u64>,
+    ) -> PyResult<(u64, Option<Bound<'py, PyBytes>>)> {
+        let engine = self.engine()?;
+        let (count, next) = py
+            .detach(|| {
+                let reader = engine.next_reader();
+                reader.count_from(tree, start, budget, ts)
+            })
+            .map_err(to_py)?;
+        Ok((count, next.map(|key| PyBytes::new(py, &key))))
     }
 
     /// Register a snapshot at the newest visible commit: returns
@@ -441,6 +548,88 @@ impl PyEngine {
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
         let engine = self.engine()?;
         py.detach(|| engine.checkpoint()).map_err(to_py)
+    }
+
+    /// How the cluster is encrypted, or None if it is not.
+    fn encryption<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(info) = self.engine()?.encryption() else {
+            return Ok(None);
+        };
+        let out = PyDict::new(py);
+        let cipher = match info.cipher {
+            Cipher::Aes256Gcm => "aes-256-gcm",
+            Cipher::XChaCha20Poly1305 => "xchacha20-poly1305",
+        };
+        out.set_item("cipher", cipher)?;
+        out.set_item("key_provider", info.provider)?;
+        out.set_item("recovery_key", info.has_recovery_key)?;
+        out.set_item("data_key", info.data_key)?;
+        out.set_item("rotating", info.rotating)?;
+        Ok(Some(out))
+    }
+
+    /// Open the cluster with this provider from now on.
+    #[pyo3(signature = (provider, secret))]
+    fn set_key_source(
+        &self,
+        py: Python<'_>,
+        provider: &str,
+        secret: Option<&[u8]>,
+    ) -> PyResult<()> {
+        let (engine, source) = (self.engine()?, key_source(provider, secret)?);
+        py.detach(|| engine.set_key_source(&source)).map_err(to_py)
+    }
+
+    /// A new recovery key, as text.
+    fn create_recovery_key(&self, py: Python<'_>) -> PyResult<String> {
+        let engine = self.engine()?;
+        let key = py.detach(|| engine.create_recovery_key()).map_err(to_py)?;
+        Ok(key.to_string())
+    }
+
+    /// Replace the master key; returns a new recovery key if there was one.
+    #[pyo3(signature = (provider, secret))]
+    fn rotate_master_key(
+        &self,
+        py: Python<'_>,
+        provider: &str,
+        secret: Option<&[u8]>,
+    ) -> PyResult<Option<String>> {
+        let (engine, source) = (self.engine()?, key_source(provider, secret)?);
+        let key = py.detach(|| engine.rotate_master_key(&source));
+        Ok(key.map_err(to_py)?.map(|key| key.to_string()))
+    }
+
+    /// Write with a new data key from now on; `reencrypt_step` does the rest.
+    fn rotate_data_key(&self, py: Python<'_>) -> PyResult<()> {
+        let engine = self.engine()?;
+        py.detach(|| engine.rotate_data_key()).map_err(to_py)
+    }
+
+    /// Start to encrypt a plain cluster; `reencrypt_step` does the rest.
+    #[pyo3(signature = (provider, secret, cipher))]
+    fn enable_encryption(
+        &self,
+        py: Python<'_>,
+        provider: &str,
+        secret: Option<&[u8]>,
+        cipher: &str,
+    ) -> PyResult<()> {
+        let engine = self.engine()?;
+        let key = KeyOptions {
+            source: key_source(provider, secret)?,
+            recovery: None,
+            cipher: parse_cipher(cipher)?,
+        };
+        py.detach(|| engine.enable_encryption(&key)).map_err(to_py)
+    }
+
+    /// Write up to `budget` more pages with the active data key. Returns
+    /// (pages looked at, all pages, whether nothing needs an older key now).
+    fn reencrypt_step(&self, py: Python<'_>, budget: usize) -> PyResult<(u64, u64, bool)> {
+        let engine = self.engine()?;
+        let step = py.detach(|| engine.reencrypt_step(budget)).map_err(to_py)?;
+        Ok((step.done, step.total, step.finished))
     }
 
     /// Verify every tree; returns {tree: entry count}.

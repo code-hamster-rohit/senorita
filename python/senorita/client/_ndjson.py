@@ -22,7 +22,7 @@ from typing import IO, TYPE_CHECKING, Any
 from .. import ejson
 from ..codec import decode_record
 from ..errors import SenoritaError, ValidationError
-from ..query import compile_filter, literal
+from ..query import literal
 
 if TYPE_CHECKING:
     from .collection import Collection
@@ -67,7 +67,7 @@ def _reader(source: Target) -> Iterator[IO[str]]:
 
 def export_ndjson(coll: Collection, target: Target, filter: Any = None) -> int:
     """Write matching records as NDJSON in ``_id`` order; returns how many."""
-    pred = compile_filter(filter, naive=coll._naive)
+    pred = coll._compile_filter(filter)
     written = 0
     with _writer(target) as out:
         lo: bytes | None = None
@@ -76,16 +76,15 @@ def export_ndjson(coll: Collection, target: Target, filter: Any = None) -> int:
                 tree = coll._tree(snapshot)
                 if tree is None:
                     break
-                rows = list(snapshot.scan(tree, lo, None, limit=_EXPORT_CHUNK))
+                rows, lo = snapshot.chunk(tree, lo, None, limit=_EXPORT_CHUNK)
             for _, raw in rows:
                 doc = decode_record(raw)
                 if pred(doc):
                     out.write(ejson.dumps(doc))
                     out.write("\n")
                     written += 1
-            if len(rows) < _EXPORT_CHUNK:
+            if lo is None:
                 break
-            lo = rows[-1][0] + b"\x00"  # the smallest key after the last one
     return written
 
 
@@ -102,7 +101,7 @@ def import_ndjson(
         raise ValidationError("mode must be 'insert' or 'replace'")
     for name, value in (("batch_size", batch_size), ("start_line", start_line)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            raise ValidationError(f"{name} must be a positive int, got {value!r}")
+            raise ValidationError(f"{name} must be a positive int")
 
     counts = {"inserted": 0, "replaced": 0}
     batch: list[tuple[int, dict[str, Any]]] = []

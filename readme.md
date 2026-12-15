@@ -2,9 +2,9 @@
 
 > A modular, lightweight, secure NoSQL database library for Python. It **creates** local databases and **manages** them for their whole life. You can embed it in your application like SQLite or run it as a small server.
 
-**Status:** milestones **M0 to M3 are implemented**: the synchronous and `asyncio` APIs for cluster, database, collection and record, on two engines, with multi-record ACID transactions (snapshot isolation), group commit and a relaxed durability mode, secondary indexes, a query planner, aggregation, NDJSON import/export and [benchmarks](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
+**Status:** milestones **M0 to M4 are implemented**: the synchronous and `asyncio` APIs for cluster, database, collection and record, on two engines, with multi-record ACID transactions (snapshot isolation), group commit and a relaxed durability mode, secondary indexes, a query planner, aggregation, encryption at rest, protection against operator injection (see the [security guide](docs/security.md)), NDJSON import/export and [benchmarks](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
 
-> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). One write batch or transaction can touch at most `cache_size` worth of pages. A transaction lives at most `max_txn_duration` (60 s by default), and a cursor expires after `cursor_idle_timeout` (10 min by default) without being read. A durable commit waits for a disk sync, which commits from other threads share (group commit), so one thread's small writes go faster batched with `insert_many` or a transaction, or with `durability="relaxed"`. Queries run in Python, so they are several times slower than SQLite today, and the async API adds a thread hop to every operation, about 0.17 ms on the benchmark machine (see the benchmarks).
+> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). One write batch or transaction can touch at most `cache_size` worth of pages. A transaction lives at most `max_txn_duration` (60 s by default), and a cursor expires after `cursor_idle_timeout` (10 min by default) without being read. An operation that looks for records may run for `query_timeout` (30 s by default), and a sort may hold `sort_memory_limit` (100 MiB). A durable commit waits for a disk sync, which commits from other threads share (group commit), so one thread's small writes go faster batched with `insert_many` or a transaction, or with `durability="relaxed"`. Queries run in Python, so they are several times slower than SQLite today, and the async API adds a thread hop to every operation, about 0.17 ms on the benchmark machine (see the benchmarks).
 
 ### Development setup
 
@@ -70,7 +70,7 @@ When two goals conflict, the higher one wins. A fast database that loses data is
 | # | Goal | What it means in practice |
 |---|------|---------------------------|
 | 1 | **Correct and durable** | A committed write survives a process crash or power loss. Corruption is always detected and never silently ignored. |
-| 2 | **Secure by default** | Nothing is network-exposed, unauthenticated or unencrypted unless you explicitly opt out. |
+| 2 | **Secure by default** | Nothing is network-exposed or unauthenticated unless you explicitly opt out. Untrusted input cannot become a query operator. Encryption at rest is on when you configure a key, and a new cluster without one warns you. |
 | 3 | **Fast** | Matches or beats the best embedded engines **at equal durability settings**, with published and reproducible benchmarks. |
 | 4 | **Modular** | Storage engine, codec, auth provider, key provider and transport each sit behind an interface and can be swapped or extended with plugins. |
 | 5 | **Lightweight** | `pip install senorita`, no mandatory runtime dependencies besides the compiled core, and a cluster is just a directory you can copy (while it is closed). |
@@ -178,8 +178,10 @@ pip install "senorita[server]"  # extras for server mode (TLS, metrics endpoint)
 
 ```python
 import senorita
+from senorita import F
 
-# Creates ./data if missing (create=True), otherwise opens it.
+# Creates ./data if missing (create=True), otherwise opens it. It warns that the new
+# cluster is not encrypted: see "Encryption at rest" below, or pass encryption="none".
 with senorita.open("./data", create=True) as cluster:
     shop = cluster.database("shop")  # or cluster["shop"]; created on first write
     products = shop.collection("products")  # or shop["products"]
@@ -197,11 +199,7 @@ with senorita.open("./data", create=True) as cluster:
 
     # Read
     laptop = products.find_one({"name": "Laptop"})
-    cheap = (
-        products.find({"price": {"$lt": 100}}, projection={"name": 1, "price": 1})
-        .sort("price")
-        .limit(10)
-    )
+    cheap = products.find(F.price < 100, projection={"name": 1, "price": 1}).sort("price").limit(10)
     for record in cheap:
         print(record)
 
@@ -223,13 +221,38 @@ plan = products.find({"tags": "tech"}).sort("price", -1).explain()
 print(plan.winning_index, plan.keys_examined, plan.records_examined)
 ```
 
-### Pythonic query builder (same engine, no dict syntax)
+### Filters: `F`, dicts and outside input
+
+`F` writes a filter as a Python expression. A dict works too, and both run the same way.
 
 ```python
-from senorita import F
+from senorita import F, trusted
 
 products.find((F.price < 100) & F.tags.contains("tech")).sort(-F.price)
+products.find(F.status.in_(["new", "paid"]) & ~F.deleted_at.exists())
+products.find(F.items.elem_match((F.sku == "A1") & (F.qty > 1)))
+
+# As a dict. Operators in a dict need trusted().
+products.find({"price": trusted({"$lt": 100}), "tags": "tech"})
 ```
+
+Combine conditions with `&`, `|` and `~`, each side in parentheses. `and`, `or`, `not` and `1 < F.n < 5` raise an error, because Python would silently drop part of the condition.
+
+**Why operators need a mark.** Take `users.find_one({"name": name, "code": code})`, where a client sends both values. If the client sends `{"$ne": ""}` as the code, a database that reads it as an operator matches any code. Senorita refuses it: a plain dict is never read as operators unless your code says so.
+
+| Where the value goes | What to write |
+|---|---|
+| A plain filter, or any value compared with `F` | Nothing: `{"code": code}` and `F.code == code` are safe as they are |
+| An operator you wrote yourself | `F`, or `trusted({"$gt": 18})` around that one dict. A value inside it may still come from outside |
+| `$push`, `$addToSet` or `$pull` in an update | The same: `trusted({"$each": [...]})`. For a value from outside, `literal(value)` |
+| An aggregation expression such as `$addFields` | **Always `literal(value)`** for outside input: there, the text `"$code"` means the field `code` |
+
+This covers operators only, so check outside input as usual:
+
+- Validate types, for example with Pydantic. `None` matches records that do not have the field.
+- Don't let a client choose field names or sort keys, or send a whole filter or update.
+
+`strict_values = false` (section 14) accepts plain operator dicts everywhere, for example while moving code from MongoDB.
 
 ### Async API (same semantics as sync)
 
@@ -309,7 +332,18 @@ async with cluster.transaction() as txn:
     await txn["bank"]["accounts"].update_one({"_id": "alice"}, {"$inc": {"balance": -5}})
 ```
 
-### Security: encryption at rest, users and roles
+### Encryption at rest
+
+```python
+cluster = senorita.open("./data", create=True, encryption=senorita.Encryption("keyring"))
+print(cluster.encryption.create_recovery_key())  # once: write it down, keep it elsewhere
+```
+
+Everything is encrypted before it reaches the disk. With `"keyring"`, only the Windows account that created the cluster can open it, on the same machine. The recovery key opens it if either is lost. A passphrase or a key in an environment variable works too.
+
+An existing cluster is encrypted with `cluster.encryption.enable(...)`, and keys can be changed while it is in use. The [security guide](docs/security.md) helps you choose, and says what is not protected.
+
+### Users and roles (planned, M8+)
 
 ```python
 import os
@@ -318,7 +352,7 @@ import senorita
 cluster = senorita.open(
     "./secure-data",
     create=True,
-    encryption=senorita.Encryption(key_provider="keyring"),  # or "passphrase", "env", a KMS plugin
+    encryption=senorita.Encryption("keyring"),
     auth=senorita.Credentials("admin", os.environ["SENORITA_ADMIN_PASSWORD"]),
 )
 
@@ -414,13 +448,13 @@ Tiers: **MVP** is the first usable release, **v1.0** is industry-ready, **Later*
 
 | Level | Create | Read | Update | Delete | Tier |
 |---|---|---|---|---|---|
-| **Cluster** | `senorita.open(path, create=True)`, `senorita init` | `stats()`, `list_databases()`, `config` | `configure()`, `rotate_keys()`, `upgrade()` | `destroy()` (requires a confirmation token) | MVP |
+| **Cluster** | `senorita.open(path, create=True)`, `senorita init` | `stats()`, `list_databases()`, `config` | `configure()`, `encryption.rotate_data_key()`, `upgrade()` | `destroy()` (requires a confirmation token) | MVP |
 | **Database** | `cluster.database(name)`, `create_database(name, options)` | `list_collections()`, `stats()` | `rename()`, `set_quota()` | `drop_database(name)` | MVP |
 | **Collection** | `create_collection(name, validator=..., ttl=...)`, `create_index()` | `stats()`, `list_indexes()`, `options` | `rename()`, `modify(validator=...)` | `drop()`, `truncate()`, `drop_index()` | MVP |
 | **Record** | `insert_one`, `insert_many`, upsert | `find`, `find_one`, `count`, `distinct`, `aggregate` | `update_one`, `update_many`, `replace_one`, `find_one_and_update` | `delete_one`, `delete_many`, `find_one_and_delete` | MVP |
 | **Bulk** | `bulk_write([...])`: mixed operations in one round trip, ordered or unordered | | | | v1.0 |
 
-**Query operators (MVP):** comparison `$eq $ne $gt $gte $lt $lte $in $nin`; logical `$and $or $not $nor`; element `$exists $type`; array `$all $elemMatch $size`; `$regex` (linear-time engine, no ReDoS); dot notation for nested fields (`"address.city"`).
+**Query operators (MVP):** comparison `$eq $ne $gt $gte $lt $lte $in $nin`; logical `$and $or $not $nor`; element `$exists $type`; array `$all $elemMatch $size`; `$regex` (linear-time engine, no ReDoS); dot notation for nested fields (`"address.city"`). In a dict, operators on a field need `trusted()`; `F` writes them for you (section 5).
 
 **Update operators (MVP):** `$set $unset $inc $mul $min $max $rename $currentDate`, plus arrays `$push $pull $addToSet $pop` (with `$each`, `$slice`, `$position`).
 
@@ -562,7 +596,7 @@ The **VFS (virtual file system) layer** is small but essential. Every disk opera
 
 ### 7.2 On-disk layout
 
-> **M1 layout (implemented):** `data.sdb` (all pages: catalog, collections and a directory of trees), `wal/*.wal`, `LOCK` and `LOCK.owner`, plus an optional `senorita.toml`. The per-database files, keys and audit directories below are the target layout for later milestones.
+> **Layout today:** `data.sdb` (all pages: catalog, collections and a directory of trees), `wal/*.wal`, `LOCK` and `LOCK.owner`, plus an optional `senorita.toml`. An encrypted cluster also has `KEYS`, its keys in encrypted form, and a second copy, `KEYS.bak`. The per-database files, keys and audit directories below are the target layout for later milestones.
 
 ```
 data/                              one cluster
@@ -703,7 +737,7 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 
 **Pager**
 - A file is an array of fixed-size pages: 16 KiB by default, configurable from 4 to 64 KiB when the cluster is created. Larger pages mean a higher B+tree fan-out and better compression.
-- Page header: page id, page type, page LSN (the last WAL record that changed the page), checksum, and key id plus nonce when encryption is on.
+- Page header: page type, page LSN (the last WAL record that changed the page) and checksum. Every page keeps its last 48 bytes free for encryption: nonce, tag and key number (file format 3, M4).
 - The free list tracks free pages for reuse. Online compaction moves live pages toward the start of the file and truncates the tail.
 
 **Buffer pool**
@@ -725,7 +759,7 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 
 **WAL format**
 - Segments (64 MiB by default) are **preallocated**, so appends never change the file's size and a sync has little metadata to write. Each segment starts with a checksummed header that holds the LSN of its first record.
-- Record layout: `[u32 length][u32 crc32c][u64 LSN][u8 kind][payload]`. The LSN is a byte position in the whole log, so it keeps growing across segments.
+- Record layout: `[u32 length][u32 crc32c][u64 LSN][u8 kind][u32 data key][payload]`. The LSN is a byte position in the whole log, so it keeps growing across segments. With a data key other than 0, the payload is encrypted.
 - One WAL record holds the whole commit, so a commit is atomic.
 
 **What a commit record holds (M1):** the **full image of every page the transaction changed**, plus the pager's meta state (page count, free list, roots). Recovery copies the images back in order and never has to understand B+tree operations. Because every image is a whole page, a page torn during a checkpoint is simply overwritten with a good copy, so torn pages need no separate mechanism. Images are zero-run compressed, since slotted pages are often half empty. The cost is that small changes log whole pages; logging only changed bytes is a later optimisation.
@@ -844,18 +878,18 @@ Rules that keep it correct:
 
 **Pipeline:** parse → validate → normalise → plan → execute.
 
-1. **Parse and validate** the filter dict into a typed AST. Reject unknown operators, values of the wrong type, and too much nesting. A `$` key in a value position is an error unless the query is explicitly marked as trusted (see operator injection in section 8.12).
+1. **Parse and validate** the filter dict into a typed AST. Reject unknown operators, values of the wrong type, and too much nesting. A `$` key where a value could stand is an error unless the code wrote it with `F` or marked it with `trusted()` (see operator injection in section 8.12).
 2. **Normalise:** flatten nested `$and`, push `$not` inward, turn a one-element `$in` into `$eq`, and merge range conditions on the same field (`$gt: 5` plus `$lt: 10` become one range).
 3. **Plan:**
    - **v1, rule-based:** equality on a unique index, then equality on any index, then a range on an index, then an index that provides the requested sort, then a collection scan.
    - **v1.0, cost-based:** estimate rows from the index statistics. When estimates are close, *race* the top candidate plans for a few hundred steps and keep the one that produced results fastest (MongoDB uses the same approach).
    - **Plan cache:** keyed by query *shape*. Entries are invalidated when indexes change, and a plan is re-planned when it performs much worse than when it was cached.
 4. **Execute** with batch-at-a-time iterators (vectorised, about 1,000 records per batch, which spreads the per-call overhead). Operators: `IndexScan`, `CollScan`, `Fetch`, `Filter` (on raw bytes), `Project`, `Sort`, `TopK`, `Skip`, `Limit`, `Count`.
-   - **Sort** in memory up to `sort_memory_limit` (default 100 MiB), then spill to `tmp/` and run an external merge sort.
+   - **Sort** in memory up to `sort_memory_limit` (default 100 MiB); beyond that the query fails with a clear error. Spilling to `tmp/` with an external merge sort comes later.
    - **Covered queries:** when the index holds every field the query needs, skip `Fetch` entirely.
 5. **`explain()`** returns the plan tree, the winning and rejected plans, keys and records examined, time per stage, and whether the query spilled to disk.
 
-**Safety limits:** `max_time` per query (cancels cleanly), memory per sort or group, maximum `$in` list length, maximum regex length. Regex uses Rust's `regex` crate, which guarantees linear-time matching, so a malicious pattern cannot freeze the server (no ReDoS).
+**Safety limits (M4, implemented):** `query_timeout` per operation, or `timeout=` for one call, stops it cleanly, and a write has then written nothing. `sort_memory_limit` bounds what one sort, `$group`, `distinct` or `$lookup` result holds. `max_in_values` and `max_regex_length` bound lists and patterns. Reads come in chunks of about 4 MiB at most, so big records do not fill the memory. Regex uses Rust's `regex` crate, which guarantees linear-time matching, so a malicious pattern cannot freeze the server (no ReDoS).
 
 ### 8.11 Aggregation
 
@@ -896,7 +930,7 @@ User      = roles + authentication restrictions (allowed IPs, allowed auth metho
 - **No forgotten checks:** every public method declares its required action with a decorator (`@requires("insert")`). A test walks every public method of `Cluster`, `Database` and `Collection` and fails if any lacks a declaration.
 - **No privilege escalation:** you can grant only privileges you hold yourself. A `userAdmin` on `shop` can create users only with roles scoped to `shop`.
 - **Record-level security (Later):** a role can carry a filter such as `{"tenant_id": "$$user.tenant"}` that is ANDed into every query it runs, plus a list of fields to redact.
-- **Honest limit in embedded mode:** RBAC checks the API calls, but code in the same process, or any OS user who can read the files, can bypass it. Use OS permissions (the library creates the data directory owner-only: `0700` on POSIX, an owner-only ACL on Windows) and encryption at rest. For a real security boundary, use server mode.
+- **Honest limit in embedded mode:** RBAC checks the API calls, but code in the same process, or any OS user who can read the files, can bypass it. Use OS permissions (the library creates the data directory for its own account, administrators and the system only) and encryption at rest. For a real security boundary, use server mode.
 
 #### Network access: IP access list
 
@@ -923,31 +957,36 @@ deny  = ["10.13.0.0/16"]           # deny always wins over allow
 
 #### Encryption at rest
 
+> **Status (M4):** implemented, in `crates/senorita-core/src/crypto/` and between the buffer pool and the files. How to use it is in the [security guide](docs/security.md), and the details and reasons are in [docs/design/m4-security.md](docs/design/m4-security.md).
+
 **Key hierarchy (envelope encryption):**
 
 ```
-Master key (KEK)  <- from: OS keyring (Windows DPAPI / Credential Manager),
-                           passphrase + Argon2id KDF, environment variable, or a KMS plugin (AWS, Azure, GCP, Vault)
+Unlock key   from the Windows account (DPAPI), a passphrase (Argon2id) or an environment variable;
+             later also a KMS plugin. The recovery key, kept offline, is a second one
    |  wraps (encrypts)
    v
-Data keys (DEK)   one random 256-bit key per database (optionally per collection), stored wrapped in keys/
+Master key   random, 256 bits
+   |  wraps
+   v
+Data keys    random, 256 bits, numbered. One per cluster today, one per database later
    |  encrypt
    v
-Pages, WAL records, temp spill files, backups
+Pages and WAL records (later also temp spill files and backups)
 ```
 
 - **Cipher:** authenticated encryption (AEAD) only, so tampering is detected, not just hidden.
-  - **AES-256-GCM** by default on CPUs with AES instructions (x86 AES-NI, ARMv8 crypto). It is the fastest option there.
-  - **XChaCha20-Poly1305** otherwise. Its 192-bit random nonces make nonce reuse practically impossible.
-- **Nonces for AES-GCM:** do not use random 96-bit nonces for pages. Pages are rewritten constantly, and NIST caps random nonces at 2^32 encryptions per key. Use a counter: reserve counter ranges durably in the meta page before using them, and after a crash skip the whole reserved range. A nonce is then never reused, even across crashes. Rotate data keys long before any limit.
-- **Bind ciphertext to its location:** pass `(cluster_id, file_id, page_id, page_lsn)` as associated data. An attacker who swaps or copies encrypted pages between positions then gets an authentication failure instead of silently wrong data.
+  - **AES-256-GCM** by default on CPUs with AES instructions. It is the fastest option there.
+  - **XChaCha20-Poly1305** otherwise.
+- **Nonces are random and 192 bits long,** so a repeat is practically impossible. AES-GCM itself takes 96 bits, too few to choose at random for pages that are rewritten constantly, so half of each nonce first derives a key of its own (the published XAES-256-GCM construction). The first plan was a counter. Restoring an old copy of the folder would restore the counter too, and the same nonce would be used twice, which breaks AES-GCM.
+- **Bind ciphertext to its location:** the cluster id, the key number, and the page id or the record's LSN are authenticated with it. An encrypted page or record moved elsewhere is refused. Putting back an older version at the same place is not noticed: that needs a trusted counter outside the folder.
 - **Key rotation:**
-  - Rotating the master key only re-wraps the data keys: milliseconds, no data rewrite.
-  - Rotating a data key re-encrypts pages in the background. Each page header stores its key id, so old and new keys coexist until the rotation finishes.
-- **What stays in plaintext:** the `CLUSTER` header (format version, cluster id, KDF parameters and salt) and the *wrapped* keys. Nothing else.
-- **Keys in memory:** keys live only inside the Rust core, in buffers that are locked against swapping where the OS allows it and zeroed on drop (`zeroize`). Python never sees a raw data key. Accept passphrases as `bytearray`, so they can be wiped, rather than `str`.
-- **Losing the master key means losing the data.** `senorita init` shows a one-time **recovery key** and asks the user to store it offline (the same idea as BitLocker). Document key escrow for organisations.
-- **Libraries:** use audited implementations (RustCrypto `aes-gcm` and `chacha20poly1305`, or `aws-lc-rs`) and the `cryptography` package on the Python side. Never implement crypto primitives yourself.
+  - Rotating the master key only re-wraps the data keys: no data is rewritten.
+  - Rotating a data key re-encrypts every page while the cluster is in use. Each page stores its key number, so old and new keys coexist until the rotation finishes. A crash in between loses nothing, and the next open goes on.
+- **What stays in plaintext:** sizes and positions of pages and log records, key numbers, and the structure of `KEYS`. Nothing of the data.
+- **Keys in memory:** keys live only inside the Rust core, in buffers that are locked against swapping where Windows allows it and wiped on drop (`zeroize`). Python only passes a passphrase on, and a function can supply it when it is needed, because Python cannot wipe a `str`.
+- **Losing the key means losing the data.** A **recovery key**, shown once and kept offline, opens the cluster as well. A cluster that only one Windows account can open warns at every open until it has one.
+- **Libraries:** the RustCrypto crates, checked against published test vectors. Never implement crypto primitives yourself.
 
 #### Audit log
 
@@ -960,11 +999,14 @@ Pages, WAL records, temp spill files, backups
 
 - **No code execution:** no `pickle`, `eval`, `exec`, `$where` or server-side scripts anywhere.
 - **Operator injection:** this is the NoSQL version of SQL injection. Given `find({"user": name, "password": pw})`, an attacker sends `pw = {"$ne": ""}` and logs in without a password. Defences:
-  1. With a strict-values setting, dicts that contain `$` keys are refused in value positions.
-  2. `senorita.literal(value)` marks a value as plain data.
+  1. With `strict_values`, the default, a plain dict with `$` keys is refused wherever a value could stand. Code that means an operator writes it with `F` or marks it with `trusted()` (section 5).
+  2. `senorita.literal(value)` marks a value as plain data. Aggregation expressions need it for outside input: `"$name"` is a field there, so strict mode cannot help.
   3. Typed models (Pydantic, msgspec) reject a dict where a string is expected.
+
+  > **Status (M4):** implemented. `tests/test_injection.py` sends attacks through every method that takes a filter or an update, and fails if a new method is not covered.
 - **Resource limits:** maximum record size, nesting depth, `$in` length, regex length, query time, result batch size, connections and request size. Every limit has a safe default.
 - **File safety:** create directories and files owner-only, warn when the data directory is world-writable, and refuse to follow symlinks out of the data directory.
+- **Data in errors (M4, implemented):** messages name collections, fields, operators and types, never a stored or queried value, because applications log them. `DuplicateKeyError.key` holds the value for code that needs it.
 - **Secrets:** never log passwords, keys or tokens. Connection strings are redacted in logs and exception messages (`senorita://alice:****@host`).
 - **Supply chain:** keep dependencies minimal and pinned for builds, and run `pip-audit`, `cargo audit` and `cargo deny` in CI. Publish with PyPI Trusted Publishing and attestations (PEP 740), plus an SBOM with each release.
 - **Fuzzing:** fuzz everything that parses untrusted bytes: the record decoder, the query parser, the wire protocol and the file-format reader (section 11).
@@ -1202,12 +1244,12 @@ The problems this project will hit, and how to solve each one.
 | Challenge | Why it happens | Solution |
 |---|---|---|
 | RBAC can be bypassed in embedded mode | Code in the same process can read the files directly | Be explicit about it; OS permissions, encryption at rest, server mode for real isolation |
-| NoSQL operator injection | User input arrives as a dict such as `{"$ne": ""}` | Strict value mode, `literal()`, typed models; never build queries from untrusted dicts |
+| NoSQL operator injection | User input arrives as a dict such as `{"$ne": ""}` | Strict values by default, `F`, `trusted()` and `literal()`, typed models; never accept a whole filter from outside |
 | Brute-force logins | Password guessing over the network | Argon2id, backoff and lockout, rate limits, audit alerts |
-| Nonce reuse destroys AES-GCM | Pages are rewritten very often | Counter-based nonces reserved durably, or XChaCha20-Poly1305 |
-| Page swap or replay attacks | An attacker moves encrypted pages around | Location and LSN as associated data; later, a Merkle root to detect rollback |
-| Key loss means data loss | Users lose passphrases | A one-time recovery key, key escrow guidance, master-key rotation without re-encrypting data |
-| Secrets linger in Python memory | `str` is immutable and cannot be wiped | Keys only in Rust (`zeroize`, locked memory); passphrases as `bytearray` |
+| Nonce reuse destroys AES-GCM | Pages are rewritten very often, and a restored folder would restore a counter | Random 192-bit nonces: the XAES-256-GCM construction, or XChaCha20-Poly1305 |
+| Page swap or replay attacks | An attacker moves encrypted pages around, or puts old ones back | Cluster, key number and location as associated data; detecting old ones needs a trusted counter outside the folder (Later) |
+| Key loss means data loss | Users lose passphrases, machines and accounts | A recovery key, a warning until there is one, two copies of the key file, and new keys without re-encrypting data |
+| Secrets linger in Python memory | `str` is immutable and cannot be wiped | Keys only in Rust (`zeroize`, locked memory); a function can supply the passphrase when it is needed |
 | "Right to be forgotten" | Deleted data lingers in old versions, the WAL and backups | Vacuum plus WAL recycling; crypto-shredding with per-database or per-collection keys |
 | IP filter bypass | IPv4-mapped IPv6 addresses, spoofed proxy headers | Normalise addresses; PROXY protocol only from trusted proxies |
 | ReDoS and other query-based denial of service | Malicious regexes and huge `$in` lists | Linear-time regex engine, limits on query size and time |
@@ -1316,10 +1358,10 @@ On 2026-12-14 the order after M3 changed to put the embedded library first: secu
 | **M1: Durable embedded engine** | VFS, pager, buffer pool, B+tree, redo WAL, group commit, checkpoints, recovery, checksums, file lock, format versioning (or the LMDB fast track from section 8.1) | 10,000 random-kill crash tests with zero lost acknowledged commits; fault-injection suite green |
 | **M2: Queries and indexes** | Filter and update operators, projection, sort, limit, keyset cursors, secondary, compound and unique indexes, rule-based planner, `explain()`, core aggregation stages, NDJSON import and export | Query-semantics suite (and optional MongoDB differential tests) green; first benchmark baseline published |
 | **M3: Transactions, MVCC, async** | Snapshot isolation, OCC, commit sequencer, vacuum, metadata locks, `run_transaction`, the full async API, cancellation safety, backpressure | Concurrent model tests and stress tests show no anomalies; async suite clean in asyncio debug mode |
-| **M4: Security for embedded apps** | Operator-injection protection; encryption at rest (pages, WAL, temp files, backups) with envelope keys from the Windows keyring, a passphrase or an environment variable, and key rotation; resource limits; secret redaction in logs and errors | Injection test suite green; crash, recovery and model tests pass with encryption on; fuzzing clean for an agreed number of CPU-hours; an external security review done |
-| **M5: Reliability and operations** | Online and incremental backup with verification, restore, point-in-time recovery, `check`, `repair` and `salvage`, compaction, TTL collections, read-only degradation on disk full or corruption, background scrubbing, migrations, observability (metrics, structured and slow-query logs) and deployment checks (`doctor`), all as Python APIs | Automated restore drills in CI; repair and salvage recover data in damaged-file tests; soak test passes |
+| **M4: Security for embedded apps** | Operator-injection protection; encryption at rest (pages and WAL) with envelope keys from the Windows keyring, a passphrase or an environment variable, and key rotation; resource limits; secret redaction in logs and errors | Injection test suite green; crash, recovery and model tests pass with encryption on; no stored or queried value appears in an error message. Design: [docs/design/m4-security.md](docs/design/m4-security.md) |
+| **M5: Reliability and operations** | Online and incremental backup with verification, restore, point-in-time recovery, `check`, `repair` and `salvage`, compaction, TTL collections, read-only degradation on disk full or corruption, background scrubbing, migrations, observability (metrics, structured and slow-query logs) and deployment checks (`doctor`), all as Python APIs. Backups of an encrypted cluster are encrypted | Automated restore drills in CI; repair and salvage recover data in damaged-file tests; soak test passes |
 | **M6: Speed** | Per-record work in Rust (decoding, filters, projection), fast paths for `_id` reads and other simple operations, cached and cost-based query plans, smaller WAL records (changed bytes instead of whole pages), the async API's faster path without a thread hop per operation (section 8.8), allocator and PGO builds | The section 9.4 targets met; benchmarks against SQLite and MongoDB at equal durability published |
-| **M7: v1.0** | Complete docs, including a FastAPI integration guide; API and file-format freeze with an upgrade path; semantic versioning and a long-term-support policy; signed Windows wheels | Every "industry-ready" box in section 1 is checked |
+| **M7: v1.0** | Complete docs, including a FastAPI integration guide; API and file-format freeze with an upgrade path; semantic versioning and a long-term-support policy; signed Windows wheels; a long fuzzing run over every parser of untrusted bytes, once the formats are final; then a full review and new benchmarks, the cost of encryption included | Every "industry-ready" box in section 1 is checked; fuzzing clean for the agreed time |
 | **M8+: Later** | Server mode (wire protocol, TLS 1.3, sessions, IP access list, rate limits, a connection-pooling client, `/metrics`, `/health` and `/ready`), users (Argon2id) and roles (RBAC), the audit log, and the `senorita` CLI and shell; then the LSM engine, `serializable` isolation, ODM extras, full-text search, vector search, change streams, replication and Raft failover, record-level security, client-side field encryption, and drivers for other languages | Each feature ships with its own design record (ADR) and test plan; server mode also needs protocol fuzzing, a load test that reaches the targets and a completed hardening checklist |
 
 ---
@@ -1354,8 +1396,10 @@ lock_timeout = "5s"
 max_record_size = "16MiB"
 max_nesting_depth = 100
 cursor_idle_timeout = "10m"      # a cursor unread this long expires
-query_timeout = "30s"
-sort_memory_limit = "100MiB"
+query_timeout = "30s"            # time one operation may run; inf turns it off
+sort_memory_limit = "100MiB"     # held by one sort, $group, distinct or $lookup result
+max_in_values = 100000           # values in one $in, $nin or $all
+max_regex_length = 4096          # bytes
 max_concurrent_ops = 1024
 
 [data]
@@ -1363,9 +1407,9 @@ naive_datetime = "reject"        # "reject" | "utc": how datetimes without a tim
 
 [security]
 auth = true                      # always on in server mode
-strict_values = true             # refuse "$" operators in value positions
-encryption = "auto"              # "none" | "auto" | "aes-256-gcm" | "xchacha20-poly1305"
-key_provider = "keyring"         # "keyring" | "passphrase" | "env" | "kms:<plugin>"
+strict_values = true             # refuse operators in plain dicts; code uses F or trusted()
+encryption = "auto"              # "none" | "auto" (on when a key provider is set) | "aes-256-gcm" | "xchacha20-poly1305"
+# key_provider = "keyring"       # unset by default; "keyring" | "env" (SENORITA_MASTER_KEY). A passphrase is given in code
 password_hash = "argon2id"
 
 [audit]
@@ -1404,6 +1448,7 @@ Every exception carries a stable numeric `.code` (identical over the wire) and a
 ```
 SenoritaError
 |-- ConfigurationError
+|   `-- EncryptionKeyError                  the key is wrong or missing; the files may be fine
 |-- InvalidOperation                        closed cluster, cursor changed after iteration started
 |-- NetworkError
 |   |-- OperationTimeout                   retryable
@@ -1442,7 +1487,9 @@ SenoritaError
 
 **Security policy**
 
-Report vulnerabilities privately as described in `SECURITY.md` (a private security advisory or a dedicated email address), never in a public issue. The policy should include acknowledgement and fix-time targets, a supported-versions table and coordinated disclosure through CVEs.
+**No independent review:** Senorita has not been reviewed by outside security experts. Its security features are described and tested openly, but you decide, at your own discretion, whether they are enough for your data.
+
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md), never in a public issue. Before v1.0 the policy also needs acknowledgement and fix-time targets, a supported-versions table and coordinated disclosure through CVEs.
 
 **License**
 

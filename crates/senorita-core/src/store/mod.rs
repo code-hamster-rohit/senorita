@@ -18,11 +18,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::crypto::KeyRing;
 use crate::error::{Error, Result};
 use crate::pager::{Lsn, MetaState, PageId, PageImages, Pager, PagerOptions, ROOT_SLOTS};
 use crate::vfs::Vfs;
-use crate::wal::{KIND_COMMIT, Record, Wal, WalLog, WalOptions, WalRecovery, record_end};
+use crate::wal::{KIND_COMMIT, Record, Wal, WalLog, WalOptions, WalRecovery};
 
+/// The same tests again, on encrypted files.
+#[cfg(test)]
+#[path = "tests.rs"]
+mod encrypted_tests;
 #[cfg(test)]
 mod tests;
 
@@ -50,14 +55,23 @@ pub struct Store {
 
 impl Store {
     /// Create a new store in `dir` (created if needed; must not hold a store).
-    pub fn create(vfs: Arc<dyn Vfs>, dir: &Path, options: StoreOptions) -> Result<Self> {
+    /// `keys` encrypts its pages and its log.
+    pub fn create(
+        vfs: Arc<dyn Vfs>,
+        dir: &Path,
+        options: StoreOptions,
+        keys: Arc<KeyRing>,
+    ) -> Result<Self> {
         vfs.create_dir_all(dir)?;
-        let pager = Pager::create(vfs.as_ref(), &dir.join(DATA_FILE), options.pager)?;
+        let data = dir.join(DATA_FILE);
+        let ring = Arc::clone(&keys);
+        let pager = Pager::create_with_keys(vfs.as_ref(), &data, options.pager, ring)?;
         let wal = Arc::new(Wal::create(
             Arc::clone(&vfs),
             &dir.join(WAL_DIR),
             options.wal,
             0,
+            keys,
         )?);
         vfs.sync_dir(dir)?;
         Ok(Self::assemble(pager, wal, dir))
@@ -65,14 +79,22 @@ impl Store {
 
     /// Open an existing store, replaying the WAL from the last checkpoint and
     /// then checkpointing, so the store starts clean.
-    pub fn open(vfs: Arc<dyn Vfs>, dir: &Path, options: StoreOptions) -> Result<(Self, Recovery)> {
-        let pager = Pager::open(vfs.as_ref(), &dir.join(DATA_FILE), options.pager)?;
+    pub fn open(
+        vfs: Arc<dyn Vfs>,
+        dir: &Path,
+        options: StoreOptions,
+        keys: Arc<KeyRing>,
+    ) -> Result<(Self, Recovery)> {
+        let data = dir.join(DATA_FILE);
+        let ring = Arc::clone(&keys);
+        let pager = Pager::open_with_keys(vfs.as_ref(), &data, options.pager, ring)?;
         let from = pager.checkpoint_lsn();
         let (wal, report) = Wal::recover(
             Arc::clone(&vfs),
             &dir.join(WAL_DIR),
             options.wal,
             from,
+            keys,
             |record| apply_commit(&pager, &record),
         )?;
         let store = Self::assemble(pager, Arc::new(wal), dir);
@@ -160,13 +182,12 @@ impl WriteTxn<'_> {
         let pager = &self.store.pager;
         let result = pager.batch_images().and_then(|(meta, images)| {
             let payload = encode_commit(&meta, &images, pager.page_size())?;
-            let lsn = self.store.wal.append(KIND_COMMIT, &payload)?;
-            Ok((lsn, record_end(lsn, payload.len())))
+            self.store.wal.append(KIND_COMMIT, &payload)
         });
         match result {
-            Ok((lsn, end)) => {
-                pager.end_batch(Some(lsn));
-                Ok(end)
+            Ok(record) => {
+                pager.end_batch(Some(record.lsn));
+                Ok(record.end)
             }
             Err(e) => {
                 pager.end_batch(None);
