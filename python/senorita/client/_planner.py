@@ -630,7 +630,9 @@ def execute(
     ``after`` (keyset pagination) keeps only records whose (sort key, primary
     key) comes after it; ``sort_fields`` must be set when it is given.
     """
-    stats = stats if stats is not None else explain_of(plan)
+    stats = stats if stats is not None else explain_of(plan, sort_fields)
+    if budget.stats is None:
+        budget.stats = stats
     key = compile_sort(sort_fields) if sort_fields else None
     if after is None:
 

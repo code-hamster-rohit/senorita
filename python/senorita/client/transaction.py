@@ -23,6 +23,7 @@ the other writes can both commit. ``serializable`` isolation comes later.
 
 from __future__ import annotations
 
+import datetime as _dt
 import random
 import threading
 import time
@@ -87,6 +88,10 @@ class Context(Protocol):
 
     @property
     def in_transaction(self) -> bool: ...
+
+    def now(self) -> _dt.datetime:
+        """The time by which records expire."""
+        ...
 
     def read(self) -> Snapshot:
         """A view to read from; use it in a ``with`` block."""
@@ -171,6 +176,9 @@ class AutoCommit:
     def __init__(self, cluster: Cluster) -> None:
         self._cluster = cluster
 
+    def now(self) -> _dt.datetime:
+        return _dt.datetime.now(_dt.UTC)
+
     def read(self) -> Snapshot:
         return self._cluster._snapshot()
 
@@ -200,8 +208,7 @@ class AutoCommit:
             batch = WriteBatch(self._cluster._engine.max_batch_bytes)
             result = op(view, batch)
             if batch.writes:
-                self._cluster._engine.commit(batch, view.ts)
-                self._cluster._commits += 1
+                self._cluster._commit(batch, view.ts)
             return result
 
 
@@ -390,6 +397,7 @@ class Transaction:
         self._cluster = cluster
         self._snapshot = cluster._snapshot("transaction")
         self._started = time.monotonic()
+        self._now = _dt.datetime.now(_dt.UTC)
         self._writes: dict[TreeId, _TreeWrites] = {}
         self._checks: dict[tuple[TreeId, bytes], None] = {}
         self._size = 0
@@ -437,10 +445,9 @@ class Transaction:
                 gate = self._cluster._gate
                 gate.enter_shared()
                 try:
-                    self._cluster._engine.commit(batch, self._snapshot.ts)
+                    self._cluster._commit(batch, self._snapshot.ts)
                 finally:
                     gate.exit_shared()
-                self._cluster._commits += 1
             self._finish("committed")
         except BaseException:
             self._finish("rolled back")
@@ -474,6 +481,10 @@ class Transaction:
         return f"<Transaction {self._state} at ts {self._snapshot.ts}>"
 
     # --- the context protocol -----------------------------------------------------------
+
+    def now(self) -> _dt.datetime:
+        """When the transaction began: what it sees does not expire under it."""
+        return self._now
 
     def read(self) -> _TxnView:
         """A frozen view: later writes of the transaction do not change it."""

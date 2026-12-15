@@ -104,6 +104,10 @@ class Encryption:
                 f"variable is the name of an environment variable, such as {KEY_VARIABLE}"
             )
 
+    def _raw(self) -> tuple[str, bytes | None, str | None, str]:
+        """All that the engine wants to know."""
+        return self.key_provider, self._secret(), self.recovery_key, self.cipher
+
     def _secret(self) -> bytes | None:
         """What the engine needs from here to find the key. Read when it is
         needed, so a function or a variable can change its answer."""

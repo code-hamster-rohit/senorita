@@ -32,6 +32,7 @@ class AggregationCursor(Results):
         self, collection: Collection, pipeline: Any, hint: str | None, budget: Budget
     ) -> None:
         super().__init__(collection, budget)
+        self._pipeline = pipeline
         push, rest = split_pipeline(pipeline)
         config = collection.database.cluster.config
         self._stages = compile_stages(rest, config, budget, self._lookup)
@@ -58,7 +59,22 @@ class AggregationCursor(Results):
             docs.append(doc)
         return docs
 
+    _kind = "aggregate"
+
+    def _details(self) -> dict[str, Any]:
+        return {"pipeline": list(self._pipeline)}
+
     def _execute(self) -> Generator[Doc]:
+        error = None
+        try:
+            yield from self._run()
+        except Exception as exc:
+            error = exc
+            raise
+        finally:
+            self._finished(error)
+
+    def _run(self) -> Generator[Doc]:
         docs = self._find._resume()
         for name, stage in self._stages:
             docs = stage(docs)

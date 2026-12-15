@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from ..errors import AlreadyExistsError, CollectionNotFound, DatabaseNotFound, shown
 from ..names import validate_collection_name, validate_database_name
 from ..storage import Snapshot, WriteBatch
 from . import _catalog
+from . import migrations as _migrations
 from .collection import Collection
+from .migrations import AppliedMigration, Migration
 
 if TYPE_CHECKING:
     from .cluster import Cluster
@@ -98,6 +101,11 @@ class Database:
             for coll in _catalog.list_colls(view, self._name):
                 _catalog.delete_coll(batch, self._name, coll["name"])
                 _catalog.put_coll(batch, new_name, coll["name"], coll)
+            for done in _catalog.list_migrations(view, self._name):
+                _catalog.delete_migration(batch, self._name, done["version"])
+                _catalog.put_migration(
+                    batch, new_name, done["version"], done["name"], done["applied"]
+                )
             _catalog.delete_db(batch, self._name)
             _catalog.put_db(batch, new_name, meta)
 
@@ -118,6 +126,20 @@ class Database:
 
         self._ctx.write(op)
         return Collection(self, new)
+
+    def migrate(self, migrations: Sequence[Migration]) -> list[AppliedMigration]:
+        """Apply the ``migrations`` that this database has not had yet, by version,
+        and return those (see :class:`~senorita.Migration`).
+
+        Pass the whole list at every start of the program. If one that was
+        applied is missing or has another name, this raises
+        ``InvalidOperation`` and changes nothing.
+        """
+        return _migrations.migrate(self, migrations)
+
+    def migrations(self) -> list[AppliedMigration]:
+        """The migrations that were applied, by version."""
+        return _migrations.applied(self)
 
     def stats(self) -> dict[str, Any]:
         with self._ctx.read() as view:

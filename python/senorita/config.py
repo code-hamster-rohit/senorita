@@ -31,8 +31,17 @@ _SIZE_FIELDS = (
     "checkpoint_wal_size",
     "max_write_set",
     "sort_memory_limit",
+    "min_free_space",
 )
-_DURATION_FIELDS = ("max_txn_duration", "cursor_idle_timeout", "sync_interval", "query_timeout")
+_DURATION_FIELDS = (
+    "max_txn_duration",
+    "cursor_idle_timeout",
+    "sync_interval",
+    "query_timeout",
+    "checkpoint_interval",
+    "scrub_interval",
+    "slow_query_threshold",
+)
 _POSITIVE_FIELDS = (
     "max_concurrent_ops",
     "sort_memory_limit",
@@ -75,12 +84,12 @@ def parse_size(value: int | str) -> int:
     raise ConfigurationError(f"invalid size {value!r}; use e.g. 16MiB, 512KB or 1024")
 
 
-_DURATION_RE = re.compile(r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h)?\s*", re.IGNORECASE)
-_SECONDS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
+_DURATION_RE = re.compile(r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?\s*", re.IGNORECASE)
+_SECONDS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
 def parse_duration(value: float | str) -> float:
-    """Parse ``60s``, ``5m``, ``500ms``, ``1h``, ``inf`` or a number of seconds."""
+    """Parse ``60s``, ``5m``, ``500ms``, ``1h``, ``7d``, ``inf`` or a number of seconds."""
     if isinstance(value, bool):
         raise ConfigurationError(f"invalid duration {value!r}")
     if isinstance(value, (int, float)):
@@ -122,13 +131,20 @@ def _parse_str(value: Any) -> str:
     return value
 
 
+def _parse_path(value: Any) -> str | None:
+    return _parse_str(value) or None  # an empty text switches it off
+
+
 # (section, key) in senorita.toml -> (Config field, parser)
 _SCHEMA: dict[tuple[str, str], tuple[str, Callable[[Any], Any]]] = {
     ("storage", "engine"): ("engine", _parse_str),
     ("storage", "page_size"): ("page_size", parse_size),
     ("storage", "cache_size"): ("cache_size", parse_size),
+    ("storage", "min_free_space"): ("min_free_space", parse_size),
+    ("storage", "scrub_interval"): ("scrub_interval", parse_duration),
     ("durability", "wal_segment_size"): ("wal_segment_size", parse_size),
     ("durability", "checkpoint_wal_size"): ("checkpoint_wal_size", parse_size),
+    ("durability", "checkpoint_interval"): ("checkpoint_interval", parse_duration),
     ("durability", "mode"): ("durability", _parse_str),
     ("durability", "sync_interval"): ("sync_interval", parse_duration),
     ("transactions", "max_write_set"): ("max_write_set", parse_size),
@@ -145,6 +161,9 @@ _SCHEMA: dict[tuple[str, str], tuple[str, Callable[[Any], Any]]] = {
     ("security", "strict_values"): ("strict_values", _parse_bool),
     ("security", "encryption"): ("encryption", _parse_str),
     ("security", "key_provider"): ("key_provider", _parse_str),
+    ("backup", "wal_archive"): ("wal_archive", _parse_path),
+    ("observability", "slow_query_threshold"): ("slow_query_threshold", parse_duration),
+    ("observability", "redact_literals"): ("redact_literals", _parse_bool),
 }
 
 
@@ -160,6 +179,16 @@ class Config:
     wal_segment_size: int = 64 * 2**20
     #: Checkpoint automatically once the WAL holds this much.
     checkpoint_wal_size: int = 2**30
+    #: ...or this many seconds after the last one, if something was written. The
+    #: less log there is, the faster a cluster opens after a crash. Commits wait
+    #: while a checkpoint writes what changed.
+    checkpoint_interval: float = 300.0
+    #: With less than this much left on the disk, the cluster is read-only until
+    #: there is room again, so that a checkpoint still fits. 0: never mind.
+    min_free_space: int = 256 * 2**20
+    #: Seconds in which every page is read from the disk once, to find damage
+    #: before the last good backup is gone. ``inf``: never.
+    scrub_interval: float = 7 * 86400.0
     #: When a commit returns: ``"group"`` once it is durable (concurrent
     #: commits share syncs), ``"relaxed"`` as soon as it is written, with the
     #: log synced in the background every ``sync_interval``. Relaxed commits
@@ -205,6 +234,15 @@ class Config:
     #: ``"env"`` (``SENORITA_MASTER_KEY``). ``senorita.Encryption`` in code offers
     #: more, and wins.
     key_provider: str | None = None
+    #: A folder, best on another disk, that gets a copy of the log about every
+    #: half second. With it and a backup, ``senorita.restore(until=...)`` can go
+    #: back to any moment.
+    wal_archive: str | None = None
+    #: Operations that take at least this many seconds are logged
+    #: (``senorita.slow``). ``inf``: none.
+    slow_query_threshold: float = 0.1
+    #: Show fields and operators there, but no values. ``False`` shows those too.
+    redact_literals: bool = True
 
     def __post_init__(self) -> None:
         if self.engine not in ENGINES:
@@ -251,8 +289,11 @@ class Config:
             )
         if self.naive_datetime not in _NAIVE_POLICIES:
             raise ConfigurationError(f"naive_datetime must be one of {_NAIVE_POLICIES}")
-        if not isinstance(self.strict_values, bool):  # "false" would count as true
-            raise ConfigurationError("strict_values must be True or False")
+        for name in ("strict_values", "redact_literals"):
+            if not isinstance(getattr(self, name), bool):  # "false" would count as true
+                raise ConfigurationError(f"{name} must be True or False")
+        if self.wal_archive is not None and not isinstance(self.wal_archive, str):
+            raise ConfigurationError("wal_archive must be the path of a folder, as text")
         if self.encryption not in ("auto", "none", *CIPHERS):
             # Without the value: it may be a passphrase in the wrong place.
             raise ConfigurationError(

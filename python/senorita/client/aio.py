@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import functools
+import inspect
 import os
 import threading
 from collections import deque
@@ -38,15 +40,21 @@ from ..config import Config
 from ..errors import InvalidOperation, ValidationError, WriteConflict
 from ..query.limits import size_of
 from ..storage import CHUNK_BYTES
+from . import migrations as _migrations
 from ._ndjson import ImportResult
 from ._paging import Position
 from ._planner import Explain
 from .aggregation import AggregationCursor
+from .backup import BackupInfo
 from .cluster import Cluster, open_cluster
 from .collection import Collection, Filter, Projection, Timeout
+from .compaction import Compacting, CompactReport
 from .cursor import Cursor
 from .database import Database
+from .doctor import Finding
 from .encryption import PAUSE, Encryption
+from .integrity import RepairReport
+from .migrations import AppliedMigration, Migration
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
 from .transaction import Transaction, _backoff_delay
 
@@ -134,7 +142,9 @@ class _Runner:
         if self._closed:
             raise InvalidOperation("cluster is closed")
         loop = asyncio.get_running_loop()
-        call = functools.partial(fn, *args, **kwargs)
+        # With the caller's context variables, such as senorita.request_id.
+        context = contextvars.copy_context()
+        call = functools.partial(context.run, fn, *args, **kwargs)
         if self._slots is None:  # while the cluster opens
             return await _settle(loop.run_in_executor(self._pool, call))
         async with self._slots:
@@ -295,9 +305,61 @@ class AsyncCluster:
     async def stats(self) -> dict[str, Any]:
         return await self._run(self._sync.stats)
 
-    async def check(self) -> dict[str, Any]:
-        """Verify storage integrity (see :meth:`Cluster.check`)."""
-        return await self._run(self._sync.check)
+    async def backup(
+        self,
+        target: str | os.PathLike[str],
+        *,
+        incremental: bool = False,
+        full_every: float | str | None = "7d",
+        encryption: Encryption | None = None,
+    ) -> BackupInfo:
+        """Copy the cluster while it is in use (see :meth:`Cluster.backup`)."""
+        return await self._run(
+            self._sync.backup,
+            target,
+            incremental=incremental,
+            full_every=full_every,
+            encryption=encryption,
+        )
+
+    async def check(self, deep: bool = False, *, strict: bool = True) -> dict[str, Any]:
+        """Look for damage (see :meth:`Cluster.check`)."""
+        return await self._run(self._sync.check, deep, strict=strict)
+
+    async def repair(self) -> RepairReport:
+        """Fix what can be fixed without losing a record (see :meth:`Cluster.repair`)."""
+        return await self._run(self._sync.repair)
+
+    async def compact(self) -> CompactReport:
+        """Make the data file smaller (see :meth:`Cluster.compact`).
+
+        This goes step by step, so it neither keeps a thread nor delays a
+        cancelled caller. After a cancellation, the cluster goes on in the
+        background."""
+        run = await self._run(Compacting, self._sync)
+        while not await self._run(run.step):
+            await asyncio.sleep(PAUSE)
+        return await self._run(run.report)
+
+    async def health(self) -> dict[str, Any]:
+        """Whether the cluster works (see :meth:`Cluster.health`)."""
+        return await self._run(self._sync.health)
+
+    async def resume_writes(self) -> None:
+        """Allow writing again after damage was found (see :meth:`Cluster.resume_writes`)."""
+        await self._run(self._sync.resume_writes)
+
+    async def metrics(self) -> dict[str, Any]:
+        """Numbers since the cluster was opened (see :meth:`Cluster.metrics`)."""
+        return await self._run(self._sync.metrics)
+
+    async def metrics_text(self) -> str:
+        """:meth:`metrics` in the text format of Prometheus."""
+        return await self._run(self._sync.metrics_text)
+
+    async def doctor(self) -> list[Finding]:
+        """Look at how the cluster is deployed (see :meth:`Cluster.doctor`)."""
+        return await self._run(self._sync.doctor)
 
     async def close(self) -> None:
         """Close the cluster, off the event loop, then its threads. Idempotent."""
@@ -404,6 +466,31 @@ class AsyncDatabase:
 
     async def rename(self, new_name: str) -> AsyncDatabase:
         return AsyncDatabase(self._cluster, await self._run(self._sync.rename, new_name))
+
+    async def migrate(self, migrations: Sequence[Migration]) -> list[AppliedMigration]:
+        """Apply the ``migrations`` that this database has not had yet (see
+        :meth:`Database.migrate`).
+
+        An ``up`` that is an ``async def`` gets an :class:`AsyncDatabase`. Any
+        other gets a :class:`Database` and runs in a thread, so both APIs can
+        share a list.
+        """
+        loop = asyncio.get_running_loop()
+
+        def call(up: Callable[[Any], Any], database: Database) -> Any:
+            if not inspect.iscoroutinefunction(up):
+                return up(database)
+            work = up(AsyncDatabase(self._cluster, database))
+            return asyncio.run_coroutine_threadsafe(work, loop).result()
+
+        # Not in the cluster's threads: the operations of an async ``up`` need
+        # those, while this one only waits.
+        run = asyncio.to_thread(_migrations.migrate, self._sync, migrations, call)
+        return await _settle(asyncio.ensure_future(run))
+
+    async def migrations(self) -> list[AppliedMigration]:
+        """The migrations that were applied, by version."""
+        return await self._run(self._sync.migrations)
 
     async def stats(self) -> dict[str, Any]:
         return await self._run(self._sync.stats)
@@ -589,9 +676,19 @@ class AsyncCollection:
     # --- indexes and the collection itself ------------------------------------------
 
     async def create_index(
-        self, keys: Any, *, unique: bool = False, name: str | None = None
+        self,
+        keys: Any,
+        *,
+        unique: bool = False,
+        name: str | None = None,
+        expire_after: float | str | None = None,
     ) -> str:
-        return await self._run(self._sync.create_index, keys, unique=unique, name=name)
+        return await self._run(
+            self._sync.create_index, keys, unique=unique, name=name, expire_after=expire_after
+        )
+
+    async def set_expire_after(self, name: str, expire_after: float | str | None) -> None:
+        await self._run(self._sync.set_expire_after, name, expire_after)
 
     async def drop_index(self, name: str) -> None:
         await self._run(self._sync.drop_index, name)

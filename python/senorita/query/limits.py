@@ -25,7 +25,7 @@ class Budget:
     records: only the operation's own time counts.
     """
 
-    __slots__ = ("deadline", "memory", "timeout")
+    __slots__ = ("began", "deadline", "memory", "stats", "timeout")
 
     def __init__(self, timeout: float, memory: int) -> None:
         self.timeout = timeout  # seconds
@@ -33,9 +33,13 @@ class Budget:
         #: Python objects take several times as much.
         self.memory = memory
         self.deadline = math.inf  # on the clock of ``monotonic()``
+        self.began = 0.0  # likewise; a cursor moves it with the deadline
+        #: What the operation's (first) query did, for the log of slow ones.
+        self.stats: Any = None
 
     def start(self) -> None:
-        self.deadline = monotonic() + self.timeout
+        self.began = monotonic()
+        self.deadline = self.began + self.timeout
 
     def check(self) -> None:
         """Raise if the time is up."""
