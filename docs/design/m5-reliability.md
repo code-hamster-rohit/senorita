@@ -215,3 +215,18 @@ Written as a whole, then tested once, as agreed on 2026-12-15.
 | A wrong clock makes TTL delete records | As in every database with TTL. `doctor()` compares the clock with the last commit |
 | Checkpoints by time cause pauses, because they hold up commits | Little has changed after 5 minutes. Checkpoints that do not hold up commits are on the M6 list |
 | The archive fills its disk | `prune_backups` trims it, and the guide explains how much to expect |
+
+## 13. As built
+
+What turned out differently, and why:
+
+- **An older copy of the files, put back by hand** (section 4). It has the history id of the original, so its later backups and log would have been mixed up with those of the future it came from, without any error. Now a cluster notes the backups that it took, and an incremental one builds only on those. When the archive starts, it compares its last segment with the log: if they differ, the cluster gets a new history, and the archive a new folder.
+- **The archive heals itself.** If somebody deletes its newest segment, that segment is copied again. The first version waited for ever, while the log piled up.
+- **`restore()` says whether it got to the moment asked for** (`reached`). If the log ends before `until`, commits may be missing, and only the caller can judge that.
+- **`list_backups()` leaves out** backups that are incomplete or whose manifest is damaged, with a warning in the log. One bad folder must not get in the way of the others.
+- **Closing a cluster does not fail** because its last checkpoint did. The log has everything, so nothing is lost, and the next start replays it. It still fails if the log itself cannot be made durable.
+- **Health has a third status,** `degraded`: everything works, but a checkpoint, the archive or the upkeep fails.
+- **A full disk also starts a checkpoint,** because the log that it deletes may be what fills the disk.
+- **Upkeep runs as separate jobs.** One that fails is logged once, and tried again after longer and longer pauses, while the others go on.
+- **Salvage keeps the applied migrations and the settings file.** Without the first, the next start of the program would apply every migration again.
+- **An `up` in a migration can be an `async def`.** It gets the async database. Both kinds can be in one list.
