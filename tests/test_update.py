@@ -9,17 +9,20 @@ from typing import Any
 
 import pytest
 
+from senorita.config import Config
 from senorita.errors import ValidationError
 from senorita.query import compile_update
 
 from ._operators import mark_update
+
+LAX = Config(strict_values=False)
 
 
 def apply(doc: dict[str, Any], spec: Any, *, insert: bool = False) -> dict[str, Any]:
     """``spec`` with its operators marked and, in lax mode, as they are: both must agree."""
     lax = copy.deepcopy(doc)
     compile_update(mark_update(spec))(doc, insert)
-    compile_update(spec, strict=False)(lax, insert)
+    compile_update(spec, LAX)(lax, insert)
     assert lax == doc or "$currentDate" in spec
     return doc
 
@@ -109,4 +112,4 @@ def test_invalid_updates(spec: Any) -> None:
     with pytest.raises(ValidationError):
         compile_update(mark_update(spec))
     with pytest.raises(ValidationError):
-        compile_update(spec, strict=False)
+        compile_update(spec, LAX)

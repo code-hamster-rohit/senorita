@@ -1,6 +1,6 @@
 # M4 design: security for embedded applications
 
-**Status:** step 1 (operator injection) is implemented; the rest is design. Written 2026-12-15 from the code at the end of M3 (0499c0f). "As built" notes record where an implemented step refined the design.
+**Status:** steps 1 (operator injection) and 2 (limits) are implemented; the rest is design. Written 2026-12-15 from the code at the end of M3 (0499c0f). "As built" notes record where an implemented step refined the design.
 
 Read this with readme sections 6.7, 8.12, 10.5 and 14.
 
@@ -116,20 +116,63 @@ The first draft let one mark cover everything inside it. That would have reopene
 
 ### 5.1 Limits
 
-Already in place: record size, nesting depth, filter depth, 100,000 values per `$in`, 1,000,000 groups, write-set size, transaction and cursor lifetimes. The ones to add or make configurable, all in `[limits]` and all raising `ResourceLimitExceeded`:
+**Goal:** no single request can take the server's time or memory for itself. Going through the code for step 2 showed more ways to do that than the first draft of this section listed. Measured on the M3 build, btree engine:
+
+| Request | Before | After step 2 |
+|---|---|---|
+| Reading 600 records of 1 MiB, one at a time | 412 MiB, because a read fetches up to 4,096 records at once, whatever their size | 9 MiB |
+| `delete_many` on them | 1,141 MiB: every match is loaded before any limit is checked | 9 MiB |
+| `count()` of a million records | Holds the engine's latch until it is done, so every write waits: 390 ms | Writes wait 2 to 10 ms |
+| `$unwind` of an array | Time grows with the square of its length: 1.4 s for 4,000 elements | 0.01 s |
+| `$all` with 20,000 values | 2.1 s for one record | 0.02 s |
+
+#### Settings
+
+All in `[limits]`. Going over one raises `ResourceLimitExceeded`, and the message names the setting.
 
 | Setting | Default | Covers |
 |---|---|---|
-| `query_timeout` | `30s` | Time spent executing one operation. A cursor's idle time doesn't count. Also a `timeout=` argument per call |
-| `sort_memory_limit` | `100MiB` | In-memory sorts, and the data `$group` collects |
-| `max_regex_length` | `4096` | Bytes in a pattern: today's fixed limit, now configurable |
-| `max_in_values` | `100000` | Today's fixed limit, now configurable |
+| `query_timeout` | `30s` | Time spent executing one operation. `timeout=` sets it for one call, and `inf` turns it off |
+| `sort_memory_limit` | `100MiB` | What one sort, `$group`, `distinct` or `$lookup` result may hold |
+| `max_in_values` | `100000` | Values in `$in`, `$nin` and now `$all`: today's fixed limit |
+| `max_regex_length` | `4096` | Bytes in a pattern: today's fixed limit |
 
-- **How time is checked:** Python checks a deadline between chunks and every few hundred records. `count()` walks a whole tree in one Rust call, so the deadline is passed down to it.
-- **Sort size** is estimated from encoded record sizes. Sorts over the limit fail rather than spill to disk, so no temp files exist in M4. If spilling is added later, its files must be encrypted.
+Already in place: record size, nesting depth, 1,000,000 groups, write-set size, and how long transactions and cursors may stay open.
+
+#### Time
+
+- **Which operations:** every method with a filter or a pipeline, except `export_ndjson`. Inserts, index builds, NDJSON import and export, `stats()` and `check()` are jobs whose length the caller chose, so they have no limit.
+- **What counts:** the time the operation runs. Time a cursor waits for its reader does not count.
+- **How:** the clock is read every 16 records examined, which costs nothing measurable. Much less often could overshoot badly, because a filter can have any length. Stages that hand out more records than they read (`$unwind`, `$group`, `$sort`) check too.
+- **A write that runs out of time writes nothing:** the limit is checked only before the commit starts.
+
+#### Memory
+
+- **Reads are bounded by size as well as count.** A chunk stops at about 4 MiB, always with at least one record. Snapshots get a `chunk()` method that returns entries and where the next chunk starts. Point reads, index builds, exports and the async API's batches follow the same rule.
+- **Sorts, `$group`, `distinct` and `$lookup`** count the encoded size of what they hold, as MongoDB does. The Python objects take several times as much. They fail rather than spill to disk, so no temp files exist in M4. If spilling is added later, its files must be encrypted.
+- **`update_many` and `delete_many` stream** their matches and stop as soon as the writes cannot fit in one commit.
+
+#### Processor time and the latch
+
+- **`count()` walks in slices** and lets writers in between them.
+- **`$unwind`** copies each record without the array it unwinds. **`$all`** compares sets.
+
+#### Sizes and errors
+
 - **List growth:** `{"$set": {"tags.999999999": 1}}` pads the list with that many `None` values today, which can exhaust memory. An update may pad a list by at most 1,000 positions.
-- **Related bugs:** a path part such as `²` counts as a digit and then raises a bare `ValueError`. Only ASCII digits will count as list positions. Extended JSON whose top level is a single typed value, such as `{"$date": "..."}`, raises a bare `AssertionError` instead of a `ValidationError`.
+- **List positions:** a path part such as `²` counts as a digit and then raises a bare `ValueError`, and so does a number of 5,000 digits. Only up to 9 ASCII digits will count as a position.
+- **Extended JSON** whose top level is a single typed value, such as `{"$date": "..."}`, raises a bare `AssertionError` instead of a `ValidationError`.
 - **A filter dict changed after `find()`** but before the cursor is read can give wrong results: the records are checked against the old filter, but the index range comes from the new one. Both will come from the filter as it was passed in.
+
+#### As built (step 2)
+
+- **`query/limits.py`** has `Budget`: an operation's deadline and how much it may hold. A cursor moves the deadline back by the time its reader keeps each record. Loops inside the library read the cursor's generator directly and skip that, which also makes `to_list()`, `count()` and pipelines a little faster than before.
+- **Snapshots** gained `chunk()`, and `get_many()` is now part of the interface. Both stop at `CHUNK_BYTES` (4 MiB). A transaction's view merges its own writes into each chunk, and no longer walks its whole write set for every one.
+- **Slices alone did not let writers in.** Windows' locks are not fair: the counting thread took the latch back before the waiting commit woke up, and one commit got in during the whole count. The engine now counts the threads that wait to write, and a read that comes in a series lets them go first, for at most 2 ms (`Engine::next_reader`). With a busy writer, counting a million cached records takes about 260 ms instead of 166 ms, and 244 commits got in. The same lock behaviour hurts checkpoints, which stays on the M6 list.
+- **The early stop for big writes** is at twice `cache_size`, where a commit certainly fails. Until then the commit itself decides, as before.
+- **Also fixed on the way:** `ejson.loads` raised a bare `RecursionError` for deeply nested text and a bare `ValueError` for numbers of thousands of digits.
+- **Speed:** most operations run within 3% of step 1, or faster. A `for` loop over a cursor costs up to 5% more. `find_one` by `_id` takes 85 µs, as at the end of M3.
+- **Tests:** `tests/test_limits.py` drives every method with a filter or a pipeline past its time limit, and fails if a new method has none. The random model test of the engine also reads every tree in chunks and counts it in slices.
 
 ### 5.2 Redaction
 
@@ -247,7 +290,7 @@ A crash leaves the old key marked as retiring, and the next open continues the w
 Each step ends with every check green, a commit and a push. The pull request opens after step 1.
 
 1. **Injection protection:** `strict_values`, `trusted()`, `F`, `literal()` in expressions, the injection suite. Update the existing tests, benchmarks and readme examples that use plain operator dicts.
-2. **Limits:** the settings in 5.1, the list-growth cap and the digit fix.
+2. **Limits:** everything in 5.1.
 3. **Redaction:** the message rule, hidden `repr`s and the marker suite.
 4. **Crypto core (Rust):** ciphers with published test vectors, the key file, Argon2id, DPAPI and wiping. Measure page encryption speed for both ciphers.
 5. **Encrypted pages and WAL:** format 3 and WAL version 2. The Rust crash, torn-write and recovery tests run in both modes.

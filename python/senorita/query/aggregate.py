@@ -7,8 +7,10 @@ compiled into functions from a stream of records to a stream of records.
 
 Streaming stages: ``$match $project $addFields/$set $unset $unwind $skip
 $limit $lookup``. Blocking stages (they read all their input first):
-``$group $sort $count``. ``$group`` keeps its groups in memory (at most
-:data:`MAX_GROUPS`); spilling to disk comes later.
+``$group $sort $count``. ``$group`` and ``$sort`` keep what they collect in
+memory, up to ``sort_memory_limit`` each (and :data:`MAX_GROUPS` groups);
+spilling to disk comes later. The operation's time is checked for every record
+that enters a stage.
 """
 
 from __future__ import annotations
@@ -20,11 +22,13 @@ from decimal import Decimal
 from itertools import islice
 from typing import Any
 
-from ..codec import NaivePolicy, check_field_name
+from ..codec import check_field_name
+from ..config import Config
 from ..errors import ResourceLimitExceeded, ValidationError
 from ..keys import encode_key
 from .expr import MISSING, Expr, compile_expr
 from .filter import compile_filter, filter_spec
+from .limits import Budget, size_of
 from .paths import candidates, resolve, split_path
 from .shape import compile_projection, compile_sort, normalize_sort
 from .update import _set, _unset
@@ -122,8 +126,8 @@ def _sort_spec(spec: Any) -> Any:
 # --- stage builders ---------------------------------------------------------------------
 
 
-def _match(spec: Any, naive: NaivePolicy, strict: bool) -> Stage:
-    pred = compile_filter(filter_spec(spec), naive=naive, strict=strict)
+def _match(spec: Any, config: Config) -> Stage:
+    pred = compile_filter(filter_spec(spec), config)
     return lambda docs: (d for d in docs if pred(d))
 
 
@@ -219,6 +223,9 @@ def _unwind(spec: Any) -> Stage:
             found = resolve(doc, parts)
             value = found[0] if len(found) == 1 else (found or MISSING)
             if isinstance(value, list) and value:
+                # Each output record is a copy of everything but the array:
+                # copying that too would take time quadratic in its length.
+                _set(doc, parts, None)
                 for i, element in enumerate(value):
                     out = copy.deepcopy(doc)
                     _set(out, parts, element)
@@ -242,6 +249,7 @@ class _Accumulator:
     def __init__(self, op: str, expr: Expr) -> None:
         self.op = op
         self.expr = expr
+        self.held = 0  # bytes, in every group together
 
     def start(self) -> Any:
         return {
@@ -257,6 +265,7 @@ class _Accumulator:
         }[self.op]
 
     def add(self, state: Any, doc: Doc, first: bool) -> Any:
+        """The state after ``doc``; ``held`` counts what the states keep."""
         op = self.op
         if op == "$count":
             return state + 1
@@ -271,21 +280,25 @@ class _Accumulator:
         if op in ("$min", "$max"):
             if value is MISSING or value is None:
                 return state
-            if state is MISSING:
-                return value
-            smaller = encode_key(value, "utc") < encode_key(state, "utc")
-            return value if smaller == (op == "$min") else state
-        if op == "$push":
+            if state is not MISSING:
+                smaller = encode_key(value, "utc") < encode_key(state, "utc")
+                if smaller != (op == "$min"):
+                    return state
+        elif op == "$push":
             if value is not MISSING:
+                self.held += size_of(value)
                 state.append(value)
             return state
-        if op == "$addToSet":
-            if value is not MISSING:
-                state.setdefault(encode_key(value, "utc"), value)
+        elif op == "$addToSet":
+            if value is not MISSING and (key := encode_key(value, "utc")) not in state:
+                self.held += len(key) + size_of(value)
+                state[key] = value
             return state
-        if op == "$first":
-            return (None if value is MISSING else value) if first else state
-        return None if value is MISSING else value  # $last
+        elif op == "$first" and not first:
+            return state
+        # $min, $max, $first and $last keep one value: this one, from now on.
+        self.held += size_of(value) - size_of(state)
+        return None if value is MISSING else value
 
     def result(self, state: Any) -> Any:
         if self.op == "$avg":
@@ -308,7 +321,7 @@ def _add(a: Any, b: Any) -> Any:
     return a + b
 
 
-def _group(spec: Any) -> Stage:
+def _group(spec: Any, budget: Budget) -> Stage:
     if not isinstance(spec, Mapping) or "_id" not in spec:
         raise ValidationError("$group needs a dict with an _id expression")
     key_expr = compile_expr(spec["_id"])
@@ -337,9 +350,11 @@ def _group(spec: Any) -> Stage:
         if op == "$count" and arg != {}:
             raise ValidationError("$count takes an empty dict: {'$count': {}}")
         accumulators[name] = _Accumulator(op, compile_expr(arg))
+    keeping = [acc for acc in accumulators.values() if acc.op not in ("$sum", "$avg", "$count")]
 
     def run(docs: Iterator[Doc]) -> Iterator[Doc]:
         groups: dict[bytes, tuple[Any, dict[str, Any]]] = {}
+        held = 0  # by the groups themselves
         for doc in docs:
             key = key_expr(doc)
             key = None if key is MISSING else key
@@ -349,11 +364,16 @@ def _group(spec: Any) -> Stage:
             if entry is None:
                 if len(groups) >= MAX_GROUPS:
                     raise ResourceLimitExceeded(f"$group produced more than {MAX_GROUPS} groups")
+                held += 2 * len(k) + 9 * len(accumulators)
                 entry = (key, {n: a.start() for n, a in accumulators.items()})
                 groups[k] = entry
             states = entry[1]
             for name, acc in accumulators.items():
                 states[name] = acc.add(states[name], doc, first)
+            if first or keeping:
+                total = held + sum(acc.held for acc in keeping) if keeping else held
+                if total > budget.memory:
+                    raise budget.out_of_memory("$group")
         for key, states in groups.values():
             out: Doc = {"_id": key}
             for name, acc in accumulators.items():
@@ -363,9 +383,21 @@ def _group(spec: Any) -> Stage:
     return run
 
 
-def _sort(spec: Any) -> Stage:
+def _sort(spec: Any, budget: Budget) -> Stage:
     key = compile_sort(normalize_sort(_sort_spec(spec)))
-    return lambda docs: iter(sorted(docs, key=key))
+
+    def run(docs: Iterator[Doc]) -> Iterator[Doc]:
+        rows: list[Doc] = []
+        held = 0
+        for doc in docs:
+            rows.append(doc)
+            held += size_of(doc)
+            if held > budget.memory:
+                raise budget.out_of_memory("$sort")
+        rows.sort(key=key)
+        yield from rows
+
+    return run
 
 
 def _count_stage(spec: Any) -> Stage:
@@ -408,13 +440,13 @@ def _lookup(spec: Any, lookup: Lookup) -> Stage:
 
 
 def compile_stages(
-    parts: list[tuple[str, Any]], naive: NaivePolicy, strict: bool, lookup: Lookup
+    parts: list[tuple[str, Any]], config: Config, budget: Budget, lookup: Lookup
 ) -> list[tuple[str, Stage]]:
     """Validate and compile the stages that run after the pushed-down find()."""
     stages: list[tuple[str, Stage]] = []
     for name, spec in parts:
         if name == "$match":
-            stage = _match(spec, naive, strict)
+            stage = _match(spec, config)
         elif name == "$project":
             stage = _project(spec)
         elif name in ("$addFields", "$set"):
@@ -424,9 +456,9 @@ def compile_stages(
         elif name == "$unwind":
             stage = _unwind(spec)
         elif name == "$group":
-            stage = _group(spec)
+            stage = _group(spec, budget)
         elif name == "$sort":
-            stage = _sort(spec)
+            stage = _sort(spec, budget)
         elif name == "$skip":
             n = _count("$skip", spec)
             stage = (lambda k: lambda docs: islice(docs, k, None))(n)

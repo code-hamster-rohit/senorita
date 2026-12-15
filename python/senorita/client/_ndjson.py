@@ -76,16 +76,15 @@ def export_ndjson(coll: Collection, target: Target, filter: Any = None) -> int:
                 tree = coll._tree(snapshot)
                 if tree is None:
                     break
-                rows = list(snapshot.scan(tree, lo, None, limit=_EXPORT_CHUNK))
+                rows, lo = snapshot.chunk(tree, lo, None, limit=_EXPORT_CHUNK)
             for _, raw in rows:
                 doc = decode_record(raw)
                 if pred(doc):
                     out.write(ejson.dumps(doc))
                     out.write("\n")
                     written += 1
-            if len(rows) < _EXPORT_CHUNK:
+            if lo is None:
                 break
-            lo = rows[-1][0] + b"\x00"  # the smallest key after the last one
     return written
 
 

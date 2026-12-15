@@ -14,9 +14,9 @@ record. Supported:
 Comparisons use type bracketing: ``{"age": {"$gt": 5}}`` only matches numbers.
 
 A filter may also be a :class:`~.builder.Condition` built with ``F``. With
-``strict``, the default, a plain dict of operators is refused wherever a value
-could stand: see ``operators.py``. ``$and``, ``$or`` and ``$nor`` as keys of a
-filter are not: no value could stand there.
+``strict_values``, the default, a plain dict of operators is refused wherever
+a value could stand: see ``operators.py``. ``$and``, ``$or`` and ``$nor`` as
+keys of a filter are not: no value could stand there.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterator, Mapping
 from decimal import Decimal
 from typing import Any
 
-from ..codec import NaivePolicy
+from ..config import Config
 from ..errors import ResourceLimitExceeded, ValidationError
 from ..keys import encode_key, type_class
 from .builder import Condition, Field
@@ -40,7 +40,7 @@ __all__ = ["Predicate", "compile_filter", "element_filter", "filter_spec"]
 Predicate = Callable[[Mapping[str, Any]], bool]
 
 _MAX_FILTER_DEPTH = 100
-_MAX_IN_VALUES = 100_000
+_DEFAULTS = Config()
 _LOGICAL = ("$and", "$or", "$nor")
 _LATER = {
     "$text": "a later milestone (full-text search)",
@@ -113,15 +113,13 @@ def element_filter(value: Any) -> Mapping[str, Any] | None:
 
 
 def compile_filter(
-    spec: Mapping[str, Any] | Condition | None,
-    *,
-    naive: NaivePolicy = "reject",
-    strict: bool = True,
+    spec: Mapping[str, Any] | Condition | None, config: Config = _DEFAULTS
 ) -> Predicate:
-    """Validate ``spec`` and return a predicate over records."""
+    """Validate ``spec`` by the rules of ``config`` and return a predicate over
+    records. What the caller does to ``spec`` afterwards changes nothing."""
     if spec is None:
         return _always
-    return _Compiler(naive, strict).filter(spec, 0)
+    return _Compiler(config).filter(spec, 0)
 
 
 def _always(doc: Mapping[str, Any]) -> bool:
@@ -137,11 +135,10 @@ def _all_of(preds: list[Predicate]) -> Predicate:
 
 
 class _Compiler:
-    def __init__(
-        self, naive: NaivePolicy, strict: bool, *, element_of: tuple[str, ...] | None = None
-    ) -> None:
-        self.naive = naive
-        self.strict = strict
+    def __init__(self, config: Config, element_of: tuple[str, ...] | None = None) -> None:
+        self.config = config
+        self.naive = config.naive_datetime
+        self.strict = config.strict_values
         # Set while testing the elements of this field one by one ($elemMatch).
         self.element_of = element_of
         # The values a comparison looks at: a field that holds an array also
@@ -195,7 +192,7 @@ class _Compiler:
 
     def field(self, parts: tuple[str, ...], cond: Any, depth: int) -> Predicate:
         if isinstance(cond, re.Pattern):
-            return self.regex(parts, compile_regex(cond))
+            return self.regex(parts, self.compile_regex(cond))
         if isinstance(cond, Condition):
             raise ValidationError(
                 f"field {'.'.join(parts)!r} got a condition built with F, which is a whole "
@@ -210,7 +207,7 @@ class _Compiler:
         preds = []
         if "$regex" in ops:
             pattern, options = unwrap(ops["$regex"]), unwrap(ops.get("$options"))
-            preds.append(self.regex(parts, compile_regex(pattern, options)))
+            preds.append(self.regex(parts, self.compile_regex(pattern, options)))
         elif "$options" in ops:
             raise ValidationError("$options needs a $regex next to it")
         preds += [
@@ -219,6 +216,9 @@ class _Compiler:
             if op not in ("$regex", "$options")
         ]
         return _all_of(preds)
+
+    def compile_regex(self, pattern: Any, options: Any = None) -> Any:
+        return compile_regex(pattern, options, self.config.max_regex_length)
 
     def regex(self, parts: tuple[str, ...], pattern: Any) -> Predicate:
         """Strings (and string elements of arrays) the pattern matches anywhere."""
@@ -254,12 +254,7 @@ class _Compiler:
         if op == "$type":
             return self.type_(parts, arg)
         if op == "$all":
-            if not isinstance(arg, (list, tuple)):
-                raise ValidationError("$all needs a list")
-            if not arg:
-                return lambda doc: False
-            subs = [self.eq(parts, value) for value in arg]
-            return _all_of(subs)
+            return self.all_(parts, arg)
         if op == "$size":
             if isinstance(arg, bool) or not isinstance(arg, int) or arg < 0:
                 raise ValidationError("$size needs a non-negative int")
@@ -289,11 +284,34 @@ class _Compiler:
 
         return pred
 
+    def check_count(self, op: str, values: Any) -> None:
+        limit = self.config.max_in_values
+        if len(values) > limit:
+            raise ResourceLimitExceeded(f"{op} lists more than max_in_values ({limit}) values")
+
+    def all_(self, parts: tuple[str, ...], arg: Any) -> Predicate:
+        """Equal to every one of the values: each is the field, or one of its elements."""
+        if not isinstance(arg, (list, tuple)):
+            raise ValidationError("$all needs a list")
+        self.check_count("$all", arg)
+        if not arg:
+            return lambda doc: False
+        wanted = {self.key(v) for v in arg}
+        match_missing = all(unwrap(v) is None for v in arg)
+        expand = self.expand
+
+        def pred(doc: Mapping[str, Any]) -> bool:
+            values = resolve(doc, parts)
+            if not values:
+                return match_missing
+            return wanted.issubset(encode_key(c, "utc") for c in expand(values))
+
+        return pred
+
     def in_(self, parts: tuple[str, ...], op: str, arg: Any) -> Predicate:
         if not isinstance(arg, (list, tuple, set, frozenset)):
             raise ValidationError(f"{op} needs a list")
-        if len(arg) > _MAX_IN_VALUES:
-            raise ResourceLimitExceeded(f"{op} accepts at most {_MAX_IN_VALUES} values")
+        self.check_count(op, arg)
         tkeys = {self.key(v) for v in arg}
         match_missing = any(unwrap(v) is None for v in arg)
         expand = self.expand
@@ -341,7 +359,7 @@ class _Compiler:
         spec = element_filter(arg)
         if spec:
             # A filter on the fields of each element, with the rules of any filter.
-            sub = _Compiler(self.naive, self.strict).filter(spec, depth + 1)
+            sub = _Compiler(self.config).filter(spec, depth + 1)
 
             def element_ok(element: Any) -> bool:
                 return isinstance(element, Mapping) and sub(element)
@@ -351,7 +369,7 @@ class _Compiler:
                 raise ValidationError("$elemMatch needs a non-empty filter or dict of operators")
             # Each element is one value: an element that is itself an array
             # is not searched (MongoDB: [[1, 2]] has no element equal to 2).
-            tester = _Compiler(self.naive, self.strict, element_of=self.shown(parts))
+            tester = _Compiler(self.config, element_of=self.shown(parts))
             inner = tester.operators(("e",), ops, depth + 1)
 
             def element_ok(element: Any) -> bool:
@@ -365,7 +383,7 @@ class _Compiler:
 _PY_FLAGS = {re.IGNORECASE: "i", re.MULTILINE: "m", re.DOTALL: "s", re.VERBOSE: "x"}
 
 
-def compile_regex(pattern: Any, options: Any = None) -> Any:
+def compile_regex(pattern: Any, options: Any, max_length: int) -> Any:
     """A linear-time ``senorita._core.Regex`` from a string or an ``re.Pattern``."""
     from .._core import Regex
 
@@ -381,11 +399,11 @@ def compile_regex(pattern: Any, options: Any = None) -> Any:
         source = pattern.pattern
         if not isinstance(source, str):
             raise ValidationError("bytes patterns are not supported; use a str pattern")
-        return Regex(source, letters)
+        return Regex(source, letters, max_length)
     if not isinstance(pattern, str):
         raise ValidationError(f"$regex needs a string pattern, got {pattern!r}")
     if options is None:
         options = ""
     if not isinstance(options, str):
         raise ValidationError(f"$options must be a string such as 'i', got {options!r}")
-    return Regex(pattern, options)
+    return Regex(pattern, options, max_length)

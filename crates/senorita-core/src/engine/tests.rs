@@ -184,6 +184,181 @@ fn scan_limit() {
     );
 }
 
+/// The whole tree read with [`Reader::chunk`], each chunk with a new reader.
+fn read_in_chunks(
+    engine: &Engine,
+    tree: TreeId,
+    reverse: bool,
+    limit: usize,
+    max_bytes: usize,
+    ts: Option<Ts>,
+) -> Rows {
+    let (mut lo, mut hi): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
+    let mut all = Vec::new();
+    loop {
+        let (rows, more) = engine
+            .reader()
+            .chunk(
+                tree,
+                lo.as_deref(),
+                hi.as_deref(),
+                reverse,
+                limit,
+                max_bytes,
+                ts,
+            )
+            .unwrap();
+        assert!(rows.len() <= limit);
+        let last = rows.last().map(|(key, _)| key.clone());
+        all.extend(rows);
+        if !more {
+            return all;
+        }
+        let mut last = last.expect("a chunk that stops early holds an entry");
+        if reverse {
+            hi = Some(last);
+        } else {
+            last.push(0); // the smallest key after it
+            lo = Some(last);
+        }
+    }
+}
+
+/// [`Engine::count`] made of slices, each with a new reader.
+fn count_in_slices(engine: &Engine, tree: TreeId, budget: usize, ts: Option<Ts>) -> u64 {
+    let (mut total, mut from) = (0, None::<Vec<u8>>);
+    loop {
+        let (count, next) = engine
+            .reader()
+            .count_from(tree, from.as_deref(), budget, ts)
+            .unwrap();
+        total += count;
+        assert!(next.is_none() || next > from, "no progress");
+        from = next;
+        if from.is_none() {
+            return total;
+        }
+    }
+}
+
+#[test]
+fn chunks_stop_at_a_size() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    let ops: Vec<Op> = (0..10)
+        .map(|i| put(1, &format!("k{i}"), &"v".repeat(1000)))
+        .collect();
+    commit(&engine, &ops);
+    commit(&engine, &[put(1, "k5", &"w".repeat(50_000))]); // an overflow chain
+    let chunk = |lo: &str, limit, max_bytes| {
+        let (rows, more) = engine
+            .reader()
+            .chunk(1, Some(lo.as_bytes()), None, false, limit, max_bytes, None)
+            .unwrap();
+        (rows.len(), more)
+    };
+    assert_eq!(chunk("k0", 100, 2500), (3, true)); // one entry past the size, at most
+    assert_eq!(chunk("k0", 2, 2500), (2, true));
+    assert_eq!(chunk("k5", 100, 2500), (1, true)); // a big entry comes alone
+    assert_eq!(chunk("k8", 100, 2500), (2, false));
+    assert_eq!(chunk("k8", 2, 2500), (2, true)); // may be the end: the next one is empty
+    assert_eq!(chunk("k9x", 100, 2500), (0, false));
+    assert_eq!(chunk("k0", 100, 0), (1, true)); // always at least one
+    assert_eq!(chunk("k0", 0, 2500), (0, true));
+    let whole = engine.scan(1, None, None, false, None, None).unwrap();
+    assert_eq!(read_in_chunks(&engine, 1, false, 4, 2500, None), whole);
+
+    let keys: Vec<Vec<u8>> = ["k1", "gone", "k5", "k6", "k7"]
+        .iter()
+        .map(|k| k.as_bytes().to_vec())
+        .collect();
+    let lengths = |keys: &[Vec<u8>], max_bytes| -> Vec<Option<usize>> {
+        let values = engine.reader().get_many(1, keys, max_bytes, None).unwrap();
+        values.into_iter().map(|v| v.map(|v| v.len())).collect()
+    };
+    assert_eq!(
+        lengths(&keys, 2500),
+        [Some(1000), None, Some(50_000)] // the rest is for the next call
+    );
+    assert_eq!(lengths(&keys[3..], 2500), [Some(1000), Some(1000)]);
+    assert_eq!(lengths(&keys[3..], 0), [Some(1000)]);
+}
+
+#[test]
+fn counting_in_slices_lets_commits_in() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    for round in 0..30 {
+        // One key with many versions, one deleted, and one new key each time.
+        commit(
+            &engine,
+            &[
+                put(1, "busy", &round.to_string()),
+                put(1, &format!("k{round:02}"), "v"),
+            ],
+        );
+    }
+    commit(&engine, &[del(1, "k07")]);
+    let snapshot = engine.snapshot();
+    let (first, next) = engine
+        .reader()
+        .count_from(1, None, 1, Some(snapshot.ts))
+        .unwrap();
+    // A slice never ends inside a key: all 30 versions of "busy" are one key.
+    assert_eq!((first, next.as_deref()), (1, Some(b"k00".as_slice())));
+    // Commits between two slices change nothing for this snapshot.
+    commit(
+        &engine,
+        &[del(1, "k20"), put(1, "k99", "v"), put(1, "a", "v")],
+    );
+    let (rest, end) = engine
+        .reader()
+        .count_from(1, next.as_deref(), 1000, Some(snapshot.ts))
+        .unwrap();
+    assert_eq!((first + rest, end), (30, None));
+    for budget in [1, 3, 1000] {
+        assert_eq!(count_in_slices(&engine, 1, budget, Some(snapshot.ts)), 30);
+        assert_eq!(count_in_slices(&engine, 1, budget, None), 31);
+    }
+    assert_eq!(
+        engine.reader().count_from(9, None, 1, None).unwrap(),
+        (0, None)
+    );
+}
+
+#[test]
+fn a_waiting_commit_goes_before_the_next_read_of_a_series() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    commit(&engine, &[put(1, "a", "1")]);
+    for round in 0..50 {
+        let before = engine.last_ts();
+        std::thread::scope(|s| {
+            let reader = engine.reader();
+            s.spawn(|| commit(&engine, &[put(1, "a", "2")]));
+            wait_until("the commit waits for the latch", || {
+                engine.waiting.load(Ordering::Acquire) == 1
+            });
+            drop(reader);
+            // Without this, the next read gets the latch back at once.
+            engine.let_writers_in(Duration::from_secs(60));
+            let _next = engine.reader();
+            assert_eq!(engine.last_ts(), before + 1, "round {round}");
+        });
+    }
+    // With no commit waiting, or one that never gets in, reads go on.
+    drop(engine.next_reader());
+    let held = engine.reader();
+    std::thread::scope(|s| {
+        s.spawn(|| commit(&engine, &[put(1, "a", "3")]));
+        wait_until("the commit waits for the latch", || {
+            engine.waiting.load(Ordering::Acquire) == 1
+        });
+        engine.let_writers_in(PATIENCE); // gives up
+        drop(held);
+    });
+}
+
 #[test]
 fn get_many_and_index_fetch() {
     let vfs = MemVfs::new();
@@ -925,6 +1100,18 @@ fn assert_reads_match(engine: &Engine, want: &Trees, ts: Option<Ts>, context: &s
             "{context} tree {tree}: reverse"
         );
         assert_eq!(engine.count(tree, ts).unwrap(), want.len() as u64);
+        // In pieces of changing sizes, the same.
+        let size = want.len() % 11 + 1;
+        let limit = if size.is_multiple_of(2) { size } else { 1000 };
+        let forward = read_in_chunks(engine, tree, false, limit, size * 40, ts);
+        assert!(
+            forward.into_iter().eq(want.clone()),
+            "{context} tree {tree}"
+        );
+        let mut back = read_in_chunks(engine, tree, true, limit, size * 40, ts);
+        back.reverse();
+        assert!(back.into_iter().eq(want.clone()), "{context} tree {tree}");
+        assert_eq!(count_in_slices(engine, tree, size, ts), want.len() as u64);
     }
 }
 

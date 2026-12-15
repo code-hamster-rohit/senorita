@@ -27,6 +27,7 @@ from senorita.query import compile_filter, compile_update
 from senorita.query.expr import compile_expr
 
 CODE = "example-code"  # what the attacker does not know
+MODES = {strict: senorita.Config(strict_values=strict) for strict in (True, False)}
 
 #: JSON a client could send instead of a string. Each one matches the stored
 #: code when it is read as operators (``test_the_attacks_work_...``).
@@ -207,7 +208,7 @@ def test_a_literal_never_turns_back_into_operators(strict: bool) -> None:
     for op in ("$not", "$elemMatch"):
         for attack in [*ATTACKS, *MALFORMED, {"code": "x"}, {}, "text"]:
             with pytest.raises(ValidationError, match=rf"\{op} needs"):
-                compile_filter({"f": trusted({op: literal(attack)})}, strict=strict)
+                compile_filter({"f": trusted({op: literal(attack)})}, MODES[strict])
 
 
 def test_literal_and_f_still_find_the_right_value(users: senorita.Collection) -> None:
@@ -439,7 +440,7 @@ def test_any_json_in_an_update_is_refused_or_stored(
 ) -> None:
     def apply(op: str, arg: Any, strict: bool = strict) -> list[Any]:
         doc = {"f": list(stored)}
-        compile_update({op: {"f": arg}}, strict=strict)(doc, False)
+        compile_update({op: {"f": arg}}, MODES[strict])(doc, False)
         result: list[Any] = doc["f"]
         return result
 

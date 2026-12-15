@@ -9,11 +9,13 @@ from typing import Any
 import pytest
 
 import senorita
+from senorita.config import Config
 from senorita.errors import ResourceLimitExceeded, ValidationError
 from senorita.query import compile_filter, literal, trusted
 
 from ._operators import mark
 
+LAX = Config(strict_values=False)
 DOCS: list[dict[str, Any]] = [
     {"_id": 1, "name": "ann", "age": 30, "tags": ["a", "b"], "addr": {"city": "Pune"}},
     {"_id": 2, "name": "bob", "age": 25.5, "tags": ["b"], "addr": {"city": "Goa"}, "vip": True},
@@ -35,7 +37,7 @@ DOCS: list[dict[str, Any]] = [
 
 def ids(spec: Any) -> list[int]:
     """The matches of ``spec``, with its operators marked and, in lax mode, as they are."""
-    strict, lax = compile_filter(mark(spec)), compile_filter(spec, strict=False)
+    strict, lax = compile_filter(mark(spec)), compile_filter(spec, LAX)
     assert [strict(d) for d in DOCS] == [lax(d) for d in DOCS]
     return [d["_id"] for d in DOCS if strict(d)]
 
@@ -113,7 +115,7 @@ def test_operators(spec: Any, expected: list[int]) -> None:
 )
 def test_array_and_type_semantics_follow_mongodb(spec: Any, doc: Any, matches: bool) -> None:
     assert compile_filter(mark(spec))(doc) is matches
-    assert compile_filter(spec, strict=False)(doc) is matches
+    assert compile_filter(spec, LAX)(doc) is matches
 
 
 @pytest.mark.parametrize(
@@ -141,7 +143,7 @@ def test_invalid_filters(spec: Any, message: str) -> None:
     with pytest.raises(ValidationError, match=message):
         compile_filter(mark(spec))
     with pytest.raises(ValidationError, match=message):
-        compile_filter(spec, strict=False)
+        compile_filter(spec, LAX)
 
 
 @pytest.mark.parametrize(
@@ -159,7 +161,7 @@ def test_filter_depth_limit(wrap: Any) -> None:
     with pytest.raises(ResourceLimitExceeded):
         compile_filter(mark(spec))
     with pytest.raises(ResourceLimitExceeded):
-        compile_filter(spec, strict=False)
+        compile_filter(spec, LAX)
 
 
 def test_operators_cannot_nest_without_end() -> None:
@@ -168,13 +170,13 @@ def test_operators_cannot_nest_without_end() -> None:
         for _ in range(150):
             ops = {op: ops}
         with pytest.raises(ResourceLimitExceeded):
-            compile_filter({"a": ops}, strict=False)
+            compile_filter({"a": ops}, LAX)
 
 
 def test_naive_datetime_in_query_follows_policy() -> None:
     with pytest.raises(ValidationError):
         compile_filter({"t": dt.datetime(2026, 1, 1)})
-    pred = compile_filter({"t": dt.datetime(2026, 1, 1)}, naive="utc")
+    pred = compile_filter({"t": dt.datetime(2026, 1, 1)}, Config(naive_datetime="utc"))
     assert pred({"t": dt.datetime(2026, 1, 1, tzinfo=dt.UTC)})
 
 

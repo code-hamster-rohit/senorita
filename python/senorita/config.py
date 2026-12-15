@@ -6,6 +6,7 @@ Precedence, highest first: arguments in code, environment variables
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import tomllib
@@ -29,8 +30,15 @@ _SIZE_FIELDS = (
     "wal_segment_size",
     "checkpoint_wal_size",
     "max_write_set",
+    "sort_memory_limit",
 )
-_DURATION_FIELDS = ("max_txn_duration", "cursor_idle_timeout", "sync_interval")
+_DURATION_FIELDS = ("max_txn_duration", "cursor_idle_timeout", "sync_interval", "query_timeout")
+_POSITIVE_FIELDS = (
+    "max_concurrent_ops",
+    "sort_memory_limit",
+    "max_in_values",
+    "max_regex_length",
+)
 _DURABILITY_MODES = ("group", "relaxed")
 _NAIVE_POLICIES = ("reject", "utc")
 _MAX_DEPTH_CAP = 500  # keeps recursive encoders well inside Python's recursion limit
@@ -70,7 +78,7 @@ _SECONDS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
 
 
 def parse_duration(value: float | str) -> float:
-    """Parse ``60s``, ``5m``, ``500ms``, ``1h`` or a number of seconds."""
+    """Parse ``60s``, ``5m``, ``500ms``, ``1h``, ``inf`` or a number of seconds."""
     if isinstance(value, bool):
         raise ConfigurationError(f"invalid duration {value!r}")
     if isinstance(value, (int, float)):
@@ -78,6 +86,8 @@ def parse_duration(value: float | str) -> float:
     elif isinstance(value, str) and (match := _DURATION_RE.fullmatch(value)):
         number, unit = match.groups()
         seconds = float(number) * _SECONDS[(unit or "s").lower()]
+    elif isinstance(value, str) and value.strip().lower() == "inf":
+        seconds = math.inf
     else:
         raise ConfigurationError(f"invalid duration {value!r}; use e.g. 60s, 5m or 500ms")
     if not seconds > 0:  # also refuses NaN
@@ -125,6 +135,10 @@ _SCHEMA: dict[tuple[str, str], tuple[str, Callable[[Any], Any]]] = {
     ("limits", "max_nesting_depth"): ("max_nesting_depth", _parse_int),
     ("limits", "cursor_idle_timeout"): ("cursor_idle_timeout", parse_duration),
     ("limits", "max_concurrent_ops"): ("max_concurrent_ops", _parse_int),
+    ("limits", "query_timeout"): ("query_timeout", parse_duration),
+    ("limits", "sort_memory_limit"): ("sort_memory_limit", parse_size),
+    ("limits", "max_in_values"): ("max_in_values", _parse_int),
+    ("limits", "max_regex_length"): ("max_regex_length", _parse_int),
     ("data", "naive_datetime"): ("naive_datetime", _parse_str),
     ("security", "strict_values"): ("strict_values", _parse_bool),
 }
@@ -163,6 +177,18 @@ class Config:
     #: Operations one async cluster runs, or queues for its threads, at once;
     #: more callers wait their turn (backpressure).
     max_concurrent_ops: int = 1024
+    #: Seconds one operation may run before it is stopped, without counting
+    #: the time a cursor waits for its reader. Covers every method with a
+    #: filter or a pipeline except ``export_ndjson``; ``timeout=`` sets it for
+    #: one call. ``inf``: no limit.
+    query_timeout: float = 30.0
+    #: Bytes that one sort, ``$group``, ``distinct`` or ``$lookup`` result may
+    #: hold in memory, counted as the size of the records or values in storage.
+    sort_memory_limit: int = 100 * 2**20
+    #: Values one ``$in``, ``$nin`` or ``$all`` may list.
+    max_in_values: int = 100_000
+    #: Longest regular expression, in bytes.
+    max_regex_length: int = 4096
     naive_datetime: Literal["reject", "utc"] = "reject"
     #: Refuse operators such as ``{"$gt": 1}`` in plain dicts where a value could
     #: stand, so outside input cannot become an operator. Code that means them
@@ -194,8 +220,11 @@ class Config:
                 raise ConfigurationError(f"{name} must be positive")
         if self.max_record_size <= 0:
             raise ConfigurationError("max_record_size must be positive")
-        if self.max_concurrent_ops < 1:
-            raise ConfigurationError("max_concurrent_ops must be at least 1")
+        for name in _POSITIVE_FIELDS:
+            if getattr(self, name) < 1:
+                raise ConfigurationError(f"{name} must be at least 1")
+        if math.isinf(self.sync_interval):
+            raise ConfigurationError("sync_interval must not be infinite: nothing would be synced")
         if not 1 <= self.max_nesting_depth <= _MAX_DEPTH_CAP:
             raise ConfigurationError(f"max_nesting_depth must be between 1 and {_MAX_DEPTH_CAP}")
         mode: str = self.durability  # any string, if the caller ignored the type

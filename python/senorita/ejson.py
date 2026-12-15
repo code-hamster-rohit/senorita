@@ -123,13 +123,16 @@ def dumps(record: Mapping[str, Any]) -> str:
 def loads(text: str) -> dict[str, Any]:
     """Parse one line of extended JSON into a record."""
     try:
-        parsed = json.loads(text, parse_constant=_reject_constant)
+        record = from_json(json.loads(text, parse_constant=_reject_constant))
     except json.JSONDecodeError as exc:
         raise ValidationError(f"invalid JSON: {exc.msg} at column {exc.colno}") from None
-    if not isinstance(parsed, dict):
-        raise ValidationError(f"each line must be a JSON object, got {type(parsed).__name__}")
-    record = from_json(parsed)
-    assert isinstance(record, dict)
+    except RecursionError:
+        raise ValidationError("the JSON is nested too deeply") from None
+    except ValueError:  # Python refuses to read numbers of thousands of digits
+        raise ValidationError("a number in the JSON has too many digits") from None
+    if not isinstance(record, dict):
+        kind = type(record).__name__
+        raise ValidationError(f"each line must be a JSON object (one record), got {kind}")
     return record
 
 

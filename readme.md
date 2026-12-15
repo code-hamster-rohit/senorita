@@ -4,7 +4,7 @@
 
 **Status:** milestones **M0 to M3 are implemented**: the synchronous and `asyncio` APIs for cluster, database, collection and record, on two engines, with multi-record ACID transactions (snapshot isolation), group commit and a relaxed durability mode, secondary indexes, a query planner, aggregation, NDJSON import/export and [benchmarks](docs/benchmarks.md). `senorita.open()` keeps data in memory; `senorita.open("./data", create=True)` uses the durable, crash-safe `btree` engine written in Rust (checksummed pages, B+trees, write-ahead log, crash recovery). Everything else in this README is the target design and the build guide. Every feature has a tier (**MVP**, **v1.0**, **Later**) that says when it should land (see [Roadmap](#13-roadmap)).
 
-> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). One write batch or transaction can touch at most `cache_size` worth of pages. A transaction lives at most `max_txn_duration` (60 s by default), and a cursor expires after `cursor_idle_timeout` (10 min by default) without being read. A durable commit waits for a disk sync, which commits from other threads share (group commit), so one thread's small writes go faster batched with `insert_many` or a transaction, or with `durability="relaxed"`. Queries run in Python, so they are several times slower than SQLite today, and the async API adds a thread hop to every operation, about 0.17 ms on the benchmark machine (see the benchmarks).
+> **Current limits:** one writing process per cluster (others get `ClusterLockedError`). One write batch or transaction can touch at most `cache_size` worth of pages. A transaction lives at most `max_txn_duration` (60 s by default), and a cursor expires after `cursor_idle_timeout` (10 min by default) without being read. An operation that looks for records may run for `query_timeout` (30 s by default), and a sort may hold `sort_memory_limit` (100 MiB). A durable commit waits for a disk sync, which commits from other threads share (group commit), so one thread's small writes go faster batched with `insert_many` or a transaction, or with `durability="relaxed"`. Queries run in Python, so they are several times slower than SQLite today, and the async API adds a thread hop to every operation, about 0.17 ms on the benchmark machine (see the benchmarks).
 
 ### Development setup
 
@@ -873,11 +873,11 @@ Rules that keep it correct:
    - **v1.0, cost-based:** estimate rows from the index statistics. When estimates are close, *race* the top candidate plans for a few hundred steps and keep the one that produced results fastest (MongoDB uses the same approach).
    - **Plan cache:** keyed by query *shape*. Entries are invalidated when indexes change, and a plan is re-planned when it performs much worse than when it was cached.
 4. **Execute** with batch-at-a-time iterators (vectorised, about 1,000 records per batch, which spreads the per-call overhead). Operators: `IndexScan`, `CollScan`, `Fetch`, `Filter` (on raw bytes), `Project`, `Sort`, `TopK`, `Skip`, `Limit`, `Count`.
-   - **Sort** in memory up to `sort_memory_limit` (default 100 MiB), then spill to `tmp/` and run an external merge sort.
+   - **Sort** in memory up to `sort_memory_limit` (default 100 MiB); beyond that the query fails with a clear error. Spilling to `tmp/` with an external merge sort comes later.
    - **Covered queries:** when the index holds every field the query needs, skip `Fetch` entirely.
 5. **`explain()`** returns the plan tree, the winning and rejected plans, keys and records examined, time per stage, and whether the query spilled to disk.
 
-**Safety limits:** `max_time` per query (cancels cleanly), memory per sort or group, maximum `$in` list length, maximum regex length. Regex uses Rust's `regex` crate, which guarantees linear-time matching, so a malicious pattern cannot freeze the server (no ReDoS).
+**Safety limits (M4, implemented):** `query_timeout` per operation, or `timeout=` for one call, stops it cleanly, and a write has then written nothing. `sort_memory_limit` bounds what one sort, `$group`, `distinct` or `$lookup` result holds. `max_in_values` and `max_regex_length` bound lists and patterns. Reads come in chunks of about 4 MiB at most, so big records do not fill the memory. Regex uses Rust's `regex` crate, which guarantees linear-time matching, so a malicious pattern cannot freeze the server (no ReDoS).
 
 ### 8.11 Aggregation
 
@@ -1380,8 +1380,10 @@ lock_timeout = "5s"
 max_record_size = "16MiB"
 max_nesting_depth = 100
 cursor_idle_timeout = "10m"      # a cursor unread this long expires
-query_timeout = "30s"
-sort_memory_limit = "100MiB"
+query_timeout = "30s"            # time one operation may run; inf turns it off
+sort_memory_limit = "100MiB"     # held by one sort, $group, distinct or $lookup result
+max_in_values = 100000           # values in one $in, $nin or $all
+max_regex_length = 4096          # bytes
 max_concurrent_ops = 1024
 
 [data]

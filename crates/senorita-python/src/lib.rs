@@ -39,8 +39,6 @@ fn crc32c(py: Python<'_>, data: Cow<'_, [u8]>, crc: u32) -> u32 {
     }
 }
 
-/// Longest pattern `Regex` accepts, in bytes.
-const MAX_PATTERN_LEN: usize = 4096;
 /// Memory a compiled pattern may use.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
@@ -59,12 +57,12 @@ struct PyRegex {
 #[pymethods]
 impl PyRegex {
     #[new]
-    #[pyo3(signature = (pattern, flags = ""))]
-    fn new(pattern: &str, flags: &str) -> PyResult<Self> {
-        if pattern.len() > MAX_PATTERN_LEN {
+    #[pyo3(signature = (pattern, flags = "", max_length = 4096))]
+    fn new(pattern: &str, flags: &str, max_length: usize) -> PyResult<Self> {
+        if pattern.len() > max_length {
             return Err(senorita_error(
                 "ResourceLimitExceeded",
-                format!("regex pattern longer than {MAX_PATTERN_LEN} bytes"),
+                format!("regex pattern longer than max_regex_length ({max_length} bytes)"),
             ));
         }
         let mut builder = regex::RegexBuilder::new(pattern);
@@ -328,18 +326,48 @@ impl PyEngine {
         bytes_list(py, rows)
     }
 
-    /// Several point reads at one timestamp; missing keys give None.
-    #[pyo3(signature = (tree, keys, ts = None))]
+    /// Like `scan`, stopping once the entries read hold `max_bytes` (at most
+    /// one entry more than that). Returns (entries, whether it stopped early).
+    #[pyo3(signature = (tree, lo, hi, reverse, limit, max_bytes, ts = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn chunk<'py>(
+        &self,
+        py: Python<'py>,
+        tree: u64,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        reverse: bool,
+        limit: usize,
+        max_bytes: usize,
+        ts: Option<u64>,
+    ) -> PyResult<(Bound<'py, PyList>, bool)> {
+        let engine = self.engine()?;
+        let (rows, more) = read(py, &engine, limit <= SMALL_READ, |r| {
+            r.chunk(tree, lo, hi, reverse, limit, max_bytes, ts)
+        })
+        .map_err(to_py)?;
+        Ok((bytes_list(py, rows)?, more))
+    }
+
+    /// Several point reads at one timestamp; missing keys give None. With
+    /// `max_bytes`, stops once the values hold that much, after at least one
+    /// key: the list is then shorter than `keys`.
+    #[pyo3(signature = (tree, keys, ts = None, max_bytes = None))]
     fn get_many<'py>(
         &self,
         py: Python<'py>,
         tree: u64,
         keys: Vec<Vec<u8>>,
         ts: Option<u64>,
+        max_bytes: Option<usize>,
     ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
         let engine = self.engine()?;
         let small = keys.len() <= SMALL_READ;
-        let values = read(py, &engine, small, |r| r.get_many(tree, &keys, ts)).map_err(to_py)?;
+        let max_bytes = max_bytes.unwrap_or(usize::MAX);
+        let values = read(py, &engine, small, |r| {
+            r.get_many(tree, &keys, max_bytes, ts)
+        })
+        .map_err(to_py)?;
         Ok(values
             .into_iter()
             .map(|v| v.map(|v| PyBytes::new(py, &v)))
@@ -373,6 +401,28 @@ impl PyEngine {
     fn count(&self, py: Python<'_>, tree: u64, ts: Option<u64>) -> PyResult<u64> {
         let engine = self.engine()?;
         py.detach(|| engine.count(tree, ts)).map_err(to_py)
+    }
+
+    /// Part of `count`: the keys from `start` on, until about `budget`
+    /// versions were examined. Returns (count, key to go on from, or None at
+    /// the end). Commits get their turn between two calls.
+    #[pyo3(signature = (tree, start, budget, ts = None))]
+    fn count_from<'py>(
+        &self,
+        py: Python<'py>,
+        tree: u64,
+        start: Option<&[u8]>,
+        budget: usize,
+        ts: Option<u64>,
+    ) -> PyResult<(u64, Option<Bound<'py, PyBytes>>)> {
+        let engine = self.engine()?;
+        let (count, next) = py
+            .detach(|| {
+                let reader = engine.next_reader();
+                reader.count_from(tree, start, budget, ts)
+            })
+            .map_err(to_py)?;
+        Ok((count, next.map(|key| PyBytes::new(py, &key))))
     }
 
     /// Register a snapshot at the newest visible commit: returns

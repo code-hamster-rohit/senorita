@@ -349,7 +349,7 @@ async def test_backpressure_caps_operations_in_flight(open_cluster: Opener) -> N
         lock = threading.Lock()
         real = coll._sync.count
 
-        def counted(filter: Any = None) -> int:
+        def counted(filter: Any = None, **options: Any) -> int:
             nonlocal running, peak
             with lock:
                 running += 1
@@ -357,7 +357,7 @@ async def test_backpressure_caps_operations_in_flight(open_cluster: Opener) -> N
             time.sleep(0.02)
             with lock:
                 running -= 1
-            return real(filter)
+            return real(filter, **options)
 
         coll._sync.count = counted  # type: ignore[method-assign]
         assert await asyncio.gather(*(coll.count() for _ in range(8))) == [0] * 8

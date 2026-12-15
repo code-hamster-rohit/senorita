@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
+from time import monotonic
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
 from ..errors import InvalidOperation, TransactionExpired, ValidationError
 from ..query import compile_projection, compile_sort, filter_spec, normalize_sort
+from ..query.limits import Budget
 from . import _indexes, _paging
-from ._planner import Explain, Plan, SortFields, execute, explain_of, plan_query
+from ._planner import (
+    Explain,
+    Plan,
+    SortFields,
+    execute,
+    explain_of,
+    extract_bounds,
+    plan_query,
+)
 
 if TYPE_CHECKING:
     from .collection import Collection, Filter
@@ -36,12 +46,89 @@ def close_generator(gen: Generator[Any] | None) -> None:
             gen.close()
 
 
-class Cursor:
+class Results:
+    """What the cursors share: records from a generator, read once, whose
+    looking for the next one is limited in time (``budget``).
+
+    Code in this library that loops over a cursor takes the generator from
+    ``_resume()``. Only a reader outside it goes through ``__next__``, where
+    the time it keeps a record does not count.
+    """
+
+    def __init__(self, collection: Collection, budget: Budget, running: bool = False) -> None:
+        """``running``: the clock of ``budget`` runs already, for a bigger
+        operation that this one is a part of."""
+        self._collection = collection
+        self._cluster = collection.database.cluster
+        self._budget = budget
+        self._part = running
+        self._iter: Generator[dict[str, Any]] | None = None
+        self._closed = False
+        self._paused = 0.0  # when the reader got the last record
+
+    def _execute(self) -> Generator[dict[str, Any]]:
+        raise NotImplementedError
+
+    def _resume(self) -> Iterator[dict[str, Any]]:
+        """The generator. The clock starts, or goes on from ``_pause()``."""
+        if self._closed:
+            return iter(())
+        if self._iter is None:
+            if not self._part:
+                self._budget.start()
+            self._iter = self._execute()
+        elif not self._part:
+            self._budget.deadline += monotonic() - self._paused
+        return self._iter
+
+    def _pause(self) -> None:
+        self._paused = monotonic()
+
+    def __iter__(self) -> Self:
+        return self
+
+    def __next__(self) -> dict[str, Any]:
+        if self._closed:
+            raise StopIteration
+        self._cluster._check_open()
+        records = self._iter
+        if records is None:
+            record = next(self._resume())
+        else:
+            self._budget.deadline += monotonic() - self._paused  # as _resume() does
+            record = next(records)
+        self._paused = monotonic()
+        return record
+
+    def to_list(self) -> list[dict[str, Any]]:
+        self._cluster._check_open()
+        return list(self._resume())
+
+    def close(self) -> None:
+        """Stop iterating and release the cursor's snapshot, at once."""
+        self._closed = True
+        gen, self._iter = self._iter, None
+        close_generator(gen)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+
+class Cursor(Results):
     """Iterates over matching records.
 
     The query is validated when the cursor is created and runs on first
     iteration. ``sort``, ``skip``, ``limit``, ``hint`` and ``after`` can be
-    chained before iteration starts.
+    chained before iteration starts. The time it spends looking for records
+    is limited (``budget``); the time between them is not counted.
 
     Pagination: after reading a page, ``last_token`` marks its end; pass it to
     ``find(..., after=token)`` (same filter and sort) for the next page.
@@ -51,26 +138,31 @@ class Cursor:
         self,
         collection: Collection,
         filter: Filter,
-        projection: Mapping[str, Any] | Sequence[str] | None,
-        sort: Any,
-        skip: int,
-        limit: int,
+        projection: Mapping[str, Any] | Sequence[str] | None = None,
+        *,
+        sort: Any = None,
+        skip: int = 0,
+        limit: int = 0,
         hint: str | None = None,
         after: str | None = None,
+        budget: Budget,
+        running: bool = False,
     ) -> None:
-        self._collection = collection
-        self._naive = collection.database.cluster.config.naive_datetime
-        self._filter = None if filter is None else filter_spec(filter)
-        self._pred = collection._compile_filter(self._filter)
+        super().__init__(collection, budget, running)
+        # Both come from the filter as it is now: a dict that the caller
+        # changes before the query runs must not change half of the query.
+        spec = None if filter is None else filter_spec(filter)
+        self._pred = collection._compile_filter(spec)
+        self._bounds = extract_bounds(spec, collection._naive)
         self._project = compile_projection(projection)
         self._hint = hint
         self._after = after
         self._last: _paging.Position | None = None
+        #: Size of the last record returned, as it is stored.
+        self.last_size = 0
         self._sort: SortFields | None = None
         self._skip = _count_arg("skip", skip)
         self._limit = _count_arg("limit", limit)
-        self._iter: Generator[dict[str, Any]] | None = None
-        self._closed = False
         if sort is not None:
             self._sort = normalize_sort(sort)
 
@@ -144,8 +236,10 @@ class Cursor:
     def explain(self) -> Explain:
         """Run the query and report the plan and the work it did.
 
-        Does not consume this cursor.
+        Does not consume this cursor, nor its time limit.
         """
+        budget = Budget(self._budget.timeout, self._budget.memory)
+        budget.start()
         with self._collection._ctx.read() as snapshot:
             planned = self._plan(snapshot)
             if planned is None:
@@ -161,6 +255,7 @@ class Cursor:
                 order,
                 self._skip,
                 self._limit,
+                budget,
                 stats,
                 self._position(),
             ):
@@ -171,41 +266,8 @@ class Cursor:
         meta = self._collection._meta(snapshot)
         if meta is None:
             return None
-        plan = plan_query(
-            self._filter, _indexes.specs_of(meta), self._order(), self._naive, self._hint
-        )
+        plan = plan_query(self._bounds, _indexes.specs_of(meta), self._order(), self._hint)
         return plan, int(meta["tree"])
-
-    def __iter__(self) -> Self:
-        return self
-
-    def __next__(self) -> dict[str, Any]:
-        if self._closed:
-            raise StopIteration
-        self._collection.database.cluster._check_open()
-        if self._iter is None:
-            self._iter = self._execute()
-        return next(self._iter)
-
-    def to_list(self) -> list[dict[str, Any]]:
-        return list(self)
-
-    def close(self) -> None:
-        """Stop iterating and release the cursor's snapshot, at once."""
-        self._closed = True
-        gen, self._iter = self._iter, None
-        close_generator(gen)
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
     def _execute(self) -> Generator[dict[str, Any]]:
         # The snapshot is released when the iteration ends, the cursor is
@@ -224,11 +286,21 @@ class Cursor:
             order = self._order()
             position_key = compile_sort(order) if order is not None else None
             project = self._project
-            for pk, _, doc in execute(
-                snapshot, tree, plan, self._pred, order, self._skip, self._limit, None, position
+            for pk, raw, doc in execute(
+                snapshot,
+                tree,
+                plan,
+                self._pred,
+                order,
+                self._skip,
+                self._limit,
+                self._budget,
+                None,
+                position,
             ):
                 if position_key is not None:
                     self._last = (position_key(doc), pk)
+                self.last_size = len(raw)
                 yield project(doc) if project is not None else doc
                 if lease is not None:
                     # Read again. An expired cursor fails at once, even when

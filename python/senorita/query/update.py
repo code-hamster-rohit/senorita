@@ -9,8 +9,8 @@ applies it to a decoded record in place.
 
 The update operators themselves are structure that the application writes. But
 ``$push``, ``$addToSet`` and ``$pull`` take a value that may also be a dict of
-operators (``$each``, or a condition). There ``strict``, the default, refuses
-operators in a plain dict, as in filters: see ``operators.py``.
+operators (``$each``, or a condition). There ``strict_values``, the default,
+refuses operators in a plain dict, as in filters: see ``operators.py``.
 """
 
 from __future__ import annotations
@@ -20,12 +20,12 @@ from collections.abc import Callable, Mapping, MutableMapping
 from decimal import Decimal
 from typing import Any
 
-from ..codec import NaivePolicy
-from ..errors import ValidationError
+from ..config import Config
+from ..errors import ResourceLimitExceeded, ValidationError
 from ..keys import encode_key
 from .filter import compile_filter, element_filter
 from .operators import Trusted, operators_in, unwrap
-from .paths import split_path
+from .paths import position, split_path
 
 __all__ = ["Updater", "compile_update"]
 
@@ -49,6 +49,9 @@ _OPERATORS = (
 )
 
 _Step = Callable[[dict[str, Any], bool], None]
+_DEFAULTS = Config()
+#: Empty positions that writing past the end of an array may add.
+MAX_PADDING = 1_000
 
 
 def _is_number(value: Any) -> bool:
@@ -61,7 +64,7 @@ def _arith(a: Any, b: Any, op: str) -> Any:
     return a + b if op == "$inc" else a * b
 
 
-def compile_update(spec: Any, *, naive: NaivePolicy = "reject", strict: bool = True) -> Updater:
+def compile_update(spec: Any, config: Config = _DEFAULTS) -> Updater:
     if not isinstance(spec, Mapping) or not spec:
         raise ValidationError(
             "an update must be a non-empty dict of operators, e.g. {'$set': {...}}"
@@ -96,7 +99,7 @@ def compile_update(spec: Any, *, naive: NaivePolicy = "reject", strict: bool = T
             raise ValidationError(f"{op} needs a non-empty dict of field paths")
         for path, arg in args.items():
             parts = claim(path)
-            steps.append(_compile_step(op, parts, arg, naive, strict, claim))
+            steps.append(_compile_step(op, parts, arg, config, claim))
 
     def apply(doc: dict[str, Any], is_insert: bool) -> None:
         for step in steps:
@@ -109,16 +112,15 @@ def _compile_step(
     op: str,
     parts: tuple[str, ...],
     arg: Any,
-    naive: NaivePolicy,
-    strict: bool,
+    config: Config,
     claim: Callable[[Any], tuple[str, ...]],
 ) -> _Step:
     # These three read operators in their operand, so they look at it as it
     # was given: a literal() there must not turn back into operators.
     if op in ("$push", "$addToSet"):
-        return _compile_push(op, parts, arg, strict)
+        return _compile_push(op, parts, arg, config.strict_values)
     if op == "$pull":
-        return _compile_pull(parts, arg, naive, strict)
+        return _compile_pull(parts, arg, config)
     if isinstance(arg, Trusted) and op != "$currentDate":
         raise ValidationError(f"{op} takes a value, not operators: remove trusted()")
     arg = arg.operators if isinstance(arg, Trusted) else unwrap(arg)
@@ -147,7 +149,7 @@ def _compile_step(
 
         return arith
     if op in ("$min", "$max"):
-        target = encode_key(arg, naive)
+        target = encode_key(arg, config.naive_datetime)
 
         def minmax(doc: dict[str, Any], _: bool) -> None:
             found, current = _get(doc, parts)
@@ -236,21 +238,21 @@ def _compile_push(op: str, parts: tuple[str, ...], arg: Any, strict: bool) -> _S
     return push
 
 
-def _compile_pull(parts: tuple[str, ...], arg: Any, naive: NaivePolicy, strict: bool) -> _Step:
-    ops = operators_in(arg, strict, "$pull on", parts)
+def _compile_pull(parts: tuple[str, ...], arg: Any, config: Config) -> _Step:
+    ops = operators_in(arg, config.strict_values, "$pull on", parts)
     spec = element_filter(arg)
     if spec is not None:  # a filter on the fields of each element
-        sub = compile_filter(spec, naive=naive, strict=strict)
+        sub = compile_filter(spec, config)
 
         def matches(element: Any) -> bool:
             return isinstance(element, Mapping) and sub(element)
     elif ops is not None:  # operators on the element itself
-        cond = compile_filter({"e": Trusted(ops)}, naive=naive, strict=strict)
+        cond = compile_filter({"e": Trusted(ops)}, config)
 
         def matches(element: Any) -> bool:
             return cond({"e": element})
     else:
-        target = encode_key(unwrap(arg), naive)
+        target = encode_key(unwrap(arg), config.naive_datetime)
 
         def matches(element: Any) -> bool:
             return encode_key(element, "utc") == target
@@ -274,8 +276,10 @@ def _get(doc: Any, parts: tuple[str, ...]) -> tuple[bool, Any]:
     for part in parts:
         if isinstance(value, Mapping) and part in value:
             value = value[part]
-        elif isinstance(value, list) and part.isdigit() and int(part) < len(value):
-            value = value[int(part)]
+        elif (
+            isinstance(value, list) and (index := position(part)) is not None and index < len(value)
+        ):
+            value = value[index]
         else:
             return False, None
     return True, value
@@ -289,9 +293,8 @@ def _set(doc: dict[str, Any], parts: tuple[str, ...], value: Any) -> None:
             nxt = container.get(part)
             if nxt is None:
                 nxt = container[part] = {}
-        elif isinstance(container, list) and part.isdigit():
-            index = int(part)
-            container.extend([None] * (index + 1 - len(container)))
+        elif isinstance(container, list) and (index := position(part)) is not None:
+            _pad(container, index, parts)
             nxt = container[index]
             if nxt is None:
                 nxt = container[index] = {}
@@ -301,9 +304,8 @@ def _set(doc: dict[str, Any], parts: tuple[str, ...], value: Any) -> None:
     last = parts[-1]
     if isinstance(container, MutableMapping):
         container[last] = value
-    elif isinstance(container, list) and last.isdigit():
-        index = int(last)
-        container.extend([None] * (index + 1 - len(container)))
+    elif isinstance(container, list) and (index := position(last)) is not None:
+        _pad(container, index, parts)
         container[index] = value
     else:
         raise _blocked(parts, len(parts) - 1)
@@ -316,8 +318,23 @@ def _unset(doc: dict[str, Any], parts: tuple[str, ...]) -> None:
     last = parts[-1]
     if isinstance(container, MutableMapping):
         container.pop(last, None)
-    elif isinstance(container, list) and last.isdigit() and int(last) < len(container):
-        container[int(last)] = None  # keeps the positions of the other elements
+    elif (
+        isinstance(container, list)
+        and (index := position(last)) is not None
+        and index < len(container)
+    ):
+        container[index] = None  # keeps the positions of the other elements
+
+
+def _pad(array: list[Any], index: int, parts: tuple[str, ...]) -> None:
+    """Make ``array`` long enough to have a position ``index``."""
+    missing = index + 1 - len(array)
+    if missing > MAX_PADDING + 1:
+        raise ResourceLimitExceeded(
+            f"{'.'.join(parts)!r} is too far past the end of the array: an update may add at "
+            f"most {MAX_PADDING} empty positions"
+        )
+    array.extend([None] * missing)
 
 
 def _blocked(parts: tuple[str, ...], i: int) -> ValidationError:

@@ -54,6 +54,11 @@ def test_special_types() -> None:
     [
         ("not json", "invalid JSON"),
         ("[1, 2]", "JSON object"),
+        ('{"$date": "2026-01-01T00:00:00Z"}', "JSON object .* got datetime"),
+        ('{"a": ' + "[" * 100_000 + "]" * 100_000 + "}", "nested too deeply"),
+        ('{"a": ' + "[" * 5_000 + "]" * 5_000 + "}", "nested too deeply"),
+        ('{"a": ' + "1" * 5_000 + "}", "too many digits"),
+        ('{"a": {"$bigint": "' + "1" * 5_000 + '"}}', "\\$bigint"),
         ('{"a": NaN}', "bare NaN"),
         ('{"a": {"$date": "2026-01-01T00:00:00"}}', "\\$date"),
         ('{"a": {"$decimal": "twelve"}}', "\\$decimal"),

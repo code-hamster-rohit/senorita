@@ -35,9 +35,27 @@ class BTreeEngine:
         limit: int | None = None,
         ts: int | None = None,
     ) -> list[tuple[bytes, bytes]]: ...
+    def chunk(
+        self,
+        tree: int,
+        lo: bytes | None,
+        hi: bytes | None,
+        reverse: bool,
+        limit: int,
+        max_bytes: int,
+        ts: int | None = None,
+    ) -> tuple[list[tuple[bytes, bytes]], bool]:
+        """``scan``, stopping once the entries read hold ``max_bytes``.
+        Returns (entries, whether it stopped early)."""
     def get_many(
-        self, tree: int, keys: list[bytes], ts: int | None = None
-    ) -> list[bytes | None]: ...
+        self,
+        tree: int,
+        keys: list[bytes],
+        ts: int | None = None,
+        max_bytes: int | None = None,
+    ) -> list[bytes | None]:
+        """With ``max_bytes``, covers only the first keys once their values
+        hold that much (at least one)."""
     def index_fetch(
         self,
         index: int,
@@ -49,6 +67,10 @@ class BTreeEngine:
         ts: int | None = None,
     ) -> tuple[list[tuple[bytes, bytes]], int]: ...
     def count(self, tree: int, ts: int | None = None) -> int: ...
+    def count_from(
+        self, tree: int, start: bytes | None, budget: int, ts: int | None = None
+    ) -> tuple[int, bytes | None]:
+        """Part of ``count``: (keys counted, key to go on from or None)."""
     def snapshot(self) -> tuple[int, int]:
         """Register a snapshot: returns (snapshot id, timestamp)."""
     def release(self, snapshot_id: int) -> bool: ...
@@ -69,7 +91,7 @@ class BTreeEngine:
 class Regex:
     """A linear-time regular expression (Rust ``regex`` syntax; flags i, m, s, x)."""
 
-    def __init__(self, pattern: str, flags: str = "") -> None: ...
+    def __init__(self, pattern: str, flags: str = "", max_length: int = 4096) -> None: ...
     def is_match(self, text: str) -> bool: ...
     @property
     def pattern(self) -> str: ...

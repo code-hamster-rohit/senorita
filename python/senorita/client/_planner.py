@@ -17,6 +17,10 @@ Sorted results are identical whatever the plan: when an index delivers the
 order, records with equal sort keys are regrouped into ``_id`` order, which is
 what a full scan with a stable sort produces. Without ``sort()`` the order is
 unspecified (``_id`` order for full scans, index order otherwise).
+
+Every query runs on a :class:`~senorita.query.limits.Budget`: its time is
+checked for each record examined, and a sort may hold only so much. Reads come
+in chunks that stay small however big the records are.
 """
 
 from __future__ import annotations
@@ -26,25 +30,40 @@ import itertools
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
-from itertools import islice
+from itertools import batched, islice
+from operator import itemgetter
+from time import monotonic
 from typing import Any
 
 from ..codec import NaivePolicy, decode_record
 from ..errors import ValidationError
 from ..keys import K_LIST, K_NAN, K_POS_INF, encode_key, invert
 from ..query import Predicate, compile_sort, filter_spec
+from ..query.limits import Budget
 from ..query.operators import operators_in, unwrap
 from ..query.shape import SortKey
 from ..storage import Snapshot, TreeId
 from ._indexes import ID_INDEX, IndexSpec
 
-__all__ = ["HINT_NATURAL", "Explain", "Plan", "execute", "id_keys", "plan_query"]
+__all__ = [
+    "HINT_NATURAL",
+    "Bounds",
+    "Explain",
+    "Plan",
+    "execute",
+    "extract_bounds",
+    "plan_query",
+]
 
 HINT_NATURAL = "$natural"
 _MAX_POINT_COMBOS = 4096
+#: Records between two looks at the clock. Few, because one can take long: a
+#: chunk of them is at most about 4 MiB, but a filter can have any length.
+_CHECK_EVERY = 16
 _TOP = b"\xff"  # greater than any key byte that can follow a complete component
 
 Match = tuple[bytes, bytes, dict[str, Any]]  # (primary key, raw record, decoded record)
+_PK = itemgetter(0)  # a match's primary key
 SortFields = list[tuple[tuple[str, ...], int]]
 
 
@@ -96,7 +115,7 @@ def _class_range(key: bytes) -> tuple[int, int]:
 
 
 @dataclass
-class _Bounds:
+class Bounds:
     """Index-usable conditions on one field."""
 
     points: dict[bytes, Any] | None = None  # encoded equality values -> display values
@@ -152,15 +171,15 @@ def _is_listy(value: Any) -> bool:
     return isinstance(value, (list, tuple))
 
 
-def extract_bounds(spec: Mapping[str, Any] | None, naive: NaivePolicy) -> dict[str, _Bounds]:
+def extract_bounds(spec: Mapping[str, Any] | None, naive: NaivePolicy) -> dict[str, Bounds]:
     """Per-field equality points and ranges from the top level and ``$and``.
 
     ``spec`` has been through ``compile_filter()``, which refuses operators
     that the cluster's ``strict_values`` does not allow."""
-    out: dict[str, _Bounds] = {}
+    out: dict[str, Bounds] = {}
 
-    def bounds(path: str) -> _Bounds:
-        return out.setdefault(path, _Bounds())
+    def bounds(path: str) -> Bounds:
+        return out.setdefault(path, Bounds())
 
     def equal(path: str, value: Any) -> None:
         if _is_listy(value) or isinstance(value, re.Pattern):
@@ -200,7 +219,7 @@ def extract_bounds(spec: Mapping[str, Any] | None, naive: NaivePolicy) -> dict[s
     return out
 
 
-def id_keys(found: dict[str, _Bounds]) -> list[bytes] | None:
+def id_keys(found: dict[str, Bounds]) -> list[bytes] | None:
     """Sorted primary keys when the filter pins ``_id`` to points, else ``None``."""
     on_id = found.get("_id")
     if on_id is None or on_id.points is None:
@@ -230,7 +249,7 @@ def _component(key: bytes, direction: int) -> bytes:
     return key if direction > 0 else invert(key)
 
 
-def _range_bytes(prefix: bytes, b: _Bounds, direction: int, multikey: bool) -> tuple[bytes, bytes]:
+def _range_bytes(prefix: bytes, b: Bounds, direction: int, multikey: bool) -> tuple[bytes, bytes]:
     """Byte interval of keys whose next component satisfies ``b``'s range."""
     lower, upper = b.lower, b.upper
     if multikey and lower is not None and upper is not None:
@@ -293,10 +312,10 @@ def _covers_index(spec: IndexSpec, constant: set[str], sort_fields: SortFields) 
 
 
 def _index_plan(
-    spec: IndexSpec, found: dict[str, _Bounds], sort_fields: SortFields | None
+    spec: IndexSpec, found: dict[str, Bounds], sort_fields: SortFields | None
 ) -> tuple[tuple[Any, ...], Plan] | None:
     eq: list[tuple[str, int, list[bytes]]] = []
-    range_field: tuple[str, int, _Bounds] | None = None
+    range_field: tuple[str, int, Bounds] | None = None
     combos = 1
     for path, direction in spec.fields:
         b = found.get(path)
@@ -357,14 +376,13 @@ def _index_plan(
 
 
 def plan_query(
-    spec: Mapping[str, Any] | None,
+    found: dict[str, Bounds],
     indexes: Iterable[IndexSpec],
     sort_fields: SortFields | None,
-    naive: NaivePolicy,
     hint: str | None = None,
 ) -> Plan:
-    """Choose a plan for a filter, an optional sort and an optional hint."""
-    found = extract_bounds(spec, naive)
+    """Choose a plan for the bounds of a filter (``extract_bounds``), an
+    optional sort and an optional hint."""
     ready = [s for s in indexes if s.ready]
     id_sort = sort_fields is not None and [p for p, _ in sort_fields] == [("_id",)]
 
@@ -429,15 +447,15 @@ def _scan_chunks(
     everything. Every chunk reads the same snapshot, so they fit together."""
     size = 64
     while True:
-        rows = list(view.scan(tree, lo, hi, reverse=reverse, limit=size))
+        rows, resume = view.chunk(tree, lo, hi, reverse=reverse, limit=size)
         if rows:
             yield rows
-        if len(rows) < size:
+        if resume is None:
             return
         if reverse:
-            hi = rows[-1][0]
+            hi = resume
         else:
-            lo = rows[-1][0] + b"\x00"  # the smallest key after the last one
+            lo = resume
         size = min(size * 2, 4096)
 
 
@@ -445,22 +463,25 @@ Accept = Callable[[bytes, dict[str, Any]], bool]
 """Whether a record (primary key, decoded record) belongs in the result."""
 
 
-def _fetch(view: Snapshot, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
-    """Several point reads, in one engine call where the view offers ``get_many``."""
-    get_many = getattr(view, "get_many", None)
-    if get_many is not None:
-        raws: list[bytes | None] = get_many(tree, keys)
-        return raws
-    return [view.get(tree, key) for key in keys]
+def _fetch(view: Snapshot, tree: TreeId, keys: list[bytes]) -> Iterator[bytes | None]:
+    """The values of ``keys``, in order. Each ``get_many`` may stop at a size
+    and leave the rest for the next."""
+    start = 0
+    while start < len(keys):
+        values = view.get_many(tree, keys[start : start + 4096])
+        yield from values
+        start += len(values)
 
 
 def _source(
-    view: Snapshot, tree: TreeId, plan: Plan, accept: Accept, stats: Explain
+    view: Snapshot, tree: TreeId, plan: Plan, accept: Accept, stats: Explain, budget: Budget
 ) -> Iterator[Match]:
     """Accepted records, in the plan's read order, read lazily."""
     if plan.kind == "IDHACK":
         keys = plan.keys or []
         for pk, raw in zip(keys, _fetch(view, tree, keys), strict=True):
+            if monotonic() > budget.deadline:
+                raise budget.out_of_time()
             stats.keys_examined += 1
             if raw is not None:
                 stats.records_examined += 1
@@ -471,11 +492,14 @@ def _source(
     if plan.kind == "COLLSCAN":
         for lo, hi in plan.ranges:
             for rows in _scan_chunks(view, tree, lo, hi, plan.reverse):
-                for pk, raw in rows:
-                    stats.records_examined += 1
-                    doc = decode_record(raw)
-                    if accept(pk, doc):
-                        yield pk, raw, doc
+                for few in batched(rows, _CHECK_EVERY, strict=False):
+                    if monotonic() > budget.deadline:
+                        raise budget.out_of_time()
+                    for pk, raw in few:
+                        stats.records_examined += 1
+                        doc = decode_record(raw)
+                        if accept(pk, doc):
+                            yield pk, raw, doc
         return
     index = plan.index
     assert index is not None
@@ -486,20 +510,23 @@ def _source(
             pks = [pk for _, pk in entries]
             # A multikey index can list a record several times: fetch it once.
             fresh = pks if seen is None else [pk for pk in dict.fromkeys(pks) if pk not in seen]
-            records = dict(zip(fresh, _fetch(view, tree, fresh), strict=True))
-            for pk in pks:
-                stats.keys_examined += 1
-                if seen is not None:
-                    if pk in seen:
-                        continue
-                    seen.add(pk)
-                raw = records[pk]
-                if raw is None:
-                    continue  # an index entry without its record: never in a snapshot
-                stats.records_examined += 1
-                doc = decode_record(raw)
-                if accept(pk, doc):
-                    yield pk, raw, doc
+            records = _fetch(view, tree, fresh)  # in the order the loop below asks for them
+            for some in batched(pks, _CHECK_EVERY, strict=False):
+                if monotonic() > budget.deadline:
+                    raise budget.out_of_time()
+                for pk in some:
+                    stats.keys_examined += 1
+                    if seen is not None:
+                        if pk in seen:
+                            continue
+                        seen.add(pk)
+                    raw = next(records)
+                    if raw is None:
+                        continue  # an index entry without its record: never in a snapshot
+                    stats.records_examined += 1
+                    doc = decode_record(raw)
+                    if accept(pk, doc):
+                        yield pk, raw, doc
 
 
 def _seek(plan: Plan, sort_fields: SortFields | None, pk: bytes) -> Plan:
@@ -519,18 +546,71 @@ def _seek(plan: Plan, sort_fields: SortFields | None, pk: bytes) -> Plan:
     return replace(plan, ranges=ranges)
 
 
-def _regroup(source: Iterator[Match], key: SortKey) -> Iterator[Match]:
-    """Emit runs of equal sort keys in ``_id`` order, as a stable sort would."""
+def _regroup(
+    source: Iterator[Match], key: SortKey, stop: int | None, budget: Budget
+) -> Iterator[Match]:
+    """Emit runs of equal sort keys in ``_id`` order, as a stable sort would.
+    The caller reads ``stop`` matches at most (``None``: all)."""
     run: list[Match] = []
     run_key: tuple[bytes, ...] | None = None
+    held = 0
     for match in source:
         k = key(match[2])
         if run and k != run_key:
-            yield from sorted(run, key=lambda m: m[0])
-            run = []
+            run.sort(key=_PK)
+            yield from run
+            if stop is not None and (stop := stop - len(run)) <= 0:
+                return
+            run, held = [], 0
         run_key = k
         run.append(match)
-    yield from sorted(run, key=lambda m: m[0])
+        held += len(match[1])
+        full = held > budget.memory
+        if stop is not None and len(run) > stop and (full or len(run) >= 2 * stop + 64):
+            # Only the first ``stop`` can matter, so a long run stays small.
+            run.sort(key=_PK)
+            del run[stop:]
+            held = sum(len(m[1]) for m in run)
+        if held > budget.memory:
+            raise budget.out_of_memory("sorting")
+    run.sort(key=_PK)
+    yield from run
+
+
+def _sorted(source: Iterator[Match], key: SortKey, stop: int | None, budget: Budget) -> list[Match]:
+    """``source`` in the order of ``key``: all of it, or the first ``stop``.
+    Ties go in primary-key order, because the result must not depend on the
+    order the plan happened to read the records in."""
+
+    def order(match: Match) -> tuple[tuple[bytes, ...], bytes]:
+        return key(match[2]), match[0]
+
+    held, memory = 0, budget.memory
+    if stop is None:
+        rows: list[Match] = []
+        for match in source:
+            rows.append(match)
+            held += len(match[1])
+            if held > memory:
+                raise budget.out_of_memory("sorting")
+        rows.sort(key=order)
+        return rows
+    # A heap of the first ``stop`` so far, with the last of them on top.
+    first: list[tuple[tuple[tuple[bytes, ...], bytes], Match]] = []
+    for match in source:
+        k = order(match)
+        if len(first) < stop:
+            heapq.heappush_max(first, (k, match))
+        elif k < first[0][0]:
+            _, dropped = heapq.heapreplace_max(first, (k, match))
+            held -= len(dropped[1])
+        else:
+            continue
+        held += len(match[1])
+        if held > memory:
+            raise budget.out_of_memory("sorting")
+    first.sort(key=itemgetter(0))
+    return [match for _, match in first]
 
 
 def execute(
@@ -541,10 +621,11 @@ def execute(
     sort_fields: SortFields | None,
     skip: int,
     limit: int | None,
+    budget: Budget,
     stats: Explain | None = None,
     after: tuple[tuple[bytes, ...], bytes] | None = None,
 ) -> Iterator[Match]:
-    """Run ``plan``; ``limit=None`` or ``0`` means no limit.
+    """Run ``plan``, within ``budget``; ``limit=None`` or ``0`` means no limit.
 
     ``after`` (keyset pagination) keeps only records whose (sort key, primary
     key) comes after it; ``sort_fields`` must be set when it is given.
@@ -571,26 +652,14 @@ def execute(
         and plan.kind == "IXSCAN"
         and not plan.ties_in_pk_order
     )
-    source = _source(view, tree, plan, accept, stats)
+    source = _source(view, tree, plan, accept, stats, budget)
     if in_memory_sort:
         assert key is not None
-        sort_key = key
-
-        def order(m: Match) -> tuple[tuple[bytes, ...], bytes]:
-            # Ties broken by primary key: the result must not depend on the
-            # order the plan happened to read records in.
-            return sort_key(m[2]), m[0]
-
-        ordered = (
-            heapq.nsmallest(stop, source, key=order)
-            if stop is not None
-            else sorted(source, key=order)
-        )
-        result: Iterator[Match] = iter(ordered[skip:])
+        result: Iterator[Match] = iter(_sorted(source, key, stop, budget)[skip:])
     else:
         if regroup:
             assert key is not None
-            source = _regroup(source, key)
+            source = _regroup(source, key, stop, budget)
         result = islice(source, skip, stop)
     for match in result:
         stats.returned += 1
