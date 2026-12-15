@@ -5,9 +5,9 @@ use std::ops::Bound;
 use std::sync::atomic::Ordering;
 
 use super::{Engine, TreeId, dir_key, lock, parse_root, tree_number};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::mvcc::{self, Group, StoredVersion, Ts, Version, VersionedTree, garbage_from};
-use crate::pager::PageId;
+use crate::pager::{PageId, SPACE_SLOT};
 
 /// Versions examined before the deletions found so far are applied: a tree
 /// cannot change under its own iterator, so vacuum collects a chunk, applies
@@ -32,6 +32,9 @@ pub struct VacuumReport {
     pub removed: u64,
     /// Dropped trees whose pages were freed.
     pub trees_freed: u64,
+    /// Dropped trees that were given up because they are damaged. Their pages
+    /// are lost until a compaction finds them, which was started.
+    pub abandoned: u64,
     /// The pass reached the last tree: the next call starts a new one.
     pub finished: bool,
 }
@@ -61,6 +64,14 @@ impl Engine {
     /// record, and the write-ahead rule keeps its pages out of the data file
     /// until then.
     pub fn vacuum(&self, budget: usize) -> Result<VacuumReport> {
+        let report = self.vacuum_some(budget)?;
+        if report.abandoned > 0 {
+            self.start_compaction(); // needs the latch to be free
+        }
+        Ok(report)
+    }
+
+    fn vacuum_some(&self, budget: usize) -> Result<VacuumReport> {
         let _w = self.exclusive();
         // `visible_ts` is read under the registry lock, like in `snapshot()`,
         // so a snapshot being registered can never fall behind `oldest`.
@@ -84,6 +95,9 @@ impl Engine {
         for key in &work.dir_deletes {
             directory.remove(key)?;
         }
+        if work.report.abandoned > 0 {
+            self.store.pager().set_root(SPACE_SLOT, 1);
+        }
         if self.store.pager().batch_len() == 0 {
             txn.rollback(); // nothing changed: no WAL record
         } else {
@@ -98,7 +112,7 @@ impl Engine {
         let mut report = work.report;
         report.finished = next.is_none();
         *cursor = next;
-        self.maybe_checkpoint_locked()?;
+        self.checkpoint_if_due_locked();
         Ok(report)
     }
 }
@@ -176,10 +190,14 @@ impl Work<'_> {
         for stored in garbage {
             if !stored.version.tombstone {
                 let root = parse_root(&directory.payload(stored.value.clone())?, tree)?;
-                if !self.drain(root)? {
-                    return Ok(Some(Cursor { tree, after: None }));
+                match self.drain(root) {
+                    Ok(true) => self.report.trees_freed += 1,
+                    Ok(false) => return Ok(Some(Cursor { tree, after: None })),
+                    // Nobody can read this tree any more, so its damage harms
+                    // nobody, but it would keep vacuum from ever finishing.
+                    Err(Error::Corruption(_)) => self.report.abandoned += 1,
+                    Err(e) => return Err(e),
                 }
-                self.report.trees_freed += 1;
             }
             // In the same transaction as the drain: a freed root page must
             // never be reachable from the directory.

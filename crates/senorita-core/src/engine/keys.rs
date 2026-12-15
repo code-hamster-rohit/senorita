@@ -71,7 +71,7 @@ const LOOK: u64 = 4096;
 
 /// The keys of the cluster in `dir`, opened or, for a new cluster, created
 /// and stored. `None` if it is not encrypted. `exists`: it has a data file.
-pub(super) fn unlock(
+pub(crate) fn unlock(
     vfs: &dyn Vfs,
     dir: &Path,
     exists: bool,
@@ -240,7 +240,7 @@ impl Engine {
                         drop(txn.pager().write(id)?); // marks it as changed
                     }
                     txn.append()?; // durable before its pages are: see `vacuum`
-                    self.maybe_checkpoint_locked()?;
+                    self.checkpoint_if_due_locked();
                 }
                 if next < total {
                     *at = Phase::Rewrite(next);

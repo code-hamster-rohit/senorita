@@ -24,6 +24,7 @@ fn options() -> EngineOptions {
             wal: WalOptions {
                 segment_size: 64 * 1024,
             },
+            ..StoreOptions::default()
         },
         checkpoint_wal_size: 256 * 1024,
         ..EngineOptions::default()

@@ -22,10 +22,18 @@ use crate::pager::{PageId, PageType, Pager};
 
 mod node;
 mod overflow;
+mod relocate;
 #[cfg(test)]
 mod tests;
 
 use node::{InternalEntry, LEAF_CELL_FIXED, LeafEntry, NODE_HEADER, Node, SLOT, Value};
+pub use relocate::Progress;
+
+/// For salvage, which reads pages without a pager or a whole tree.
+pub(crate) mod raw {
+    pub(crate) use super::node::{Cells, Value};
+    pub(crate) use super::overflow::OVERFLOW_HEADER;
+}
 
 /// A path from the root: each internal page and the pointer index taken.
 type Path = Vec<(PageId, usize)>;
@@ -62,6 +70,8 @@ pub struct TreeStats {
 pub struct BTree {
     pager: Arc<Pager>,
     root: PageId,
+    /// Written into the header of every page: which tree it belongs to.
+    owner: u64,
     lock: RwLock<()>,
     max_cell: usize,
 }
@@ -96,8 +106,15 @@ fn split_point(sizes: impl Iterator<Item = usize>, total: usize, len: usize) -> 
 impl BTree {
     /// Create an empty tree (a single empty leaf as root).
     pub fn create(pager: Arc<Pager>) -> Result<Self> {
+        Self::create_owned(pager, 0)
+    }
+
+    /// Like [`BTree::create`]; every page of the tree will say that it belongs
+    /// to `owner`.
+    pub fn create_owned(pager: Arc<Pager>, owner: u64) -> Result<Self> {
         let root = {
             let mut page = pager.allocate(PageType::BTreeLeaf)?;
+            page.set_owner(owner);
             Node::Leaf {
                 entries: Vec::new(),
                 prev: 0,
@@ -106,7 +123,14 @@ impl BTree {
             .encode(page.body_mut());
             page.id()
         };
-        Ok(Self::with_root(pager, root))
+        Ok(Self::with_root(pager, root).with_owner(owner))
+    }
+
+    /// Pages written from now on say that they belong to `owner`.
+    #[must_use]
+    pub fn with_owner(mut self, owner: u64) -> Self {
+        self.owner = owner;
+        self
     }
 
     /// Open the tree whose root is `root`.
@@ -126,6 +150,7 @@ impl BTree {
         Self {
             pager,
             root,
+            owner: 0,
             lock: RwLock::new(()),
             max_cell,
         }
@@ -173,12 +198,16 @@ impl BTree {
     fn store(&self, id: PageId, node: &Node) -> Result<()> {
         let mut page = self.pager.write(id)?;
         page.set_page_type(node.page_type());
+        if self.owner != 0 {
+            page.set_owner(self.owner); // pages from before M5 have none
+        }
         node.encode(page.body_mut());
         Ok(())
     }
 
     fn allocate(&self, node: &Node) -> Result<PageId> {
         let mut page = self.pager.allocate(node.page_type())?;
+        page.set_owner(self.owner);
         node.encode(page.body_mut());
         Ok(page.id())
     }
@@ -392,7 +421,7 @@ impl BTree {
                 .map_err(|_| Error::InvalidArgument("value larger than 4 GiB".into()))?;
             Value::Overflow {
                 len,
-                first: overflow::write_chain(&self.pager, value)?,
+                first: overflow::write_chain(&self.pager, self.owner, value)?,
             }
         };
 

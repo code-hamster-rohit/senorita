@@ -29,6 +29,7 @@
 //! * An **encrypted** cluster has a key file beside its data (`keys.rs`). Pages
 //!   and log records are encrypted below the buffer pool, so nothing in this
 //!   module sees the difference.
+//! * Looking after a cluster in use: `backup.rs`, `compact.rs`, `scrub.rs`.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -43,23 +44,33 @@ use std::time::{Duration, Instant};
 use crate::btree::BTree;
 use crate::crypto::{KEY_FILE, KeyRing, Keys};
 use crate::error::{Error, Result};
+use crate::metrics::Summary;
 use crate::mvcc::{self, SUFFIX_LEN, VersionedTree};
-use crate::pager::{Lsn, PageId, Pager, PoolStats};
-use crate::store::{DATA_FILE, Recovery, Store, StoreOptions};
+use crate::pager::{History, Lsn, PageId, Pager, PoolStats, SPACE_SLOT};
+use crate::store::{DATA_FILE, NEW_DATA_FILE, Recovery, Store, StoreOptions, WAL_DIR};
 use crate::vfs::{Vfs, VfsLock};
+use crate::wal::Archive;
 
 pub use crate::mvcc::Ts;
+pub use backup::{BackupFile, BackupReport, hex};
+pub use compact::{Compacted, Space};
 pub use keys::{EncryptionInfo, KeyOptions, Reencryption};
+pub use scrub::Scrubbed;
 pub use vacuum::VacuumReport;
 
+pub(crate) mod backup;
+#[cfg(test)]
+mod care_tests;
+mod compact;
 /// The same tests again, on encrypted files.
 #[cfg(test)]
 #[path = "tests.rs"]
 mod encrypted_tests;
 mod flusher;
-mod keys;
+pub(crate) mod keys;
 #[cfg(test)]
 mod keys_tests;
+mod scrub;
 #[cfg(test)]
 mod tests;
 mod vacuum;
@@ -75,9 +86,30 @@ pub type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 pub const LOCK_FILE: &str = "LOCK";
 /// Optional configuration file a cluster directory may hold (Python reads it).
 pub const CONFIG_FILE: &str = "senorita.toml";
-const DIRECTORY_SLOT: usize = 0;
+pub(crate) const DIRECTORY_SLOT: usize = 0;
 /// Root slot holding the last commit timestamp (a number, not a page id).
-const TIMESTAMP_SLOT: usize = 1;
+pub(crate) const TIMESTAMP_SLOT: usize = 1;
+/// Root slot holding the time of the last commit: microseconds since 1970, UTC
+/// (0 before M5). Every commit record in the log carries the root slots, so
+/// the log says when each commit happened.
+pub(crate) const TIME_SLOT: usize = 2;
+
+/// What the pages of the directory tree name as their owner.
+pub(crate) const DIRECTORY_OWNER: u64 = 1;
+
+/// What the pages of tree `tree` name as their owner. 0 means unknown.
+pub(crate) fn owner_of(tree: TreeId) -> u64 {
+    tree + 2
+}
+
+/// The time now, as [`TIME_SLOT`] has it.
+pub fn system_clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_micros()).ok())
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct EngineOptions {
@@ -89,6 +121,8 @@ pub struct EngineOptions {
     /// How often the log is synced in the background after relaxed commits:
     /// about the most of them a power loss can lose.
     pub sync_interval: Duration,
+    /// Tells the time of a commit. Tests bring their own.
+    pub clock: fn() -> u64,
 }
 
 impl Default for EngineOptions {
@@ -98,6 +132,7 @@ impl Default for EngineOptions {
             checkpoint_wal_size: 1 << 30,
             durability: Durability::Group,
             sync_interval: Duration::from_millis(100),
+            clock: system_clock,
         }
     }
 }
@@ -192,6 +227,54 @@ pub struct EngineStats {
     /// Log syncs since the engine opened. Concurrent commits share them
     /// (group commit), so there can be far fewer than commits.
     pub wal_syncs: u64,
+    /// How long those took.
+    pub sync_times: Summary,
+    /// Bytes written to the log since the engine opened.
+    pub wal_written: u64,
+    /// When the last commit happened (see [`TIME_SLOT`]).
+    pub last_commit_time: u64,
+    /// Cached pages that are not in the data file yet.
+    pub dirty_pages: usize,
+    pub history: History,
+}
+
+/// How the checkpoints went since the engine opened.
+#[derive(Clone, Debug)]
+pub struct Checkpoints {
+    pub done: u64,
+    pub failed: u64,
+    /// The error of the last one, if it failed. A failed checkpoint loses
+    /// nothing: the log keeps what it did not get to write.
+    pub failure: Option<String>,
+    /// When the last one succeeded, or when the engine opened.
+    pub last: Instant,
+    /// How long it took.
+    pub took: Duration,
+    /// After a failure: not before the log got this far.
+    retry_at: Lsn,
+}
+
+/// Why the cluster should not be written to any more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// Something stored is damaged. Writing could make it worse.
+    Damage(String),
+    /// A sync failed, so nothing can be made durable until the cluster is
+    /// opened again.
+    FailedSync(String),
+}
+
+/// How the log archive goes on from what it had ([`Engine::start_archive`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveStart {
+    /// From where it ended, or it is new.
+    Continued,
+    /// Later: the log in between is gone. A backup from before cannot be
+    /// brought beyond that point.
+    Gap,
+    /// In a new folder. The old one has the log of another past: somebody put
+    /// back an older copy of the cluster's files.
+    NewHistory,
 }
 
 /// The registered snapshots: what vacuum must keep readable.
@@ -273,6 +356,11 @@ pub struct Engine {
     ring: Arc<KeyRing>,
     /// Where re-encrypting after a change of the data key goes on.
     reencrypt_at: Mutex<keys::Phase>,
+    compaction: Mutex<Option<compact::Compaction>>,
+    scrubber: Mutex<Option<scrub::Scrubber>>,
+    archive: Mutex<Option<Archive>>,
+    checkpoints: Mutex<Checkpoints>,
+    damage: Mutex<Option<String>>,
     _lock: Box<dyn VfsLock>,
 }
 
@@ -330,6 +418,65 @@ fn tree_number(escaped: &[u8]) -> Result<TreeId> {
     Ok(TreeId::from_be_bytes(key))
 }
 
+/// Whether a directory with these entries may become a cluster: it may hold
+/// settings, a lock file, and what a crash left of an earlier attempt.
+fn may_become_a_cluster(names: &[String]) -> bool {
+    let interrupted = names.iter().any(|name| name == NEW_DATA_FILE);
+    names.iter().all(|name| {
+        let known = [CONFIG_FILE, NEW_DATA_FILE].contains(&name.as_str());
+        let family = [LOCK_FILE, KEY_FILE].iter().any(|&file| {
+            name.strip_prefix(file)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        });
+        // A log alone may be all that is left of a cluster: hands off.
+        known || family || (interrupted && name == WAL_DIR)
+    })
+}
+
+/// Make a cluster in `dir`. Its data file gets its name last, so a crash in
+/// between leaves something that the next attempt recognises and clears away.
+fn create_store(
+    vfs: &Arc<dyn Vfs>,
+    dir: &Path,
+    options: StoreOptions,
+    ring: &Arc<KeyRing>,
+) -> Result<Store> {
+    let new = dir.join(NEW_DATA_FILE);
+    if vfs.exists(&new)? {
+        let wal = dir.join(WAL_DIR);
+        if vfs.exists(&wal)? {
+            for name in vfs.list_dir(&wal)? {
+                vfs.remove_file(&wal.join(name))?;
+            }
+        }
+        vfs.remove_file(&new)?;
+    }
+    let store = Store::create_as(
+        Arc::clone(vfs),
+        dir,
+        NEW_DATA_FILE,
+        options,
+        Arc::clone(ring),
+    )?;
+    {
+        let txn = store.begin()?;
+        let directory = VersionedTree::create_owned(Arc::clone(txn.pager()), DIRECTORY_OWNER)?;
+        txn.pager().set_root(DIRECTORY_SLOT, directory.root());
+        txn.commit()?;
+    }
+    store.checkpoint()?;
+    give_name(vfs.as_ref(), dir, &store)?;
+    Ok(store)
+}
+
+/// The new data file is complete: give it its name, durably.
+pub(crate) fn give_name(vfs: &dyn Vfs, dir: &Path, store: &Store) -> Result<()> {
+    vfs.rename(&dir.join(NEW_DATA_FILE), &dir.join(DATA_FILE))?;
+    vfs.sync_dir(dir)?;
+    // Windows makes a rename durable with the next sync on the volume.
+    store.pager().sync_file()
+}
+
 fn conflict(what: &str, ts: Ts, read_ts: Ts) -> Error {
     Error::WriteConflict(format!(
         "{what} by a commit at timestamp {ts}, after this batch's snapshot at {read_ts}; \
@@ -351,6 +498,15 @@ impl Engine {
         owner: &str,
         key: Option<&KeyOptions>,
     ) -> Result<Self> {
+        if [backup::MANIFEST, backup::INCOMPLETE]
+            .iter()
+            .any(|name| vfs.exists(&dir.join(name)).unwrap_or(false))
+        {
+            return Err(Error::InvalidArgument(format!(
+                "{} is a backup: opening it would change it. Restore it first",
+                dir.display()
+            )));
+        }
         let exists = vfs.exists(&dir.join(DATA_FILE))?;
         if !exists {
             if !create {
@@ -359,20 +515,7 @@ impl Engine {
                     dir.display()
                 )));
             }
-            if vfs.exists(dir)?
-                && vfs
-                    .list_dir(dir)?
-                    .iter()
-                    // A lock file or a prepared senorita.toml may already be there,
-                    // and the key file if a crash interrupted creating the cluster.
-                    .any(|name| {
-                        name != CONFIG_FILE
-                            && ![LOCK_FILE, KEY_FILE].iter().any(|&known| {
-                                name.strip_prefix(known)
-                                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-                            })
-                    })
-            {
+            if vfs.exists(dir)? && !may_become_a_cluster(&vfs.list_dir(dir)?) {
                 return Err(Error::InvalidArgument(format!(
                     "{} is not empty and is not a Senorita cluster",
                     dir.display()
@@ -391,15 +534,10 @@ impl Engine {
         let (store, recovery) = if exists {
             Store::open(Arc::clone(&vfs), dir, options.store, Arc::clone(&ring))?
         } else {
-            let store = Store::create(Arc::clone(&vfs), dir, options.store, Arc::clone(&ring))?;
-            {
-                let txn = store.begin()?;
-                let directory = VersionedTree::create(Arc::clone(txn.pager()))?;
-                txn.pager().set_root(DIRECTORY_SLOT, directory.root());
-                txn.commit()?;
-            }
-            store.checkpoint()?;
-            (store, Recovery::default())
+            (
+                create_store(&vfs, dir, options.store, &ring)?,
+                Recovery::default(),
+            )
         };
         let pager = store.pager();
         let max_stored_key =
@@ -407,6 +545,9 @@ impl Engine {
         // Every recovered commit is durable. Snapshots do not survive a
         // restart, so no read may go back before this point.
         let last = pager.root(TIMESTAMP_SLOT);
+        // A crash interrupted a compaction: free pages were lost, and only
+        // going through all trees again finds them.
+        let compaction = (pager.root(SPACE_SLOT) != 0).then(|| compact::Compaction::start(pager));
         let flusher = Flusher::start(Arc::clone(store.wal()), options.sync_interval)?;
         Ok(Self {
             flusher,
@@ -428,6 +569,18 @@ impl Engine {
             keys: Mutex::new(keys),
             ring,
             reencrypt_at: Mutex::new(keys::Phase::START),
+            compaction: Mutex::new(compaction),
+            scrubber: Mutex::new(None),
+            archive: Mutex::new(None),
+            checkpoints: Mutex::new(Checkpoints {
+                done: 0,
+                failed: 0,
+                failure: None,
+                last: Instant::now(),
+                took: Duration::ZERO,
+                retry_at: 0,
+            }),
+            damage: Mutex::new(None),
             _lock: lock,
         })
     }
@@ -500,11 +653,18 @@ impl Engine {
 
     fn directory(&self) -> Result<VersionedTree> {
         let pager = self.store.pager();
-        VersionedTree::open(Arc::clone(pager), pager.root(DIRECTORY_SLOT))
+        let tree = VersionedTree::open(Arc::clone(pager), pager.root(DIRECTORY_SLOT))?;
+        Ok(tree.with_owner(DIRECTORY_OWNER))
     }
 
+    /// A tree to read from.
     fn tree(&self, root: PageId) -> Result<VersionedTree> {
         VersionedTree::open(Arc::clone(self.store.pager()), root)
+    }
+
+    /// A tree to write to: its new pages will name it.
+    fn tree_to_write(&self, tree: TreeId, root: PageId) -> Result<VersionedTree> {
+        Ok(self.tree(root)?.with_owner(owner_of(tree)))
     }
 
     /// The newest directory version of `tree`, whatever its timestamp.
@@ -719,6 +879,9 @@ impl Engine {
         let txn = self.store.begin()?;
         let created = self.apply_versions(txn.pager(), ops, commit_ts)?;
         txn.pager().set_root(TIMESTAMP_SLOT, commit_ts);
+        // Clocks are set back sometimes. The log's time never goes back.
+        let time = (self.options.clock)().max(txn.pager().root(TIME_SLOT));
+        txn.pager().set_root(TIME_SLOT, time);
         let end = txn.append()?;
         {
             let mut cache = lock(&self.directory_cache);
@@ -746,7 +909,7 @@ impl Engine {
                 drop(latch);
             }
         }
-        self.maybe_checkpoint()?;
+        self.checkpoint_if_due();
         Ok(commit_ts)
     }
 
@@ -848,7 +1011,8 @@ impl Engine {
                     let root = match current(*tree, &changes)? {
                         Some(root) => root,
                         None => {
-                            let created = VersionedTree::create(Arc::clone(pager))?;
+                            let created =
+                                VersionedTree::create_owned(Arc::clone(pager), owner_of(*tree))?;
                             directory.put(
                                 &dir_key(*tree),
                                 commit_ts,
@@ -864,11 +1028,12 @@ impl Engine {
                             created.root()
                         }
                     };
-                    self.tree(root)?.put(key, commit_ts, value)?;
+                    self.tree_to_write(*tree, root)?
+                        .put(key, commit_ts, value)?;
                 }
                 Op::Delete { tree, key } => {
                     if let Some(root) = current(*tree, &changes)? {
-                        let versions = self.tree(root)?;
+                        let versions = self.tree_to_write(*tree, root)?;
                         if versions
                             .newest(key)?
                             .is_some_and(|(newest, _)| !newest.tombstone)
@@ -908,34 +1073,142 @@ impl Engine {
     /// checkpoint. (Read without the latch, a checkpoint may run in between:
     /// hence the saturating subtraction.)
     fn checkpoint_due(&self) -> bool {
-        let since = self
-            .store
-            .wal()
-            .next_lsn()
-            .saturating_sub(self.store.pager().checkpoint_lsn());
-        since >= self.options.checkpoint_wal_size
+        let end = self.store.wal().next_lsn();
+        let since = end.saturating_sub(self.store.pager().checkpoint_lsn());
+        since >= self.options.checkpoint_wal_size && end >= lock(&self.checkpoints).retry_at
     }
 
     /// Checkpoint if it is due. Takes the latch, so call it without.
-    fn maybe_checkpoint(&self) -> Result<()> {
+    ///
+    /// Who calls this has just committed. That the checkpoint fails does not
+    /// change that, so it only shows in [`Engine::checkpoints`].
+    fn checkpoint_if_due(&self) {
         if self.checkpoint_due() {
             let _w = self.exclusive();
-            self.maybe_checkpoint_locked()?;
+            self.checkpoint_if_due_locked();
         }
-        Ok(())
     }
 
     /// Checkpoint if it is due, for a caller that holds the latch.
-    fn maybe_checkpoint_locked(&self) -> Result<()> {
+    fn checkpoint_if_due_locked(&self) {
         if self.checkpoint_due() {
-            self.store.checkpoint()?;
+            let _ = self.run_checkpoint();
         }
-        Ok(())
+    }
+
+    /// Checkpoint, for a caller that holds the latch.
+    fn run_checkpoint(&self) -> Result<()> {
+        let start = Instant::now();
+        let result = self.store.checkpoint();
+        let mut state = lock(&self.checkpoints);
+        match &result {
+            Ok(()) => {
+                state.done += 1;
+                state.failure = None;
+                state.retry_at = 0;
+                state.last = Instant::now();
+                state.took = start.elapsed();
+            }
+            Err(e) => {
+                state.failed += 1;
+                state.failure = Some(e.to_string());
+                // Every commit would try again otherwise.
+                let pause = self.options.checkpoint_wal_size / 8;
+                state.retry_at = self.store.wal().next_lsn() + pause;
+            }
+        }
+        result
     }
 
     pub fn checkpoint(&self) -> Result<()> {
         let _w = self.exclusive();
-        self.store.checkpoint()
+        self.run_checkpoint()
+    }
+
+    /// Checkpoint if the last one is at least `age` ago and something was
+    /// written since. Returns whether it did.
+    pub fn checkpoint_if_older_than(&self, age: Duration) -> Result<bool> {
+        let written = self.store.wal().next_lsn() > self.store.pager().checkpoint_lsn();
+        if !written || lock(&self.checkpoints).last.elapsed() < age {
+            return Ok(false);
+        }
+        self.checkpoint().map(|()| true)
+    }
+
+    #[must_use]
+    pub fn checkpoints(&self) -> Checkpoints {
+        lock(&self.checkpoints).clone()
+    }
+
+    // --- trouble -----------------------------------------------------------------------
+
+    /// Why the cluster should not be written to any more, if there is a reason.
+    #[must_use]
+    pub fn trouble(&self) -> Option<Trouble> {
+        let failed = self.store.wal().failure();
+        if let Some(why) = failed.or_else(|| self.store.pager().failure()) {
+            return Some(Trouble::FailedSync(why));
+        }
+        lock(&self.damage).clone().map(Trouble::Damage)
+    }
+
+    /// Remember that something stored is damaged. Who gets an
+    /// [`Error::Corruption`] from the engine reports it here; only the first
+    /// one is kept, because the others may follow from it.
+    pub fn report_damage(&self, what: &str) {
+        lock(&self.damage).get_or_insert_with(|| what.to_owned());
+    }
+
+    /// The damage was repaired, or somebody decided to go on regardless.
+    pub fn forget_damage(&self) {
+        *lock(&self.damage) = None;
+    }
+
+    // --- the log archive ----------------------------------------------------------------
+
+    /// Keep a copy of the log in `dir`, in a folder named after this cluster's
+    /// history. [`Engine::archive_step`] brings it up to date, and the log
+    /// stays here until then.
+    ///
+    /// Open the engine with [`StoreOptions::keep_log`], or the end of the log
+    /// before a crash could be gone by now.
+    pub fn start_archive(&self, dir: &Path) -> Result<ArchiveStart> {
+        let open = || {
+            let dir = dir.join(backup::hex(&self.history()));
+            Archive::open(self.store.wal(), Arc::clone(&self.vfs), &dir)
+        };
+        let (archive, start) = match open()? {
+            Some(archive) if archive.has_gap() => (archive, ArchiveStart::Gap),
+            Some(archive) => (archive, ArchiveStart::Continued),
+            None => {
+                self.store.pager().start_new_history()?;
+                self.checkpoint()?; // remembers it
+                let archive = open()?.ok_or_else(|| {
+                    Error::InvalidArgument("the log archive is not empty for a new history".into())
+                })?;
+                (archive, ArchiveStart::NewHistory)
+            }
+        };
+        *lock(&self.archive) = Some(archive);
+        self.store.release_log(); // the archive holds on to what it needs
+        Ok(start)
+    }
+
+    /// Copy to the archive what became durable since the last time.
+    pub fn archive_step(&self) -> Result<()> {
+        match lock(&self.archive).as_mut() {
+            Some(archive) => archive.step(self.store.wal()),
+            None => Ok(()),
+        }
+    }
+
+    /// Bytes of the log that the archive does not have yet; `None` without one.
+    #[must_use]
+    pub fn archive_behind(&self) -> Option<u64> {
+        let end = self.store.wal().next_lsn();
+        lock(&self.archive)
+            .as_ref()
+            .map(|archive| end.saturating_sub(archive.upto()))
     }
 
     // --- integrity and statistics ----------------------------------------------------
@@ -982,6 +1255,43 @@ impl Engine {
         Ok(out)
     }
 
+    /// The trees that exist as of `ts`.
+    pub fn trees(&self, ts: Option<Ts>) -> Result<Vec<TreeId>> {
+        let _r = read(&self.latch);
+        let ts = self.read_ts(ts)?;
+        let directory = self.directory()?;
+        directory.btree().check()?;
+        directory
+            .scan(None, None, false, ts)?
+            .map(|row| {
+                let key = row?
+                    .0
+                    .try_into()
+                    .map_err(|_| Error::Corruption("directory key is not a tree number".into()))?;
+                Ok(TreeId::from_be_bytes(key))
+            })
+            .collect()
+    }
+
+    /// Verify one tree as of `ts`, with every version of every key in it.
+    pub fn check_one(&self, tree: TreeId, ts: Option<Ts>) -> Result<()> {
+        let _r = read(&self.latch);
+        match self.root_at(tree, self.read_ts(ts)?)? {
+            Some(root) => self.check_tree(root, self.last_ts()),
+            None => Ok(()),
+        }
+    }
+
+    /// Do without the free list from now on, because it is damaged: the pages
+    /// on it are lost until a compaction finds them.
+    pub fn give_up_free_list(&self) -> Result<()> {
+        let _w = self.exclusive();
+        let txn = self.store.begin()?;
+        txn.pager().unlist_free_pages();
+        txn.append()?;
+        Ok(())
+    }
+
     fn check_tree(&self, root: PageId, last: Ts) -> Result<()> {
         let tree = self.tree(root)?;
         tree.btree().check()?;
@@ -995,6 +1305,12 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Pages of the data file.
+    #[must_use]
+    pub fn page_count(&self) -> u64 {
+        self.store.pager().page_count()
     }
 
     #[must_use]
@@ -1022,6 +1338,11 @@ impl Engine {
             oldest_snapshot_ts,
             commits: self.commits.load(Ordering::Relaxed),
             wal_syncs: self.store.wal().sync_count(),
+            sync_times: self.store.wal().sync_times().summary(),
+            wal_written: self.store.wal().appended_bytes(),
+            last_commit_time: pager.root(TIME_SLOT),
+            dirty_pages: pager.dirty_pages(),
+            history: pager.history(),
         }
     }
 
@@ -1031,10 +1352,20 @@ impl Engine {
         self.recovery
     }
 
-    /// Checkpoint and release the cluster. Dropping without closing is safe
-    /// too: the WAL is replayed on the next open.
-    pub fn close(self) -> Result<()> {
-        self.checkpoint()
+    /// Make every commit durable, also the relaxed ones, and checkpoint.
+    /// Returns why the checkpoint failed, if it did. That loses nothing: the
+    /// log has everything, and the next open replays it.
+    pub fn finish(&self) -> Result<Option<Error>> {
+        self.store.wal().sync(self.store.wal().next_lsn())?;
+        // What the archive cannot get now, it gets after the next open.
+        let _ = self.archive_step();
+        Ok(self.checkpoint().err())
+    }
+
+    /// [`Engine::finish`], and release the cluster. Dropping without closing
+    /// is safe too, as after a crash.
+    pub fn close(self) -> Result<Option<Error>> {
+        self.finish()
     }
 }
 

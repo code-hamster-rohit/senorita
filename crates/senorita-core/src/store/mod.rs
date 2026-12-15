@@ -16,13 +16,14 @@
 //! later optimisation.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::crypto::KeyRing;
 use crate::error::{Error, Result};
-use crate::pager::{Lsn, MetaState, PageId, PageImages, Pager, PagerOptions, ROOT_SLOTS};
+use crate::pager::{Lsn, MetaState, PageId, PageImages, Pager, PagerOptions, ROOT_SLOTS, Saved};
 use crate::vfs::Vfs;
-use crate::wal::{KIND_COMMIT, Record, Wal, WalLog, WalOptions, WalRecovery};
+use crate::wal::{Hold, KIND_COMMIT, Record, Replay, Wal, WalLog, WalOptions, WalRecovery};
 
 /// The same tests again, on encrypted files.
 #[cfg(test)]
@@ -32,6 +33,9 @@ mod encrypted_tests;
 mod tests;
 
 pub const DATA_FILE: &str = "data.sdb";
+/// The data file while a store is being made. It gets its real name once it is
+/// complete, so a crash in between leaves nothing that looks like a store.
+pub const NEW_DATA_FILE: &str = "data.sdb.new";
 pub const WAL_DIR: &str = "wal";
 const COMMIT_FORMAT: u8 = 1;
 
@@ -39,6 +43,9 @@ const COMMIT_FORMAT: u8 = 1;
 pub struct StoreOptions {
     pub pager: PagerOptions,
     pub wal: WalOptions,
+    /// Delete nothing of the log until [`Store::release_log`]: after a crash,
+    /// its end may not be in the archive yet.
+    pub keep_log: bool,
 }
 
 /// What [`Store::open`] did to bring the store up to date.
@@ -50,7 +57,28 @@ pub struct Store {
     pager: Arc<Pager>,
     wal: Arc<Wal>,
     writer: Mutex<()>,
+    /// Copies being made of the data file, which must not get shorter then.
+    copies: Arc<AtomicUsize>,
+    /// See [`StoreOptions::keep_log`].
+    kept: Mutex<Option<Hold>>,
     dir: PathBuf,
+}
+
+/// A copy being made ([`Store::start_copy`]). While it lives, the log from its
+/// checkpoint on stays, and so does the length of the data file.
+#[derive(Debug)]
+pub struct Copying {
+    /// What the last checkpoint saved, and its two meta pages.
+    pub saved: Saved,
+    pub meta_pages: [Vec<u8>; 2],
+    _hold: Hold,
+    copies: Arc<AtomicUsize>,
+}
+
+impl Drop for Copying {
+    fn drop(&mut self) {
+        self.copies.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Store {
@@ -62,8 +90,19 @@ impl Store {
         options: StoreOptions,
         keys: Arc<KeyRing>,
     ) -> Result<Self> {
+        Self::create_as(vfs, dir, DATA_FILE, options, keys)
+    }
+
+    /// [`Store::create`], with another name for the data file.
+    pub fn create_as(
+        vfs: Arc<dyn Vfs>,
+        dir: &Path,
+        file: &str,
+        options: StoreOptions,
+        keys: Arc<KeyRing>,
+    ) -> Result<Self> {
         vfs.create_dir_all(dir)?;
-        let data = dir.join(DATA_FILE);
+        let data = dir.join(file);
         let ring = Arc::clone(&keys);
         let pager = Pager::create_with_keys(vfs.as_ref(), &data, options.pager, ring)?;
         let wal = Arc::new(Wal::create(
@@ -85,7 +124,22 @@ impl Store {
         options: StoreOptions,
         keys: Arc<KeyRing>,
     ) -> Result<(Self, Recovery)> {
-        let data = dir.join(DATA_FILE);
+        Self::open_until(vfs, dir, DATA_FILE, options, keys, &mut |_, _| false)
+    }
+
+    /// [`Store::open`], with another name for the data file, and for going
+    /// back in time: the log is replayed up to the first commit that `stop`
+    /// says yes to (given its LSN and what it makes of the meta state), and
+    /// what follows is erased.
+    pub fn open_until(
+        vfs: Arc<dyn Vfs>,
+        dir: &Path,
+        file: &str,
+        options: StoreOptions,
+        keys: Arc<KeyRing>,
+        stop: &mut dyn FnMut(Lsn, &MetaState) -> bool,
+    ) -> Result<(Self, Recovery)> {
+        let data = dir.join(file);
         let ring = Arc::clone(&keys);
         let pager = Pager::open_with_keys(vfs.as_ref(), &data, options.pager, ring)?;
         let from = pager.checkpoint_lsn();
@@ -95,11 +149,20 @@ impl Store {
             options.wal,
             from,
             keys,
-            |record| apply_commit(&pager, &record),
+            |record| apply_commit(&pager, &record, stop),
         )?;
         let store = Self::assemble(pager, Arc::new(wal), dir);
+        if options.keep_log {
+            *store.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(store.wal.hold(0));
+        }
         store.checkpoint()?;
         Ok((store, report))
+    }
+
+    /// The log need not be kept any more for who asked for it when the store
+    /// was opened ([`StoreOptions::keep_log`]).
+    pub fn release_log(&self) {
+        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     fn assemble(pager: Pager, wal: Arc<Wal>, dir: &Path) -> Self {
@@ -108,6 +171,8 @@ impl Store {
             pager,
             wal,
             writer: Mutex::new(()),
+            copies: Arc::new(AtomicUsize::new(0)),
+            kept: Mutex::new(None),
             dir: dir.to_path_buf(),
         }
     }
@@ -153,7 +218,25 @@ impl Store {
         let lsn = self.wal.next_lsn();
         self.pager.set_checkpoint_lsn(lsn);
         self.pager.flush()?;
+        if self.copies.load(Ordering::Acquire) == 0 {
+            self.pager.trim()?;
+        }
         self.wal.remove_segments_before(lsn)
+    }
+
+    /// Start to copy the store while it is in use. The pages that the last
+    /// checkpoint saved and the log from there on make a copy that recovers
+    /// to the moment where that log ends.
+    pub fn start_copy(&self) -> Result<Copying> {
+        let _guard = self.writer_lock(); // no checkpoint in between
+        let (saved, meta_pages) = self.pager.saved()?;
+        self.copies.fetch_add(1, Ordering::AcqRel);
+        Ok(Copying {
+            saved,
+            meta_pages,
+            _hold: self.wal.hold(saved.checkpoint_lsn),
+            copies: Arc::clone(&self.copies),
+        })
     }
 }
 
@@ -306,6 +389,28 @@ impl Reader<'_> {
 }
 
 pub(crate) fn decode_commit(record: &Record, page_size: usize) -> Result<(MetaState, PageImages)> {
+    let (meta, packed) = split_commit(record)?;
+    let images = packed
+        .into_iter()
+        .map(|(id, image)| Ok((id, expand_zeros(&image, page_size, record.lsn)?)))
+        .collect::<Result<_>>()?;
+    Ok((meta, images))
+}
+
+/// The page images in a commit record, still packed: [`unpack_image`] makes
+/// pages of them. For salvage.
+pub(crate) fn packed_images(record: &Record) -> Result<PageImages> {
+    if record.kind != KIND_COMMIT {
+        return Ok(Vec::new());
+    }
+    Ok(split_commit(record)?.1)
+}
+
+pub(crate) fn unpack_image(packed: &[u8], page_size: usize, lsn: Lsn) -> Result<Vec<u8>> {
+    expand_zeros(packed, page_size, lsn)
+}
+
+fn split_commit(record: &Record) -> Result<(MetaState, PageImages)> {
     let mut r = Reader {
         data: &record.payload,
         pos: 0,
@@ -330,8 +435,7 @@ pub(crate) fn decode_commit(record: &Record, page_size: usize) -> Result<(MetaSt
     for _ in 0..n {
         let id = r.u64()?;
         let len = r.u32()?;
-        let image = expand_zeros(r.take(len)?, page_size, record.lsn)?;
-        images.push((id, image));
+        images.push((id, r.take(len)?.to_vec()));
     }
     Ok((
         MetaState {
@@ -344,7 +448,11 @@ pub(crate) fn decode_commit(record: &Record, page_size: usize) -> Result<(MetaSt
     ))
 }
 
-fn apply_commit(pager: &Pager, record: &Record) -> Result<()> {
+fn apply_commit(
+    pager: &Pager,
+    record: &Record,
+    stop: &mut dyn FnMut(Lsn, &MetaState) -> bool,
+) -> Result<Replay> {
     if record.kind != KIND_COMMIT {
         return Err(Error::Format(format!(
             "unknown WAL record kind {} at LSN {}",
@@ -352,11 +460,14 @@ fn apply_commit(pager: &Pager, record: &Record) -> Result<()> {
         )));
     }
     let (meta, images) = decode_commit(record, pager.page_size())?;
+    if stop(record.lsn, &meta) {
+        return Ok(Replay::Stop);
+    }
     pager.set_meta_state(meta);
     for (id, image) in images {
         pager.restore_page(id, &image, record.lsn)?;
     }
-    Ok(())
+    Ok(Replay::Continue)
 }
 
 /// `[u32 literal length][literal][u32 zero run]...`, repeated to the end.
