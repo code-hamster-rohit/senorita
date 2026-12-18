@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 import senorita
-from senorita import ValidationError
+from senorita import DuplicateKeyError, ReturnDocument, ValidationError
 
 NOW = dt.datetime.now(dt.UTC)
 
@@ -71,3 +71,35 @@ def test_transactions_ttl_metrics_and_limits(cluster: senorita.Cluster) -> None:
         coll.find_one({"_id": 2}, timeout="never")
     with pytest.raises(ValidationError):
         coll.find_one({"_id": 2}, {"a": 1, "b": 0})  # a projection that mixes
+
+
+def test_writes_by_id(cluster: senorita.Cluster) -> None:
+    cluster._maintenance.stop()
+    coll = cluster["db"]["c"]
+    coll.create_index("email", unique=True)
+    coll.create_index("seen", expire_after="1h")
+    coll.insert_many([{"_id": i, "n": i, "email": f"{i}@x"} for i in range(5)])
+    coll.insert_one({"_id": 9, "seen": NOW - dt.timedelta(hours=2)})
+    assert coll.update_one({"_id": 1}, {"$inc": {"n": 10}}).modified_count == 1
+    assert coll.find_one({"_id": 1}) == {"_id": 1, "n": 11, "email": "1@x"}
+    assert coll.update_one({"_id": 9}, {"$set": {"n": 1}}).matched_count == 0  # expired
+    assert coll.update_one({"_id": 1.0}, {"$set": {"m": 1}}).modified_count == 1
+    assert coll.update_many({"_id": 2}, {"$set": {"m": 2}}).modified_count == 1
+    assert coll.replace_one({"_id": 3}, {"email": "new@x"}).modified_count == 1
+    with pytest.raises(DuplicateKeyError):
+        coll.replace_one({"_id": 4}, {"email": "new@x"})
+    after = ReturnDocument.AFTER
+    got = coll.find_one_and_update({"_id": 4}, {"$set": {"k": 1}}, return_document=after)
+    assert got == {"_id": 4, "n": 4, "email": "4@x", "k": 1}
+    assert coll.find_one_and_delete({"_id": 0}) == {"_id": 0, "n": 0, "email": "0@x"}
+    assert coll.delete_one({"_id": 0}).deleted_count == 0
+    assert coll.delete_one({"_id": 9}).deleted_count == 0  # expired: already gone
+    assert coll.update_one({"_id": 7}, {"$set": {"n": 7}}, upsert=True).upserted_id == 7
+    assert coll.find_one({"_id": 7}) == {"_id": 7, "n": 7}
+    with cluster.transaction() as txn:
+        assert txn["db"]["c"].update_one({"_id": 7}, {"$inc": {"n": 1}}).modified_count == 1
+        assert txn["db"]["c"].find_one({"_id": 7}) == {"_id": 7, "n": 8}
+        assert coll.find_one({"_id": 7}) == {"_id": 7, "n": 7}
+    assert coll.find_one({"_id": 7}) == {"_id": 7, "n": 8}
+    assert coll.count() == 5
+    assert cluster.check(deep=True)["ok"]  # the indexes agree with the records

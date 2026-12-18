@@ -237,6 +237,8 @@ class Collection:
         error: Exception | None = None
         try:
             with self._ctx.read() as view:
+                if monotonic() > budget.deadline:
+                    raise budget.out_of_time()
                 meta = self._meta(view)
                 raw = None if meta is None else view.get(int(meta["tree"]), key)
                 stats.keys_examined = int(meta is not None)
@@ -832,6 +834,10 @@ class Collection:
     ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
         """Validate the query of a write. The function returned runs it on a
         view, with the planner, and yields the matching records one by one."""
+        if sort is None and type(filter) is dict and len(filter) == 1:
+            pk = filter.get("_id", _NO_ID)
+            if _plain_id(pk):
+                return self._by_id(pk)
         pred = self._compile_filter(filter)
         bounds = _planner.extract_bounds(
             None if filter is None else filter_spec(filter), self._naive
@@ -847,6 +853,36 @@ class Collection:
             tree, live = int(meta["tree"]), self._live(pred, specs)
             found = _planner.execute(view, tree, plan, live, sort_fields, 0, limit, budget)
             return found if limit == 1 else _several_at_a_time(found)
+
+        return run
+
+    def _by_id(self, pk: Any) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
+        """The query of a write to ``{"_id": pk}`` (M6 design, step 2): the
+        record by its key, as the planner's IDHACK plan reads it, without
+        planning (see ``_plain_id``)."""
+        key = encode_key(pk, self._naive)
+        plan = _planner.Plan(kind="IDHACK", keys=[key], bounds={"_id": pk})
+
+        def run(view: Snapshot, budget: Budget) -> Iterator[_planner.Match]:
+            stats = _planner.explain_of(plan)
+            if budget.stats is None:  # the first attempt is the one logged
+                budget.stats = stats
+            meta = self._meta(view)
+            if meta is None:
+                return iter(())
+            if monotonic() > budget.deadline:
+                raise budget.out_of_time()
+            raw = view.get(int(meta["tree"]), key)
+            stats.keys_examined += 1
+            if raw is None:
+                return iter(())
+            stats.records_examined += 1
+            doc = decode_record(raw)
+            ttl = _ttl.expiring(_indexes.specs_of(meta))
+            if ttl and _ttl.is_expired(ttl, doc, self._ctx.now()):
+                return iter(())
+            stats.returned += 1
+            return iter([(key, raw, doc)])
 
         return run
 
