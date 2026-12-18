@@ -77,6 +77,9 @@ def test_full_and_incremental_backups(tmp_path: Path, kind: str) -> None:
     folder = tmp_path / "backups"
     states: list[tuple[BackupInfo, Contents]] = []
     with create(tmp_path / "c", kind) as cluster:
+        # Vacuum in the background would change pages between the backups, and
+        # an incremental one holds what changed: only the test changes them here.
+        cluster._maintenance.stop()
         fill(cluster)
         cluster["shop"]["orders"].create_index("total")
         for n in range(4):
@@ -87,7 +90,7 @@ def test_full_and_incremental_backups(tmp_path: Path, kind: str) -> None:
     infos = [info for info, _ in states]
     assert [i.kind for i in infos] == ["full", "incremental", "incremental", "incremental"]
     assert [i.base for i in infos] == [None, *(i.id for i in infos[:3])]
-    assert all(i.size < infos[0].size / 2 for i in infos[1:])
+    assert all(i.size < infos[0].size / 2 for i in infos[1:]), [i.size for i in infos]
     assert all(i.encrypted is (kind == "encrypted") for i in infos)
     assert list_backups(folder) == infos
     for n, (info, want) in enumerate(states):
