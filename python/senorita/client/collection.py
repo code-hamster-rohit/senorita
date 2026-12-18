@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from decimal import Decimal
+from time import monotonic
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..codec import decode_record, encode_record
@@ -57,6 +58,21 @@ Filter = Mapping[str, Any] | Condition | None
 Projection = Mapping[str, Any] | Sequence[str] | None
 Timeout = float | str | None
 _ID_TYPES = (str, int, float, Decimal, bytes, uuid.UUID, _dt.date)
+
+
+_NO_ID = object()
+
+
+def _plain_id(value: Any) -> bool:
+    """Whether ``{"_id": value}`` means one key, whatever the cluster's
+    settings: then the filter matches exactly the record with that key, because
+    keys are equal exactly when values are (``senorita.keys``)."""
+    kind = type(value)
+    if kind in (int, str, bytes, uuid.UUID, _dt.date):
+        return True
+    if kind is float:
+        return math.isfinite(value)
+    return kind is _dt.datetime and value.utcoffset() is not None
 
 
 class _Prepared(NamedTuple):
@@ -199,8 +215,47 @@ class Collection:
         sort: Any = None,
         timeout: Timeout = None,
     ) -> dict[str, Any] | None:
+        if sort is None and type(filter) is dict and len(filter) == 1:
+            pk = filter.get("_id", _NO_ID)
+            if _plain_id(pk):
+                return self._find_by_id(filter, pk, projection, timeout)
         with self.find(filter, projection, sort=sort, limit=1, timeout=timeout) as cursor:
             return next(cursor, None)
+
+    def _find_by_id(
+        self, filter: dict[str, Any], pk: Any, projection: Projection, timeout: Timeout
+    ) -> dict[str, Any] | None:
+        """``find_one({"_id": pk})`` without a planner or a cursor (M6 design,
+        step 2): the record by its key. It is counted, timed and logged as the
+        find that it is, and its plan is the one the planner would choose."""
+        budget = self._budget(timeout)
+        project = compile_projection(projection)
+        key = encode_key(pk, self._naive)
+        plan = _planner.Plan(kind="IDHACK", keys=[key], bounds={"_id": pk})
+        budget.stats = stats = _planner.explain_of(plan)
+        budget.start()
+        error: Exception | None = None
+        try:
+            with self._ctx.read() as view:
+                meta = self._meta(view)
+                raw = None if meta is None else view.get(int(meta["tree"]), key)
+                stats.keys_examined = int(meta is not None)
+                if meta is None or raw is None:
+                    return None
+                stats.records_examined = 1
+                doc = decode_record(raw)
+                ttl = _ttl.expiring(_indexes.specs_of(meta))
+                if ttl and _ttl.is_expired(ttl, doc, self._ctx.now()):
+                    return None
+                stats.returned = 1
+                return doc if project is None else project(doc)
+        except Exception as exc:
+            error = exc
+            raise
+        finally:
+            took = int((monotonic() - budget.began) * 1e9)
+            details = {"filter": filter, "sort": None}
+            self._db.cluster._metrics.finish("find", took, error, self, budget, details)
 
     def aggregate(
         self,
