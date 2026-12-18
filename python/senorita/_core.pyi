@@ -117,6 +117,10 @@ class BTreeEngine:
     def archive_behind(self) -> int | None:
         """Bytes of log that the archive does not have yet, or ``None`` without
         an archive."""
+    def archive_upto(self) -> int | None:
+        """Where the log that the archive does not have yet begins: everything
+        before is archived, the rest is kept until it is. ``None`` without an
+        archive."""
     def start_compaction(self) -> None: ...
     def is_compacting(self) -> bool: ...
     def compact_step(self, budget: int) -> tuple[bool, int, int, int]:
@@ -162,8 +166,12 @@ class Salvage:
     def found(self) -> dict[str, int]: ...
     def trees(self) -> list[int]: ...
     def start(self, tree: int) -> None: ...
-    def rows(self, limit: int, max_bytes: int) -> tuple[list[tuple[bytes, bytes]], int, bool]:
-        """Returns (entries, keys whose value is lost, whether these were the last)."""
+    def rows(
+        self, limit: int, max_bytes: int
+    ) -> tuple[list[tuple[bytes, bytes]], int, bool, list[bytes]]:
+        """Returns (entries, keys whose value is lost, whether these were the last,
+        keys of entries whose value may be older than it was: the newer versions
+        may have been on a damaged page)."""
     def close(self) -> None: ...
 
 class Histogram:

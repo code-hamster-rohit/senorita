@@ -747,6 +747,12 @@ impl PyEngine {
         Ok(self.engine()?.archive_behind())
     }
 
+    /// Where the log that the archive does not have yet begins (everything
+    /// before is archived, the rest is kept until it is), or None without one.
+    fn archive_upto(&self) -> PyResult<Option<u64>> {
+        Ok(self.engine()?.archive_upto())
+    }
+
     fn start_compaction(&self, py: Python<'_>) -> PyResult<()> {
         let engine = self.engine()?;
         py.detach(|| engine.start_compaction());
@@ -967,6 +973,10 @@ fn restore(
     Ok((restored.last_ts, restored.last_time, restored.reached))
 }
 
+/// What `Salvage.rows` returns: entries, how many were lost, whether they were
+/// the last, and the keys of those whose value may be older than it was.
+type SalvagedRows<'py> = (Bound<'py, PyList>, u64, bool, Vec<Bound<'py, PyBytes>>);
+
 /// A damaged cluster, opened for reading what is left of it.
 #[pyclass(frozen, name = "Salvage", module = "senorita._core")]
 struct PySalvage {
@@ -1000,7 +1010,8 @@ impl PySalvage {
     }
 
     /// What was found: counts of pages, damaged pages, leaves of unknown
-    /// trees, commits in the log, and damaged places in it.
+    /// trees, commits in the log, damaged or missing places in it, and bytes
+    /// at its end that cannot be read.
     fn found<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let found = self.with(|s| s.found())?;
         let out = PyDict::new(py);
@@ -1009,6 +1020,7 @@ impl PySalvage {
         out.set_item("unknown_leaves", found.unknown_leaves)?;
         out.set_item("log_records", found.log_records)?;
         out.set_item("log_gaps", found.log_gaps)?;
+        out.set_item("log_tail", found.log_tail)?;
         Ok(out)
     }
 
@@ -1023,15 +1035,23 @@ impl PySalvage {
     }
 
     /// The next entries: ([(key, value)], keys whose value is lost, whether
-    /// these were the last ones).
+    /// these were the last ones, [keys of those entries whose value may be
+    /// older than it was]).
     fn rows<'py>(
         &self,
         py: Python<'py>,
         limit: usize,
         max_bytes: usize,
-    ) -> PyResult<(Bound<'py, PyList>, u64, bool)> {
+    ) -> PyResult<SalvagedRows<'py>> {
         let rescued = py.detach(|| self.with(|s| s.rows(limit, max_bytes)))?;
-        Ok((bytes_list(py, rescued.rows)?, rescued.lost, rescued.done))
+        let unsure = rescued.unsure.iter().map(|k| PyBytes::new(py, k));
+        let unsure = unsure.collect();
+        Ok((
+            bytes_list(py, rescued.rows)?,
+            rescued.lost,
+            rescued.done,
+            unsure,
+        ))
     }
 
     /// Let go of the cluster's lock.

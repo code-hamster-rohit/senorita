@@ -120,17 +120,26 @@ mod tests {
 
     #[test]
     fn buckets_cover_every_value_in_order() {
+        // Every small value; above them, in each power of two, both ends of its
+        // first bucket, a value further in, and its last value. In order.
+        let mut values: Vec<u64> = (0..4096).collect();
+        for power in 12..64 {
+            let base = 1u64 << power;
+            let eighth = base >> 3;
+            let last = base.saturating_mul(2) - 1;
+            values.extend([base, base + 1, base + eighth - 1, base + 3 * eighth, last]);
+        }
+        values.push(u64::MAX);
+        values.sort_unstable();
+        values.dedup();
         let mut last = 0;
-        for power in 0..64 {
-            for offset in [0u64, 1, 3] {
-                let value = (1u64 << power).saturating_add(offset << power.max(3) >> 3);
-                let at = bucket(value);
-                assert!(at < BUCKETS && value <= upper(at), "{value}");
-                assert!(upper(at) - value <= value / 8, "{value}: {}", upper(at));
-                assert!(at == 0 || value > upper(at - 1), "{value}");
-                assert!(at >= last, "{value}");
-                last = at;
-            }
+        for value in values {
+            let at = bucket(value);
+            assert!(at < BUCKETS && value <= upper(at), "{value}");
+            assert!(upper(at) - value <= value / 8, "{value}: {}", upper(at));
+            assert!(at == 0 || value > upper(at - 1), "{value}");
+            assert!(at >= last, "{value}");
+            last = at;
         }
         assert_eq!(upper(bucket(u64::MAX)), u64::MAX);
     }

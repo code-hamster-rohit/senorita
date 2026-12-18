@@ -410,6 +410,23 @@ pub(crate) fn unpack_image(packed: &[u8], page_size: usize, lsn: Lsn) -> Result<
     expand_zeros(packed, page_size, lsn)
 }
 
+/// The size of the page that a packed image makes. For salvage, when nothing
+/// else tells the page size.
+pub(crate) fn image_size(packed: &[u8]) -> Option<usize> {
+    let mut r = Reader {
+        data: packed,
+        pos: 0,
+        lsn: 0,
+    };
+    let mut size = 0usize;
+    while r.pos < packed.len() {
+        let literal = r.u32().ok()?;
+        r.take(literal).ok()?;
+        size = size.checked_add(literal)?.checked_add(r.u32().ok()?)?;
+    }
+    Some(size)
+}
+
 fn split_commit(record: &Record) -> Result<(MetaState, PageImages)> {
     let mut r = Reader {
         data: &record.payload,

@@ -272,13 +272,14 @@ def _archive(cluster: Cluster, history: str, last: dict[str, Any] | None) -> Ite
         return
     core = cluster._core
     behind = None if core is None else core.archive_behind()
-    if behind is None:
+    upto = None if core is None else core.archive_upto()
+    if behind is None or upto is None:
         return  # it did not start, and the health says why
     if behind > 64 * _MIB:
         yield Finding("warning", "log archive", f"{behind // _MIB} MiB of log are not archived yet")
     if last is None:
         return
-    if last["history"] == history and archive_reaches(Path(folder) / history, last["to"]):
+    if last["history"] == history and archive_reaches(Path(folder) / history, last["to"], upto):
         yield Finding("ok", "log archive", "it goes on from the last backup without a gap")
     else:
         yield Finding(

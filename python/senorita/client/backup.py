@@ -597,10 +597,17 @@ def _old_segments(folder: Path, oldest: int) -> list[Path]:
     return old
 
 
-def archive_reaches(folder: Path, position: int) -> bool:
+def archive_reaches(folder: Path, position: int, upto: int | None = None) -> bool:
     """Whether the archive in ``folder`` has all the log after ``position``,
-    so that a backup that ends there can be brought further forward."""
-    follows: int | None = None
+    so that a backup that ends there can be brought further forward.
+
+    ``upto`` is where the log that the archive does not have yet begins, if
+    the cluster archives now: it keeps that log until it is in the archive. So
+    what lies after it counts as there, and what lies before must reach it.
+    """
+    if upto is not None and position >= upto:
+        return True
+    follows = upto
     for path in sorted(folder.glob("*.wal"), reverse=True):
         segment = _segment(path)
         if segment is None:

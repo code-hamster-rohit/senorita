@@ -127,7 +127,9 @@ async def test_async_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         coll = cluster["db"]["c"]
         for first in range(0, 6000, 500):
             await coll.insert_many([{"_id": first + i, "x": "y" * 700} for i in range(500)])
-        await coll.delete_many(F._id > 100)
+        # A part at a time: one transaction may touch at most the cache's worth.
+        for first in range(100, 6000, 1000):
+            await coll.delete_many((F._id > first) & (F._id <= first + 1000))
         core = cluster.sync._core
         assert core is not None
         task = asyncio.create_task(cluster.compact())

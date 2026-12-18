@@ -1211,6 +1211,14 @@ impl Engine {
             .map(|archive| end.saturating_sub(archive.upto()))
     }
 
+    /// Where the log that the archive does not have yet begins: everything
+    /// before it is archived, and the log keeps the rest until it is. `None`
+    /// without an archive.
+    #[must_use]
+    pub fn archive_upto(&self) -> Option<Lsn> {
+        lock(&self.archive).as_ref().map(Archive::upto)
+    }
+
     // --- integrity and statistics ----------------------------------------------------
 
     /// Verify every tree, including every version of every key and dropped

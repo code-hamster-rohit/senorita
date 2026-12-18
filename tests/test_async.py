@@ -88,7 +88,7 @@ DUNDERS = {
 SYNCHRONOUS = {"database", "collection", "__getitem__", "find", "aggregate", "transaction"}
 SYNCHRONOUS |= {"sort", "skip", "limit", "hint", "after", "__iter__"}
 #: The sync transaction's context protocol, for the library's own use.
-INTERNAL = {"read", "write", "in_transaction"}
+INTERNAL = {"read", "write", "in_transaction", "now"}
 
 
 def public_members(cls: type) -> dict[str, Any]:

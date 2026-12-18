@@ -66,7 +66,9 @@ def test_operations_are_counted_and_timed(cluster: senorita.Cluster) -> None:
         assert 0 <= times["p50"] <= times["p95"] <= times["p99"] <= times["p999"]
         assert times["p999"] <= times["max"] * 1.1 + 1e-6 and times["max"] <= times["sum"] + 1e-9
         assert times["sum"] < 60
-    assert cluster.metrics()["commits"]["done"] >= 7
+    # insert_many (which creates the collection), insert_one, update_one,
+    # replace_one, delete_one and the transaction; the failed insert is none.
+    assert cluster.metrics()["commits"]["done"] >= 6
     assert cluster.metrics()["health"] == {"read_only": False, "maintenance_failures": 0}
 
 
@@ -159,7 +161,7 @@ def test_slow_operations(
     coll.create_index("city")
     coll.insert_many([{"_id": i, "city": f"c{i % 10}", "age": i} for i in range(100)])
     caplog.clear()
-    coll.find({"city": "c1", "age": trusted({"$gt": 50})}, sort="-age").to_list()
+    coll.find({"city": "c1", "age": trusted({"$gt": 50})}, sort=("age", -1)).to_list()
     (facts,) = facts_of(caplog)
     took = facts.pop("ms")
     assert took >= 0
@@ -181,7 +183,7 @@ def test_slow_operations(
         r"slow find on db\.c \(index city_1, 10 records examined\): [0-9.e-]+ ms", record.message
     )
     caplog.clear()
-    coll.update_many(F.age < 5, {"$set": {"age": 7}, "$push": {"tags": {"$each": ["a"]}}})
+    coll.update_many(F.age < 5, {"$set": {"age": 7}, "$push": {"tags": trusted({"$each": ["a"]})}})
     by_name = {facts["operation"]: facts for facts in facts_of(caplog)}
     assert set(by_name) == {"commit", "update"}
     assert by_name["update"]["update"] == {
@@ -389,10 +391,12 @@ def test_what_could_be_better(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             patch.setattr(cluster, "_core", Ahead())
             clock = found(cluster)["clock"]
             assert clock.level == "problem" and "before the last commit" in clock.message
-        # It cannot be written to.
+        # It cannot be written to: the disk is as good as full.
         cluster._maintenance.stop()
-        cluster._health._enter("disk full", "a test")
-        assert cluster.doctor()[0].topic in ("health", "folder")
+        monkeypatch.setattr(cluster._health, "disk_free", lambda: 2**20)
+        first = cluster.doctor()[0]
+        assert first.topic in ("health", "folder") and first.level == "problem"
+        assert cluster.health()["cause"] == "disk full"
         assert "read-only (disk full)" in found(cluster)["health"].message
     with senorita.open() as memory:
         assert [f.topic for f in memory.doctor()] == ["storage"]

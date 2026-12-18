@@ -131,7 +131,7 @@ class Worker:
     def write(self, me: int) -> None:
         rng = random.Random(self.seed * 100 + me)
         records, sessions = self.db["records"], self.db["sessions"]
-        last = records.find_one({"w": me}, sort="-n")
+        last = records.find_one({"w": me}, sort=("n", -1))
         n = max(0 if last is None else last["n"], self.seed * 1_000_000)
         while time.monotonic() < self.end:
             n += 1

@@ -49,11 +49,12 @@ def ids(records: Any) -> list[Any]:
 
 
 def test_what_expires(coll: senorita.Collection) -> None:
+    now = dt.datetime.now(dt.UTC)  # not NOW: the tests before may have taken minutes
     coll.insert_many(
         [
             {"_id": "old", "seen": OLD},
             {"_id": "new", "seen": NEW},
-            {"_id": "just before", "seen": NOW - HOUR + dt.timedelta(minutes=5)},
+            {"_id": "just before", "seen": now - HOUR + dt.timedelta(minutes=5)},
             {"_id": "no date"},
             {"_id": "not a date", "seen": "2001-01-01"},
             {"_id": "a day", "seen": dt.date(2001, 1, 1)},  # no time, so no moment
@@ -72,14 +73,14 @@ def test_what_expires(coll: senorita.Collection) -> None:
     assert coll.count() == coll.count({"_id": senorita.trusted({"$exists": True})}) == 9
     assert ids(coll.find({"seen": OLD})) == []
     assert ids(coll.find({"seen": OLD}, hint="seen_1")) == []
-    assert ids(coll.find(F.seen < NOW, hint="$natural")) == ["just before"]
+    assert ids(coll.find(F.seen < now, hint="$natural")) == ["just before"]
 
 
 def test_every_way_to_read(coll: senorita.Collection) -> None:
     coll.create_index("user")
     coll.insert_many([{"_id": i, "user": i % 4, "seen": OLD if i % 2 else NEW} for i in range(40)])
     left = list(range(0, 40, 2))
-    assert ids(coll.find(sort="-user")) == left
+    assert ids(coll.find(sort=("user", -1))) == left
     assert ids(coll.find({"user": 1})) == []
     assert coll.count({"user": 1}) == 0 and coll.count({"user": 2}) == 10
     assert coll.count() == 20

@@ -135,8 +135,14 @@ struct Work<'e> {
 
 impl Work<'_> {
     fn exhausted(&self) -> bool {
-        self.report.examined >= self.budget
-            || self.engine.store.pager().batch_len() >= self.page_budget
+        self.report.examined >= self.budget || self.pages_full()
+    }
+
+    /// The transaction changed as many pages as it may. Asked before every
+    /// single removal: a chunk of them can change more pages than the cache
+    /// holds, and a call that fails for that would fail again every time.
+    fn pages_full(&self) -> bool {
+        self.engine.store.pager().batch_len() >= self.page_budget
     }
 
     /// Walk the directory from `resume`, vacuuming tree after tree until the
@@ -213,10 +219,7 @@ impl Work<'_> {
             Some(newest) if !newest.version.tombstone => {
                 let root = parse_root(&directory.payload(newest.value)?, tree)?;
                 let stop = self.vacuum_tree(root, after)?;
-                Ok(stop.map(|after| Cursor {
-                    tree,
-                    after: Some(after),
-                }))
+                Ok(stop.map(|after| Cursor { tree, after }))
             }
             _ => Ok(None),
         }
@@ -242,11 +245,15 @@ impl Work<'_> {
                 }
                 keys.push(entry?.0);
             }
+            // Nobody can read this tree, so the call may stop after any key.
             for key in &keys {
+                if self.pages_full() {
+                    return Ok(false);
+                }
                 tree.delete(key)?;
+                self.report.examined += 1;
+                self.report.removed += 1;
             }
-            self.report.examined += keys.len() as u64;
-            self.report.removed += keys.len() as u64;
             if !more {
                 tree.destroy()?;
                 return Ok(true);
@@ -258,12 +265,16 @@ impl Work<'_> {
     }
 
     /// Delete the versions of a live tree that no snapshot can read, starting
-    /// just after the escaped key `after`. Returns the escaped key to resume
-    /// after if the budget ran out.
-    fn vacuum_tree(&mut self, root: PageId, mut after: Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+    /// just after the escaped key `after` (`None`: at the start). Returns where
+    /// to resume, in the same terms, if the budget ran out.
+    fn vacuum_tree(
+        &mut self,
+        root: PageId,
+        mut after: Option<Vec<u8>>,
+    ) -> Result<Option<Option<Vec<u8>>>> {
         let tree = self.engine.tree(root)?;
         loop {
-            let mut garbage = Vec::new();
+            let mut chunk = Vec::new();
             let mut examined = 0usize;
             let mut more = false;
             let from = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
@@ -274,23 +285,32 @@ impl Work<'_> {
                     &versions.iter().map(|v| v.version).collect::<Vec<_>>(),
                     self.oldest,
                 );
-                garbage.extend(versions.into_iter().skip(cut).map(|v| v.key));
-                after = Some(escaped);
+                // Oldest first. Until the newest of them goes, it hides the
+                // others from every snapshot, so the call may stop after any
+                // of them; a tombstone that went first would bring them back.
+                let garbage = versions.into_iter().skip(cut).rev().map(|v| v.key);
+                chunk.push((escaped, garbage.collect::<Vec<_>>()));
                 if examined >= CHUNK {
                     more = true;
                     break;
                 }
             }
-            for key in &garbage {
-                tree.remove(key)?;
-            }
             self.report.examined += examined as u64;
-            self.report.removed += garbage.len() as u64;
+            for (escaped, garbage) in chunk {
+                for key in &garbage {
+                    if self.pages_full() {
+                        return Ok(Some(after)); // this key again
+                    }
+                    tree.remove(key)?;
+                    self.report.removed += 1;
+                }
+                after = Some(escaped);
+            }
             if !more {
                 return Ok(None);
             }
             if self.exhausted() {
-                return Ok(after);
+                return Ok(Some(after));
             }
         }
     }

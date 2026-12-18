@@ -79,9 +79,12 @@ class SalvageReport:
     records: dict[str, int] = field(default_factory=dict)
     #: Records whose key was found, but that could not be read.
     lost: int = 0
+    #: Records that came back, but may be older than they were, or deleted since:
+    #: their newest version may have been on a damaged page. ``notes`` names them.
+    unsure: int = 0
     #: Pages without any readable copy. What was in them is not in ``lost``.
     damaged_pages: int = 0
-    #: Damaged places in the log.
+    #: Damaged or missing places in the log. One at its very end is in ``notes``.
     log_gaps: int = 0
     #: Everything else that is not as it was.
     notes: list[str] = field(default_factory=list)
@@ -132,7 +135,7 @@ def check(cluster: Cluster, deep: bool) -> tuple[list[Problem], int]:
                 if int(meta["tree"]) not in damaged:
                     problems += _compare(coll, meta, view, damaged)
     if deep and core is not None:
-        problems += _space_and_pages(core)
+        problems += _space_and_pages(core, bool(damaged))
     return problems, len(known if core is None else trees or ())
 
 
@@ -194,14 +197,18 @@ def _many(view: Snapshot, tree: TreeId, keys: list[bytes]) -> Iterator[bytes | N
         start += len(values)
 
 
-def _space_and_pages(core: _core.BTreeEngine) -> Iterator[Problem]:
-    try:
-        _, _, lost = core.check_space()
-        if lost:
-            what = f"{lost} pages are neither used nor free"
-            yield Problem("free space", "the data file", what, True, ("lost",))
-    except CorruptionError as exc:
-        yield Problem("free space", "the data file", str(exc), True, ("damaged",))
+def _space_and_pages(core: _core.BTreeEngine, trees_damaged: bool) -> Iterator[Problem]:
+    # Not all pages of a damaged tree can be found, so the space can be
+    # accounted for only once it is repaired. (Its repair ends in a compaction,
+    # which makes a new list of the free pages anyway.)
+    if not trees_damaged:
+        try:
+            _, _, lost = core.check_space()
+            if lost:
+                what = f"{lost} pages are neither used nor free"
+                yield Problem("free space", "the data file", what, True, ("lost",))
+        except CorruptionError as exc:
+            yield Problem("free space", "the data file", str(exc), True, ("damaged",))
     core.scrub_from(0)
     finished = False
     while not finished:
@@ -306,6 +313,11 @@ def salvage(
             report.notes.append(
                 f"{found['unknown_leaves']} pages with records do not say where they belong"
             )
+        if found["log_tail"]:
+            report.notes.append(
+                f"the log ends in {found['log_tail']} bytes that cannot be read: a commit that a "
+                "crash cut off, or damage. Either way, that commit is not in the new cluster"
+            )
         if encryption is not None:
             encryption = replace(encryption, recovery_key=None)
         settings = Path(source) / SETTINGS
@@ -345,13 +357,15 @@ class _Salvage:
         self._report = report
         self._migrations: list[tuple[str, dict[str, Any]]] = []
 
-    def _rows(self, tree: TreeId) -> Iterator[list[tuple[bytes, bytes]]]:
+    def _rows(self, tree: TreeId) -> Iterator[tuple[list[tuple[bytes, bytes]], set[bytes]]]:
+        """Chunks of entries, and the keys among them whose value may be older
+        than it was."""
         self._damaged.start(tree)
         done = False
         while not done:
-            rows, lost, done = self._damaged.rows(_CHUNK, CHUNK_BYTES)
+            rows, lost, done, unsure = self._damaged.rows(_CHUNK, CHUNK_BYTES)
             self._report.lost += lost
-            yield rows
+            yield rows, set(unsure)
 
     def run(self) -> None:
         trees = set(self._damaged.trees())
@@ -375,8 +389,9 @@ class _Salvage:
         """Collections and databases, as far as the catalog can be read."""
         collections: dict[tuple[str, str], dict[str, Any]] = {}
         databases: set[str] = set()
-        bad = 0
-        for rows in self._rows(_catalog.CATALOG_TREE):
+        bad = unsure = 0
+        for rows, older in self._rows(_catalog.CATALOG_TREE):
+            unsure += len(older)
             for key, raw in rows:
                 names = _names(key)
                 try:
@@ -398,6 +413,12 @@ class _Salvage:
                 f"{bad} entries of the catalog cannot be read. If Database.migrations() is not "
                 "what you expect, do not run your program before it is"
             )
+        if unsure:
+            self._report.notes.append(
+                f"{unsure} entries of the catalog may be older than they were, or deleted since: "
+                "their newest version may have been on a damaged page. Check the collections, "
+                "their indexes and Database.migrations()"
+            )
         return collections, databases
 
     def _put_migrations(self, view: Snapshot, batch: WriteBatch) -> None:
@@ -407,13 +428,22 @@ class _Salvage:
 
     def _fill(self, coll: Collection, tree: TreeId) -> None:
         count = 0
-        for rows in self._rows(tree):
+        unsure: list[Any] = []
+        for rows, older in self._rows(tree):
             good = [(pk, raw) for pk, raw in rows if _is_record(pk, raw)]
             self._report.lost += len(rows) - len(good)
             if good:
                 _put_raw(coll, good)
                 count += len(good)
+            unsure += [decode_record(raw)["_id"] for pk, raw in good if pk in older]
         self._report.records[coll.full_name] = count
+        if unsure:
+            self._report.unsure += len(unsure)
+            self._report.notes.append(
+                f"{len(unsure)} records of {coll.full_name} may be older than they were, or "
+                "deleted since: their newest version may have been on a damaged page. _id: "
+                + ", ".join(map(repr, unsure))
+            )
 
     def _index(self, coll: Collection, spec: _indexes.IndexSpec) -> None:
         try:
@@ -431,7 +461,7 @@ class _Salvage:
         """A tree that the catalog does not know (any more): a collection, if
         what is in it are records."""
         self._damaged.start(tree)
-        rows, _, _ = self._damaged.rows(20, CHUNK_BYTES)
+        rows, _, _, _ = self._damaged.rows(20, CHUNK_BYTES)
         if any(_is_record(pk, raw) for pk, raw in rows):
             name = f"tree_{tree}"
             self._fill(self._cluster.database("salvaged").create_collection(name), tree)

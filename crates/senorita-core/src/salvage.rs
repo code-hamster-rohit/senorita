@@ -34,9 +34,22 @@ pub struct Found {
     /// Leaves with entries whose tree could not be found out.
     pub unknown_leaves: u64,
     /// Commits read from the log, and places where something in it was
-    /// damaged.
+    /// damaged or is missing.
     pub log_records: u64,
     pub log_gaps: u64,
+    /// Bytes at the end of the log that cannot be read: a commit that a crash
+    /// cut off while it was written, or damage. Either way, it is not here.
+    pub log_tail: u64,
+}
+
+/// What one segment of the log held ([`Salvage::read_segment`]).
+struct SegmentRead {
+    /// Its first LSN, if its header or its first record says so.
+    first: Option<Lsn>,
+    /// The LSN just past the last record that could be read.
+    end: Lsn,
+    /// Bytes behind that record that are not zero.
+    unreadable: u64,
 }
 
 /// Entries of a tree, from [`Salvage::rows`].
@@ -45,6 +58,10 @@ pub struct Rescued {
     pub rows: Vec<(Vec<u8>, Vec<u8>)>,
     /// Keys whose value could not be read.
     pub lost: u64,
+    /// Keys of `rows` whose value may be older than it was, or deleted since:
+    /// the first key of a leaf whose leaf before is damaged. A key's newer
+    /// versions come before its older ones, so they may have been there.
+    pub unsure: Vec<Vec<u8>>,
     /// There are no more.
     pub done: bool,
 }
@@ -60,6 +77,14 @@ struct Pages {
 }
 
 impl Pages {
+    /// The page size, as the images in the log tell it.
+    fn logged_page_size(&self) -> Option<usize> {
+        let valid =
+            |size: &usize| size.is_power_of_two() && (MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(size);
+        let mut sizes = self.logged.values();
+        sizes.find_map(|(_, packed)| store::image_size(packed).filter(valid))
+    }
+
     fn read(&self, id: PageId) -> Option<Vec<u8>> {
         let on_disk = self.file.as_ref().and_then(|file| {
             let mut buf = vec![0; self.size];
@@ -88,19 +113,25 @@ struct Leaf {
     next: PageId,
 }
 
+/// A leaf of a tree: its first stored key, its page, and whether the leaf
+/// before it is damaged.
+type Sorted = (Vec<u8>, PageId, bool);
+
 /// A walk over the entries of one tree.
 struct Walk {
-    leaves: Peekable<IntoIter<(Vec<u8>, PageId)>>,
+    leaves: Peekable<IntoIter<Sorted>>,
     /// Entries of the leaves opened so far, by their stored key.
     pending: BTreeMap<Vec<u8>, Value>,
     /// The escaped key whose newest version was seen last.
     decided: Option<Vec<u8>>,
+    /// Escaped keys whose newer versions may have been on a damaged leaf.
+    unsure: HashSet<Vec<u8>>,
 }
 
 /// A damaged cluster, opened for reading.
 pub struct Salvage {
     pages: Pages,
-    leaves: BTreeMap<TreeId, Vec<(Vec<u8>, PageId)>>,
+    leaves: BTreeMap<TreeId, Vec<Sorted>>,
     found: Found,
     walk: Option<Walk>,
     _lock: Box<dyn VfsLock>,
@@ -154,18 +185,10 @@ impl Salvage {
         let meta = file
             .as_ref()
             .and_then(|file| Pager::probe(file.as_ref(), &ring));
-        let size = keys
-            .as_ref()
-            .map(crate::crypto::Keys::page_size)
-            .or(meta.map(|(size, _)| size))
-            .or_else(|| guess_page_size(file.as_deref()?))
-            .ok_or_else(|| {
-                Error::Corruption(format!("nothing in {} can be read", dir.display()))
-            })?;
         let mut salvage = Self {
             pages: Pages {
                 file,
-                size,
+                size: 0, // below
                 keys: ring,
                 logged: HashMap::new(),
                 count: 0,
@@ -176,6 +199,17 @@ impl Salvage {
             _lock: lock,
         };
         salvage.read_log(vfs, &dir.join(WAL_DIR))?;
+        let pages = &salvage.pages;
+        let size = keys
+            .as_ref()
+            .map(crate::crypto::Keys::page_size)
+            .or(meta.map(|(size, _)| size))
+            .or_else(|| pages.logged_page_size())
+            .or_else(|| guess_page_size(pages.file.as_deref()?))
+            .ok_or_else(|| {
+                Error::Corruption(format!("nothing in {} can be read", dir.display()))
+            })?;
+        salvage.pages.size = size;
         let on_disk = match &salvage.pages.file {
             Some(file) => file.size()?.div_ceil(size as u64),
             None => 0,
@@ -202,38 +236,61 @@ impl Salvage {
         if !vfs.exists(dir)? {
             return Ok(());
         }
-        for name in vfs.list_dir(dir)? {
-            if wal::parse_segment_name(&name).is_none() {
-                continue;
-            }
-            let Ok(bytes) = read_file(vfs, &dir.join(&name)) else {
+        let mut segments: Vec<(u64, String)> = vfs
+            .list_dir(dir)?
+            .into_iter()
+            .filter_map(|name| Some((wal::parse_segment_name(&name)?, name)))
+            .collect();
+        segments.sort_unstable();
+        // Where the segment before ended, unless it ended in damage.
+        let mut reached = None;
+        for (n, (_, name)) in segments.iter().enumerate() {
+            let Ok(bytes) = read_file(vfs, &dir.join(name)) else {
                 self.found.log_gaps += 1;
+                reached = None;
                 continue;
             };
-            self.read_segment(&bytes);
+            let read = self.read_segment(&bytes);
+            if reached.is_some_and(|end| read.first.is_some_and(|first| first != end)) {
+                self.found.log_gaps += 1; // a segment in between is missing
+            }
+            reached = Some(read.end);
+            if read.unreadable == 0 {
+                continue;
+            }
+            if n + 1 == segments.len() {
+                self.found.log_tail = read.unreadable;
+            } else {
+                // A segment is begun only once the one before is complete and
+                // durable, so this is damage.
+                self.found.log_gaps += 1;
+                reached = None;
+            }
         }
         Ok(())
     }
 
-    fn read_segment(&mut self, bytes: &[u8]) {
+    fn read_segment(&mut self, bytes: &[u8]) -> SegmentRead {
         let start = wal::SEGMENT_HEADER;
         let lsn_at = |pos: usize| -> Lsn {
             bytes
                 .get(pos + 8..pos + 16)
                 .map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
         };
-        let first = match bytes.get(..start).map(wal::parse_segment_header) {
-            Some(Ok(Some((_, first)))) => first,
-            // Every record says where it is, so the first one will do.
-            _ => lsn_at(start),
-        };
+        let header = bytes
+            .get(..start)
+            .and_then(|h| wal::parse_segment_header(h).ok().flatten());
+        // Every record says where it is, so the first one will do.
+        let first = header.map_or_else(|| lsn_at(start), |(_, first)| first);
         let expect = |pos: usize| first.wrapping_add((pos - start) as u64);
         let length = |pos: usize| {
             (lsn_at(pos) == expect(pos))
-                .then(|| wal::record_length(&bytes[pos..], expect(pos)))
+                .then(|| wal::record_length(bytes.get(pos..)?, expect(pos)))
                 .flatten()
         };
+        let known = header.is_some() || length(start).is_some();
         let mut pos = start;
+        let mut end = start;
         loop {
             if let Some(length) = length(pos) {
                 if self.take_images(&bytes[pos..pos + length]).is_ok() {
@@ -242,15 +299,22 @@ impl Salvage {
                     self.found.log_gaps += 1;
                 }
                 pos += length;
+                end = pos;
                 continue;
             }
             // Damaged, or the end. Is there anything behind it?
             let last = bytes.len().saturating_sub(wal::RECORD_HEADER);
             let Some(next) = (pos + 1..last).find(|&pos| length(pos).is_some()) else {
-                return;
+                break;
             };
             self.found.log_gaps += 1;
             pos = next;
+        }
+        let rest = bytes.get(end..).unwrap_or_default();
+        SegmentRead {
+            first: known.then_some(first),
+            end: expect(end),
+            unreadable: rest.iter().filter(|&&b| b != 0).count() as u64,
         }
     }
 
@@ -272,6 +336,8 @@ impl Salvage {
     /// Look at every page, and find out which tree each leaf belongs to.
     fn sort_leaves(&mut self, directory: Option<PageId>) {
         let mut leaves: HashMap<PageId, Leaf> = HashMap::new();
+        // Every leaf that can be read, also an empty one, and the owner it names.
+        let mut readable: HashMap<PageId, u64> = HashMap::new();
         let mut owners: HashMap<PageId, u64> = HashMap::new();
         let mut children: HashMap<PageId, Vec<PageId>> = HashMap::new();
         for id in FIRST_DATA_PAGE..self.pages.count {
@@ -290,11 +356,16 @@ impl Salvage {
                     .collect();
                 below.push(cells.link());
                 children.insert(id, below);
-            } else if kind == Some(PageType::BTreeLeaf) && cells.len() > 0 {
+            } else if kind == Some(PageType::BTreeLeaf) {
+                if cells.len() == 0 {
+                    readable.insert(id, page::owner(&page));
+                    continue;
+                }
                 let Ok(first) = cells.leaf_key(0) else {
                     self.found.damaged_pages += 1;
                     continue;
                 };
+                readable.insert(id, page::owner(&page));
                 leaves.insert(
                     id,
                     Leaf {
@@ -326,6 +397,15 @@ impl Salvage {
         if let Some(root) = directory {
             reach(root, DIRECTORY_OWNER, &mut owners);
         }
+        // A key's newer versions come before its older ones, so those of the
+        // first key of a leaf may be on the leaf before it. They are lost if
+        // that one is damaged, or now belongs to another tree.
+        let cut_off = |leaf: &Leaf, owner: u64| {
+            leaf.prev != 0
+                && readable
+                    .get(&leaf.prev)
+                    .is_none_or(|&before| before != 0 && owner != 0 && before != owner)
+        };
         let mut dropped = HashSet::new();
         let mut newest: BTreeMap<TreeId, (mvcc::Ts, bool)> = BTreeMap::new();
         let of_directory: Vec<PageId> = owners
@@ -334,9 +414,18 @@ impl Salvage {
             .map(|(&id, _)| id)
             .collect();
         for id in of_directory {
-            for (tree, ts, root) in self.directory_entries(id) {
+            let cut = leaves
+                .get(&id)
+                .is_some_and(|leaf| cut_off(leaf, DIRECTORY_OWNER));
+            let entries = self.directory_entries(id);
+            let first = entries.first().map(|(tree, _, _)| *tree);
+            for (tree, ts, root) in entries {
                 if let Some(root) = root {
                     reach(root, owner_of(tree), &mut owners);
+                }
+                if cut && Some(tree) == first {
+                    // Whether it was dropped since is not known: keep it.
+                    continue;
                 }
                 let known = newest.entry(tree).or_insert((ts, root.is_none()));
                 if ts >= known.0 {
@@ -370,8 +459,9 @@ impl Salvage {
                 Some(owner) => {
                     let tree = owner - owner_of(0);
                     if !dropped.contains(&tree) {
+                        let cut = cut_off(&leaf, readable[&id]);
                         let of_tree = self.leaves.entry(tree).or_default();
-                        of_tree.push((leaf.first, id));
+                        of_tree.push((leaf.first, id, cut));
                     }
                 }
             }
@@ -454,6 +544,7 @@ impl Salvage {
             leaves: leaves.into_iter().peekable(),
             pending: BTreeMap::new(),
             decided: None,
+            unsure: HashSet::new(),
         });
     }
 
@@ -469,12 +560,19 @@ impl Salvage {
         while out.rows.len() < limit && bytes < max_bytes {
             // Open every leaf that may hold the lowest key. Normally that is
             // the next one, but an old copy of a leaf can overlap a newer one.
-            while let Some((first, id)) = walk.leaves.peek() {
+            while let Some((first, id, cut_off)) = walk.leaves.peek() {
                 let lowest = walk.pending.first_key_value().map(|(key, _)| key);
                 if lowest.is_some_and(|lowest| first > lowest) {
                     break;
                 }
-                for (key, value) in self.entries(*id) {
+                let entries = self.entries(*id);
+                if *cut_off
+                    && let Some((stored, _)) = entries.first()
+                    && let Ok((escaped, _)) = mvcc::split_version(stored)
+                {
+                    walk.unsure.insert(escaped.to_vec());
+                }
+                for (key, value) in entries {
                     walk.pending.entry(key).or_insert(value);
                 }
                 walk.leaves.next();
@@ -494,6 +592,9 @@ impl Salvage {
             match (mvcc::unescape(escaped), self.value(&value)) {
                 (Ok(key), Some(Some(value))) => {
                     bytes += key.len() + value.len();
+                    if walk.unsure.contains(escaped) {
+                        out.unsure.push(key.clone());
+                    }
                     out.rows.push((key, value));
                 }
                 (Ok(_), Some(None)) => {} // deleted

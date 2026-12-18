@@ -1,7 +1,7 @@
 //! Damage everywhere, and what is left. Whatever is rescued must be right, and
 //! only what the damaged page held may be missing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -110,16 +110,21 @@ fn cluster(key: Option<&KeyOptions>, closed: bool) -> (Files, Contents) {
     } else {
         drop(engine); // the last commits are only in the log
     }
+    (files_of(&vfs), model)
+}
+
+/// The files of the cluster, with their contents.
+fn files_of(vfs: &MemVfs) -> Files {
     let mut files = Vec::new();
     for dir in [dir().to_path_buf(), dir().join(WAL_DIR)] {
         for name in vfs.list_dir(&dir).unwrap() {
             let path = dir.join(name);
-            if let Ok(bytes) = read_file(&vfs, &path) {
+            if let Ok(bytes) = read_file(vfs, &path) {
                 files.push((path, bytes));
             }
         }
     }
-    (files, model)
+    files
 }
 
 fn disk(files: &Files) -> MemVfs {
@@ -137,19 +142,25 @@ fn data(files: &mut Files) -> &mut Vec<u8> {
     &mut found.unwrap().1
 }
 
-/// Everything that can be rescued, and how many values were lost.
-fn rescue(files: &Files, key: Option<&KeyOptions>) -> (Contents, u64, Found) {
+/// Keys whose value may be older than it was.
+type Unsure = BTreeSet<(TreeId, Vec<u8>)>;
+
+/// Everything that can be rescued, of every tree that is found, and how many
+/// values were lost.
+fn rescue_all(files: &Files, key: Option<&KeyOptions>) -> (Contents, u64, Found, Unsure) {
     let mut salvage = Salvage::open(&disk(files), dir(), "test", key).unwrap();
     let mut out = Contents::new();
+    let mut unsure = Unsure::new();
     let mut lost = 0;
     for tree in salvage.trees() {
-        if !TREES.contains(&tree) {
-            panic!("tree {tree} does not exist any more");
-        }
         salvage.start(tree);
         loop {
             let some = salvage.rows(17, 1 << 20);
             lost += some.lost;
+            for key in some.unsure {
+                assert!(some.rows.iter().any(|(k, _)| *k == key));
+                unsure.insert((tree, key));
+            }
             for (key, value) in some.rows {
                 let twice = out.insert((tree, key), value);
                 assert!(twice.is_none());
@@ -159,7 +170,16 @@ fn rescue(files: &Files, key: Option<&KeyOptions>) -> (Contents, u64, Found) {
             }
         }
     }
-    (out, lost, salvage.found())
+    (out, lost, salvage.found(), unsure)
+}
+
+/// The same, where tree 9 stays dropped.
+fn rescue(files: &Files, key: Option<&KeyOptions>) -> (Contents, u64, Found) {
+    let (out, lost, found, _) = rescue_all(files, key);
+    if let Some(((tree, _), _)) = out.iter().find(|((tree, _), _)| !TREES.contains(tree)) {
+        panic!("tree {tree} does not exist any more");
+    }
+    (out, lost, found)
 }
 
 #[test]
@@ -167,10 +187,11 @@ fn a_healthy_cluster_is_rescued_completely() {
     for key in [None, Some(key())] {
         for closed in [true, false] {
             let (files, model) = cluster(key.as_ref(), closed);
-            let (rescued, lost, found) = rescue(&files, key.as_ref());
-            assert!(rescued == model, "closed: {closed}");
+            let (rescued, lost, found, unsure) = rescue_all(&files, key.as_ref());
+            assert!(rescued == model && unsure.is_empty(), "closed: {closed}");
             assert_eq!((lost, found.damaged_pages), (0, 0));
             assert_eq!((found.unknown_leaves, found.log_gaps), (0, 0));
+            assert_eq!(found.log_tail, 0);
         }
     }
 }
@@ -181,13 +202,34 @@ fn a_damaged_page_costs_only_what_it_held() {
         let (files, model) = cluster(key.as_ref(), true);
         let pages = data(&mut files.clone()).len() / PS;
         let intact = Salvage::open(&disk(&files), dir(), "test", key.as_ref()).unwrap();
-        let mut harmless = 0;
+        let gone = Contents::from([((9, b"gone".to_vec()), b"gone".to_vec())]);
+        let (mut harmless, mut reported) = (0, 0);
         for id in 0..pages {
             let mut files = files.clone();
             data(&mut files)[id * PS + 777] ^= 1;
-            let (rescued, lost, found) = rescue(&files, key.as_ref());
+            let (mut rescued, lost, found, unsure) = rescue_all(&files, key.as_ref());
+            // Only the directory says that tree 9 was dropped: without its
+            // leaf, the tree comes back as it was.
+            let dropped: Contents = rescued
+                .iter()
+                .filter(|((tree, _), _)| !TREES.contains(tree))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            rescued.retain(|(tree, _), _| TREES.contains(tree));
+            if !dropped.is_empty() {
+                let owner = intact
+                    .pages
+                    .read(id as PageId)
+                    .map(|page| page::owner(&page));
+                assert_eq!(owner, Some(DIRECTORY_OWNER), "page {id}");
+                assert!(dropped == gone, "page {id}");
+            }
+            // A value can be outdated only if it is the first of the leaf after
+            // the damaged one, and then it is reported.
             let wrong = rescued.iter().find(|(k, v)| model.get(k) != Some(v));
-            assert!(wrong.is_none(), "page {id}");
+            assert!(wrong.is_none_or(|(k, _)| unsure.contains(k)), "page {id}");
+            assert!(unsure.len() <= 1, "page {id}: {unsure:?}");
+            reported += unsure.len();
             let missing = model.len() - rescued.len();
             let (held, kind) = match intact.pages.read(id as PageId) {
                 Some(page) if id >= 2 => {
@@ -208,6 +250,7 @@ fn a_damaged_page_costs_only_what_it_held() {
             harmless += usize::from(missing == 0);
         }
         assert!(harmless >= 4, "the meta pages and inner pages cost nothing");
+        assert!(reported > 0, "some key has versions on two leaves");
     }
 }
 
@@ -244,26 +287,31 @@ fn inner_pages_are_not_needed() {
 fn damage_in_the_log_is_stepped_over() {
     for key in [None, Some(key())] {
         let (files, model) = cluster(key.as_ref(), false);
-        let logs: Vec<usize> = (0..files.len())
+        let mut logs: Vec<usize> = (0..files.len())
             .filter(|&i| files[i].0.extension().is_some_and(|e| e == "wal"))
             .collect();
+        logs.sort_by(|&a, &b| files[a].0.cmp(&files[b].0));
+        assert!(logs.len() > 1, "an older segment ends in a commit, too");
+        let newest = logs[logs.len() - 1];
         for &log in &logs {
             let end = files[log].1.iter().rposition(|&b| b != 0).unwrap_or(0);
+            let last = last_record(&files[log].1);
             for at in (40..end).step_by((end / 12).max(1)) {
                 let mut files = files.clone();
                 files[log].1[at] ^= 0x10;
                 let (rescued, _, found) = rescue(&files, key.as_ref());
-                assert!(found.log_gaps > 0, "byte {at}");
+                if log == newest && at >= last {
+                    // It cannot be told from a commit that a crash cut off.
+                    assert_eq!(found.log_gaps, 0, "byte {at}");
+                    assert!(found.log_tail > 0, "byte {at}");
+                } else {
+                    assert!(found.log_gaps > 0, "byte {at}");
+                    assert_eq!(found.log_tail, 0, "byte {at}");
+                }
                 // The page images in one commit are lost at most. Older copies
                 // of those pages may be all there is, so a value can be
                 // outdated or missing, but never mixed up.
-                for ((tree, name), value) in &rescued {
-                    let text = String::from_utf8_lossy(value);
-                    let n = text.split('/').next().unwrap();
-                    let want = String::from_utf8_lossy(name).into_owned();
-                    let n: usize = n.parse().unwrap();
-                    assert_eq!(want, format!("{tree}-{n:04}"));
-                }
+                not_mixed_up(&rescued);
                 assert!(rescued.len() + 60 >= model.len(), "byte {at}");
             }
         }
@@ -271,10 +319,88 @@ fn damage_in_the_log_is_stepped_over() {
         for &log in &logs {
             let mut files = files.clone();
             files[log].1[..32].fill(0xAA);
-            let (rescued, lost, _) = rescue(&files, key.as_ref());
+            let (rescued, lost, found) = rescue(&files, key.as_ref());
             assert!(rescued == model && lost == 0);
+            assert_eq!((found.log_gaps, found.log_tail), (0, 0));
         }
     }
+}
+
+/// Where the last record of a segment of the log starts.
+fn last_record(segment: &[u8]) -> usize {
+    let first = u64::from_le_bytes(segment[24..32].try_into().unwrap());
+    let lsn = |pos: usize| first + (pos - wal::SEGMENT_HEADER) as u64;
+    let (mut pos, mut last) = (wal::SEGMENT_HEADER, wal::SEGMENT_HEADER);
+    while let Some(length) = wal::record_length(&segment[pos..], lsn(pos)) {
+        last = pos;
+        pos += length;
+    }
+    last
+}
+
+/// Every value is one that its key had: it starts with the number in the key.
+fn not_mixed_up(rescued: &Contents) {
+    for ((tree, name), value) in rescued {
+        let text = String::from_utf8_lossy(value);
+        let n: usize = text.split('/').next().unwrap().parse().unwrap();
+        assert_eq!(String::from_utf8_lossy(name), format!("{tree}-{n:04}"));
+    }
+}
+
+#[test]
+fn a_missing_segment_is_a_gap() {
+    let vfs = MemVfs::new();
+    let mut options = options(1 << 30);
+    options.store.wal.segment_size = 16 * 1024;
+    let engine = Engine::open(Arc::new(vfs.clone()), dir(), options, true, "test", None);
+    let engine = engine.unwrap();
+    let mut model = Contents::new();
+    for n in 0..120 {
+        let key = format!("1-{n:04}").into_bytes();
+        let value = format!("{n}/{}", "x".repeat(n)).into_bytes();
+        model.insert((1, key.clone()), value.clone());
+        engine
+            .commit(
+                &[Op::Put {
+                    tree: 1,
+                    key,
+                    value,
+                }],
+                None,
+            )
+            .unwrap();
+    }
+    drop(engine); // all of it is only in the log
+    let mut files = files_of(&vfs);
+    let mut logs: Vec<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
+    logs.retain(|path| path.extension().is_some_and(|e| e == "wal"));
+    logs.sort();
+    assert!(logs.len() >= 3, "{logs:?}");
+    let (rescued, _, found) = rescue(&files, None);
+    assert!(rescued == model);
+    assert_eq!((found.log_gaps, found.log_tail), (0, 0));
+    files.retain(|(path, _)| *path != logs[1]);
+    let (rescued, _, found) = rescue(&files, None);
+    assert_eq!((found.log_gaps, found.log_tail), (1, 0));
+    not_mixed_up(&rescued);
+    assert!(rescued.iter().all(|(k, v)| model.get(k) == Some(v)));
+}
+
+#[test]
+fn the_page_size_comes_from_the_log_if_need_be() {
+    let (mut files, model) = cluster(None, false);
+    data(&mut files).fill(0xFF);
+    let (rescued, _, found) = rescue(&files, None);
+    assert!(found.damaged_pages > 0 && found.log_records > 0);
+    assert_eq!((found.log_gaps, found.log_tail), (0, 0));
+    // What changed after the last checkpoint is in the log.
+    not_mixed_up(&rescued);
+    assert!(
+        rescued.keys().any(|(tree, _)| *tree == 3),
+        "{}",
+        rescued.len()
+    );
+    assert!(rescued.len() < model.len());
 }
 
 #[test]

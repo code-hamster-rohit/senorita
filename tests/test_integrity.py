@@ -34,6 +34,7 @@ from ._clusters import (
     FREE,
     KINDS,
     LEAF,
+    OVERFLOW,
     PAGE,
     RECORDS,
     Contents,
@@ -102,7 +103,8 @@ def test_an_index_that_disagrees_with_the_records(cluster: senorita.Cluster) -> 
     fill(cluster)
     people = cluster["app"]["people"]
     want = contents(cluster)
-    email, city, tags = (specs(cluster)[n].tree for n in ("email_1", "city_1_age_-1", "tags_1"))
+    before = {name: spec.tree for name, spec in specs(cluster).items()}
+    email = city = 0  # the trees of these indexes now: a repair builds an index in a new one
 
     def without_multikey(view: Snapshot, batch: WriteBatch) -> None:
         meta = _catalog.get_coll(view, "app", "people")
@@ -128,6 +130,7 @@ def test_an_index_that_disagrees_with_the_records(cluster: senorita.Cluster) -> 
         (one_too_many, "city_1_age_-1", "it has entries without a record"),
         (without_multikey, "tags_1", "it does not know that it has arrays"),
     ]:
+        email, city = (specs(cluster)[n].tree for n in ("email_1", "city_1_age_-1"))
         write(cluster, change)
         assert cluster.check()["ok"]  # every tree is fine by itself
         result = cluster.check(deep=True, strict=False)
@@ -141,7 +144,7 @@ def test_an_index_that_disagrees_with_the_records(cluster: senorita.Cluster) -> 
         assert report.ok and report.fixed == result["problems"]
         assert cluster.check(deep=True)["ok"]
     assert contents(cluster) == want
-    assert specs(cluster)["email_1"].tree != email and specs(cluster)["tags_1"].tree != tags
+    assert all(specs(cluster)[n].tree != before[n] for n in ("email_1", "city_1_age_-1", "tags_1"))
     assert people.find({"email": "p7@example.com"}).explain().winning_index == "email_1"
     with pytest.raises(DuplicateKeyError):
         people.insert_one({"email": "p7@example.com"})
@@ -274,6 +277,17 @@ def test_a_damaged_catalog(tmp_path: Path) -> None:
         create(path)
 
 
+def salvaged_names(cluster: senorita.Cluster) -> dict[str, str]:
+    """The name of each collection, by the one salvage gives it if the catalog
+    is lost."""
+    with cluster._snapshot() as view:
+        return {
+            f"salvaged.tree_{int(meta['tree'])}": f"{db}.{meta['name']}"
+            for db in _catalog.list_dbs(view)
+            for meta in _catalog.list_colls(view, db)
+        }
+
+
 def lost_records(got: Contents, want: Contents) -> int:
     """Whatever came back must be right. Returns how much did not."""
     for name, records in got.items():
@@ -289,6 +303,10 @@ def test_any_damaged_page_can_be_dealt_with(tmp_path: Path) -> None:
     with create(good) as cluster:
         fill(cluster, 200)
         want = contents(cluster)
+        with cluster._snapshot() as view:
+            meta = _catalog.get_coll(view, "app", "files")
+            assert meta is not None
+            files = int(meta["tree"])  # one leaf, and a chain of pages for each record
     for name in (good / "wal").iterdir():
         name.unlink()  # it still has a copy of everything
     layout = pages(good)
@@ -315,7 +333,10 @@ def test_any_damaged_page_can_be_dealt_with(tmp_path: Path) -> None:
             else:
                 lost = lost_records(contents_of(target), want)
                 assert sum(report.records.values()) == 208 - lost
-                assert lost <= (60 if tree == RECORDS else 1), (page, kind, tree, report)
+                # What the page held: the records of a leaf of a collection, or
+                # the one record that an overflow page is a part of.
+                held = {RECORDS: 60, files: 8}.get(tree, 0) if kind == LEAF else 0
+                assert lost <= held + (kind == OVERFLOW), (page, kind, tree, report)
                 assert report.damaged_pages > 0
             shutil.rmtree(target)
         shutil.rmtree(path)
@@ -365,12 +386,15 @@ def test_what_is_only_in_the_log(tmp_path: Path) -> None:
         cluster["app"]["people"].update_many({}, {"$set": {"late": True}})
         cluster["app"]["people"].delete_one({"_id": 3})
         want = contents(cluster)
+        names = salvaged_names(cluster)
         crashed = tmp_path / "crashed"
         shutil.copytree(path, crashed, ignore=shutil.ignore_patterns("LOCK*"))
     (crashed / "data.sdb").write_bytes(b"\xff" * 20 * PAGE)  # and that one is gone, too
     report = salvage(crashed, tmp_path / "s")
-    # Pages that never changed since the checkpoint are lost.
-    assert lost_records(contents_of(tmp_path / "s"), want) >= 0
+    # Pages that never changed since the checkpoint are lost, the catalog's
+    # among them: what is left comes back without the name of its collection.
+    got = {names.get(name, name): records for name, records in contents_of(tmp_path / "s").items()}
+    assert lost_records(got, want) >= 0 and got
     assert report.damaged_pages > 0
     shutil.rmtree(tmp_path / "s")
     shutil.copyfile(path / "data.sdb", crashed / "data.sdb")

@@ -103,13 +103,18 @@ def test_backups_while_others_write(tmp_path: Path) -> None:
     stop = threading.Event()
     errors: list[BaseException] = []
 
+    def both(txn: senorita.Transaction, record: dict[str, int]) -> None:
+        txn["shop"]["a"].insert_one(record)
+        txn["shop"]["b"].insert_one(record)
+
     def write(cluster: senorita.Cluster, who: int) -> None:
         try:
             n = 0
             while not stop.is_set():
-                with cluster.transaction() as txn:
-                    txn["shop"]["a"].insert_one({"_id": who * 1_000_000 + n, "n": n})
-                    txn["shop"]["b"].insert_one({"_id": who * 1_000_000 + n, "n": n})
+                # Retried after a conflict, as transactions of several threads
+                # must be: the first writes into a new collection create its
+                # tree, so they conflict with each other.
+                cluster.run_transaction(both, {"_id": who * 1_000_000 + n, "n": n})
                 n += 1
         except BaseException as exc:
             errors.append(exc)
