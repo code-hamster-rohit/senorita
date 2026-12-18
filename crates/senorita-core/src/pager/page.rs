@@ -7,7 +7,7 @@
 //!      5     3  reserved (zero)
 //!      8     8  page id      (catches misdirected writes)
 //!     16     8  page LSN     (last WAL record that changed the page)
-//!     24     8  reserved (zero)
+//!     24     8  owner: the tree of a B+tree or overflow page (0: unknown)
 //!     32     .  body
 //!   P-48    24  nonce
 //!   P-24    16  tag
@@ -101,6 +101,14 @@ pub(crate) fn lsn(buf: &[u8]) -> Lsn {
 
 pub(crate) fn set_lsn(buf: &mut [u8], lsn: Lsn) {
     write_u64(buf, 16, lsn);
+}
+
+pub(crate) fn owner(buf: &[u8]) -> u64 {
+    read_u64(buf, 24)
+}
+
+pub(crate) fn set_owner(buf: &mut [u8], owner: u64) {
+    write_u64(buf, 24, owner);
 }
 
 pub(crate) fn set_id(buf: &mut [u8], id: PageId) {

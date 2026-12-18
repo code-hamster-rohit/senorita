@@ -1,0 +1,1040 @@
+//! Looking after a cluster in use: backups and restoring, compaction,
+//! scrubbing, and a disk that misbehaves. Everything runs on plain and on
+//! encrypted clusters.
+
+use std::sync::atomic::AtomicBool;
+
+use super::*;
+use crate::crypto::{Cipher, KeySource, Secret};
+use crate::pager::{FIRST_DATA_PAGE, PagerOptions};
+use crate::restore::{Plan, Restored, Until, restore};
+use crate::vfs::{Crash, Faults, MemVfs, OpenMode, read_file};
+use crate::wal::WalOptions;
+
+const PS: usize = 4096;
+const TREES: std::ops::RangeInclusive<TreeId> = 1..=4;
+
+/// Every commit gets a time of its own.
+fn clock() -> u64 {
+    static NOW: AtomicU64 = AtomicU64::new(1_000_000);
+    NOW.fetch_add(1_000, Ordering::Relaxed)
+}
+
+fn options() -> EngineOptions {
+    EngineOptions {
+        store: StoreOptions {
+            pager: PagerOptions {
+                page_size: PS,
+                cache_pages: 64,
+            },
+            wal: WalOptions {
+                segment_size: 64 * 1024,
+            },
+            keep_log: true,
+        },
+        checkpoint_wal_size: 256 * 1024,
+        clock,
+        ..EngineOptions::default()
+    }
+}
+
+fn some_key(n: u8) -> KeyOptions {
+    KeyOptions {
+        source: KeySource::Key(Secret::new([n; 32])),
+        recovery: None,
+        cipher: Cipher::best(),
+    }
+}
+
+fn both() -> [Option<KeyOptions>; 2] {
+    [None, Some(some_key(1))]
+}
+
+fn dir() -> &'static Path {
+    Path::new("cluster")
+}
+
+fn open_dir(vfs: &MemVfs, dir: &Path, key: Option<&KeyOptions>) -> Result<Engine> {
+    Engine::open(Arc::new(vfs.clone()), dir, options(), true, "test", key)
+}
+
+fn open(vfs: &MemVfs, key: Option<&KeyOptions>) -> Engine {
+    open_dir(vfs, dir(), key).unwrap()
+}
+
+/// `splitmix64`.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % n
+    }
+}
+
+type Contents = BTreeMap<(TreeId, Vec<u8>), Vec<u8>>;
+
+/// Everything that was committed, by timestamp.
+type History = BTreeMap<Ts, Vec<Op>>;
+
+/// The contents after every commit up to `ts`.
+fn model(history: &History, ts: Ts) -> Contents {
+    let mut out = Contents::new();
+    for ops in history.range(..=ts).map(|(_, ops)| ops) {
+        for op in ops {
+            match op {
+                Op::Put { tree, key, value } => {
+                    out.insert((*tree, key.clone()), value.clone());
+                }
+                Op::Delete { tree, key } => {
+                    out.remove(&(*tree, key.clone()));
+                }
+                Op::DropTree { tree } => out.retain(|(t, _), _| t != tree),
+                Op::Check { .. } => {}
+            }
+        }
+    }
+    out
+}
+
+fn contents_at(engine: &Engine, ts: Option<Ts>) -> Contents {
+    TREES
+        .flat_map(|tree| {
+            let rows = engine.scan(tree, None, None, false, None, ts).unwrap();
+            rows.into_iter().map(move |(k, v)| ((tree, k), v))
+        })
+        .collect()
+}
+
+fn contents(engine: &Engine) -> Contents {
+    contents_at(engine, None)
+}
+
+/// A few random writes: mostly small values, some of several pages.
+fn random_ops(rng: &mut Rng) -> Vec<Op> {
+    (0..=rng.below(4))
+        .map(|_| {
+            let tree = 1 + rng.below(4);
+            let key = format!("key-{:04}", rng.below(120)).into_bytes();
+            match rng.below(100) {
+                0 => Op::DropTree { tree },
+                1..=25 => Op::Delete { tree, key },
+                kind => {
+                    let length = if kind > 94 { 20_000 } else { 900 };
+                    let filler = vec![b'a' + (kind % 26) as u8; rng.below(length) as usize];
+                    let value = [&rng.below(u64::MAX).to_le_bytes()[..], &filler].concat();
+                    Op::Put { tree, key, value }
+                }
+            }
+        })
+        .collect()
+}
+
+fn churn(engine: &Engine, rng: &mut Rng, history: &Mutex<History>) -> Ts {
+    let ops = random_ops(rng);
+    let ts = engine.commit(&ops, None).unwrap();
+    lock(history).insert(ts, ops);
+    ts
+}
+
+/// Vacuum until a whole pass ran.
+fn vacuum_all(engine: &Engine) {
+    for _ in 0..2 {
+        while !engine.vacuum(1000).unwrap().finished {}
+    }
+}
+
+fn verify(engine: &Engine) {
+    engine.check().unwrap();
+    assert_eq!(engine.check_space().unwrap().lost, 0);
+}
+
+/// Restore backups, and return the result and what is in it.
+fn restored(
+    vfs: &MemVfs,
+    target: &str,
+    chain: &[(&str, &BackupReport)],
+    archive: Option<&Path>,
+    until: Option<Until>,
+    key: Option<&KeyOptions>,
+) -> Result<(Restored, Contents)> {
+    let backups: Vec<PathBuf> = chain.iter().map(|(name, _)| PathBuf::from(name)).collect();
+    let plan = Plan {
+        backups: &backups,
+        end: chain.last().unwrap().1.to,
+        archive,
+        until,
+        key,
+        options: options(),
+    };
+    let files: Arc<dyn Vfs> = Arc::new(vfs.clone());
+    let facts = restore(&files, Path::new(target), &plan)?;
+    let engine = open_dir(vfs, Path::new(target), key).unwrap();
+    verify(&engine);
+    let contents = contents(&engine);
+    engine.close().unwrap();
+    Ok((facts, contents))
+}
+
+// --- backups ------------------------------------------------------------------------------
+
+#[test]
+fn backups_taken_during_writes_restore_to_their_end() {
+    for key in both() {
+        let vfs = MemVfs::new();
+        let engine = open(&vfs, key.as_ref());
+        let history = Mutex::new(History::new());
+        let mut rng = Rng(1);
+        for _ in 0..150 {
+            churn(&engine, &mut rng, &history);
+        }
+        let done = AtomicBool::new(false);
+        let mut reports: Vec<(String, BackupReport)> = Vec::new();
+        std::thread::scope(|s| {
+            for seed in 2..4 {
+                let (engine, history, done) = (&engine, &history, &done);
+                s.spawn(move || {
+                    let mut rng = Rng(seed);
+                    while !done.load(Ordering::Relaxed) {
+                        churn(engine, &mut rng, history);
+                        if rng.below(10) == 0 {
+                            engine.vacuum(200).unwrap();
+                        }
+                    }
+                });
+            }
+            for n in 0..5 {
+                let since = reports.last().map(|(_, report)| report.from);
+                let name = format!("backup-{n}");
+                let report = engine.backup(Path::new(&name), since, None).unwrap();
+                reports.push((name, report));
+            }
+            // And another full one, which must not depend on the others.
+            let report = engine.backup(Path::new("full"), None, None).unwrap();
+            reports.push(("full".into(), report));
+            done.store(true, Ordering::Relaxed);
+        });
+        let history = history.into_inner().unwrap();
+        let (full, chain) = reports.split_last().unwrap();
+        let chain: Vec<_> = chain.iter().map(|(n, r)| (n.as_str(), r)).collect();
+        for n in 1..=chain.len() {
+            let (name, report) = chain[n - 1];
+            let target = format!("restored-{name}");
+            let (facts, now) =
+                restored(&vfs, &target, &chain[..n], None, None, key.as_ref()).unwrap();
+            assert_eq!(facts.last_ts, report.last_ts, "{name}");
+            assert_eq!(facts.last_time, report.last_time, "{name}");
+            assert!(now == model(&history, report.last_ts), "{name}");
+        }
+        let alone = [(full.0.as_str(), &full.1)];
+        let (_, now) = restored(&vfs, "alone", &alone, None, None, key.as_ref()).unwrap();
+        assert!(now == model(&history, full.1.last_ts));
+        assert_eq!(full.1.encrypted, key.is_some());
+        // Every file is as described.
+        for (name, report) in &reports {
+            for file in &report.files {
+                let bytes = read_file(&vfs, &Path::new(name).join(&file.name)).unwrap();
+                assert_eq!(bytes.len() as u64, file.size);
+            }
+        }
+        verify(&engine);
+    }
+}
+
+#[test]
+fn an_incremental_backup_has_only_what_changed() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, None);
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(5);
+    for _ in 0..400 {
+        churn(&engine, &mut rng, &history);
+    }
+    let full = engine.backup(Path::new("full"), None, None).unwrap();
+    assert_eq!(full.pages, full.page_count - FIRST_DATA_PAGE);
+    let op = Op::Put {
+        tree: 1,
+        key: b"one".to_vec(),
+        value: b"more".to_vec(),
+    };
+    engine.commit(&[op], None).unwrap();
+    let next = engine.backup(Path::new("next"), Some(full.from), None);
+    let next = next.unwrap();
+    assert!(next.pages < 12, "{} of {}", next.pages, full.pages);
+    assert_eq!(next.history, full.history);
+}
+
+#[test]
+fn every_moment_after_a_backup_can_be_restored() {
+    for key in both() {
+        let vfs = MemVfs::new();
+        let mut engine = open(&vfs, key.as_ref());
+        engine.start_archive(Path::new("archive")).unwrap();
+        let archive = Path::new("archive").join(hex(&engine.history()));
+        let history = Mutex::new(History::new());
+        let mut rng = Rng(11);
+        for _ in 0..60 {
+            churn(&engine, &mut rng, &history);
+        }
+        let backup = engine.backup(Path::new("backup"), None, None).unwrap();
+        let mut times = BTreeMap::new();
+        for n in 0..160 {
+            let ts = churn(&engine, &mut rng, &history);
+            times.insert(ts, engine.stats().last_commit_time);
+            match n % 20 {
+                3 => engine.archive_step().unwrap(),
+                7 => drop(engine.vacuum(300).unwrap()),
+                11 => engine.checkpoint().unwrap(),
+                13 => engine.start_compaction(),
+                14..=19 => drop(engine.compact_step(8).unwrap()),
+                _ => {}
+            }
+            if n == 80 || n == 120 {
+                // A crash: what the archive did not get yet is still here.
+                drop(engine);
+                vfs.crash(Crash::Random(n));
+                engine = open(&vfs, key.as_ref());
+                let start = engine.start_archive(Path::new("archive")).unwrap();
+                assert_eq!(start, ArchiveStart::Continued);
+            }
+        }
+        let last = engine.last_ts();
+        engine.close().unwrap();
+        let history = history.into_inner().unwrap();
+        let chain = [("backup", &backup)];
+        let mut n = 0;
+        let mut go_back = |until| {
+            n += 1;
+            let target = format!("restored-{n}");
+            restored(&vfs, &target, &chain, Some(&archive), until, key.as_ref())
+        };
+        for ts in (backup.last_ts..=last).step_by(9) {
+            let (facts, now) = go_back(Some(Until::Ts(ts))).unwrap();
+            assert_eq!((facts.last_ts, facts.reached), (ts, true));
+            assert!(now == model(&history, ts), "at {ts}");
+            if let Some(&time) = times.get(&ts) {
+                let (facts, now) = go_back(Some(Until::Time(time + 1))).unwrap();
+                assert_eq!((facts.last_ts, facts.last_time), (ts, time));
+                assert!(now == model(&history, ts), "at {ts}, by time");
+            }
+        }
+        let (facts, now) = go_back(None).unwrap();
+        assert_eq!((facts.last_ts, facts.reached), (last, true));
+        assert!(now == model(&history, last));
+        // The log says nothing about the time after its last commit.
+        for until in [Until::Ts(last + 1), Until::Time(u64::MAX)] {
+            let (facts, _) = go_back(Some(until)).unwrap();
+            assert_eq!((facts.last_ts, facts.reached), (last, false));
+        }
+        // Not before the backup.
+        for until in [Until::Ts(backup.last_ts - 1), Until::Time(5)] {
+            let err = go_back(Some(until)).unwrap_err();
+            assert!(err.to_string().contains("use an older one"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn an_archive_that_somebody_emptied_goes_on() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, None);
+    engine.start_archive(Path::new("archive")).unwrap();
+    let archive = Path::new("archive").join(hex(&engine.history()));
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(6);
+    for n in 0..60 {
+        churn(&engine, &mut rng, &history);
+        if n % 10 == 0 {
+            engine.archive_step().unwrap();
+        }
+    }
+    let segments = vfs.list_dir(&archive).unwrap();
+    assert!(segments.len() > 1);
+    for name in segments {
+        vfs.remove_file(&archive.join(name)).unwrap();
+    }
+    let backup = engine.backup(Path::new("backup"), None, None).unwrap();
+    for _ in 0..40 {
+        churn(&engine, &mut rng, &history);
+        engine.archive_step().unwrap();
+    }
+    assert_eq!(engine.archive_behind(), Some(0));
+    let chain = [("backup", &backup)];
+    let (facts, now) = restored(&vfs, "copy", &chain, Some(&archive), None, None).unwrap();
+    assert_eq!(facts.last_ts, engine.last_ts());
+    assert!(now == model(&lock(&history), facts.last_ts));
+}
+
+/// The files of the cluster, with their contents.
+fn cluster_files(vfs: &MemVfs) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for folder in [dir().to_path_buf(), dir().join(WAL_DIR)] {
+        for name in vfs.list_dir(&folder).unwrap() {
+            let path = folder.join(name);
+            if path != dir().join(WAL_DIR) && path != dir().join(LOCK_FILE) {
+                let bytes = read_file(vfs, &path).unwrap();
+                out.push((path, bytes));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn an_old_copy_put_back_by_hand_gets_an_archive_of_its_own() {
+    for (seed, longer) in [(1, false), (2, true)] {
+        let vfs = MemVfs::new();
+        let folder = Path::new("archive");
+        let engine = open(&vfs, None);
+        let history = Mutex::new(History::new());
+        let mut rng = Rng(seed);
+        engine.start_archive(folder).unwrap();
+        for _ in 0..30 {
+            churn(&engine, &mut rng, &history);
+        }
+        engine.close().unwrap();
+        let old = cluster_files(&vfs);
+        let common = lock(&history).clone();
+
+        // One future...
+        let engine = open(&vfs, None);
+        assert_eq!(
+            engine.start_archive(folder).unwrap(),
+            ArchiveStart::Continued
+        );
+        let first = folder.join(hex(&engine.history()));
+        let backup = engine.backup(Path::new("backup"), None, None).unwrap();
+        for _ in 0..30 {
+            churn(&engine, &mut rng, &history);
+        }
+        let last = engine.last_ts();
+        engine.close().unwrap();
+
+        // ...and another one, from the same past.
+        for (path, _) in cluster_files(&vfs) {
+            vfs.remove_file(&path).unwrap();
+        }
+        for (path, bytes) in &old {
+            let file = vfs.open(path, OpenMode::CreateNew).unwrap();
+            file.write_all_at(bytes, 0).unwrap();
+            file.sync_all().unwrap();
+        }
+        let engine = open(&vfs, None);
+        let other = Mutex::new(common);
+        if longer {
+            // It ran without the archive, until its log was longer.
+            for _ in 0..90 {
+                churn(&engine, &mut rng, &other);
+            }
+        }
+        assert_eq!(
+            engine.start_archive(folder).unwrap(),
+            ArchiveStart::NewHistory
+        );
+        let second = folder.join(hex(&engine.history()));
+        assert_ne!(first, second);
+        let after = engine.backup(Path::new("after"), None, None).unwrap();
+        for _ in 0..30 {
+            churn(&engine, &mut rng, &other);
+        }
+        let other_last = engine.last_ts();
+        engine.close().unwrap();
+        for (name, report, archive, commits, last) in [
+            ("backup", &backup, &first, &history, last),
+            ("after", &after, &second, &other, other_last),
+        ] {
+            let target = format!("from-{name}");
+            let chain = [(name, report)];
+            let (facts, now) = restored(&vfs, &target, &chain, Some(archive), None, None).unwrap();
+            assert_eq!(facts.last_ts, last, "{name}");
+            assert!(now == model(&lock(commits), last), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_gap_in_the_archive_is_noticed() {
+    let vfs = MemVfs::new();
+    let folder = Path::new("archive");
+    let mut options = options();
+    options.store.keep_log = false;
+    let open = || Engine::open(Arc::new(vfs.clone()), dir(), options, true, "test", None).unwrap();
+    let engine = open();
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(8);
+    engine.start_archive(folder).unwrap();
+    for _ in 0..30 {
+        churn(&engine, &mut rng, &history);
+    }
+    engine.close().unwrap();
+    let engine = open(); // for a while without the archive
+    for _ in 0..150 {
+        churn(&engine, &mut rng, &history);
+    }
+    engine.close().unwrap();
+    let engine = open();
+    assert_eq!(engine.start_archive(folder).unwrap(), ArchiveStart::Gap);
+    // A backup from after the gap does not mind.
+    let archive = folder.join(hex(&engine.history()));
+    let backup = engine.backup(Path::new("backup"), None, None).unwrap();
+    for _ in 0..30 {
+        churn(&engine, &mut rng, &history);
+    }
+    engine.archive_step().unwrap();
+    let chain = [("backup", &backup)];
+    let (facts, now) = restored(&vfs, "copy", &chain, Some(&archive), None, None).unwrap();
+    assert_eq!(facts.last_ts, engine.last_ts());
+    assert!(now == model(&lock(&history), facts.last_ts));
+}
+
+#[test]
+fn a_restored_cluster_goes_its_own_way() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, None);
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(3);
+    for _ in 0..30 {
+        churn(&engine, &mut rng, &history);
+    }
+    let backup = engine.backup(Path::new("backup"), None, None).unwrap();
+    restored(&vfs, "copy", &[("backup", &backup)], None, None, None).unwrap();
+    let copy = open_dir(&vfs, Path::new("copy"), None).unwrap();
+    assert_ne!(copy.history(), engine.history());
+    let before = copy.history();
+    drop(copy);
+    let copy = open_dir(&vfs, Path::new("copy"), None).unwrap();
+    assert_eq!(copy.history(), before);
+
+    // A backup is not a cluster, nor a place for one.
+    for name in ["backup", "backup/wal"] {
+        let err = open_dir(&vfs, Path::new(name), None).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+    }
+    let err = engine.backup(Path::new("copy"), None, None).unwrap_err();
+    assert!(err.to_string().contains("not empty"), "{err}");
+}
+
+#[test]
+fn a_backup_can_have_a_key_of_its_own_and_outlives_key_changes() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, Some(&some_key(1)));
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(8);
+    for _ in 0..150 {
+        churn(&engine, &mut rng, &history);
+    }
+    engine.rotate_data_key().unwrap();
+    engine.reencrypt_step(4).unwrap(); // in the middle of it
+    let other = some_key(2);
+    let backup = engine.backup(Path::new("backup"), None, Some(&other.source));
+    let backup = backup.unwrap();
+    while !engine.reencrypt_step(64).unwrap().finished {}
+    let next = engine.backup(Path::new("next"), Some(backup.from), Some(&other.source));
+    let next = next.unwrap();
+    let want = model(&lock(&history), next.last_ts);
+    let chain = [("backup", &backup), ("next", &next)];
+    for n in [1, 2] {
+        let target = format!("restored-{n}");
+        let (_, now) = restored(&vfs, &target, &chain[..n], None, None, Some(&other)).unwrap();
+        assert!(now == want, "{n}");
+        let target = format!("wrong-{n}");
+        let wrong = restored(&vfs, &target, &chain[..n], None, None, Some(&some_key(1)));
+        assert!(matches!(wrong, Err(Error::Key(_))));
+    }
+    let plain = MemVfs::new();
+    let engine = open(&plain, None);
+    let err = engine.backup(Path::new("b"), None, Some(&other.source));
+    assert!(err.unwrap_err().to_string().contains("enable()"));
+}
+
+fn flip(vfs: &MemVfs, page: PageId, at: u64) {
+    let file = vfs.open(&dir().join(DATA_FILE), OpenMode::Open).unwrap();
+    let mut byte = [0];
+    let at = page * PS as u64 + at;
+    file.read_exact_at(&mut byte, at).unwrap();
+    file.write_all_at(&[byte[0] ^ 0x20], at).unwrap();
+}
+
+#[test]
+fn a_damaged_page_stops_a_backup() {
+    for key in both() {
+        let vfs = MemVfs::new();
+        let engine = open(&vfs, key.as_ref());
+        let history = Mutex::new(History::new());
+        let mut rng = Rng(21);
+        for _ in 0..200 {
+            churn(&engine, &mut rng, &history);
+        }
+        engine.close().unwrap();
+        flip(&vfs, 20, 1000);
+        let engine = open(&vfs, key.as_ref());
+        let err = engine.backup(Path::new("backup"), None, None).unwrap_err();
+        assert!(
+            matches!(&err, Error::Corruption(m) if m.contains("page 20") && m.contains("salvage"))
+        );
+        assert!(matches!(engine.trouble(), Some(Trouble::Damage(_))));
+        assert!(vfs.exists(Path::new("backup/BACKUP.incomplete")).unwrap());
+        // The log is free again.
+        engine.checkpoint().unwrap();
+        engine.store.release_log();
+        engine.checkpoint().unwrap();
+        assert_eq!(engine.stats().wal_segments, 1);
+    }
+}
+
+// --- compaction -----------------------------------------------------------------------------
+
+/// A cluster that is mostly free pages, with the live ones all over the file.
+fn sparse(vfs: &MemVfs, key: Option<&KeyOptions>, seed: u64) -> (Engine, Mutex<History>, Rng) {
+    let engine = open(vfs, key);
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(seed);
+    for _ in 0..300 {
+        churn(&engine, &mut rng, &history);
+    }
+    for (tree, key) in contents(&engine).into_keys() {
+        if rng.below(10) < 8 {
+            let ops = vec![Op::Delete { tree, key }];
+            let ts = engine.commit(&ops, None).unwrap();
+            lock(&history).insert(ts, ops);
+        }
+    }
+    vacuum_all(&engine);
+    (engine, history, rng)
+}
+
+#[test]
+fn compaction_shortens_the_file_while_the_cluster_is_used() {
+    let seeds = std::env::var("SENORITA_TEST_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+    for seed in 0..seeds {
+        let key = both().into_iter().nth(seed as usize % 2).unwrap();
+        let vfs = MemVfs::new();
+        let (engine, history, mut rng) = sparse(&vfs, key.as_ref(), seed);
+        let before = engine.stats();
+        assert!(before.free_pages > before.page_count / 2);
+        let snapshot = engine.snapshot();
+        let frozen = contents(&engine);
+        engine.start_compaction();
+        let mut steps = 0;
+        loop {
+            let step = engine.compact_step(16).unwrap();
+            steps += 1;
+            if rng.below(3) == 0 {
+                churn(&engine, &mut rng, &history);
+            }
+            if rng.below(12) == 0 {
+                engine.vacuum(100).unwrap();
+            }
+            if rng.below(12) == 0 {
+                engine.check().unwrap();
+                assert!(contents(&engine) == model(&lock(&history), engine.last_ts()));
+                assert!(contents_at(&engine, Some(snapshot.ts)) == frozen);
+            }
+            if step.finished {
+                assert!(step.moved > 0);
+                break;
+            }
+        }
+        assert!(steps > 5, "{steps}");
+        let after = engine.stats();
+        assert!(
+            after.page_count < before.page_count * 2 / 3,
+            "seed {seed}: {} of {} pages left",
+            after.page_count,
+            before.page_count
+        );
+        verify(&engine);
+        assert!(!engine.is_compacting());
+        assert!(contents_at(&engine, Some(snapshot.ts)) == frozen);
+        engine.release(snapshot.id);
+        // Allocating, freeing and another compaction go on as usual.
+        for _ in 0..60 {
+            churn(&engine, &mut rng, &history);
+        }
+        vacuum_all(&engine);
+        verify(&engine);
+        engine.start_compaction();
+        while !engine.compact_step(64).unwrap().finished {}
+        let space = engine.check_space().unwrap();
+        assert_eq!((space.free, space.lost), (0, 0));
+        let pages = engine.stats().page_count;
+        assert_eq!(space.used, pages);
+        engine.close().unwrap();
+        let size = read_file(&vfs, &dir().join(DATA_FILE)).unwrap().len();
+        assert_eq!(size as u64, pages * PS as u64);
+        let engine = open(&vfs, key.as_ref());
+        verify(&engine);
+        assert!(contents(&engine) == model(&lock(&history), engine.last_ts()));
+    }
+}
+
+#[test]
+fn a_crash_during_a_compaction_loses_nothing() {
+    let long = std::env::var_os("SENORITA_TEST_SEEDS").is_some();
+    for key in both() {
+        let clean = MemVfs::new();
+        let (engine, history, _) = sparse(&clean, key.as_ref(), 4);
+        engine.close().unwrap();
+        let files = all_files(&clean);
+        let (mut finished, mut resumed) = (0, 0);
+        for stop in (0..700).step_by(if long { 1 } else { 13 }) {
+            let vfs = with_files(&files);
+            let engine = open(&vfs, key.as_ref());
+            let mut history = lock(&history).clone();
+            let mut rng = Rng(u64::from(stop));
+            vfs.set_faults(Faults {
+                stop_after: Some(stop),
+                ..Faults::default()
+            });
+            engine.start_compaction();
+            let mut unsure = None;
+            let done = loop {
+                match engine.compact_step(8) {
+                    Ok(step) if step.finished => break true,
+                    Ok(_) => {}
+                    Err(_) => break false,
+                }
+                if rng.below(4) == 0 {
+                    let ops = random_ops(&mut rng);
+                    if let Ok(ts) = engine.commit(&ops, None) {
+                        history.insert(ts, ops);
+                    } else {
+                        unsure = Some(ops);
+                        break false;
+                    }
+                }
+            };
+            finished += u32::from(done);
+            drop(engine);
+            vfs.set_faults(Faults::default());
+            vfs.crash(Crash::Random(u64::from(stop)));
+
+            let engine = open(&vfs, key.as_ref());
+            engine
+                .check()
+                .unwrap_or_else(|e| panic!("after {stop}: {e}"));
+            let last = engine.last_ts();
+            let acknowledged = *history.last_key_value().unwrap().0;
+            assert!(last >= acknowledged, "after {stop}: commits are missing");
+            if last > acknowledged {
+                // Durable after all, though nobody was told.
+                history.insert(last, unsure.expect("only a failed commit"));
+            }
+            assert!(contents(&engine) == model(&history, last), "after {stop}");
+            if engine.is_compacting() {
+                resumed += 1;
+                while !engine.compact_step(64).unwrap().finished {}
+            }
+            verify(&engine);
+            assert!(contents(&engine) == model(&history, last), "after {stop}");
+        }
+        assert!(finished > 0 && resumed > 0, "{finished} and {resumed}");
+    }
+}
+
+fn all_files(vfs: &MemVfs) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for dir in [dir().to_path_buf(), dir().join(WAL_DIR)] {
+        for name in vfs.list_dir(&dir).unwrap() {
+            let path = dir.join(name);
+            if let Ok(bytes) = read_file(vfs, &path) {
+                out.push((path, bytes));
+            }
+        }
+    }
+    out
+}
+
+fn with_files(files: &[(PathBuf, Vec<u8>)]) -> MemVfs {
+    let vfs = MemVfs::new();
+    vfs.create_dir_all(&dir().join(WAL_DIR)).unwrap();
+    for (path, bytes) in files {
+        let file = vfs.open(path, OpenMode::CreateNew).unwrap();
+        file.write_all_at(bytes, 0).unwrap();
+        file.sync_all().unwrap();
+    }
+    vfs.sync_dir(dir()).unwrap();
+    vfs
+}
+
+#[test]
+fn a_backup_during_a_compaction_is_complete() {
+    let vfs = MemVfs::new();
+    let (engine, history, mut rng) = sparse(&vfs, None, 9);
+    engine.start_compaction();
+    for _ in 0..12 {
+        engine.compact_step(8).unwrap();
+    }
+    let done = AtomicBool::new(false);
+    let report = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !engine.compact_step(8).unwrap().finished {}
+            while !done.load(Ordering::Relaxed) {
+                churn(&engine, &mut rng, &history);
+                engine.checkpoint().unwrap(); // would shorten the file
+            }
+        });
+        let report = engine.backup(Path::new("backup"), None, None).unwrap();
+        done.store(true, Ordering::Relaxed);
+        report
+    });
+    let (_, now) = restored(&vfs, "r", &[("backup", &report)], None, None, None).unwrap();
+    assert!(now == model(&lock(&history), report.last_ts));
+}
+
+// --- scrubbing ------------------------------------------------------------------------------
+
+fn scrub_all(engine: &Engine) -> Scrubbed {
+    let mut all = Scrubbed::default();
+    engine.scrub_from(0).unwrap();
+    while !all.finished {
+        let step = engine.scrub_step(7).unwrap();
+        all.checked += step.checked;
+        all.healed.extend(step.healed);
+        all.damaged.extend(step.damaged);
+        all.finished = step.finished;
+    }
+    all
+}
+
+#[test]
+fn scrubbing_heals_pages_that_are_cached_and_reports_the_others() {
+    for key in both() {
+        let vfs = MemVfs::new();
+        let engine = open(&vfs, key.as_ref());
+        let op = |n: usize| Op::Put {
+            tree: 1,
+            key: format!("k{n}").into_bytes(),
+            value: vec![7; 900],
+        };
+        engine
+            .commit(&(0..100).map(op).collect::<Vec<_>>(), None)
+            .unwrap();
+        engine.checkpoint().unwrap();
+        let pages = engine.stats().page_count;
+        assert!(pages < 60, "they all fit in the cache");
+        let all = scrub_all(&engine);
+        assert_eq!(
+            (all.checked, all.healed.len(), all.damaged.len()),
+            (pages, 0, 0)
+        );
+        for id in 0..pages {
+            flip(&vfs, id, 100 + id * 7);
+            let all = scrub_all(&engine);
+            assert_eq!((all.healed, all.damaged), (vec![id], vec![]), "page {id}");
+        }
+        assert_eq!(engine.trouble(), None);
+        engine.close().unwrap();
+
+        // Nothing is cached after opening it again, except what that reads.
+        let engine = open(&vfs, key.as_ref());
+        let victim = pages - 1;
+        flip(&vfs, victim, 2000);
+        let all = scrub_all(&engine);
+        if all.healed.is_empty() {
+            assert_eq!(all.damaged, [victim]);
+            assert!(matches!(engine.trouble(), Some(Trouble::Damage(_))));
+            engine.forget_damage();
+            assert_eq!(engine.trouble(), None);
+        }
+    }
+}
+
+// --- a disk that misbehaves -----------------------------------------------------------------
+
+#[test]
+fn no_checkpoint_follows_a_failed_sync_of_the_data_file() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, None);
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(31);
+    for _ in 0..20 {
+        churn(&engine, &mut rng, &history);
+    }
+    vfs.set_faults(Faults {
+        fail_syncs: 1, // the log is synced already, so this is the data file's
+        ..Faults::default()
+    });
+    assert!(engine.checkpoint().is_err());
+    assert!(matches!(engine.trouble(), Some(Trouble::FailedSync(_))));
+    // The operating system may have dropped those pages. If a checkpoint went
+    // through now, the log that can repair them would be gone.
+    assert!(engine.checkpoint().is_err());
+    let segments = engine.stats().wal_segments;
+    churn(&engine, &mut rng, &history);
+    assert!(engine.stats().wal_segments >= segments);
+    // Closing cannot checkpoint either. That is no reason to fail: every
+    // commit is in the log.
+    assert!(engine.close().unwrap().is_some());
+    vfs.crash(Crash::LoseUnsynced);
+    let engine = open(&vfs, None);
+    verify(&engine);
+    assert!(contents(&engine) == model(&lock(&history), engine.last_ts()));
+    assert_eq!(engine.trouble(), None);
+}
+
+#[test]
+fn a_failed_checkpoint_does_not_fail_the_commit_and_reading_goes_on() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, None);
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(32);
+    for _ in 0..150 {
+        churn(&engine, &mut rng, &history);
+    }
+    let used: u64 = all_files(&vfs).iter().map(|(_, b)| b.len() as u64).sum();
+    // Room for a few segments of the log, but none for new pages.
+    vfs.set_faults(Faults {
+        space_limit: Some(used + 400 * 1024),
+        ..Faults::default()
+    });
+    let mut full = false;
+    for _ in 0..400 {
+        let ops = random_ops(&mut rng);
+        match engine.commit(&ops, None) {
+            Ok(ts) => drop(lock(&history).insert(ts, ops)),
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
+                full = true;
+                break;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert!(full, "the disk never got full");
+    // Reading needs room in the cache, and changed pages cannot be written.
+    assert!(contents(&engine) == model(&lock(&history), engine.last_ts()));
+    vfs.set_faults(Faults::default());
+    churn(&engine, &mut rng, &history);
+    engine.checkpoint().unwrap();
+    assert!(engine.checkpoints().failure.is_none());
+    verify(&engine);
+    assert!(contents(&engine) == model(&lock(&history), engine.last_ts()));
+}
+
+#[test]
+fn checkpoints_go_by_time_too() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, None);
+    let long = Duration::from_secs(3600);
+    assert!(!engine.checkpoint_if_older_than(Duration::ZERO).unwrap());
+    let history = Mutex::new(History::new());
+    churn(&engine, &mut Rng(1), &history);
+    assert!(!engine.checkpoint_if_older_than(long).unwrap());
+    assert!(engine.checkpoint_if_older_than(Duration::ZERO).unwrap());
+    assert!(!engine.checkpoint_if_older_than(Duration::ZERO).unwrap());
+    assert_eq!(engine.checkpoints().done, 1);
+}
+
+#[test]
+fn the_time_of_a_commit_never_goes_back() {
+    fn backwards() -> u64 {
+        static NOW: AtomicU64 = AtomicU64::new(1_000_000);
+        NOW.fetch_sub(10, Ordering::Relaxed)
+    }
+    let vfs = MemVfs::new();
+    let options = EngineOptions {
+        clock: backwards,
+        ..options()
+    };
+    let engine = Engine::open(Arc::new(vfs), dir(), options, true, "test", None).unwrap();
+    let history = Mutex::new(History::new());
+    for n in 0..5 {
+        churn(&engine, &mut Rng(n), &history);
+        assert_eq!(engine.stats().last_commit_time, 1_000_000);
+    }
+}
+
+#[test]
+fn creating_a_cluster_can_be_tried_again_after_any_crash() {
+    for key in both() {
+        let (mut created, mut left_over) = (0, 0);
+        for stop in 0..80 {
+            let vfs = MemVfs::new();
+            vfs.create_dir_all(dir()).unwrap();
+            vfs.sync_dir(dir()).unwrap();
+            vfs.set_faults(Faults {
+                stop_after: Some(stop),
+                ..Faults::default()
+            });
+            created += u32::from(open_dir(&vfs, dir(), key.as_ref()).is_ok());
+            vfs.set_faults(Faults::default());
+            vfs.crash(Crash::Random(u64::from(stop)));
+            left_over += u32::from(vfs.exists(&dir().join(NEW_DATA_FILE)).unwrap());
+            let engine = open(&vfs, key.as_ref());
+            let history = Mutex::new(History::new());
+            let ts = churn(&engine, &mut Rng(1), &history);
+            drop(engine);
+            assert!(!vfs.exists(&dir().join(NEW_DATA_FILE)).unwrap());
+            let engine = open(&vfs, key.as_ref());
+            assert!(contents(&engine) == model(&lock(&history), ts));
+        }
+        assert!(created > 0 && left_over > 0, "{created} and {left_over}");
+    }
+}
+
+#[test]
+fn a_log_without_its_data_file_is_left_alone() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, None);
+    churn(&engine, &mut Rng(1), &Mutex::new(History::new()));
+    drop(engine);
+    vfs.remove_file(&dir().join(DATA_FILE)).unwrap();
+    let err = open_dir(&vfs, dir(), None).unwrap_err();
+    assert!(err.to_string().contains("is not empty"), "{err}");
+}
+
+#[test]
+fn a_damaged_dropped_tree_does_not_stop_vacuum() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, None);
+    let put = |tree, n: usize| Op::Put {
+        tree,
+        key: format!("k{n:04}").into_bytes(),
+        value: vec![n as u8; 600],
+    };
+    for tree in [1, 2] {
+        let ops: Vec<_> = (0..150).map(|n| put(tree, n)).collect();
+        for some in ops.chunks(30) {
+            engine.commit(some, None).unwrap();
+        }
+    }
+    let kept = contents(&engine);
+    let kept: Contents = kept.into_iter().filter(|((t, _), _)| *t == 2).collect();
+    engine.commit(&[Op::DropTree { tree: 1 }], None).unwrap();
+    engine.close().unwrap();
+    // A leaf of tree 1, somewhere in the middle.
+    let victim = {
+        let engine = open(&vfs, None);
+        let pager = engine.store.pager();
+        let mut page = (FIRST_DATA_PAGE..pager.page_count()).filter(|&id| {
+            let page = pager.read(id).unwrap();
+            page.page_type() == crate::pager::PageType::BTreeLeaf && page.owner() == owner_of(1)
+        });
+        page.nth(6).unwrap()
+    };
+    flip(&vfs, victim, 500);
+    let engine = open(&vfs, None);
+    let mut abandoned = 0;
+    for _ in 0..2 {
+        loop {
+            let report = engine.vacuum(1000).unwrap();
+            abandoned += report.abandoned;
+            if report.finished {
+                break;
+            }
+        }
+    }
+    assert_eq!(abandoned, 1);
+    // Its pages are found again.
+    assert!(engine.is_compacting());
+    while !engine.compact_step(32).unwrap().finished {}
+    verify(&engine);
+    assert!(contents(&engine) == kept);
+}

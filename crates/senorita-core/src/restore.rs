@@ -1,0 +1,224 @@
+//! Making a cluster from backups, as it was at their end or at a moment that
+//! the log archive reaches (M5 design, section 4).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::crypto::{KEY_BACKUP, KEY_FILE, KeyRing};
+use crate::engine::backup::{PAGES_FILE, PAGES_HEADER, PAGES_MAGIC};
+use crate::engine::{EngineOptions, KeyOptions, TIME_SLOT, TIMESTAMP_SLOT, Ts, give_name, keys};
+use crate::error::{Error, Result};
+use crate::pager::Lsn;
+use crate::store::{DATA_FILE, NEW_DATA_FILE, Store, WAL_DIR};
+use crate::vfs::{OpenMode, Vfs, VfsFile};
+
+/// How far to go on after the last backup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Until {
+    /// Every commit up to this time (microseconds since 1970, UTC).
+    Time(u64),
+    /// Every commit up to this one.
+    Ts(Ts),
+}
+
+/// What to restore.
+pub struct Plan<'a> {
+    /// A full backup, and the incremental ones that build on it, in order.
+    pub backups: &'a [PathBuf],
+    /// Where the log of the last one ends: its [`crate::engine::BackupReport::to`].
+    pub end: Lsn,
+    /// Where to find the log after that: the folder of the cluster's history
+    /// in its archive.
+    pub archive: Option<&'a Path>,
+    /// Without it, everything there is.
+    pub until: Option<Until>,
+    pub key: Option<&'a KeyOptions>,
+    pub options: EngineOptions,
+}
+
+/// The cluster that [`restore`] made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Restored {
+    /// Its last commit, and when that happened.
+    pub last_ts: Ts,
+    pub last_time: u64,
+    /// Whether this is all there was up to [`Plan::until`]. If not, the log
+    /// ended before, and commits may be missing.
+    pub reached: bool,
+    /// Log records that were replayed.
+    pub records: u64,
+}
+
+const PIECE: usize = 1 << 20;
+
+fn copy_file(vfs: &dyn Vfs, from: &Path, to: &Path) -> Result<()> {
+    let source = vfs.open(from, OpenMode::Open)?;
+    let target = vfs.open(to, OpenMode::OpenOrCreate)?;
+    target.set_len(0)?;
+    let size = source.size()?;
+    let mut piece = vec![0; PIECE];
+    let mut at = 0;
+    while at < size {
+        let n = usize::try_from((size - at).min(PIECE as u64)).expect("a piece");
+        source.read_exact_at(&mut piece[..n], at)?;
+        target.write_all_at(&piece[..n], at)?;
+        at += n as u64;
+    }
+    target.sync_all()?;
+    Ok(())
+}
+
+/// Put the pages of an incremental backup where they belong.
+fn apply_pages(vfs: &dyn Vfs, from: &Path, data: &dyn VfsFile) -> Result<()> {
+    let damaged = || Error::Corruption(format!("{} is damaged", from.display()));
+    let file = vfs.open(from, OpenMode::Open)?;
+    let size = file.size()?;
+    let mut head = [0; PAGES_HEADER];
+    file.read_exact_at(&mut head, 0).map_err(|_| damaged())?;
+    let (magic, page_size) = head.split_at(PAGES_MAGIC.len());
+    let page_size = u32::from_le_bytes(page_size.try_into().expect("4 bytes")) as usize;
+    if magic != PAGES_MAGIC || !(512..=1 << 20).contains(&page_size) {
+        return Err(damaged());
+    }
+    let mut entry = vec![0; 8 + page_size];
+    let mut at = PAGES_HEADER as u64;
+    while at < size {
+        file.read_exact_at(&mut entry, at).map_err(|_| damaged())?;
+        let (id, page) = entry.split_at(8);
+        let id = u64::from_le_bytes(id.try_into().expect("8 bytes"));
+        data.write_all_at(page, id * page_size as u64)?;
+        at += entry.len() as u64;
+    }
+    Ok(())
+}
+
+/// The segments in a folder: name and size.
+fn segments(vfs: &dyn Vfs, dir: &Path) -> Result<Vec<(String, u64)>> {
+    vfs.list_dir(dir)?
+        .into_iter()
+        .filter(|name| Path::new(name).extension().is_some_and(|e| e == "wal"))
+        .map(|name| {
+            let size = vfs.open(&dir.join(&name), OpenMode::Open)?.size()?;
+            Ok((name, size))
+        })
+        .collect()
+}
+
+/// Make the cluster that `plan` describes in `target`, an empty or missing
+/// folder. It starts a history of its own.
+pub fn restore(vfs: &Arc<dyn Vfs>, target: &Path, plan: &Plan<'_>) -> Result<Restored> {
+    let files = vfs.as_ref();
+    let (Some(first), Some(last)) = (plan.backups.first(), plan.backups.last()) else {
+        return Err(Error::InvalidArgument(
+            "there is no backup to restore".into(),
+        ));
+    };
+    files.create_dir_all(target)?;
+    if !files.list_dir(target)?.is_empty() {
+        return Err(Error::InvalidArgument(format!(
+            "{} is not empty: restore into a folder of its own",
+            target.display()
+        )));
+    }
+
+    // 1. The pages, oldest backup first.
+    let data = target.join(NEW_DATA_FILE);
+    copy_file(files, &first.join(DATA_FILE), &data)?;
+    {
+        let file = files.open(&data, OpenMode::Open)?;
+        for backup in &plan.backups[1..] {
+            apply_pages(files, &backup.join(PAGES_FILE), file.as_ref())?;
+        }
+        file.sync_all()?;
+    }
+
+    // 2. The log: of the last backup, then what the archive has beyond it.
+    let wal = target.join(WAL_DIR);
+    files.create_dir_all(&wal)?;
+    let own = segments(files, &last.join(WAL_DIR))?;
+    let oldest = own
+        .first()
+        .map(|(name, _)| name.clone())
+        .unwrap_or_default();
+    for (name, _) in &own {
+        copy_file(files, &last.join(WAL_DIR).join(name), &wal.join(name))?;
+    }
+    if let Some(archive) = plan.archive {
+        for (name, size) in segments(files, archive)? {
+            // Names sort by number. The same segment can be longer there: it
+            // was still being written when the backup copied it.
+            let has = own.iter().find(|(own, _)| *own == name);
+            if name >= oldest && has.is_none_or(|(_, own)| size > *own) {
+                copy_file(files, &archive.join(&name), &wal.join(&name))?;
+            }
+        }
+    }
+
+    // 3. The keys.
+    for name in [KEY_FILE, KEY_BACKUP] {
+        if files.exists(&last.join(name))? {
+            copy_file(files, &last.join(name), &target.join(name))?;
+        }
+    }
+    let page_size = plan.options.store.pager.page_size;
+    let keys = keys::unlock(files, target, true, page_size, plan.key)?;
+
+    // 4. Replay the log.
+    let mut too_new = false;
+    let mut stopped = false;
+    let mut stop = |lsn: Lsn, meta: &crate::pager::MetaState| {
+        let over = match plan.until {
+            None => false,
+            Some(Until::Time(time)) => meta.roots[TIME_SLOT] > time,
+            Some(Until::Ts(ts)) => meta.roots[TIMESTAMP_SLOT] > ts,
+        };
+        // The pages can be as new as the end of the backup, so this is the
+        // earliest state that it can give.
+        too_new |= over && lsn < plan.end;
+        stopped |= over;
+        over
+    };
+    let (store, recovery) = Store::open_until(
+        Arc::clone(vfs),
+        target,
+        NEW_DATA_FILE,
+        plan.options.store,
+        KeyRing::new(keys.as_ref()),
+        &mut stop,
+    )
+    .map_err(|e| match e {
+        Error::Corruption(why) if plan.archive.is_some() => Error::Corruption(format!(
+            "{why}. The log archive cannot bring this backup further forward: log is missing in \
+             it, or the data key was changed. Try a newer backup"
+        )),
+        e => e,
+    })?;
+    let pager = store.pager();
+    if too_new
+        || plan.until.is_some_and(|until| match until {
+            Until::Time(time) => pager.root(TIME_SLOT) > time,
+            Until::Ts(ts) => pager.root(TIMESTAMP_SLOT) > ts,
+        })
+    {
+        return Err(Error::InvalidArgument(
+            "the backup is newer than the moment to go back to: use an older one".into(),
+        ));
+    }
+
+    // 5. From here on it goes its own way.
+    pager.start_new_history()?;
+    store.checkpoint()?;
+    give_name(files, target, &store)?;
+    let last_ts = pager.root(TIMESTAMP_SLOT);
+    Ok(Restored {
+        last_ts,
+        last_time: pager.root(TIME_SLOT),
+        reached: stopped
+            || match plan.until {
+                None => true,
+                Some(Until::Time(_)) => false,
+                Some(Until::Ts(ts)) => last_ts == ts,
+            },
+        records: recovery.records,
+    })
+}

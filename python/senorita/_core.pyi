@@ -1,8 +1,12 @@
 """Type stubs for the compiled extension (crates/senorita-python)."""
 
+import os
 from typing import Any
 
 __version__: str
+
+RawKey = tuple[str, bytes | None, str | None, str]
+Path = str | os.PathLike[str]
 
 def crc32c(data: bytes | bytearray, crc: int = 0) -> int:
     """CRC32C (Castagnoli) of ``data``, optionally continuing from ``crc``."""
@@ -20,10 +24,12 @@ class BTreeEngine:
         owner: str,
         durability: str = "group",
         sync_interval: float = 0.1,
-        encryption: tuple[str, bytes | None, str | None, str] | None = None,
+        encryption: RawKey | None = None,
+        keep_log: bool = False,
     ) -> None:
         """``encryption``: the key provider, its passphrase or key, a recovery
-        key to open the cluster with instead, and the cipher of a new one."""
+        key to open the cluster with instead, and the cipher of a new one.
+        ``keep_log``: delete nothing of the log until ``start_archive()``."""
     @property
     def closed(self) -> bool: ...
     # Reads see the state as of ``ts`` (from ``snapshot()``), or as of the
@@ -97,9 +103,84 @@ class BTreeEngine:
     def enable_encryption(self, provider: str, secret: bytes | None, cipher: str) -> None: ...
     def reencrypt_step(self, budget: int) -> tuple[int, int, bool]:
         """Returns (pages looked at, all pages, whether it is finished)."""
+    def trouble(self) -> tuple[str, str] | None:
+        """Why the cluster should not be written to: "damage" or "failed sync",
+        and the message."""
+    def report_damage(self, what: str) -> None: ...
+    def forget_damage(self) -> None: ...
+    def checkpoint_if_older_than(self, seconds: float) -> bool: ...
+    def checkpoints(self) -> dict[str, Any]: ...
+    def start_archive(self, dir: Path) -> str:
+        """Returns how it goes on from what was there: "continued", "gap" or
+        "new history"."""
+    def archive_step(self) -> None: ...
+    def archive_behind(self) -> int | None:
+        """Bytes of log that the archive does not have yet, or ``None`` without
+        an archive."""
+    def archive_upto(self) -> int | None:
+        """Where the log that the archive does not have yet begins: everything
+        before is archived, the rest is kept until it is. ``None`` without an
+        archive."""
+    def start_compaction(self) -> None: ...
+    def is_compacting(self) -> bool: ...
+    def compact_step(self, budget: int) -> tuple[bool, int, int, int]:
+        """Returns (finished, pages moved, pages looked at, pages of the file)."""
+    def trees(self, ts: int | None = None) -> list[int]: ...
+    def check_one(self, tree: int, ts: int | None = None) -> None: ...
+    def give_up_free_list(self) -> None: ...
+    def check_space(self) -> tuple[int, int, int]:
+        """Account for every page: (used, free, lost)."""
+    def scrub_from(self, page: int) -> None: ...
+    def scrub_step(self, pages: int) -> tuple[int, list[int], list[int], bool]:
+        """Returns (pages checked, healed, damaged, whether the end was reached)."""
+    def backup(
+        self,
+        dir: Path,
+        since: int | None = None,
+        key: tuple[str, bytes | None] | None = None,
+    ) -> dict[str, Any]: ...
     def check(self) -> dict[int, int]: ...
+    def page_count(self) -> int: ...
     def stats(self) -> dict[str, Any]: ...
+    def close(self) -> str | None:
+        """Returns why the last checkpoint failed, if it did: that loses
+        nothing, because the log has everything."""
+
+def restore(
+    backups: list[Path],
+    target: Path,
+    *,
+    end: int,
+    archive: Path | None = None,
+    until: tuple[str, int] | None = None,
+    encryption: RawKey | None = None,
+    cache_pages: int = 4096,
+) -> tuple[int, int, bool]:
+    """Returns (last commit timestamp, its time, whether the log reached
+    ``until``)."""
+
+class Salvage:
+    """A damaged cluster, opened for reading what is left of it."""
+
+    def __init__(self, path: Path, owner: str, encryption: RawKey | None = None) -> None: ...
+    def found(self) -> dict[str, int]: ...
+    def trees(self) -> list[int]: ...
+    def start(self, tree: int) -> None: ...
+    def rows(
+        self, limit: int, max_bytes: int
+    ) -> tuple[list[tuple[bytes, bytes]], int, bool, list[bytes]]:
+        """Returns (entries, keys whose value is lost, whether these were the last,
+        keys of entries whose value may be older than it was: the newer versions
+        may have been on a damaged page)."""
     def close(self) -> None: ...
+
+class Histogram:
+    """How long something took, many times over."""
+
+    def __init__(self) -> None: ...
+    def record(self, nanoseconds: int) -> None: ...
+    def summary(self) -> dict[str, float]:
+        """``count``, and in seconds ``sum``, ``max``, ``p50``, ``p95``, ``p99``, ``p999``."""
 
 class Regex:
     """A linear-time regular expression (Rust ``regex`` syntax; flags i, m, s, x)."""

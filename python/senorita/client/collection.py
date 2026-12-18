@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+import math
 import re
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -40,7 +41,8 @@ from ..query.paths import resolve, split_path
 from ..query.shape import compile_projection
 from ..query.update import _set
 from ..storage import CHUNK_BYTES, Snapshot, TreeId, WriteBatch
-from . import _catalog, _indexes, _ndjson, _planner
+from . import _catalog, _indexes, _ndjson, _planner, _ttl
+from ._metrics import Timer
 from .aggregation import AggregationCursor
 from .cursor import Cursor
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
@@ -144,13 +146,14 @@ class Collection:
             tree = cluster._ensure_collection(view, batch, self._db.name, self._name)
             writer, finished_meta = self._index_writer(view, batch)
             for p in prepared:
-                self._check_unique(view, tree, p)
+                expired = self._check_unique(view, tree, p, writer)
                 batch.put(tree, p.key, p.raw)
-                writer.change(p.key, None, p.doc)
+                writer.change(p.key, expired, p.doc)
             self._store_meta(batch, finished_meta())
             return [p.record_id for p in prepared]
 
-        return self._ctx.write(op)
+        with Timer(self, "insert", records=len(prepared)):
+            return self._ctx.write(op)
 
     # --- read -----------------------------------------------------------------------
 
@@ -240,35 +243,42 @@ class Collection:
 
     def count(self, filter: Filter = None, *, timeout: Timeout = None) -> int:
         budget = self._budget(timeout)
-        budget.start()
-        with self._ctx.read() as view:
-            tree = self._tree(view)
-            if tree is None:
-                self._compile_filter(filter)  # still report an invalid filter
-                return 0
-            if filter is None or not filter_spec(filter):
-                return view.count(tree, budget.check)
-        cursor = Cursor(self, filter, budget=budget, running=True)
-        return sum(1 for _ in cursor._resume())
+        with Timer(self, "count", budget, filter=filter):
+            budget.start()
+            with self._ctx.read() as view:
+                meta = self._meta(view)
+                if meta is None:
+                    self._compile_filter(filter)  # still report an invalid filter
+                    return 0
+                if filter is None or not filter_spec(filter):
+                    ttl = _ttl.expiring(_indexes.specs_of(meta))
+                    if all(spec.ready for spec in ttl):
+                        # The expired ones are few, and all in one place.
+                        now = self._ctx.now() if ttl else None
+                        gone = {pk for s in ttl for pk in _ttl.expired_keys(view, s, now)}  # type: ignore[arg-type]
+                        return view.count(int(meta["tree"]), budget.check) - len(gone)
+            cursor = Cursor(self, filter, budget=budget, running=True)
+            return sum(1 for _ in cursor._resume())
 
     def distinct(self, field: str, filter: Filter = None, *, timeout: Timeout = None) -> list[Any]:
         """Distinct values of ``field`` (array elements counted one by one), in sort order."""
         parts = split_path(field)
         values: dict[bytes, Any] = {}
         budget = self._budget(timeout)
-        budget.start()
         held = 0
         cursor = Cursor(self, filter, budget=budget, running=True)
-        for doc in cursor._resume():
-            for value in resolve(doc, parts):
-                for item in value if isinstance(value, list) else [value]:
-                    key = encode_key(item, "utc")
-                    if key not in values:
-                        values[key] = item
-                        held += 2 * len(key)  # the key, and the value it stands for
-                        if held > budget.memory:
-                            raise budget.out_of_memory("distinct()")
-        return [values[k] for k in sorted(values)]
+        with Timer(self, "distinct", budget, filter=filter):
+            budget.start()
+            for doc in cursor._resume():
+                for value in resolve(doc, parts):
+                    for item in value if isinstance(value, list) else [value]:
+                        key = encode_key(item, "utc")
+                        if key not in values:
+                            values[key] = item
+                            held += 2 * len(key)  # the key, and the value it stands for
+                            if held > budget.memory:
+                                raise budget.out_of_memory("distinct()")
+            return [values[k] for k in sorted(values)]
 
     # --- update ---------------------------------------------------------------------
 
@@ -381,6 +391,7 @@ class Collection:
             sort=sort,
             build=build if upsert else None,
             timeout=timeout,
+            update=update,
         )
 
     # --- delete ---------------------------------------------------------------------
@@ -431,20 +442,59 @@ class Collection:
                 deleted, last = deleted + 1, doc
             return deleted, last
 
-        budget.start()
+        with Timer(self, "delete", budget, filter=filter):
+            budget.start()
+            return self._ctx.write(op)
+
+    def _delete_expired(self, limit: int) -> int:
+        """Delete up to ``limit`` expired records. Returns how many."""
+
+        def op(view: Snapshot, batch: WriteBatch) -> int:
+            meta = self._meta(view)
+            ttl = [s for s in _ttl.expiring(_indexes.specs_of(meta)) if s.ready]
+            if meta is None or not ttl:
+                return 0
+            tree = int(meta["tree"])
+            writer, _ = self._index_writer(view, batch)
+            now = self._ctx.now()
+            done: set[bytes] = set()
+            for spec in ttl:
+                for pk in _ttl.expired_keys(view, spec, now):
+                    if len(done) == limit:
+                        break
+                    raw = None if pk in done else view.get(tree, pk)
+                    if raw is not None:
+                        batch.delete(tree, pk)
+                        writer.change(pk, decode_record(raw), None)
+                        done.add(pk)
+            return len(done)
+
         return self._ctx.write(op)
 
     # --- indexes ----------------------------------------------------------------------
 
-    def create_index(self, keys: Any, *, unique: bool = False, name: str | None = None) -> str:
+    def create_index(
+        self,
+        keys: Any,
+        *,
+        unique: bool = False,
+        name: str | None = None,
+        expire_after: float | str | None = None,
+    ) -> str:
         """Create an index and return its name.
 
         ``keys`` is ``"field"``, ``[("a", ASC), ("b", DESC)]`` or ``{"a": 1}``.
         The index is built online: existing records are indexed in chunks
         while writes go on, and queries use it once it is complete. Creating
         an identical index again is a no-op. Not allowed inside a transaction.
+
+        With ``expire_after`` (seconds, or text such as ``"30m"`` or ``"7d"``),
+        records expire that long after the date and time in the field, which
+        must be the only one. They are hidden at once and deleted soon after. A
+        record without a date there never expires.
         """
         fields = _indexes.normalize_fields(keys)
+        seconds = _expiry(fields, expire_after)
         if fields == (("_id", 1),):
             return _indexes.ID_INDEX  # the primary tree already is this index
         name = _indexes.validate_name(name or _indexes.default_name(fields))
@@ -464,6 +514,11 @@ class Collection:
             for spec in specs:
                 same = spec.fields == fields and spec.unique == unique
                 if spec.name == name:
+                    if same and spec.expire_after != seconds:
+                        raise AlreadyExistsError(
+                            f"index {shown(name)} on {self.full_name} exists with another "
+                            "expire_after: use set_expire_after()"
+                        )
                     if same:
                         return None
                     raise AlreadyExistsError(
@@ -483,19 +538,43 @@ class Collection:
                 unique=unique,
                 tree=_catalog.allocate_tree(view, batch),
                 state="building",
+                expire_after=seconds,
             )
             self._store_meta(batch, _indexes.with_specs(meta, [*specs, spec]))
             return spec, int(meta["tree"])
 
         registered = auto.write(register)
-        if registered is None:
-            return name
-        spec, tree = registered
+        if registered is not None:
+            self._fill_index(*registered)
+        return name
+
+    def _rebuild_index(self, name: str) -> None:
+        """Build an index again from the records, in a new tree. Until that is
+        done, queries do without it."""
+
+        def replace_it(view: Snapshot, batch: WriteBatch) -> tuple[_indexes.IndexSpec, int]:
+            meta = self._meta(view)
+            specs = _indexes.specs_of(meta)
+            old = next((s for s in specs if s.name == name), None)
+            if meta is None or old is None:
+                raise NotFound(f"index {shown(name)} not found on {self.full_name}")
+            batch.drop_tree(old.tree)
+            tree = _catalog.allocate_tree(view, batch)
+            new = replace(old, tree=tree, state="building", multikey=False)
+            specs = [new if s is old else s for s in specs]
+            self._store_meta(batch, _indexes.with_specs(meta, specs))
+            return new, int(meta["tree"])
+
+        self._fill_index(*self._db.cluster._auto.write(replace_it))
+
+    def _fill_index(self, spec: _indexes.IndexSpec, tree: TreeId) -> None:
+        """Steps 2 and 3 of creating an index. If they fail, it is removed."""
+        name = spec.name
         # 2. Index the existing records in chunks.
         try:
             multikey = self._build_index(spec, tree)
         except BaseException:
-            self._remove_index(spec.name)
+            self._remove_index(name)
             raise
 
         # 3. Mark it ready, for queries to use.
@@ -512,8 +591,24 @@ class Collection:
             ]
             self._store_meta(batch, _indexes.with_specs(meta, done))
 
-        auto.write(finish)
-        return name
+        self._db.cluster._auto.write(finish)
+
+    def set_expire_after(self, name: str, expire_after: float | str | None) -> None:
+        """Change when records expire by the index ``name``, or, with ``None``,
+        that they do (see :meth:`create_index`)."""
+        self._no_index_changes_in_transactions()
+
+        def op(view: Snapshot, batch: WriteBatch) -> None:
+            meta = self._meta(view)
+            specs = _indexes.specs_of(meta)
+            old = next((s for s in specs if s.name == name), None)
+            if meta is None or old is None:
+                raise NotFound(f"index {shown(name)} not found on {self.full_name}")
+            new = replace(old, expire_after=_expiry(old.fields, expire_after))
+            specs = [new if s is old else s for s in specs]
+            self._store_meta(batch, _indexes.with_specs(meta, specs))
+
+        self._db.cluster._auto.write(op)
 
     def _build_index(self, spec: _indexes.IndexSpec, tree: TreeId) -> bool:
         """Fill ``spec`` from the existing records; returns whether it is multikey.
@@ -655,6 +750,11 @@ class Collection:
     def _ctx(self) -> Context:
         return self._db._ctx
 
+    def _live(self, pred: Predicate, specs: list[_indexes.IndexSpec]) -> Predicate:
+        """``pred``, for records that are not expired by one of ``specs``."""
+        ttl = _ttl.expiring(specs)
+        return _ttl.unexpired(pred, ttl, self._ctx.now()) if ttl else pred
+
     def _no_index_changes_in_transactions(self) -> None:
         if self._ctx.in_transaction:
             raise InvalidOperation(
@@ -687,9 +787,10 @@ class Collection:
             meta = self._meta(view)
             if meta is None:
                 return iter(())
-            plan = _planner.plan_query(bounds, _indexes.specs_of(meta), sort_fields)
-            tree = int(meta["tree"])
-            found = _planner.execute(view, tree, plan, pred, sort_fields, 0, limit, budget)
+            specs = _indexes.specs_of(meta)
+            plan = _planner.plan_query(bounds, specs, sort_fields)
+            tree, live = int(meta["tree"]), self._live(pred, specs)
+            found = _planner.execute(view, tree, plan, live, sort_fields, 0, limit, budget)
             return found if limit == 1 else _several_at_a_time(found)
 
         return run
@@ -702,7 +803,12 @@ class Collection:
             # The writes depend on the collection's indexes: conflict with any
             # change to them since the snapshot (an index build starting...).
             _catalog.check_coll(batch, self._db.name, self._name)
-        return _indexes.maintain(self.full_name, view, batch, meta)
+        writer, finished_meta = _indexes.maintain(self.full_name, view, batch, meta)
+        ttl = _ttl.expiring(writer.specs)
+        if meta is not None and ttl:
+            now = self._ctx.now()
+            writer.make_way(int(meta["tree"]), lambda doc: _ttl.is_expired(ttl, doc, now))
+        return writer, finished_meta
 
     def _store_meta(self, batch: WriteBatch, meta: dict[str, Any] | None) -> None:
         if meta is not None:
@@ -725,11 +831,21 @@ class Collection:
         doc = {"_id": record_id, **{k: v for k, v in record.items() if k != "_id"}}
         return _Prepared(record_id, encode_key(record_id, self._naive), self._encode(doc), doc)
 
-    def _check_unique(self, view: Snapshot, tree: TreeId, p: _Prepared) -> None:
-        if view.get(tree, p.key) is not None:
-            raise DuplicateKeyError(
-                f"duplicate _id in {self.full_name}; the key attribute holds it", key=p.record_id
-            )
+    def _check_unique(
+        self, view: Snapshot, tree: TreeId, p: _Prepared, writer: _indexes.IndexWriter
+    ) -> dict[str, Any] | None:
+        """Raise if the ``_id`` is taken. By an expired record it is not: that
+        one is returned, and the new one takes its place."""
+        raw = view.get(tree, p.key)
+        if raw is None:
+            return None
+        if _ttl.expiring(writer.specs):
+            doc = decode_record(raw)
+            if writer.expired(doc):
+                return doc
+        raise DuplicateKeyError(
+            f"duplicate _id in {self.full_name}; the key attribute holds it", key=p.record_id
+        )
 
     def _modify(
         self,
@@ -740,6 +856,7 @@ class Collection:
         sort: Any,
         build: Callable[[], dict[str, Any]] | None,
         timeout: Timeout,
+        update: Mapping[str, Any] | None = None,
     ) -> _Outcome:
         """Select, transform and write back atomically; insert ``build()`` when nothing matched."""
         if filter is None:
@@ -771,19 +888,37 @@ class Collection:
             if not matched and build is not None:
                 p = self._prepare(build())
                 tree = cluster._ensure_collection(view, batch, self._db.name, self._name)
-                self._check_unique(view, tree, p)
+                expired = self._check_unique(view, tree, p, writer)
                 batch.put(tree, p.key, p.raw)
-                writer.change(p.key, None, p.doc)
+                writer.change(p.key, expired, p.doc)
                 upserted_id = p.record_id
                 after = decode_record(p.raw)
             self._store_meta(batch, finished_meta())
             return _Outcome(matched, modified, upserted_id, before, after)
 
-        budget.start()
-        return self._ctx.write(op)
+        with Timer(self, "update", budget, filter=filter, update=update):
+            budget.start()
+            return self._ctx.write(op)
 
 
 _BUILD_CHUNK = 500  # records per batch while building an index
+
+
+def _expiry(fields: _indexes.Fields, expire_after: float | str | None) -> float | None:
+    """Check ``expire_after`` for an index on ``fields``; in seconds."""
+    if expire_after is None:
+        return None
+    if len(fields) != 1 or fields[0][0] == "_id":
+        raise ValidationError("expire_after needs an index on one field, which is not _id")
+    try:
+        seconds = parse_duration(expire_after)
+    except ConfigurationError:
+        seconds = math.inf
+    if math.isinf(seconds):
+        raise ValidationError(
+            "expire_after must be a positive number of seconds, or text such as '30m' or '7d'"
+        )
+    return seconds
 
 
 def _several_at_a_time(found: Iterator[_planner.Match]) -> Iterator[_planner.Match]:

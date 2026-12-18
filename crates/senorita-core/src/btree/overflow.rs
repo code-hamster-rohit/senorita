@@ -6,15 +6,17 @@ use crate::error::{Error, Result};
 use crate::pager::page::{read_u32, read_u64, write_u32, write_u64};
 use crate::pager::{PageId, PageType, Pager};
 
-const OVERFLOW_HEADER: usize = 12;
+pub(crate) const OVERFLOW_HEADER: usize = 12;
 
-/// Write `data` to a new chain of pages; return the first page id.
-pub(crate) fn write_chain(pager: &Pager, data: &[u8]) -> Result<PageId> {
+/// Write `data` to a new chain of pages that belong to `owner`; return the
+/// first page id.
+pub(crate) fn write_chain(pager: &Pager, owner: u64, data: &[u8]) -> Result<PageId> {
     let capacity = pager.body_size() - OVERFLOW_HEADER;
     let mut next: PageId = 0;
     // Write back to front, so each page already knows its successor.
     for chunk in data.chunks(capacity).rev() {
         let mut page = pager.allocate(PageType::Overflow)?;
+        page.set_owner(owner);
         let body = page.body_mut();
         write_u64(body, 0, next);
         write_u32(
@@ -80,6 +82,18 @@ pub(crate) fn read_chain(pager: &Pager, first: PageId, len: u32) -> Result<Vec<u
 /// Number of pages in a chain (for integrity checks).
 pub(crate) fn chain_pages(pager: &Pager, first: PageId) -> Result<usize> {
     walk(pager, first, |_, _| Ok(()))
+}
+
+/// Hand every page of a chain to `visit`. Returns how many there are.
+pub(crate) fn visit_chain(
+    pager: &Pager,
+    first: PageId,
+    visit: &mut dyn FnMut(PageId),
+) -> Result<usize> {
+    walk(pager, first, |id, _| {
+        visit(id);
+        Ok(())
+    })
 }
 
 /// Return every page of a chain to the free list.

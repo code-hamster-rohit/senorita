@@ -27,16 +27,22 @@
 //!   a record with the right checksum that does not decrypt: no crash makes
 //!   one.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use crate::checksum::{crc32c, crc32c_append};
 use crate::crypto::{KeyRing, NONCE_LEN, Place, Stamp, TAG_LEN};
 use crate::error::{Error, Result};
+use crate::metrics::Histogram;
 use crate::pager::{LogSync, Lsn};
 use crate::vfs::{OpenMode, Vfs, VfsFile};
+
+mod archive;
+pub use archive::{Archive, Hold, copy_log};
 
 /// The same tests again, on encrypted files.
 #[cfg(test)]
@@ -48,7 +54,7 @@ mod tests;
 pub const RECORD_HEADER: usize = 21;
 /// What encryption adds to a payload: the nonce and the tag before it.
 const SEAL_LEN: usize = NONCE_LEN + TAG_LEN;
-const SEGMENT_HEADER: usize = 32;
+pub(crate) const SEGMENT_HEADER: usize = 32;
 const SEGMENT_MAGIC: &[u8; 8] = b"SNRTAWAL";
 /// Version 2 (M4): records name their data key, and can be encrypted.
 const WAL_VERSION: u32 = 2;
@@ -85,6 +91,14 @@ pub struct Record {
     pub lsn: Lsn,
     pub kind: u8,
     pub payload: Vec<u8>,
+}
+
+/// What to do after a record that recovery handed out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replay {
+    Continue,
+    /// The log ends before this record: it and all that follows are erased.
+    Stop,
 }
 
 /// What recovery found.
@@ -138,6 +152,12 @@ pub struct Wal {
     synced: Condvar,
     /// Syncs that made records durable (group commits and segment changes).
     syncs: AtomicU64,
+    /// How long those took.
+    sync_times: Histogram,
+    /// Bytes of records since the log was opened.
+    appended: AtomicU64,
+    /// Positions from which somebody still needs the log ([`Wal::hold`]).
+    holds: Mutex<BTreeMap<u64, Lsn>>,
 }
 
 impl std::fmt::Debug for Wal {
@@ -157,7 +177,7 @@ fn segment_path(dir: &Path, number: u64) -> PathBuf {
     dir.join(format!("{number:016x}.wal"))
 }
 
-fn parse_segment_name(name: &str) -> Option<u64> {
+pub(crate) fn parse_segment_name(name: &str) -> Option<u64> {
     let hex = name.strip_suffix(".wal")?;
     (hex.len() == 16)
         .then(|| u64::from_str_radix(hex, 16).ok())
@@ -180,7 +200,7 @@ fn header_crc(h: &[u8]) -> u32 {
 }
 
 /// `Ok(None)` for a header that is not valid (torn or never written).
-fn parse_segment_header(h: &[u8]) -> Result<Option<(u64, Lsn)>> {
+pub(crate) fn parse_segment_header(h: &[u8]) -> Result<Option<(u64, Lsn)>> {
     if h.len() < SEGMENT_HEADER || &h[0..8] != SEGMENT_MAGIC {
         return Ok(None);
     }
@@ -240,14 +260,11 @@ fn encode_record(lsn: Lsn, kind: u8, payload: &[u8], keys: &KeyRing) -> Result<V
 /// A record as it was read, and the LSN just past it.
 type Found = (Record, Lsn);
 
-/// Read the record at `pos` if it is valid and has LSN `expect`.
-fn read_record(
-    file: &dyn VfsFile,
-    size: u64,
-    pos: u64,
-    expect: Lsn,
-    keys: &KeyRing,
-) -> Result<Option<Found>> {
+/// A record as it is stored: its header, and its payload, maybe encrypted.
+type Stored = ([u8; RECORD_HEADER], Vec<u8>);
+
+/// Read the record at `pos` if its checksum is right and it has LSN `expect`.
+fn read_stored(file: &dyn VfsFile, size: u64, pos: u64, expect: Lsn) -> Result<Option<Stored>> {
     if pos + RECORD_HEADER as u64 > size {
         return Ok(None);
     }
@@ -256,7 +273,6 @@ fn read_record(
     let len = u32::from_le_bytes(head[0..4].try_into().expect("4 bytes"));
     let crc = u32::from_le_bytes(head[4..8].try_into().expect("4 bytes"));
     let lsn = u64::from_le_bytes(head[8..16].try_into().expect("8 bytes"));
-    let kind = head[16];
     if lsn != expect || len == 0 || pos + RECORD_HEADER as u64 + u64::from(len) > size {
         return Ok(None);
     }
@@ -265,7 +281,48 @@ fn read_record(
     if crc != record_crc(&head, &payload) {
         return Ok(None);
     }
-    let end = lsn + RECORD_HEADER as u64 + u64::from(len);
+    Ok(Some((head, payload)))
+}
+
+/// Read the record at `pos` if it is valid and has LSN `expect`, and decrypt
+/// it.
+fn read_record(
+    file: &dyn VfsFile,
+    size: u64,
+    pos: u64,
+    expect: Lsn,
+    keys: &KeyRing,
+) -> Result<Option<Found>> {
+    let Some((head, payload)) = read_stored(file, size, pos, expect)? else {
+        return Ok(None);
+    };
+    let end = expect + (RECORD_HEADER + payload.len()) as u64;
+    Ok(Some((decrypt(&head, payload, keys)?, end)))
+}
+
+/// The length of the record that `bytes` start with, if it is valid and has
+/// LSN `expect`. For salvage, which has the segment in memory.
+pub(crate) fn record_length(bytes: &[u8], expect: Lsn) -> Option<usize> {
+    let head: &[u8; RECORD_HEADER] = bytes.first_chunk()?;
+    let len = u32::from_le_bytes(head[0..4].try_into().expect("4 bytes")) as usize;
+    let crc = u32::from_le_bytes(head[4..8].try_into().expect("4 bytes"));
+    let lsn = u64::from_le_bytes(head[8..16].try_into().expect("8 bytes"));
+    let payload = bytes.get(RECORD_HEADER..)?.get(..len)?;
+    (len > 0 && lsn == expect && crc == record_crc(head, payload)).then_some(RECORD_HEADER + len)
+}
+
+/// The record in `stored`, all of its bytes ([`record_length`]).
+pub(crate) fn open_stored(stored: &[u8], keys: &KeyRing) -> Result<Record> {
+    let (head, payload) = stored
+        .split_first_chunk::<RECORD_HEADER>()
+        .ok_or_else(|| Error::Corruption("a WAL record is too short".into()))?;
+    decrypt(head, payload.to_vec(), keys)
+}
+
+/// The record behind a stored one whose checksum is right.
+fn decrypt(head: &[u8; RECORD_HEADER], mut payload: Vec<u8>, keys: &KeyRing) -> Result<Record> {
+    let lsn = u64::from_le_bytes(head[8..16].try_into().expect("8 bytes"));
+    let kind = head[16];
     let mut stamp = Stamp {
         key: u32::from_le_bytes(head[17..21].try_into().expect("4 bytes")),
         ..Stamp::PLAIN
@@ -282,7 +339,7 @@ fn read_record(
     }
     keys.open(Place::Record { lsn, kind }, &stamp, &mut payload)
         .map_err(|why| refused(why.to_string()))?;
-    Ok(Some((Record { lsn, kind, payload }, end)))
+    Ok(Record { lsn, kind, payload })
 }
 
 /// Count non-zero bytes in `file[from..size]`.
@@ -364,18 +421,21 @@ impl Wal {
             }),
             synced: Condvar::new(),
             syncs: AtomicU64::new(0),
+            sync_times: Histogram::default(),
+            appended: AtomicU64::new(0),
+            holds: Mutex::new(BTreeMap::new()),
         }
     }
 
     /// Open an existing log and hand every valid record with an LSN at or
-    /// after `from_lsn` to `apply`, in order.
+    /// after `from_lsn` to `apply`, in order, until it says [`Replay::Stop`].
     pub fn recover(
         vfs: Arc<dyn Vfs>,
         dir: &Path,
         options: WalOptions,
         from_lsn: Lsn,
         keys: Arc<KeyRing>,
-        mut apply: impl FnMut(Record) -> Result<()>,
+        mut apply: impl FnMut(Record) -> Result<Replay>,
     ) -> Result<(Self, WalRecovery)> {
         vfs.create_dir_all(dir)?;
         let mut numbers: Vec<u64> = vfs
@@ -437,6 +497,7 @@ impl Wal {
         // Segments before `start` stay listed, so the next checkpoint deletes them.
         let mut expect = segments[start].0.first_lsn;
         let mut end = (start, SEGMENT_HEADER as u64);
+        let mut stopped = false;
         for index in start..segments.len() {
             let (segment, file, size) = &segments[index];
             if segment.first_lsn != expect {
@@ -450,13 +511,19 @@ impl Wal {
                 read_record(file.as_ref(), *size, pos, expect, &keys)?
             {
                 if record.lsn >= from_lsn {
+                    if apply(record)? == Replay::Stop {
+                        stopped = true;
+                        break;
+                    }
                     report.records += 1;
-                    apply(record)?;
                 }
                 pos += record_end - expect;
                 expect = record_end;
             }
             end = (index, pos);
+            if stopped {
+                break;
+            }
             if index + 1 < segments.len() {
                 // A newer segment exists, so this one was synced in full before
                 // it was created: anything but zeros here is real damage.
@@ -470,10 +537,18 @@ impl Wal {
         }
 
         let (index, pos) = end;
+        if stopped {
+            for (segment, file, _) in segments.drain(index + 1..) {
+                drop(file);
+                vfs.remove_file(&segment_path(dir, segment.number))?;
+            }
+            vfs.sync_dir(dir)?;
+        }
         let (segment, file, size) = &segments[index];
         report.end_lsn = expect;
-        report.trailing_garbage = nonzero_bytes(file.as_ref(), pos, *size)?;
-        if report.trailing_garbage > 0 {
+        let left = nonzero_bytes(file.as_ref(), pos, *size)?;
+        report.trailing_garbage = if stopped { 0 } else { left };
+        if left > 0 {
             // Erase the torn tail, so a later recovery cannot misread it.
             let zeros = vec![0u8; usize::try_from(*size - pos).unwrap_or(0)];
             file.write_all_at(&zeros, pos)?;
@@ -506,6 +581,24 @@ impl Wal {
     #[must_use]
     pub fn durable_lsn(&self) -> Lsn {
         lock(&self.sync_state).durable
+    }
+
+    /// How long those syncs took.
+    #[must_use]
+    pub fn sync_times(&self) -> &Histogram {
+        &self.sync_times
+    }
+
+    /// Bytes appended since the log was opened.
+    #[must_use]
+    pub fn appended_bytes(&self) -> u64 {
+        self.appended.load(Ordering::Relaxed)
+    }
+
+    /// The failed sync after which the log refuses all work, if there was one.
+    #[must_use]
+    pub fn failure(&self) -> Option<String> {
+        lock(&self.sync_state).failed.clone()
     }
 
     /// Syncs that made records durable since the log was opened. With group
@@ -547,6 +640,7 @@ impl Wal {
         w.file.write_all_at(&record, w.offset)?;
         w.offset += length;
         w.next_lsn += length;
+        self.appended.fetch_add(length, Ordering::Relaxed);
         Ok(Appended {
             lsn,
             end: w.next_lsn,
@@ -556,10 +650,7 @@ impl Wal {
     /// Start a new segment. The old one is synced first, which is what lets
     /// recovery treat damage in a non-final segment as corruption.
     fn rotate(&self, w: &mut Writer) -> Result<()> {
-        if let Err(e) = w.sync_file.sync_data() {
-            return Err(self.mark_failed(&e));
-        }
-        self.syncs.fetch_add(1, Ordering::Relaxed);
+        self.sync_file(w.sync_file.as_ref())?;
         {
             let mut s = lock(&self.sync_state);
             s.durable = s.durable.max(w.next_lsn);
@@ -598,15 +689,22 @@ impl Wal {
                 let w = lock(&self.writer);
                 (Arc::clone(&w.sync_file), w.next_lsn)
             };
-            if let Err(e) = file.sync_data() {
-                return Err(self.mark_failed(&e));
-            }
-            self.syncs.fetch_add(1, Ordering::Relaxed);
+            self.sync_file(file.as_ref())?;
             s = lock(&self.sync_state);
             s.syncing = false;
             s.durable = s.durable.max(upto);
             self.synced.notify_all();
         }
+    }
+
+    fn sync_file(&self, file: &dyn VfsFile) -> Result<()> {
+        let start = Instant::now();
+        if let Err(e) = file.sync_data() {
+            return Err(self.mark_failed(&e));
+        }
+        self.sync_times.since(start);
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Append a record and wait until it is durable.
@@ -617,7 +715,8 @@ impl Wal {
     }
 
     /// After a checkpoint at `lsn`: start a fresh segment and delete every
-    /// older one, none of which recovery needs any more.
+    /// older one, none of which recovery needs any more, unless somebody else
+    /// does ([`Wal::hold`]).
     ///
     /// Call it while nothing can be appended (the store holds its writer
     /// mutex). It first makes the whole log durable, which also waits out any
@@ -636,20 +735,21 @@ impl Wal {
         if w.offset > SEGMENT_HEADER as u64 {
             self.rotate(&mut w)?;
         }
-        let current = w.number;
-        let mut removed = false;
-        let mut kept = Vec::new();
-        for segment in std::mem::take(&mut w.segments) {
-            if segment.number < current && segment.first_lsn <= lsn {
-                self.vfs
-                    .remove_file(&segment_path(&self.dir, segment.number))?;
-                removed = true;
-            } else {
-                kept.push(segment);
-            }
+        // A segment can go once the next one starts where the log is still
+        // needed, or before.
+        let needed = lsn.min(self.held_from());
+        let old = w
+            .segments
+            .iter()
+            .skip(1)
+            .take_while(|next| next.first_lsn <= needed)
+            .count();
+        for _ in 0..old {
+            let number = w.segments[0].number;
+            self.vfs.remove_file(&segment_path(&self.dir, number))?;
+            w.segments.remove(0);
         }
-        w.segments = kept;
-        if removed {
+        if old > 0 {
             self.vfs.sync_dir(&self.dir)?;
         }
         Ok(())

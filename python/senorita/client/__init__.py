@@ -13,10 +13,20 @@ from .aio import (
     AsyncTransaction,
     open_async,
 )
+from .backup import (
+    BackupInfo,
+    RestoreResult,
+    list_backups,
+    prune_backups,
+    restore,
+    verify_backup,
+)
 from .cluster import CloudSyncWarning, Cluster, open_cluster
 from .collection import Collection
+from .compaction import CompactReport
 from .cursor import Cursor
 from .database import Database
+from .doctor import Finding
 from .encryption import (
     ClusterEncryption,
     Encryption,
@@ -24,11 +34,14 @@ from .encryption import (
     UnencryptedClusterWarning,
     generate_key,
 )
+from .integrity import Problem, RepairReport, SalvageReport, salvage
+from .migrations import AppliedMigration, Migration
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
 from .transaction import Transaction
 
 __all__ = [
     "AggregationCursor",
+    "AppliedMigration",
     "AsyncAggregationCursor",
     "AsyncCluster",
     "AsyncClusterEncryption",
@@ -36,23 +49,36 @@ __all__ = [
     "AsyncCursor",
     "AsyncDatabase",
     "AsyncTransaction",
+    "BackupInfo",
     "CloudSyncWarning",
     "Cluster",
     "ClusterEncryption",
     "Collection",
+    "CompactReport",
     "Cursor",
     "Database",
     "DeleteResult",
     "Encryption",
+    "Finding",
     "ImportResult",
     "InsertManyResult",
     "InsertOneResult",
+    "Migration",
     "NoRecoveryKeyWarning",
+    "Problem",
+    "RepairReport",
+    "RestoreResult",
     "ReturnDocument",
+    "SalvageReport",
     "Transaction",
     "UnencryptedClusterWarning",
     "UpdateResult",
     "generate_key",
+    "list_backups",
     "open_async",
     "open_cluster",
+    "prune_backups",
+    "restore",
+    "salvage",
+    "verify_backup",
 ]

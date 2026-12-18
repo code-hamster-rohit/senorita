@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import os
 import threading
 import time
@@ -9,35 +11,51 @@ import warnings
 import weakref
 from collections.abc import Callable
 from pathlib import Path
+from time import perf_counter_ns
 from types import TracebackType
-from typing import Any, Literal, Self, TypeVar
+from typing import TYPE_CHECKING, Any, Self, TypeVar
 
+from .. import logs
 from ..config import Config
 from ..errors import (
     AlreadyExistsError,
     ConfigurationError,
+    CorruptionError,
     InvalidOperation,
+    SenoritaError,
+    StorageError,
     ValidationError,
     WriteConflict,
     shown,
 )
 from ..names import validate_database_name
 from ..storage import MemoryEngine, Snapshot, StorageEngine, TreeId, WriteBatch
-from . import _catalog
+from . import _catalog, integrity
+from . import backup as _backup
+from ._health import Health
+from ._maintenance import Lease, LeaseKind, Maintenance, archive
+from ._metrics import Metrics, prometheus
+from .compaction import Compacting, CompactReport
 from .database import Database
+from .doctor import Finding, examine
 from .encryption import (
+    PAUSE,
     ClusterEncryption,
     Encryption,
     NoRecoveryKeyWarning,
     UnencryptedClusterWarning,
     resolve,
 )
-from .transaction import AutoCommit, Transaction, _backoff, _expired_message, _Gate
+from .transaction import AutoCommit, Transaction, _backoff, _Gate
+
+if TYPE_CHECKING:
+    from .._core import BTreeEngine as Core
 
 __all__ = ["CloudSyncWarning", "Cluster", "open_cluster"]
 
 MEMORY_PATH = ":memory:"
 DATA_FILE = "data.sdb"
+NEW_DATA_FILE = "data.sdb.new"  # until the cluster is complete
 CONFIG_FILE = "senorita.toml"
 T = TypeVar("T")
 
@@ -66,11 +84,19 @@ def _cloud_sync_root(path: Path) -> Path | None:
     return None
 
 
-def _may_exist(name: str) -> bool:
-    """Whether a file of this name may be in a directory before a cluster is
-    created there: settings, a lock file, and the key file (or its copies) if
-    a crash interrupted creating the cluster."""
-    return name == CONFIG_FILE or name.partition(".")[0] in ("LOCK", "KEYS")
+def _may_become_a_cluster(directory: Path) -> bool:
+    """Whether a cluster may be created there: if it is missing or empty, or
+    holds only settings, a lock file, and what a crash left of an attempt to
+    create one."""
+    if not directory.exists():
+        return True
+    if not directory.is_dir():
+        return False
+    names = {path.name for path in directory.iterdir()}
+    known = {CONFIG_FILE}
+    if NEW_DATA_FILE in names:
+        known |= {NEW_DATA_FILE, "wal"}  # a log alone may be all that is left of a cluster
+    return all(name in known or name.partition(".")[0] in ("LOCK", "KEYS") for name in names)
 
 
 def open_cluster(
@@ -121,15 +147,22 @@ def open_cluster(
         raise ConfigurationError("engine='memory' keeps nothing on disk; open it without a path")
     directory = Path(os.fspath(path))  # type: ignore[arg-type]
     key = resolve(cfg, given)
+    if any((directory / name).exists() for name in (_backup.MANIFEST, _backup.INCOMPLETE)):
+        raise ConfigurationError(
+            f"{directory} is a backup: opening it would change it. Make a cluster of it with "
+            "senorita.restore()"
+        )
+    if cfg.wal_archive is not None and Path(cfg.wal_archive).resolve().is_relative_to(
+        directory.resolve()
+    ):
+        raise ConfigurationError("wal_archive must not be inside the cluster's own folder")
     new = not (directory / DATA_FILE).exists()
     if new:
         if not create:
             raise ConfigurationError(
                 f"no Senorita cluster at {directory}; pass create=True to create one"
             )
-        if directory.exists() and not (
-            directory.is_dir() and all(_may_exist(p.name) for p in directory.iterdir())
-        ):
+        if not _may_become_a_cluster(directory):
             raise ConfigurationError(
                 f"{directory} already exists and is not an empty directory or a Senorita "
                 "cluster; choose an empty or new directory"
@@ -159,7 +192,25 @@ def open_cluster(
             # On Windows, 0o700 gives access to this account, the system and
             # administrators only. An existing directory keeps its permissions.
             directory.mkdir(0o700, exist_ok=True)
-    cluster = Cluster(BTreeEngine(directory, create=create, config=cfg, encryption=key), cfg, key)
+    try:
+        engine = BTreeEngine(directory, create=create, config=cfg, encryption=key)
+        cluster = Cluster(engine, cfg, key)
+    except CorruptionError as exc:
+        exc.add_note(
+            "Restore a backup with senorita.restore(), or bring what can still be read into a "
+            "new cluster with senorita.salvage()"
+        )
+        raise
+    recovered = engine.core.stats()["recovered_records"]
+    logs.log(
+        logging.INFO,
+        "open",
+        f"{'created' if new else 'opened'} the cluster at {directory}"
+        + (f", after recovering {recovered} commits from the log" if recovered else ""),
+        path=str(directory),
+        created=new,
+        recovered=recovered,
+    )
     if key is not None and key.key_provider == "keyring":
         try:
             if not cluster.encryption.status()["recovery_key"]:
@@ -190,20 +241,34 @@ class Cluster:
         self, engine: StorageEngine, config: Config, encryption: Encryption | None = None
     ) -> None:
         self._engine = engine
+        #: The Rust engine, for what only clusters on disk have; ``None`` in memory.
+        self._core: Core | None = getattr(engine, "core", None)
         self._config = config
         self._encryption = ClusterEncryption(self, encryption)
         self._gate = _Gate()
         self._auto = AutoCommit(self)
+        self._metrics = Metrics(config.slow_query_threshold, config.redact_literals)
+        self._health = Health(
+            self._core,
+            getattr(engine, "path", None),
+            config.min_free_space,
+            config.wal_segment_size,
+        )
         # Every snapshot handed out, with its lease: the maintenance thread
         # expires those open too long. Weak, so tracking keeps none alive.
-        self._snapshots: weakref.WeakKeyDictionary[Snapshot, _Lease] = weakref.WeakKeyDictionary()
+        self._snapshots: weakref.WeakKeyDictionary[Snapshot, Lease] = weakref.WeakKeyDictionary()
         self._snapshots_lock = threading.Lock()
         self._commits = 0  # commits since the cluster opened (approximate)
-        self._vacuumed_at = 0  # self._commits when the last vacuum pass completed
-        self._maintenance_error: str | None = None
-        self._drop_unfinished_indexes()
-        self._maintenance = _Maintenance(self)
-        self._maintenance.start()
+        self._backing_up = threading.Lock()
+        try:
+            self._drop_unfinished_indexes()
+            self._health.look()
+            self._maintenance = Maintenance(self)
+            self._maintenance.start()
+        except BaseException:
+            with contextlib.suppress(SenoritaError):
+                engine.close()
+            raise
 
     # --- public API -------------------------------------------------------------
 
@@ -305,26 +370,212 @@ class Cluster:
             "oldest_snapshot_age": max(
                 (now - lease.taken for _, lease in open_snapshots), default=None
             ),
-            "maintenance_error": self._maintenance_error,
+            "maintenance_error": self._maintenance.error,
         }
-
-    def check(self) -> dict[str, Any]:
-        """Verify storage integrity and return a summary.
-
-        With the ``btree`` engine this checks the structure of every tree (key
-        order, page links, overflow chains) and raises ``CorruptionError`` on
-        any problem.
-        """
-        self._check_open()
-        engine_check = getattr(self._engine, "check", None)
-        trees = engine_check() if engine_check is not None else {}
-        return {"engine": self._engine.name, "ok": True, "trees": len(trees)}
 
     def close(self) -> None:
         """Close the cluster. Idempotent. Later calls raise ``InvalidOperation``."""
         self._maintenance.stop()
-        if not self._engine.closed:
-            self._engine.close()
+        if self._engine.closed:
+            return
+        try:
+            archive(self)  # what is new since the last round
+        except SenoritaError as exc:
+            logs.log(
+                logging.WARNING,
+                "archive",
+                f"the end of the log is not in the archive yet, but will be after the next "
+                f"start: {exc}",
+            )
+        self._engine.close()
+
+    # --- backups ----------------------------------------------------------------------
+
+    def backup(
+        self,
+        target: str | os.PathLike[str],
+        *,
+        incremental: bool = False,
+        full_every: float | str | None = "7d",
+        encryption: Encryption | None = None,
+    ) -> _backup.BackupInfo:
+        """Copy the cluster into ``target``, a missing or empty folder, while
+        it is in use. The copy is the state at the end of the call;
+        :func:`senorita.restore` makes a cluster of it.
+
+        ``incremental=True`` copies only what changed since the newest backup
+        in the same parent folder, which it needs from then on. It makes a full
+        backup if there is none, or if the last full one is older than
+        ``full_every`` (``None``: any age will do).
+
+        A backup of an encrypted cluster is encrypted with the same keys, and
+        opens with what opens the cluster now, or with ``encryption``.
+        """
+        self._check_open()
+        if not self._backing_up.acquire(blocking=False):
+            raise InvalidOperation("another backup of this cluster is running")
+        try:
+            return _backup.back_up(
+                self,
+                target,
+                incremental=incremental,
+                full_every=full_every,
+                encryption=encryption,
+            )
+        finally:
+            self._backing_up.release()
+
+    # --- integrity --------------------------------------------------------------------
+
+    def check(self, deep: bool = False, *, strict: bool = True) -> dict[str, Any]:
+        """Look for damage. Returns a summary, or raises ``CorruptionError`` if
+        there is any.
+
+        This checks the structure of every tree (key order, page links, overflow
+        chains) and that the catalog fits the trees. ``deep=True`` also reads
+        every page from the disk, accounts for every page, and compares every
+        index with the records. Other threads can go on, but commits may have
+        to wait for a while.
+
+        ``strict=False`` never raises for damage: the summary has ``ok`` and the
+        list of ``problems``.
+        """
+        self._check_open()
+        problems, trees = integrity.check(self, deep)
+        if problems and strict:
+            some = "; ".join(str(problem) for problem in problems[:5])
+            more = f"; and {len(problems) - 5} more" if len(problems) > 5 else ""
+            raise CorruptionError(f"the cluster has {len(problems)} problems: {some}{more}")
+        return {
+            "engine": self._engine.name,
+            "ok": not problems,
+            "trees": trees,
+            "problems": problems,
+        }
+
+    def repair(self) -> integrity.RepairReport:
+        """Fix what can be fixed without losing a record: build damaged or wrong
+        indexes again, and find lost space. Works while the cluster is
+        read-only because of the damage, and ends that if nothing is left.
+
+        Damage to the records themselves stays, and the report says so. Then
+        :func:`senorita.restore` a backup, or :func:`senorita.salvage` what is
+        left.
+        """
+        self._check_open()
+        return integrity.repair(self)
+
+    def compact(self) -> CompactReport:
+        """Make the data file smaller: free what old versions and deleted
+        records take, and move pages from the end of the file into the gaps.
+
+        Worth it after deleting a lot, because new records reuse free space
+        anyway. Reads and writes go on meanwhile. It needs some room on the disk
+        for the log.
+        """
+        run = Compacting(self)
+        while not run.step():
+            time.sleep(PAUSE)
+        return run.report()
+
+    # --- observability ----------------------------------------------------------------
+
+    def health(self) -> dict[str, Any]:
+        """Whether the cluster works. ``status`` is:
+
+        * ``"ok"``.
+        * ``"degraded"``: it can be used, but something needs attention:
+          ``maintenance_error``, ``checkpoint_failure`` or ``archive_error``
+          says what.
+        * ``"read-only"``: nothing can be written, because of ``cause`` (the disk
+          is full, something is damaged, or a sync failed), with ``reason``,
+          ``since`` and ``advice``.
+        """
+        self._check_open()
+        self._health.look()
+        core = self._core
+        errors = {
+            "maintenance_error": self._maintenance.error,
+            "checkpoint_failure": None if core is None else core.checkpoints()["failure"],
+            "archive_error": self._maintenance.archive_error,
+        }
+        out = self._health.status()
+        if out["status"] == "ok" and any(errors.values()):
+            out["status"] = "degraded"
+        return out | errors
+
+    def resume_writes(self) -> None:
+        """Allow writing again after damage was found, without repairing it. For
+        somebody who knows that the damage does not matter, or who wants to
+        delete what is damaged."""
+        self._check_open()
+        self._health.resume("resume_writes() was called")
+
+    def metrics(self) -> dict[str, Any]:
+        """Numbers since the cluster was opened: how many operations of each
+        kind, how long they took (in seconds), commits, the cache, the log, the
+        disk and more. :meth:`metrics_text` has the same for Prometheus."""
+        self._check_open()
+        counts = self._metrics.counts()
+        now = time.monotonic()
+        ages = [now - lease.taken for _, lease in self._open_snapshots()]
+        out: dict[str, Any] = {
+            "operations": {
+                name: {**times.summary(), "errors": counts[f"errors.{name}"]}
+                for name, times in self._metrics.latency.items()
+            },
+            "slow": counts["slow"],
+            "commits": {"done": self._commits, "conflicts": counts["conflicts"]},
+            "snapshots": {"open": len(ages), "oldest_age": max(ages, default=0.0)},
+            "expired_deleted": counts["expired"],
+            "health": {
+                "read_only": self._health.read_only,
+                "maintenance_failures": self._maintenance.failures,
+            },
+        }
+        core = self._core
+        if core is not None:
+            stats = core.stats()
+            checkpoints = core.checkpoints()
+            page_size = stats["page_size"]
+            out["commits"]["done"] = stats["commits"]
+            out |= {
+                "cache": {
+                    "hits": stats["cache_hits"],
+                    "misses": stats["cache_misses"],
+                    "evictions": stats["cache_evictions"],
+                    "dirty_pages": stats["dirty_pages"],
+                },
+                "log": {
+                    "written_bytes": stats["wal_written"],
+                    "since_checkpoint_bytes": stats["wal_lsn"] - stats["checkpoint_lsn"],
+                    "segments": stats["wal_segments"],
+                    "sync": stats["sync_times"],
+                },
+                "checkpoints": {key: checkpoints[key] for key in ("done", "failed", "age", "took")},
+                "storage": {
+                    "file_bytes": stats["page_count"] * page_size,
+                    "free_bytes": stats["free_pages"] * page_size,
+                    "disk_free_bytes": self._health.disk_free(),
+                },
+                "scrub": {key: counts[f"scrub.{key}"] for key in ("checked", "healed", "damaged")},
+            }
+            behind = core.archive_behind()
+            if behind is not None:
+                out["archive"] = {"behind_bytes": behind}
+        return out
+
+    def metrics_text(self) -> str:
+        """:meth:`metrics` in the text format of Prometheus, for an endpoint such
+        as ``/metrics``."""
+        return prometheus(self.metrics())
+
+    def doctor(self) -> list[Finding]:
+        """Look at how the cluster is deployed: the disk, the folder and who may
+        read it, the clock, encryption, backups and more. Changes nothing.
+        Returns the findings, the worst first; ``str()`` of one reads well."""
+        self._check_open()
+        return examine(self)
 
     def __enter__(self) -> Self:
         return self
@@ -364,16 +615,36 @@ class Cluster:
         if self._engine.closed:
             raise InvalidOperation("cluster is closed")
 
+    def _commit(self, batch: WriteBatch, read_ts: int | None) -> int:
+        """Every commit goes through here. Returns its timestamp."""
+        self._health.check()
+        start = perf_counter_ns()
+        error: BaseException | None = None
+        try:
+            ts = self._engine.commit(batch, read_ts)
+        except WriteConflict:
+            self._metrics.count("conflicts")  # routine, not an error
+            raise
+        except BaseException as exc:
+            error = exc
+            if isinstance(exc, StorageError):
+                self._health.failed(exc)
+            raise
+        finally:
+            self._metrics.finish("commit", perf_counter_ns() - start, error)
+        self._commits += 1
+        return ts
+
     def _snapshot(self, kind: LeaseKind = "operation") -> Snapshot:
         """A snapshot of the newest state, for one ``kind`` of use (see
-        ``_Lease``). Release it when done (``with``)."""
+        ``Lease``). Release it when done (``with``)."""
         self._check_open()
         snapshot = self._engine.snapshot()
         with self._snapshots_lock:
-            self._snapshots[snapshot] = _Lease(kind)
+            self._snapshots[snapshot] = Lease(kind)
         return snapshot
 
-    def _cursor_lease(self, snapshot: Snapshot) -> _Lease:
+    def _cursor_lease(self, snapshot: Snapshot) -> Lease:
         """Hand ``snapshot`` (from ``_snapshot()``) to a cursor: from now on it
         expires once the cursor goes unread for ``cursor_idle_timeout``."""
         with self._snapshots_lock:
@@ -381,27 +652,10 @@ class Cluster:
         lease.kind = "cursor"
         return lease
 
-    def _open_snapshots(self) -> list[tuple[Snapshot, _Lease]]:
+    def _open_snapshots(self) -> list[tuple[Snapshot, Lease]]:
         with self._snapshots_lock:
             items = list(self._snapshots.items())
         return [(s, lease) for s, lease in items if not s.released]
-
-    def _maintain(self) -> None:
-        """One round of upkeep (the maintenance thread calls it): expire the
-        snapshots that stayed open too long (see ``_Lease``), then vacuum a
-        little if there were commits since the last complete pass, and go on
-        with a change of the data key that was interrupted."""
-        now = time.monotonic()
-        for snapshot, lease in self._open_snapshots():
-            message = lease.tick(now, self._config)
-            if message is not None:
-                lease.expired = message
-                snapshot.expire(message)
-        if self._commits != self._vacuumed_at:
-            commits = self._commits
-            if self._engine.vacuum_step(_VACUUM_BUDGET):
-                self._vacuumed_at = commits
-        self._encryption._go_on(_REENCRYPT_SECONDS)
 
     def _ensure_collection(self, view: Snapshot, batch: WriteBatch, db: str, coll: str) -> TreeId:
         """Tree of ``db.coll``; adds catalog entries to ``batch`` when it does not exist yet."""
@@ -413,85 +667,3 @@ class Cluster:
         tree = _catalog.allocate_tree(view, batch)
         _catalog.put_coll(batch, db, coll, _catalog.new_collection_meta(tree))
         return tree
-
-
-#: Versions one vacuum step looks at; the maintenance thread runs one step per round.
-_VACUUM_BUDGET = 10_000
-#: Seconds between maintenance rounds.
-_MAINTENANCE_INTERVAL = 0.5
-#: Seconds one round may spend on a change of the data key.
-_REENCRYPT_SECONDS = 0.25
-
-LeaseKind = Literal["operation", "cursor", "transaction"]
-
-
-class _Lease:
-    """How long a snapshot the cluster handed out may stay open, by ``kind``:
-
-    * ``operation``: a single call's. It ends with the call, so it never expires.
-    * ``transaction``: expires ``max_txn_duration`` after it was taken.
-    * ``cursor``: expires once the cursor goes unread for
-      ``cursor_idle_timeout``. Each ``next()`` sets ``read``, and every
-      maintenance round turns that into ``used``, the time of the round:
-      setting a flag costs a cursor less per record than reading the clock,
-      and the timeout needs no finer precision than one round.
-
-    ``expired`` is the error message once the snapshot has expired.
-    """
-
-    __slots__ = ("expired", "kind", "read", "taken", "used")
-
-    def __init__(self, kind: LeaseKind) -> None:
-        self.kind = kind
-        self.taken = self.used = time.monotonic()
-        self.read = False
-        self.expired: str | None = None
-
-    def tick(self, now: float, config: Config) -> str | None:
-        """One maintenance round at time ``now``: the error message if the
-        snapshot must expire now, else ``None``."""
-        if self.kind == "transaction":
-            if now - self.taken > config.max_txn_duration:
-                return _expired_message(config.max_txn_duration)
-        elif self.kind == "cursor":
-            if self.read:
-                self.read = False
-                self.used = now
-            elif now - self.used > config.cursor_idle_timeout:
-                return (
-                    "the cursor expired: it went unread for longer than cursor_idle_timeout "
-                    f"({config.cursor_idle_timeout:g}s), so it no longer keeps the versions it "
-                    "reads; run the query again"
-                )
-        return None
-
-
-class _Maintenance(threading.Thread):
-    """Background upkeep of one cluster: expires old snapshots and vacuums.
-
-    Holds the cluster weakly, so an unclosed cluster can still be garbage
-    collected (the thread then ends); ``Cluster.close()`` stops it.
-    """
-
-    def __init__(self, cluster: Cluster) -> None:
-        super().__init__(name="senorita-maintenance", daemon=True)
-        self._cluster = weakref.ref(cluster)
-        self._stopping = threading.Event()
-
-    def run(self) -> None:
-        while not self._stopping.wait(_MAINTENANCE_INTERVAL):
-            cluster = self._cluster()
-            if cluster is None or cluster.closed:
-                return
-            try:
-                cluster._maintain()
-            except InvalidOperation:
-                return  # closed meanwhile
-            except Exception as exc:  # keep running; stats() reports it
-                cluster._maintenance_error = f"{type(exc).__name__}: {exc}"
-            del cluster
-
-    def stop(self) -> None:
-        self._stopping.set()
-        if self.is_alive() and threading.current_thread() is not self:
-            self.join()

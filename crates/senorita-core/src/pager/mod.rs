@@ -13,19 +13,26 @@
 //!
 //! Encryption happens here, between the buffer pool and the file: everything
 //! above works on plain pages ([`Disk`]).
+//!
+//! **A failed sync is fatal** ([`Pager::failure`]): afterwards the operating
+//! system may take pages for written that are not, so a second flush could
+//! report success, and the log that can still repair those pages would be
+//! deleted. Nothing is flushed any more until the file is opened again.
 
 use std::fmt;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
-use crate::crypto::KeyRing;
+use crate::crypto::{KeyRing, random};
 use crate::error::{Error, Result};
 use crate::vfs::{OpenMode, Vfs, VfsFile};
 
 pub mod page;
 mod pool;
+mod space;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +40,8 @@ pub use page::{DEFAULT_PAGE_SIZE, HEADER_SIZE, Lsn, PageId, PageType, TRAILER_SI
 use page::{MAX_PAGE_SIZE, MIN_PAGE_SIZE};
 pub use pool::PoolStats;
 use pool::{Load, Pool};
+pub use space::PageMap;
+use space::{Mode, Space};
 
 /// Version of the on-disk format. Version 2 (M3): every B+tree holds
 /// multi-version keys, and root slot 1 holds the last commit timestamp.
@@ -44,6 +53,12 @@ const MAGIC: &[u8; 8] = b"SENORITA";
 pub const ROOT_SLOTS: usize = 8;
 /// The first page id that holds data; 0 and 1 are the meta pages.
 pub const FIRST_DATA_PAGE: PageId = 2;
+/// Root slot that says (1) that free pages exist which the free list does not
+/// have: a compaction took the list apart ([`Pager::unlist_free_pages`]).
+pub const SPACE_SLOT: usize = 3;
+
+/// Says which copies of a file belong together. A restored file gets a new one.
+pub type History = [u8; 16];
 
 /// Asked to make the WAL durable up to an LSN before a page with that LSN is
 /// written (the write-ahead rule).
@@ -150,6 +165,7 @@ struct Meta {
     free_count: u64,
     checkpoint_lsn: Lsn,
     roots: [PageId; ROOT_SLOTS],
+    history: History,
 }
 
 // Meta body layout (offsets from the start of the body).
@@ -162,6 +178,7 @@ const M_FREE_HEAD: usize = 32;
 const M_FREE_COUNT: usize = 40;
 const M_CHECKPOINT: usize = 48;
 const M_ROOTS: usize = 56;
+const M_HISTORY: usize = M_ROOTS + 8 * ROOT_SLOTS; // zero before M5
 
 impl Meta {
     fn encode(&self, page_size: usize) -> Vec<u8> {
@@ -183,6 +200,7 @@ impl Meta {
         for (i, root) in self.roots.iter().enumerate() {
             page::write_u64(body, M_ROOTS + i * 8, *root);
         }
+        body[M_HISTORY..][..16].copy_from_slice(&self.history);
         buf
     }
 
@@ -227,6 +245,7 @@ impl Meta {
             free_count: page::read_u64(body, M_FREE_COUNT),
             checkpoint_lsn: page::read_u64(body, M_CHECKPOINT),
             roots,
+            history: body[M_HISTORY..][..16].try_into().expect("16 bytes"),
         })
     }
 }
@@ -244,6 +263,11 @@ pub struct Pager {
     disk: Disk,
     pool: Pool,
     meta: Mutex<Meta>,
+    /// The newest meta page on the disk: where recovery would start.
+    saved: Mutex<Meta>,
+    space: Mutex<Space>,
+    /// The failed sync after which nothing is flushed any more.
+    failed: Mutex<Option<String>>,
     flush_lock: Mutex<()>,
     batch: Mutex<Batch>,
 }
@@ -307,6 +331,7 @@ impl Pager {
             free_count: 0,
             checkpoint_lsn: 0,
             roots: [0; ROOT_SLOTS],
+            history: random()?,
         };
         let disk = Disk {
             file,
@@ -335,7 +360,10 @@ impl Pager {
         keys: Arc<KeyRing>,
     ) -> Result<Self> {
         let file = vfs.open(path, OpenMode::Open)?;
-        let (page_size, meta) = Self::read_meta(file.as_ref(), &keys)?;
+        let (page_size, mut meta) = Self::read_meta(file.as_ref(), &keys)?;
+        if meta.history == History::default() {
+            meta.history = random()?; // stored with the next flush
+        }
         let disk = Disk {
             file,
             page_size,
@@ -350,6 +378,9 @@ impl Pager {
             pool: Pool::new(cache_pages, disk.page_size),
             disk,
             meta: Mutex::new(meta),
+            saved: Mutex::new(meta),
+            space: Mutex::new(Space::default()),
+            failed: Mutex::new(None),
             flush_lock: Mutex::new(()),
             batch: Mutex::new(Batch::default()),
         }
@@ -415,6 +446,13 @@ impl Pager {
         })
     }
 
+    /// The page size and the roots of a file, if it has a good meta page. For
+    /// salvage.
+    pub(crate) fn probe(file: &dyn VfsFile, keys: &KeyRing) -> Option<(usize, [PageId; 8])> {
+        let (size, meta) = Self::read_meta(file, keys).ok()?;
+        Some((size, meta.roots))
+    }
+
     /// Install the WAL hook used to enforce the write-ahead rule.
     #[must_use]
     pub fn with_log(mut self, log: Box<dyn LogSync>) -> Self {
@@ -446,7 +484,13 @@ impl Pager {
 
     #[must_use]
     pub fn free_count(&self) -> u64 {
-        lock(&self.meta).free_count
+        let meta = *lock(&self.meta);
+        let space = lock(&self.space);
+        if space.mode == Mode::Mapped {
+            meta.page_count.saturating_sub(space.map.len())
+        } else {
+            meta.free_count
+        }
     }
 
     #[must_use]
@@ -458,9 +502,10 @@ impl Pager {
         lock(&self.meta).roots[slot] = page;
     }
 
+    /// Where recovery would start: what the last flush saved.
     #[must_use]
     pub fn checkpoint_lsn(&self) -> Lsn {
-        lock(&self.meta).checkpoint_lsn
+        lock(&self.saved).checkpoint_lsn
     }
 
     pub fn set_checkpoint_lsn(&self, lsn: Lsn) {
@@ -470,6 +515,29 @@ impl Pager {
     #[must_use]
     pub fn stats(&self) -> PoolStats {
         self.pool.stats()
+    }
+
+    /// Cached pages that are not on the disk yet.
+    #[must_use]
+    pub fn dirty_pages(&self) -> usize {
+        self.pool.dirty_frames().len()
+    }
+
+    #[must_use]
+    pub fn history(&self) -> History {
+        lock(&self.meta).history
+    }
+
+    /// Part ways with every other copy of this file.
+    pub fn start_new_history(&self) -> Result<()> {
+        lock(&self.meta).history = random()?;
+        Ok(())
+    }
+
+    /// The failed sync after which nothing can be flushed, if there was one.
+    #[must_use]
+    pub fn failure(&self) -> Option<String> {
+        lock(&self.failed).clone()
     }
 
     fn check_id(&self, id: PageId) -> Result<()> {
@@ -539,7 +607,13 @@ impl Pager {
     /// when there is one.
     pub fn allocate(&self, kind: PageType) -> Result<PageMut<'_>> {
         let mut meta = lock(&self.meta);
-        let (id, frame) = if meta.free_head == 0 {
+        let mapped = {
+            let mut space = lock(&self.space);
+            (space.mode == Mode::Mapped).then(|| space.map.lowest_free(meta.page_count))
+        };
+        let (id, frame) = if let Some(Some(id)) = mapped {
+            (id, self.pool.pin(&self.disk, id, Load::Fresh)?)
+        } else if mapped.is_some() || meta.free_head == 0 {
             let id = meta.page_count;
             let frame = self.pool.pin(&self.disk, id, Load::Fresh)?;
             meta.page_count += 1;
@@ -567,6 +641,7 @@ impl Pager {
             meta.free_count -= 1;
             (id, frame)
         };
+        lock(&self.space).note(id, true);
         drop(meta);
         let mut page = self.page_mut(frame, id);
         page.guard_mut().fill(0);
@@ -588,9 +663,13 @@ impl Pager {
         page.guard_mut().fill(0);
         page.set_page_type(PageType::Free);
         page.set_lsn(lsn);
-        page::write_u64(page.guard_mut(), HEADER_SIZE, meta.free_head);
-        meta.free_head = id;
-        meta.free_count += 1;
+        let mut space = lock(&self.space);
+        if space.mode != Mode::Mapped {
+            page::write_u64(page.guard_mut(), HEADER_SIZE, meta.free_head);
+            meta.free_head = id;
+            meta.free_count += 1;
+        }
+        space.note(id, false);
         Ok(())
     }
 
@@ -602,20 +681,287 @@ impl Pager {
                 "cannot flush while a batch is open: commit or roll it back first".into(),
             ));
         }
+        if let Some(why) = self.failure() {
+            return Err(Error::Io(io::Error::other(why)));
+        }
+        // Pages that a rolled-back batch added, or a compaction cut off.
+        self.pool.forget_from(self.page_count());
         for frame in self.pool.dirty_frames() {
             self.pool.write_back(&self.disk, frame)?;
         }
-        self.disk.file.sync_data()?;
-        let snapshot = {
-            let mut meta = lock(&self.meta);
-            meta.counter += 1;
-            *meta
-        };
-        let slot = snapshot.counter % 2;
-        self.disk
-            .put(slot, &mut snapshot.encode(self.disk.page_size))?;
-        self.disk.file.sync_data()?;
+        self.sync()?;
+        let mut next = *lock(&self.meta);
+        next.counter += 1;
+        let slot = next.counter % 2;
+        self.disk.put(slot, &mut next.encode(self.disk.page_size))?;
+        self.sync()?;
+        // Only now: a failed attempt must try the same slot again, because
+        // the other one holds the only good copy.
+        lock(&self.meta).counter = next.counter;
+        *lock(&self.saved) = next;
         Ok(())
+    }
+
+    fn sync(&self) -> Result<()> {
+        self.disk.file.sync_data().map_err(|e| {
+            let why = format!(
+                "a sync of the data file failed ({e}); nothing more is written to it until the \
+                 database is reopened, which recovers it from the log"
+            );
+            *lock(&self.failed) = Some(why.clone());
+            Error::Io(io::Error::other(why))
+        })
+    }
+
+    /// Make the file, and earlier changes of its folder, durable.
+    pub fn sync_file(&self) -> Result<()> {
+        self.sync()
+    }
+
+    /// Shorten the file to the pages that the last flush knows of.
+    pub fn trim(&self) -> Result<()> {
+        let wanted = lock(&self.saved).page_count * self.disk.page_size as u64;
+        if self.disk.file.size()? > wanted {
+            self.disk.file.set_len(wanted)?;
+        }
+        Ok(())
+    }
+}
+
+/// Copies of the file while it is in use (M5 design, section 4).
+impl Pager {
+    /// What the last flush saved, and the two meta pages that say so, ready
+    /// for the disk.
+    pub fn saved(&self) -> Result<(Saved, [Vec<u8>; 2])> {
+        let newest = *lock(&self.saved);
+        let older = Meta {
+            counter: newest.counter.saturating_sub(1),
+            ..newest
+        };
+        let page = |slot: u64| {
+            let meta = if newest.counter % 2 == slot {
+                newest
+            } else {
+                older
+            };
+            let mut buf = meta.encode(self.disk.page_size);
+            page::set_id(&mut buf, slot);
+            page::seal(&mut buf, slot, &self.disk.keys)?;
+            Ok::<_, Error>(buf)
+        };
+        let saved = Saved {
+            checkpoint_lsn: newest.checkpoint_lsn,
+            page_count: newest.page_count,
+            roots: newest.roots,
+            history: newest.history,
+        };
+        Ok((saved, [page(0)?, page(1)?]))
+    }
+
+    /// Reads pages from the disk, past the cache.
+    pub fn raw_reader(&self, vfs: &dyn Vfs, path: &Path) -> Result<RawReader> {
+        Ok(RawReader {
+            file: vfs.open(path, OpenMode::Open)?,
+            page_size: self.disk.page_size,
+            keys: Arc::clone(&self.disk.keys),
+            plain: Vec::new(),
+        })
+    }
+
+    /// Write page `id` to the disk again, if it is cached. Returns whether it
+    /// was.
+    pub fn rewrite(&self, id: PageId) -> Result<bool> {
+        let Some(index) = self.pool.pin_cached(id) else {
+            return Ok(false);
+        };
+        let frame = self.pool.frame(index);
+        let result = {
+            let mut data = frame.data.write().unwrap_or_else(PoisonError::into_inner);
+            self.disk.write_page(id, &mut data)
+        };
+        self.pool.unpin(index);
+        result.map(|()| true)
+    }
+}
+
+/// What the last flush saved ([`Pager::saved`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub checkpoint_lsn: Lsn,
+    pub page_count: u64,
+    pub roots: [PageId; ROOT_SLOTS],
+    pub history: History,
+}
+
+/// Reads pages from the disk through a handle of its own, so it neither fills
+/// the cache nor holds up its reads.
+pub struct RawReader {
+    file: Box<dyn VfsFile>,
+    page_size: usize,
+    keys: Arc<KeyRing>,
+    plain: Vec<u8>,
+}
+
+/// How often a page is read again before it counts as damaged: while somebody
+/// writes it, half of it can be old.
+const ATTEMPTS: u32 = 6;
+
+impl RawReader {
+    /// Read page `id` into `stored`, exactly as it is on the disk, and check
+    /// everything about it. Returns its LSN.
+    pub fn read(&mut self, id: PageId, stored: &mut Vec<u8>) -> Result<Lsn> {
+        stored.resize(self.page_size, 0);
+        let mut attempt = 0;
+        loop {
+            match self.attempt(id, stored) {
+                Err(Error::Corruption(_)) if attempt < ATTEMPTS => {
+                    std::thread::sleep(Duration::from_millis(1 << attempt));
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn attempt(&mut self, id: PageId, stored: &mut [u8]) -> Result<Lsn> {
+        match self.file.read_exact_at(stored, id * self.page_size as u64) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(Error::Corruption(format!(
+                    "page {id} is past the end of the file"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.plain.clear();
+        self.plain.extend_from_slice(stored);
+        page::open(&mut self.plain, id, &self.keys)?;
+        Ok(page::lsn(&self.plain))
+    }
+}
+
+/// Free space while a compaction runs (see `space.rs`). The caller holds the
+/// engine's latch alone, except for [`Pager::mark_used`].
+impl Pager {
+    /// Start to learn which pages are in use.
+    pub fn learn_space(&self) {
+        let mut space = lock(&self.space);
+        space.reset(Mode::Learning);
+        for id in 0..FIRST_DATA_PAGE {
+            space.map.insert(id);
+        }
+    }
+
+    /// The walk found this page in use. Returns `false` if it had found it
+    /// before.
+    pub fn mark_used(&self, id: PageId) -> bool {
+        lock(&self.space).map.insert(id)
+    }
+
+    /// Go back to the free list alone.
+    pub fn forget_space(&self) {
+        lock(&self.space).reset(Mode::Listed);
+    }
+
+    /// Pages in use, as far as the map knows.
+    #[must_use]
+    pub fn used_pages(&self) -> u64 {
+        lock(&self.space).map.len()
+    }
+
+    #[must_use]
+    pub fn is_used(&self, id: PageId) -> bool {
+        lock(&self.space).map.contains(id)
+    }
+
+    /// In the open batch: take the free list apart. Once the batch is
+    /// committed, [`Pager::allocate_from_map`].
+    pub fn unlist_free_pages(&self) {
+        let mut meta = lock(&self.meta);
+        meta.free_head = 0;
+        meta.free_count = 0;
+        meta.roots[SPACE_SLOT] = 1;
+    }
+
+    /// From now on, every page that is not marked is free.
+    pub fn allocate_from_map(&self) {
+        lock(&self.space).mode = Mode::Mapped;
+    }
+
+    /// Like [`Pager::allocate`], but only a free page before `limit`.
+    pub fn allocate_below(&self, kind: PageType, limit: PageId) -> Result<Option<PageMut<'_>>> {
+        let room = {
+            let mut space = lock(&self.space);
+            space.mode == Mode::Mapped && space.map.lowest_free(limit).is_some()
+        };
+        if room {
+            self.allocate(kind).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// In the open batch: end the file behind its last page in use, and make a
+    /// new list of the free pages before it. Returns `false`, and changes
+    /// nothing, if there are more than `most` of those. Once the batch is
+    /// committed, [`Pager::forget_space`].
+    pub fn cut(&self, most: usize) -> Result<bool> {
+        let mut meta = lock(&self.meta);
+        let (end, free) = {
+            let space = lock(&self.space);
+            let end = space.map.highest().map_or(FIRST_DATA_PAGE, |id| id + 1);
+            let free: Vec<_> = space.map.free_below(end).take(most + 1).collect();
+            (end, free)
+        };
+        if free.len() > most {
+            return Ok(false);
+        }
+        meta.page_count = end;
+        meta.free_head = 0;
+        for &id in free.iter().rev() {
+            let frame = self.pool.pin(&self.disk, id, Load::Fresh)?;
+            let mut page = self.page_mut(frame, id);
+            page.guard_mut().fill(0);
+            page.set_page_type(PageType::Free);
+            page::write_u64(page.guard_mut(), HEADER_SIZE, meta.free_head);
+            meta.free_head = id;
+        }
+        meta.free_count = free.len() as u64;
+        meta.roots[SPACE_SLOT] = 0;
+        Ok(true)
+    }
+
+    /// Follow the free list and hand every page on it to `visit`.
+    pub fn walk_free_list(&self, mut visit: impl FnMut(PageId) -> Result<()>) -> Result<()> {
+        let (mut id, count) = {
+            let meta = lock(&self.meta);
+            (meta.free_head, meta.free_count)
+        };
+        for _ in 0..count {
+            let next = {
+                let page = self.read(id).map_err(|e| match e {
+                    Error::InvalidArgument(_) => {
+                        Error::Corruption(format!("the free list points at page {id}"))
+                    }
+                    e => e,
+                })?;
+                if page.page_type() != PageType::Free {
+                    return Err(Error::Corruption(format!(
+                        "the free list points at page {id}, which is not free"
+                    )));
+                }
+                page::read_u64(page.body(), 0)
+            };
+            visit(id)?;
+            id = next;
+        }
+        if id == 0 {
+            Ok(())
+        } else {
+            Err(Error::Corruption(format!(
+                "the free list is longer than the {count} pages it should have"
+            )))
+        }
     }
 }
 
@@ -696,6 +1042,7 @@ impl Pager {
         {
             self.set_meta_state(meta);
         }
+        lock(&self.space).end_batch(commit_lsn.is_some());
     }
 
     /// Pages changed by the open batch so far.
@@ -780,6 +1127,12 @@ impl PageRef<'_> {
         page::lsn(self.bytes())
     }
 
+    /// The tree that the page belongs to; 0 if the page does not say.
+    #[must_use]
+    pub fn owner(&self) -> u64 {
+        page::owner(self.bytes())
+    }
+
     #[must_use]
     pub fn body(&self) -> &[u8] {
         body_of(self.bytes())
@@ -828,6 +1181,15 @@ impl PageMut<'_> {
     #[must_use]
     pub fn lsn(&self) -> Lsn {
         page::lsn(self.bytes())
+    }
+
+    pub fn set_owner(&mut self, owner: u64) {
+        page::set_owner(self.guard_mut(), owner);
+    }
+
+    /// Become a copy of another page.
+    pub fn copy_from(&mut self, other: &PageRef<'_>) {
+        self.guard_mut().copy_from_slice(other.bytes());
     }
 
     /// Record the WAL position of the change being made to this page.

@@ -152,14 +152,9 @@ class BTreeEngine:
             owner=f"pid {os.getpid()} on {socket.gethostname()}",
             durability=config.durability,
             sync_interval=config.sync_interval,
-            encryption=None
-            if encryption is None
-            else (
-                encryption.key_provider,
-                encryption._secret(),
-                encryption.recovery_key,
-                encryption.cipher,
-            ),
+            encryption=None if encryption is None else encryption._raw(),
+            # The end of the log before a crash must reach the archive.
+            keep_log=config.wal_archive is not None,
         )
 
     @property

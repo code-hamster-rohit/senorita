@@ -24,6 +24,7 @@ fn options() -> EngineOptions {
             wal: WalOptions {
                 segment_size: 64 * 1024,
             },
+            ..StoreOptions::default()
         },
         checkpoint_wal_size: 256 * 1024,
         ..EngineOptions::default()
@@ -903,6 +904,48 @@ fn dropped_trees_stay_readable_for_older_snapshots_until_vacuum_frees_them() {
     commit(&engine, &big);
     assert!(engine.stats().page_count <= pages_with_tree + 10);
     engine.check().unwrap();
+}
+
+#[test]
+fn vacuum_fits_in_a_small_cache_and_may_stop_anywhere() {
+    // Each call changes at most half of the cache's pages, even when one chunk
+    // of versions spans more pages than the whole cache: a call that failed for
+    // that reason would fail again every time.
+    let vfs = MemVfs::new();
+    let mut options = options();
+    options.store.pager.cache_pages = 16;
+    let engine = Engine::open(Arc::new(vfs), dir(), options, true, "test", key().as_ref()).unwrap();
+    let value = |n: usize| format!("{n:0900}");
+    // A key with 300 versions under a tombstone, keys with one version each,
+    // and a dropped tree.
+    for n in 0..300 {
+        let cold = format!("cold{n:03}");
+        commit(
+            &engine,
+            &[put(1, "hot", &value(n)), put(1, &cold, &value(n))],
+        );
+    }
+    commit(&engine, &[del(1, "hot")]);
+    for n in 0..100 {
+        commit(&engine, &[put(2, &format!("k{n:03}"), &value(n))]);
+    }
+    commit(&engine, &[Op::DropTree { tree: 2 }]);
+    let want = keys(&engine, 1);
+    let mut calls = 0;
+    loop {
+        calls += 1;
+        let report = engine.vacuum(1000).unwrap();
+        // The tombstone goes last, so no older version comes back meanwhile.
+        assert_eq!(get(&engine, 1, "hot", None), None, "after {calls} calls");
+        assert_eq!(keys(&engine, 1), want, "after {calls} calls");
+        if report.finished {
+            break;
+        }
+    }
+    assert!(calls > 5, "{calls}");
+    engine.check().unwrap();
+    // One directory version, and the 300 keys with one version.
+    assert_eq!(stored_versions(&engine), 1 + 300);
 }
 
 #[test]

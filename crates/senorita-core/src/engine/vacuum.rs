@@ -5,9 +5,9 @@ use std::ops::Bound;
 use std::sync::atomic::Ordering;
 
 use super::{Engine, TreeId, dir_key, lock, parse_root, tree_number};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::mvcc::{self, Group, StoredVersion, Ts, Version, VersionedTree, garbage_from};
-use crate::pager::PageId;
+use crate::pager::{PageId, SPACE_SLOT};
 
 /// Versions examined before the deletions found so far are applied: a tree
 /// cannot change under its own iterator, so vacuum collects a chunk, applies
@@ -32,6 +32,9 @@ pub struct VacuumReport {
     pub removed: u64,
     /// Dropped trees whose pages were freed.
     pub trees_freed: u64,
+    /// Dropped trees that were given up because they are damaged. Their pages
+    /// are lost until a compaction finds them, which was started.
+    pub abandoned: u64,
     /// The pass reached the last tree: the next call starts a new one.
     pub finished: bool,
 }
@@ -61,6 +64,14 @@ impl Engine {
     /// record, and the write-ahead rule keeps its pages out of the data file
     /// until then.
     pub fn vacuum(&self, budget: usize) -> Result<VacuumReport> {
+        let report = self.vacuum_some(budget)?;
+        if report.abandoned > 0 {
+            self.start_compaction(); // needs the latch to be free
+        }
+        Ok(report)
+    }
+
+    fn vacuum_some(&self, budget: usize) -> Result<VacuumReport> {
         let _w = self.exclusive();
         // `visible_ts` is read under the registry lock, like in `snapshot()`,
         // so a snapshot being registered can never fall behind `oldest`.
@@ -84,6 +95,9 @@ impl Engine {
         for key in &work.dir_deletes {
             directory.remove(key)?;
         }
+        if work.report.abandoned > 0 {
+            self.store.pager().set_root(SPACE_SLOT, 1);
+        }
         if self.store.pager().batch_len() == 0 {
             txn.rollback(); // nothing changed: no WAL record
         } else {
@@ -98,7 +112,7 @@ impl Engine {
         let mut report = work.report;
         report.finished = next.is_none();
         *cursor = next;
-        self.maybe_checkpoint_locked()?;
+        self.checkpoint_if_due_locked();
         Ok(report)
     }
 }
@@ -121,8 +135,14 @@ struct Work<'e> {
 
 impl Work<'_> {
     fn exhausted(&self) -> bool {
-        self.report.examined >= self.budget
-            || self.engine.store.pager().batch_len() >= self.page_budget
+        self.report.examined >= self.budget || self.pages_full()
+    }
+
+    /// The transaction changed as many pages as it may. Asked before every
+    /// single removal: a chunk of them can change more pages than the cache
+    /// holds, and a call that fails for that would fail again every time.
+    fn pages_full(&self) -> bool {
+        self.engine.store.pager().batch_len() >= self.page_budget
     }
 
     /// Walk the directory from `resume`, vacuuming tree after tree until the
@@ -176,10 +196,14 @@ impl Work<'_> {
         for stored in garbage {
             if !stored.version.tombstone {
                 let root = parse_root(&directory.payload(stored.value.clone())?, tree)?;
-                if !self.drain(root)? {
-                    return Ok(Some(Cursor { tree, after: None }));
+                match self.drain(root) {
+                    Ok(true) => self.report.trees_freed += 1,
+                    Ok(false) => return Ok(Some(Cursor { tree, after: None })),
+                    // Nobody can read this tree any more, so its damage harms
+                    // nobody, but it would keep vacuum from ever finishing.
+                    Err(Error::Corruption(_)) => self.report.abandoned += 1,
+                    Err(e) => return Err(e),
                 }
-                self.report.trees_freed += 1;
             }
             // In the same transaction as the drain: a freed root page must
             // never be reachable from the directory.
@@ -195,10 +219,7 @@ impl Work<'_> {
             Some(newest) if !newest.version.tombstone => {
                 let root = parse_root(&directory.payload(newest.value)?, tree)?;
                 let stop = self.vacuum_tree(root, after)?;
-                Ok(stop.map(|after| Cursor {
-                    tree,
-                    after: Some(after),
-                }))
+                Ok(stop.map(|after| Cursor { tree, after }))
             }
             _ => Ok(None),
         }
@@ -224,11 +245,15 @@ impl Work<'_> {
                 }
                 keys.push(entry?.0);
             }
+            // Nobody can read this tree, so the call may stop after any key.
             for key in &keys {
+                if self.pages_full() {
+                    return Ok(false);
+                }
                 tree.delete(key)?;
+                self.report.examined += 1;
+                self.report.removed += 1;
             }
-            self.report.examined += keys.len() as u64;
-            self.report.removed += keys.len() as u64;
             if !more {
                 tree.destroy()?;
                 return Ok(true);
@@ -240,12 +265,16 @@ impl Work<'_> {
     }
 
     /// Delete the versions of a live tree that no snapshot can read, starting
-    /// just after the escaped key `after`. Returns the escaped key to resume
-    /// after if the budget ran out.
-    fn vacuum_tree(&mut self, root: PageId, mut after: Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+    /// just after the escaped key `after` (`None`: at the start). Returns where
+    /// to resume, in the same terms, if the budget ran out.
+    fn vacuum_tree(
+        &mut self,
+        root: PageId,
+        mut after: Option<Vec<u8>>,
+    ) -> Result<Option<Option<Vec<u8>>>> {
         let tree = self.engine.tree(root)?;
         loop {
-            let mut garbage = Vec::new();
+            let mut chunk = Vec::new();
             let mut examined = 0usize;
             let mut more = false;
             let from = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
@@ -256,23 +285,32 @@ impl Work<'_> {
                     &versions.iter().map(|v| v.version).collect::<Vec<_>>(),
                     self.oldest,
                 );
-                garbage.extend(versions.into_iter().skip(cut).map(|v| v.key));
-                after = Some(escaped);
+                // Oldest first. Until the newest of them goes, it hides the
+                // others from every snapshot, so the call may stop after any
+                // of them; a tombstone that went first would bring them back.
+                let garbage = versions.into_iter().skip(cut).rev().map(|v| v.key);
+                chunk.push((escaped, garbage.collect::<Vec<_>>()));
                 if examined >= CHUNK {
                     more = true;
                     break;
                 }
             }
-            for key in &garbage {
-                tree.remove(key)?;
-            }
             self.report.examined += examined as u64;
-            self.report.removed += garbage.len() as u64;
+            for (escaped, garbage) in chunk {
+                for key in &garbage {
+                    if self.pages_full() {
+                        return Ok(Some(after)); // this key again
+                    }
+                    tree.remove(key)?;
+                    self.report.removed += 1;
+                }
+                after = Some(escaped);
+            }
             if !more {
                 return Ok(None);
             }
             if self.exhausted() {
-                return Ok(after);
+                return Ok(Some(after));
             }
         }
     }

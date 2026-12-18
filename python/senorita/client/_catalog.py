@@ -8,6 +8,8 @@ Keys (tuple encodings, so they sort like tuples)::
     ("db", <db>)              -> {"name", "created"}
     ("coll", <db>, <coll>)    -> {"name", "tree", "created", "options", "indexes"}
     ("meta", "next_tree")     -> {"value"}
+    ("meta", "backup")        -> {"time", "history", "to", "ids"}: the last backup
+    ("migration", <db>, <n>)  -> {"version", "name", "applied"}
 """
 
 from __future__ import annotations
@@ -21,6 +23,8 @@ from ..storage import Snapshot, TreeId, WriteBatch
 
 CATALOG_TREE: TreeId = 0
 _NEXT_TREE_KEY = tuple_key("meta", "next_tree")
+_BACKUP_KEY = tuple_key("meta", "backup")
+_BACKUPS_KEPT = 100
 _PREFIX_END = b"\xff"  # greater than every type tag, so prefix + 0xff bounds a prefix scan
 
 
@@ -87,8 +91,43 @@ def drop_db(view: Snapshot, batch: WriteBatch, db: str) -> bool:
         for index in meta.get("indexes", []):
             batch.drop_tree(index["tree"])
         delete_coll(batch, db, meta["name"])
+    for migration in list_migrations(view, db):
+        delete_migration(batch, db, migration["version"])
     delete_db(batch, db)
     return True
+
+
+def list_migrations(view: Snapshot, db: str) -> list[dict[str, Any]]:
+    """What was applied to a database, by version."""
+    return _scan_prefix(view, tuple_key("migration", db))
+
+
+def put_migration(
+    batch: WriteBatch, db: str, version: int, name: str, applied: _dt.datetime | None = None
+) -> None:
+    meta = {"version": version, "name": name, "applied": applied or _now()}
+    batch.put(CATALOG_TREE, tuple_key("migration", db, version), _encode(meta))
+
+
+def delete_migration(batch: WriteBatch, db: str, version: int) -> None:
+    batch.delete(CATALOG_TREE, tuple_key("migration", db, version))
+
+
+def last_backup(view: Snapshot) -> dict[str, Any] | None:
+    """What the cluster remembers of its backups: the ``time`` of the last one,
+    its ``history``, where its log ends (``to``), and the ``ids`` of that one
+    and those before it."""
+    raw = view.get(CATALOG_TREE, _BACKUP_KEY)
+    return None if raw is None else decode_record(raw)
+
+
+def put_backup(
+    view: Snapshot, batch: WriteBatch, id: str, time: _dt.datetime, history: str, to: int
+) -> None:
+    last = last_backup(view)
+    ids = [*([] if last is None else last["ids"]), id][-_BACKUPS_KEPT:]
+    meta = {"time": time, "history": history, "to": to, "ids": ids}
+    batch.put(CATALOG_TREE, _BACKUP_KEY, _encode(meta))
 
 
 def allocate_tree(view: Snapshot, batch: WriteBatch) -> TreeId:

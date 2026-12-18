@@ -23,6 +23,7 @@ fn options() -> StoreOptions {
         wal: WalOptions {
             segment_size: 64 * 1024,
         },
+        ..StoreOptions::default()
     }
 }
 

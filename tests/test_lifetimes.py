@@ -13,7 +13,7 @@ import pytest
 
 import senorita
 from senorita import F, TransactionExpired
-from senorita.client.cluster import _Lease
+from senorita.client._maintenance import Lease
 from senorita.config import Config
 
 from .conftest import DISK_CONFIG
@@ -177,7 +177,7 @@ def test_cursors_being_read_stay_open(engine: str, tmp_path: Path) -> None:
 
 def test_lease_rules() -> None:
     config = Config(max_txn_duration=60, cursor_idle_timeout=600)
-    operation, transaction, cursor = _Lease("operation"), _Lease("transaction"), _Lease("cursor")
+    operation, transaction, cursor = Lease("operation"), Lease("transaction"), Lease("cursor")
     start = cursor.taken
     # A single operation's snapshot ends with the call: it never expires.
     assert operation.tick(operation.taken + 10**6, config) is None
@@ -212,7 +212,7 @@ def test_vacuum_runs_in_the_background(tmp_path: Path) -> None:
             coll.update_one({"_id": 1}, {"$inc": {"n": 1}})
         # A complete pass after the last commit leaves nothing for an
         # explicit vacuum to remove.
-        wait_for(lambda: cluster._vacuumed_at == cluster._commits)
+        wait_for(lambda: cluster._maintenance.vacuumed_at == cluster._commits)
         core = cluster._engine._core  # type: ignore[attr-defined]
         removed = 0
         while True:

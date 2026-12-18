@@ -206,6 +206,22 @@ impl VersionedTree {
         })
     }
 
+    /// [`VersionedTree::create`], for the tree that its pages will name as
+    /// their `owner` ([`BTree::create_owned`]).
+    pub fn create_owned(pager: Arc<Pager>, owner: u64) -> Result<Self> {
+        Ok(Self {
+            tree: BTree::create_owned(pager, owner)?,
+        })
+    }
+
+    /// Pages written from now on say that they belong to `owner`.
+    #[must_use]
+    pub fn with_owner(self, owner: u64) -> Self {
+        Self {
+            tree: self.tree.with_owner(owner),
+        }
+    }
+
     #[must_use]
     pub fn root(&self) -> PageId {
         self.tree.root()

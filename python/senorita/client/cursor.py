@@ -9,7 +9,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
 from ..errors import InvalidOperation, TransactionExpired, ValidationError, types_of
-from ..query import compile_projection, compile_sort, filter_spec, normalize_sort
+from ..query import Predicate, compile_projection, compile_sort, filter_spec, normalize_sort
 from ..query.limits import Budget
 from . import _indexes, _paging
 from ._planner import (
@@ -65,9 +65,27 @@ class Results:
         self._iter: Generator[dict[str, Any]] | None = None
         self._closed = False
         self._paused = 0.0  # when the reader got the last record
+        self._waiting = False  # the reader has it, and the clock stands still
+
+    #: The operation that the metrics count it as.
+    _kind = "find"
 
     def _execute(self) -> Generator[dict[str, Any]]:
         raise NotImplementedError
+
+    def _details(self) -> dict[str, Any]:
+        """What the log of slow operations shows besides the plan."""
+        raise NotImplementedError
+
+    def _finished(self, error: Exception | None) -> None:
+        """The generator ended, or was closed: measure the whole operation."""
+        if self._part:
+            return
+        end = self._paused if self._waiting else monotonic()
+        took = int((end - self._budget.began) * 1e9)
+        self._cluster._metrics.finish(
+            self._kind, took, error, self._collection, self._budget, self._details()
+        )
 
     def _resume(self) -> Iterator[dict[str, Any]]:
         """The generator. The clock starts, or goes on from ``_pause()``."""
@@ -78,11 +96,18 @@ class Results:
                 self._budget.start()
             self._iter = self._execute()
         elif not self._part:
-            self._budget.deadline += monotonic() - self._paused
+            self._go_on()
         return self._iter
+
+    def _go_on(self) -> None:
+        pause = monotonic() - self._paused
+        self._budget.deadline += pause
+        self._budget.began += pause
+        self._waiting = False
 
     def _pause(self) -> None:
         self._paused = monotonic()
+        self._waiting = True
 
     def __iter__(self) -> Self:
         return self
@@ -95,8 +120,14 @@ class Results:
         if records is None:
             record = next(self._resume())
         else:
-            self._budget.deadline += monotonic() - self._paused  # as _resume() does
+            # As _go_on() does, without another call for every record.
+            budget = self._budget
+            pause = monotonic() - self._paused
+            budget.deadline += pause
+            budget.began += pause
+            self._waiting = False
             record = next(records)
+        self._waiting = True
         self._paused = monotonic()
         return record
 
@@ -152,6 +183,7 @@ class Cursor(Results):
         # Both come from the filter as it is now: a dict that the caller
         # changes before the query runs must not change half of the query.
         spec = None if filter is None else filter_spec(filter)
+        self._filter = spec
         self._pred = collection._compile_filter(spec)
         self._bounds = extract_bounds(spec, collection._naive)
         self._project = compile_projection(projection)
@@ -244,14 +276,14 @@ class Cursor(Results):
             planned = self._plan(snapshot)
             if planned is None:
                 return Explain("EOF", None, {}, False, False)  # the collection does not exist
-            plan, tree = planned
+            plan, tree, pred = planned
             order = self._order()
             stats = explain_of(plan, order)
             for _ in execute(
                 snapshot,
                 tree,
                 plan,
-                self._pred,
+                pred,
                 order,
                 self._skip,
                 self._limit,
@@ -262,14 +294,30 @@ class Cursor(Results):
                 pass
             return stats
 
-    def _plan(self, snapshot: Any) -> tuple[Plan, int] | None:
+    def _plan(self, snapshot: Any) -> tuple[Plan, int, Predicate] | None:
         meta = self._collection._meta(snapshot)
         if meta is None:
             return None
-        plan = plan_query(self._bounds, _indexes.specs_of(meta), self._order(), self._hint)
-        return plan, int(meta["tree"])
+        specs = _indexes.specs_of(meta)
+        plan = plan_query(self._bounds, specs, self._order(), self._hint)
+        return plan, int(meta["tree"]), self._collection._live(self._pred, specs)
+
+    def _details(self) -> dict[str, Any]:
+        order = self._order()
+        sort = None if order is None else {".".join(parts): way for parts, way in order}
+        return {"filter": self._filter, "sort": sort}
 
     def _execute(self) -> Generator[dict[str, Any]]:
+        error = None
+        try:
+            yield from self._run()
+        except Exception as exc:
+            error = exc
+            raise
+        finally:
+            self._finished(error)
+
+    def _run(self) -> Generator[dict[str, Any]]:
         # The snapshot is released when the iteration ends, the cursor is
         # closed, or the generator is garbage-collected.
         ctx = self._collection._ctx
@@ -282,7 +330,7 @@ class Cursor(Results):
             planned = self._plan(snapshot)
             if planned is None:
                 return
-            plan, tree = planned
+            plan, tree, pred = planned
             order = self._order()
             position_key = compile_sort(order) if order is not None else None
             project = self._project
@@ -290,7 +338,7 @@ class Cursor(Results):
                 snapshot,
                 tree,
                 plan,
-                self._pred,
+                pred,
                 order,
                 self._skip,
                 self._limit,

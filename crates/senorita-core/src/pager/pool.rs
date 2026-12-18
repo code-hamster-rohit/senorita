@@ -28,6 +28,17 @@ use crate::error::{Error, Result};
 const NO_PAGE: u64 = u64::MAX;
 const MAX_FREQ: u8 = 3;
 
+/// Frames that the search for a victim passes over, besides pinned ones.
+#[derive(Clone, Copy)]
+enum Skip {
+    Nothing,
+    /// Dirty frames whose page would need a WAL sync before it is written:
+    /// those changed at this LSN or later.
+    NeedsSync(Lsn),
+    /// Every dirty frame.
+    Dirty,
+}
+
 pub(crate) struct Frame {
     pub(crate) data: RwLock<Box<[u8]>>,
     page: AtomicU64,
@@ -143,25 +154,9 @@ impl Pool {
         }
         self.counters.misses.fetch_add(1, Ordering::Relaxed);
 
-        let index = self.victim(&mut st, disk)?;
+        let index = self.vacate(&mut st, disk)?;
         let frame = &self.frames[index];
         let mut data = frame.data.write().unwrap_or_else(PoisonError::into_inner);
-
-        let old = frame.page.load(Ordering::Acquire);
-        if old != NO_PAGE {
-            if frame.dirty.load(Ordering::Acquire) {
-                if let Err(e) = disk.write_page(old, &mut data) {
-                    drop(data);
-                    st.main.push_back(index); // keep the dirty page cached
-                    return Err(e);
-                }
-                frame.dirty.store(false, Ordering::Release);
-                self.counters.writes.fetch_add(1, Ordering::Relaxed);
-            }
-            st.map.remove(&old);
-            self.counters.evictions.fetch_add(1, Ordering::Relaxed);
-        }
-
         let loaded = match load {
             Load::FromDisk => disk.read_page(id, &mut data),
             Load::Fresh => {
@@ -199,6 +194,42 @@ impl Pool {
         self.frames[index].pins.fetch_sub(1, Ordering::AcqRel);
     }
 
+    /// Empty a frame for another page: choose one and write its page back if
+    /// it changed.
+    fn vacate(&self, st: &mut State, disk: &Disk) -> Result<usize> {
+        let index = self.victim(st, disk)?;
+        let Err(e) = self.write_out(st, disk, index) else {
+            return Ok(index);
+        };
+        // Most likely the disk is full. The changed page stays, and one that
+        // did not change goes instead: reading must go on working.
+        st.main.push_back(index);
+        let Ok(index) = self.search(st, Skip::Dirty) else {
+            return Err(e);
+        };
+        self.write_out(st, disk, index)?;
+        Ok(index)
+    }
+
+    /// Write the frame's page back if it changed, and let go of it.
+    fn write_out(&self, st: &mut State, disk: &Disk, index: usize) -> Result<()> {
+        let frame = &self.frames[index];
+        let old = frame.page.load(Ordering::Acquire);
+        if old == NO_PAGE {
+            return Ok(());
+        }
+        let mut data = frame.data.write().unwrap_or_else(PoisonError::into_inner);
+        if frame.dirty.load(Ordering::Acquire) {
+            disk.write_page(old, &mut data)?;
+            frame.dirty.store(false, Ordering::Release);
+            self.counters.writes.fetch_add(1, Ordering::Relaxed);
+        }
+        frame.page.store(NO_PAGE, Ordering::Release);
+        st.map.remove(&old);
+        self.counters.evictions.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Choose an unpinned frame to reuse, removing it from the queues. First
     /// without frames that would need a WAL sync to be written back; then,
     /// if no other frame can go, with them.
@@ -208,19 +239,23 @@ impl Pool {
         }
         let durable = disk.durable_lsn();
         if durable == Lsn::MAX {
-            return self.search(st, durable);
+            return self.search(st, Skip::Nothing);
         }
-        self.search(st, durable)
-            .or_else(|_| self.search(st, Lsn::MAX))
+        self.search(st, Skip::NeedsSync(durable))
+            .or_else(|_| self.search(st, Skip::Nothing))
     }
 
-    /// Whether writing the frame back would have to wait for a WAL sync: it
-    /// is dirty and its page LSN is not durable yet. A frame being written
-    /// right now (by a flush) counts as busy.
-    fn needs_sync(frame: &Frame, durable: Lsn) -> bool {
-        if durable == Lsn::MAX || !frame.dirty.load(Ordering::Acquire) {
+    /// Whether to pass over the frame. One being written right now (by a
+    /// flush) counts as busy.
+    fn passes_over(frame: &Frame, skip: Skip) -> bool {
+        if !frame.dirty.load(Ordering::Acquire) {
             return false;
         }
+        let durable = match skip {
+            Skip::Nothing => return false,
+            Skip::Dirty => return true,
+            Skip::NeedsSync(durable) => durable,
+        };
         match frame.data.try_read() {
             Ok(data) => page::lsn(&data) >= durable,
             Err(TryLockError::Poisoned(e)) => page::lsn(&e.into_inner()) >= durable,
@@ -228,10 +263,9 @@ impl Pool {
         }
     }
 
-    /// The S3-FIFO search for a victim among the queues. Frames that
-    /// [`Self::needs_sync`] given `durable` are passed over like pinned ones
-    /// (`Lsn::MAX` passes over none).
-    fn search(&self, st: &mut State, durable: Lsn) -> Result<usize> {
+    /// The S3-FIFO search for a victim among the queues. Frames that `skip`
+    /// describes are passed over like pinned ones.
+    fn search(&self, st: &mut State, skip: Skip) -> Result<usize> {
         // Each frame can be passed over a few times (pinned, or frequency to
         // burn down); beyond that, every frame must be pinned.
         let mut budget = self.frames.len() * (usize::from(MAX_FREQ) + 2) * 2;
@@ -262,9 +296,10 @@ impl Pool {
                 } else if frame.freq.load(Ordering::Relaxed) > 0 {
                     frame.freq.store(0, Ordering::Relaxed);
                     st.main.push_back(index); // accessed again: promote
-                } else if Self::needs_sync(frame, durable) {
-                    // Just written by a commit, and it cannot go before the
-                    // log is synced: keep it, in main, like a pinned frame.
+                } else if Self::passes_over(frame, skip) {
+                    // Just written by a commit, for example, and it cannot go
+                    // before the log is synced: keep it, in main, like a
+                    // pinned frame.
                     // (Requeuing it here could cycle through a small queue
                     // full of such frames and never look at main.)
                     st.main.push_back(index);
@@ -294,7 +329,7 @@ impl Pool {
                     main_pinned_run = 0;
                     frame.freq.store(freq - 1, Ordering::Relaxed);
                     st.main.push_back(index);
-                } else if Self::needs_sync(frame, durable) {
+                } else if Self::passes_over(frame, skip) {
                     main_pinned_run += 1; // as good as pinned, for now
                     st.main.push_back(index);
                 } else {
@@ -302,6 +337,30 @@ impl Pool {
                 }
             }
         }
+    }
+
+    /// Drop the pages from `first` on without writing them: they are not
+    /// part of the file any more.
+    pub(crate) fn forget_from(&self, first: PageId) {
+        let mut st = lock(&self.state);
+        st.map.retain(|&id, index| {
+            let frame = &self.frames[*index];
+            if id < first || frame.pins.load(Ordering::Acquire) > 0 {
+                return true;
+            }
+            // Its place in the queues stays: an empty frame is a fine victim.
+            frame.page.store(NO_PAGE, Ordering::Release);
+            frame.dirty.store(false, Ordering::Release);
+            false
+        });
+    }
+
+    /// Pin the frame that holds page `id`, if one does.
+    pub(crate) fn pin_cached(&self, id: PageId) -> Option<usize> {
+        let st = lock(&self.state);
+        let index = *st.map.get(&id)?;
+        self.frames[index].pins.fetch_add(1, Ordering::AcqRel);
+        Some(index)
     }
 
     /// Frames that currently hold dirty pages.

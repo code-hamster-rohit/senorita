@@ -124,11 +124,12 @@ def test_time_is_checked_after_the_last_record_was_read(numbers: senorita.Collec
     class Late:
         """Its time is up once the group's 300 records were read."""
 
-        timeout, memory = 60, 2**30
+        timeout, memory, began, stats = 60, 2**30, 0.0, None
         looks = 0
 
         def start(self) -> None:
             real()
+            self.began = budget.began
 
         @property
         def deadline(self) -> float:

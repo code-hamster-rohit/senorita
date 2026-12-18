@@ -48,6 +48,36 @@ def test_encryption_settings(tmp_path: Path) -> None:
         assert "a passphrase" not in str(caught.value)  # it may be a real one
 
 
+def test_settings_for_operations(tmp_path: Path) -> None:
+    cfg = Config()
+    assert (cfg.checkpoint_interval, cfg.scrub_interval) == (300, 7 * 86400)
+    assert (cfg.min_free_space, cfg.wal_archive) == (256 * 2**20, None)
+    assert (cfg.slow_query_threshold, cfg.redact_literals) == (0.1, True)
+    toml = tmp_path / "senorita.toml"
+    toml.write_text(
+        '[storage]\nmin_free_space = "1GiB"\nscrub_interval = "30d"\n'
+        '[durability]\ncheckpoint_interval = "1m"\n'
+        '[backup]\nwal_archive = "D:/archive"\n'
+        '[observability]\nslow_query_threshold = "250ms"\nredact_literals = false\n',
+        encoding="utf-8",
+    )
+    cfg = Config.load(toml)
+    assert (cfg.min_free_space, cfg.scrub_interval) == (2**30, 30 * 86400)
+    assert (cfg.checkpoint_interval, cfg.wal_archive) == (60, "D:/archive")
+    assert (cfg.slow_query_threshold, cfg.redact_literals) == (0.25, False)
+    assert Config.load(toml, env={"SENORITA_BACKUP__WAL_ARCHIVE": ""}).wal_archive is None
+    wrong: list[dict[str, object]] = [
+        {"redact_literals": "no"},
+        {"wal_archive": Path("archive")},
+        {"scrub_interval": 0},
+        {"min_free_space": -1},
+        {"checkpoint_interval": "often"},
+    ]
+    for bad in wrong:
+        with pytest.raises(ConfigurationError):
+            Config().with_overrides(**bad)
+
+
 def test_planned_engine_gives_a_clear_error() -> None:
     with pytest.raises(ConfigurationError, match="M8"):
         Config(engine="lsm")
@@ -89,7 +119,7 @@ def test_precedence_code_over_env_over_file(tmp_path: Path) -> None:
 
 def test_future_options_warn_but_load(tmp_path: Path) -> None:
     toml = tmp_path / "senorita.toml"
-    toml.write_text('[durability]\ncheckpoint_interval = "60s"\n', encoding="utf-8")
+    toml.write_text("[server]\nport = 7700\n", encoding="utf-8")
     with pytest.warns(UserWarning, match="not supported"):
         cfg = Config.load(toml)
     assert cfg == Config()

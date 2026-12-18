@@ -33,6 +33,7 @@ fn options() -> EngineOptions {
             wal: WalOptions {
                 segment_size: 64 * 1024,
             },
+            ..StoreOptions::default()
         },
         checkpoint_wal_size: 256 * 1024,
         ..EngineOptions::default()
@@ -532,9 +533,6 @@ fn a_crash_while_creating_can_be_tried_again() {
         created += u32::from(open(&vfs, Some(&key)).is_ok());
         vfs.set_faults(Faults::default());
         vfs.crash(Crash::Random(u64::from(stop)));
-        if vfs.exists(&data_file()).unwrap() {
-            continue; // a half-made data file is no different with a key
-        }
         let engine = open(&vfs, Some(&key)).unwrap();
         put(&engine, 1).unwrap();
         drop(engine);

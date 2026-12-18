@@ -30,7 +30,7 @@ fn recover_all(vfs: &MemVfs, from: Lsn) -> (Wal, WalRecovery, Vec<Record>) {
     let mut records = Vec::new();
     let (wal, report) = Wal::recover(Arc::new(vfs.clone()), dir(), small(), from, ring(), |r| {
         records.push(r);
-        Ok(())
+        Ok(Replay::Continue)
     })
     .unwrap();
     (wal, report, records)
@@ -142,8 +142,10 @@ fn damage_before_a_newer_segment_is_corruption() {
     let file = vfs.open(&segment_path(dir(), 0), OpenMode::Open).unwrap();
     file.write_all_at(&[0xEE; 4], SEGMENT_HEADER as u64 + 200)
         .unwrap();
-    let err =
-        Wal::recover(Arc::new(vfs.clone()), dir(), small(), 0, ring(), |_| Ok(())).unwrap_err();
+    let err = Wal::recover(Arc::new(vfs.clone()), dir(), small(), 0, ring(), |_| {
+        Ok(Replay::Continue)
+    })
+    .unwrap_err();
     assert!(
         matches!(&err, Error::Corruption(m) if m.contains("newer segments")),
         "{err}"
@@ -180,7 +182,9 @@ fn a_record_changed_on_purpose_is_corruption() {
         drop(wal);
         tamper(&vfs, at);
         // Never taken for the torn end of the log, which is cut off silently.
-        let opened = Wal::recover(Arc::new(vfs), dir(), small(), 0, ring(), |_| Ok(()));
+        let opened = Wal::recover(Arc::new(vfs), dir(), small(), 0, ring(), |_| {
+            Ok(Replay::Continue)
+        });
         let err = opened.unwrap_err();
         assert!(matches!(&err, Error::Corruption(_)), "byte {at}: {err}");
     }
@@ -192,14 +196,9 @@ fn missing_segments_are_corruption() {
     let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 1000, ring()).unwrap();
     wal.commit(KIND_COMMIT, b"x").unwrap();
     drop(wal);
-    let err = Wal::recover(
-        Arc::new(vfs.clone()),
-        dir(),
-        small(),
-        10,
-        ring(),
-        |_| Ok(()),
-    )
+    let err = Wal::recover(Arc::new(vfs.clone()), dir(), small(), 10, ring(), |_| {
+        Ok(Replay::Continue)
+    })
     .unwrap_err();
     assert!(
         matches!(&err, Error::Corruption(m) if m.contains("missing")),

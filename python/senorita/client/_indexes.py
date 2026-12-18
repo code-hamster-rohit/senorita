@@ -25,6 +25,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from ..codec import decode_record
 from ..errors import DuplicateKeyError, ValidationError, shown
 from ..keys import encode_key, invert
 from ..query.paths import resolve, split_path
@@ -56,6 +57,8 @@ class IndexSpec:
     tree: TreeId
     state: str = "ready"  # "building" while the index is filled from existing records
     multikey: bool = False
+    #: Records expire this many seconds after the date in the field (see ``_ttl``).
+    expire_after: float | None = None
 
     @property
     def ready(self) -> bool:
@@ -69,7 +72,11 @@ class IndexSpec:
             "tree": self.tree,
             "state": self.state,
             "multikey": self.multikey,
+            **self._expiry(),
         }
+
+    def _expiry(self) -> dict[str, float]:
+        return {} if self.expire_after is None else {"expire_after": self.expire_after}
 
     @classmethod
     def from_meta(cls, meta: Mapping[str, Any]) -> IndexSpec:
@@ -80,6 +87,7 @@ class IndexSpec:
             tree=int(meta["tree"]),
             state=str(meta.get("state", "ready")),
             multikey=bool(meta.get("multikey", False)),
+            expire_after=meta.get("expire_after"),
         )
 
     def describe(self) -> dict[str, Any]:
@@ -89,6 +97,7 @@ class IndexSpec:
             "key": list(self.fields),
             "unique": self.unique,
             "multikey": self.multikey,
+            **self._expiry(),
         }
 
 
@@ -192,10 +201,39 @@ class IndexWriter:
         self._specs = specs
         self._overlay: dict[TreeId, dict[bytes, bytes | None]] = {}
         self.became_multikey: set[str] = set()
+        self._primary: TreeId | None = None
+        self._expired: Callable[[Mapping[str, Any]], bool] | None = None
 
     @property
     def active(self) -> bool:
         return bool(self._specs)
+
+    @property
+    def specs(self) -> list[IndexSpec]:
+        return self._specs
+
+    def make_way(self, primary: TreeId, expired: Callable[[Mapping[str, Any]], bool]) -> None:
+        """Records in the tree ``primary`` can expire: those that did are in
+        nobody's way, and go when somebody needs their unique value."""
+        self._primary = primary
+        self._expired = expired
+
+    def expired(self, doc: Mapping[str, Any]) -> bool:
+        return self._expired is not None and self._expired(doc)
+
+    def _evict(self, holder: bytes) -> bool:
+        """Delete the record with the primary key ``holder``, if it is expired."""
+        if self._primary is None:
+            return False
+        raw = self._view.get(self._primary, holder)
+        if raw is None:
+            return False
+        doc = decode_record(raw)
+        if not self.expired(doc):
+            return False
+        self._batch.delete(self._primary, holder)
+        self.change(holder, doc, None)
+        return True
 
     def _get(self, tree: TreeId, key: bytes) -> bytes | None:
         pending = self._overlay.get(tree, {})
@@ -225,7 +263,7 @@ class IndexWriter:
             for key in sorted(new_keys - old_keys):
                 if spec.unique:
                     holder = self._get(spec.tree, key)
-                    if holder is not None and holder != pk:
+                    if holder is not None and holder != pk and not self._evict(holder):
                         assert new is not None
                         values = _display(spec, new)
                         raise DuplicateKeyError(

@@ -8,17 +8,23 @@
 use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use senorita_core::Error;
 use senorita_core::crypto::{Cipher, Cost, KeySource, Secret, Zeroizing};
-use senorita_core::engine::{Durability, Engine, EngineOptions, KeyOptions, KeyRange, Op, Reader};
+use senorita_core::engine::{
+    ArchiveStart, Durability, Engine, EngineOptions, KeyOptions, KeyRange, Op, Reader, Trouble, hex,
+};
+use senorita_core::metrics::{Histogram, Summary};
 use senorita_core::pager::PagerOptions;
+use senorita_core::restore::{Plan, Until};
+use senorita_core::salvage::Salvage;
 use senorita_core::store::StoreOptions;
-use senorita_core::vfs::OsVfs;
+use senorita_core::vfs::{OsVfs, Vfs};
 use senorita_core::wal::WalOptions;
 
 /// Inputs at least this large are checksummed with the GIL released, so other
@@ -166,6 +172,15 @@ fn to_py(e: Error) -> PyErr {
     senorita_error(class, message)
 }
 
+/// Raise `e`. The engine remembers damage, because the cluster goes read-only
+/// over it.
+fn raise(engine: &Engine, e: Error) -> PyErr {
+    if matches!(e, Error::Corruption(_)) {
+        engine.report_damage(&e.to_string());
+    }
+    to_py(e)
+}
+
 fn closed_error() -> PyErr {
     senorita_error("InvalidOperation", "storage engine is closed".to_string())
 }
@@ -261,6 +276,33 @@ fn parse_cipher(name: &str) -> PyResult<Cipher> {
 /// (provider, secret, recovery key, cipher).
 type RawKey = (String, Option<Vec<u8>>, Option<String>, String);
 
+fn key_options((provider, secret, recovery, cipher): RawKey) -> PyResult<KeyOptions> {
+    let secret = secret.map(Zeroizing::new);
+    Ok(KeyOptions {
+        source: key_source(&provider, secret.as_ref().map(|s| s.as_slice()))?,
+        recovery: recovery.map(Zeroizing::new),
+        cipher: parse_cipher(&cipher)?,
+    })
+}
+
+/// A latency summary, in seconds.
+fn summary_dict<'py>(py: Python<'py>, s: &Summary) -> PyResult<Bound<'py, PyDict>> {
+    let seconds = |ns: u64| ns as f64 / 1e9;
+    let out = PyDict::new(py);
+    out.set_item("count", s.count)?;
+    out.set_item("sum", seconds(s.sum))?;
+    out.set_item("max", seconds(s.max))?;
+    for (name, value) in [
+        ("p50", s.p50),
+        ("p95", s.p95),
+        ("p99", s.p99),
+        ("p999", s.p999),
+    ] {
+        out.set_item(name, seconds(value))?;
+    }
+    Ok(out)
+}
+
 fn small_limit(limit: Option<usize>) -> bool {
     limit.is_some_and(|n| n <= SMALL_READ)
 }
@@ -278,7 +320,7 @@ impl PyEngine {
     #[new]
     #[pyo3(signature = (
         path, *, create, page_size, cache_pages, wal_segment_size, checkpoint_wal_size, owner,
-        durability = "group", sync_interval = 0.1, encryption = None,
+        durability = "group", sync_interval = 0.1, encryption = None, keep_log = false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -293,6 +335,7 @@ impl PyEngine {
         durability: &str,
         sync_interval: f64,
         encryption: Option<RawKey>,
+        keep_log: bool,
     ) -> PyResult<Self> {
         let durability = parse_durability(durability)?;
         let sync_interval = std::time::Duration::try_from_secs_f64(sync_interval)
@@ -312,21 +355,14 @@ impl PyEngine {
                 wal: WalOptions {
                     segment_size: wal_segment_size,
                 },
+                keep_log,
             },
             checkpoint_wal_size,
             durability,
             sync_interval,
+            ..EngineOptions::default()
         };
-        let key = encryption
-            .map(|(provider, secret, recovery, cipher)| {
-                let secret = secret.map(Zeroizing::new);
-                PyResult::Ok(KeyOptions {
-                    source: key_source(&provider, secret.as_ref().map(|s| s.as_slice()))?,
-                    recovery: recovery.map(Zeroizing::new),
-                    cipher: parse_cipher(&cipher)?,
-                })
-            })
-            .transpose()?;
+        let key = encryption.map(key_options).transpose()?;
         let engine = py
             .detach(|| {
                 let vfs = Arc::new(OsVfs::new());
@@ -358,7 +394,8 @@ impl PyEngine {
         ts: Option<u64>,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let engine = self.engine()?;
-        let value = read(py, &engine, true, |r| r.get(tree, key, ts)).map_err(to_py)?;
+        let value =
+            read(py, &engine, true, |r| r.get(tree, key, ts)).map_err(|e| raise(&engine, e))?;
         Ok(value.map(|v| PyBytes::new(py, &v)))
     }
 
@@ -379,7 +416,7 @@ impl PyEngine {
         let rows = read(py, &engine, small_limit(limit), |r| {
             r.scan(tree, lo, hi, reverse, limit, ts)
         })
-        .map_err(to_py)?;
+        .map_err(|e| raise(&engine, e))?;
         bytes_list(py, rows)
     }
 
@@ -402,7 +439,7 @@ impl PyEngine {
         let (rows, more) = read(py, &engine, limit <= SMALL_READ, |r| {
             r.chunk(tree, lo, hi, reverse, limit, max_bytes, ts)
         })
-        .map_err(to_py)?;
+        .map_err(|e| raise(&engine, e))?;
         Ok((bytes_list(py, rows)?, more))
     }
 
@@ -424,7 +461,7 @@ impl PyEngine {
         let values = read(py, &engine, small, |r| {
             r.get_many(tree, &keys, max_bytes, ts)
         })
-        .map_err(to_py)?;
+        .map_err(|e| raise(&engine, e))?;
         Ok(values
             .into_iter()
             .map(|v| v.map(|v| PyBytes::new(py, &v)))
@@ -450,14 +487,15 @@ impl PyEngine {
         let (rows, examined) = read(py, &engine, small_limit(limit), |r| {
             r.index_fetch(index, primary, &ranges, reverse, dedupe, limit, ts)
         })
-        .map_err(to_py)?;
+        .map_err(|e| raise(&engine, e))?;
         Ok((bytes_list(py, rows)?, examined))
     }
 
     #[pyo3(signature = (tree, ts = None))]
     fn count(&self, py: Python<'_>, tree: u64, ts: Option<u64>) -> PyResult<u64> {
         let engine = self.engine()?;
-        py.detach(|| engine.count(tree, ts)).map_err(to_py)
+        py.detach(|| engine.count(tree, ts))
+            .map_err(|e| raise(&engine, e))
     }
 
     /// Part of `count`: the keys from `start` on, until about `budget`
@@ -478,7 +516,7 @@ impl PyEngine {
                 let reader = engine.next_reader();
                 reader.count_from(tree, start, budget, ts)
             })
-            .map_err(to_py)?;
+            .map_err(|e| raise(&engine, e))?;
         Ok((count, next.map(|key| PyBytes::new(py, &key))))
     }
 
@@ -528,7 +566,7 @@ impl PyEngine {
             Some(durability) => engine.commit_with(&ops, read_ts, durability),
             None => engine.commit(&ops, read_ts),
         })
-        .map_err(to_py)
+        .map_err(|e| raise(&engine, e))
     }
 
     /// Remove versions no snapshot can read, looking at about `budget` of
@@ -536,7 +574,9 @@ impl PyEngine {
     #[pyo3(signature = (budget = 10_000))]
     fn vacuum<'py>(&self, py: Python<'py>, budget: usize) -> PyResult<Bound<'py, PyDict>> {
         let engine = self.engine()?;
-        let report = py.detach(|| engine.vacuum(budget)).map_err(to_py)?;
+        let report = py
+            .detach(|| engine.vacuum(budget))
+            .map_err(|e| raise(&engine, e))?;
         let out = PyDict::new(py);
         out.set_item("examined", report.examined)?;
         out.set_item("removed", report.removed)?;
@@ -547,7 +587,8 @@ impl PyEngine {
 
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
         let engine = self.engine()?;
-        py.detach(|| engine.checkpoint()).map_err(to_py)
+        py.detach(|| engine.checkpoint())
+            .map_err(|e| raise(&engine, e))
     }
 
     /// How the cluster is encrypted, or None if it is not.
@@ -577,13 +618,16 @@ impl PyEngine {
         secret: Option<&[u8]>,
     ) -> PyResult<()> {
         let (engine, source) = (self.engine()?, key_source(provider, secret)?);
-        py.detach(|| engine.set_key_source(&source)).map_err(to_py)
+        py.detach(|| engine.set_key_source(&source))
+            .map_err(|e| raise(&engine, e))
     }
 
     /// A new recovery key, as text.
     fn create_recovery_key(&self, py: Python<'_>) -> PyResult<String> {
         let engine = self.engine()?;
-        let key = py.detach(|| engine.create_recovery_key()).map_err(to_py)?;
+        let key = py
+            .detach(|| engine.create_recovery_key())
+            .map_err(|e| raise(&engine, e))?;
         Ok(key.to_string())
     }
 
@@ -597,13 +641,16 @@ impl PyEngine {
     ) -> PyResult<Option<String>> {
         let (engine, source) = (self.engine()?, key_source(provider, secret)?);
         let key = py.detach(|| engine.rotate_master_key(&source));
-        Ok(key.map_err(to_py)?.map(|key| key.to_string()))
+        Ok(key
+            .map_err(|e| raise(&engine, e))?
+            .map(|key| key.to_string()))
     }
 
     /// Write with a new data key from now on; `reencrypt_step` does the rest.
     fn rotate_data_key(&self, py: Python<'_>) -> PyResult<()> {
         let engine = self.engine()?;
-        py.detach(|| engine.rotate_data_key()).map_err(to_py)
+        py.detach(|| engine.rotate_data_key())
+            .map_err(|e| raise(&engine, e))
     }
 
     /// Start to encrypt a plain cluster; `reencrypt_step` does the rest.
@@ -621,21 +668,203 @@ impl PyEngine {
             recovery: None,
             cipher: parse_cipher(cipher)?,
         };
-        py.detach(|| engine.enable_encryption(&key)).map_err(to_py)
+        py.detach(|| engine.enable_encryption(&key))
+            .map_err(|e| raise(&engine, e))
     }
 
     /// Write up to `budget` more pages with the active data key. Returns
     /// (pages looked at, all pages, whether nothing needs an older key now).
     fn reencrypt_step(&self, py: Python<'_>, budget: usize) -> PyResult<(u64, u64, bool)> {
         let engine = self.engine()?;
-        let step = py.detach(|| engine.reencrypt_step(budget)).map_err(to_py)?;
+        let step = py
+            .detach(|| engine.reencrypt_step(budget))
+            .map_err(|e| raise(&engine, e))?;
         Ok((step.done, step.total, step.finished))
+    }
+
+    // --- looking after the cluster ---------------------------------------------------
+
+    /// Why the cluster should not be written to: ("damage" or "failed sync",
+    /// message), or None.
+    fn trouble(&self) -> PyResult<Option<(&'static str, String)>> {
+        Ok(self.engine()?.trouble().map(|trouble| match trouble {
+            Trouble::Damage(why) => ("damage", why),
+            Trouble::FailedSync(why) => ("failed sync", why),
+        }))
+    }
+
+    /// Damage found outside the engine, such as a record that does not decode.
+    fn report_damage(&self, what: &str) -> PyResult<()> {
+        self.engine()?.report_damage(what);
+        Ok(())
+    }
+
+    fn forget_damage(&self) -> PyResult<()> {
+        self.engine()?.forget_damage();
+        Ok(())
+    }
+
+    /// Checkpoint if the last one is `seconds` ago and something was written
+    /// since. Returns whether it did.
+    fn checkpoint_if_older_than(&self, py: Python<'_>, seconds: f64) -> PyResult<bool> {
+        let engine = self.engine()?;
+        let age = Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX);
+        py.detach(|| engine.checkpoint_if_older_than(age))
+            .map_err(|e| raise(&engine, e))
+    }
+
+    fn checkpoints<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let state = self.engine()?.checkpoints();
+        let out = PyDict::new(py);
+        out.set_item("done", state.done)?;
+        out.set_item("failed", state.failed)?;
+        out.set_item("failure", state.failure)?;
+        out.set_item("age", state.last.elapsed().as_secs_f64())?;
+        out.set_item("took", state.took.as_secs_f64())?;
+        Ok(out)
+    }
+
+    /// Keep a copy of the log in `dir`. `archive_step` brings it up to date.
+    /// Returns how it goes on from what was there: "continued", "gap" or "new
+    /// history".
+    fn start_archive(&self, py: Python<'_>, dir: PathBuf) -> PyResult<&'static str> {
+        let engine = self.engine()?;
+        let start = py.detach(|| engine.start_archive(&dir)).map_err(to_py)?;
+        Ok(match start {
+            ArchiveStart::Continued => "continued",
+            ArchiveStart::Gap => "gap",
+            ArchiveStart::NewHistory => "new history",
+        })
+    }
+
+    fn archive_step(&self, py: Python<'_>) -> PyResult<()> {
+        let engine = self.engine()?;
+        py.detach(|| engine.archive_step()).map_err(to_py)
+    }
+
+    /// Bytes of log that the archive does not have yet, or None without one.
+    fn archive_behind(&self) -> PyResult<Option<u64>> {
+        Ok(self.engine()?.archive_behind())
+    }
+
+    /// Where the log that the archive does not have yet begins (everything
+    /// before is archived, the rest is kept until it is), or None without one.
+    fn archive_upto(&self) -> PyResult<Option<u64>> {
+        Ok(self.engine()?.archive_upto())
+    }
+
+    fn start_compaction(&self, py: Python<'_>) -> PyResult<()> {
+        let engine = self.engine()?;
+        py.detach(|| engine.start_compaction());
+        Ok(())
+    }
+
+    fn is_compacting(&self) -> PyResult<bool> {
+        Ok(self.engine()?.is_compacting())
+    }
+
+    /// Move about `budget` pages. Returns (finished, pages moved so far,
+    /// pages looked at so far, pages of the file).
+    fn compact_step(&self, py: Python<'_>, budget: usize) -> PyResult<(bool, u64, u64, u64)> {
+        let engine = self.engine()?;
+        let step = py
+            .detach(|| engine.compact_step(budget))
+            .map_err(|e| raise(&engine, e))?;
+        Ok((step.finished, step.moved, step.looked, step.pages))
+    }
+
+    /// The trees that exist as of `ts`.
+    #[pyo3(signature = (ts = None))]
+    fn trees(&self, py: Python<'_>, ts: Option<u64>) -> PyResult<Vec<u64>> {
+        let engine = self.engine()?;
+        py.detach(|| engine.trees(ts))
+            .map_err(|e| raise(&engine, e))
+    }
+
+    /// Verify one tree as of `ts`.
+    #[pyo3(signature = (tree, ts = None))]
+    fn check_one(&self, py: Python<'_>, tree: u64, ts: Option<u64>) -> PyResult<()> {
+        let engine = self.engine()?;
+        py.detach(|| engine.check_one(tree, ts))
+            .map_err(|e| raise(&engine, e))
+    }
+
+    /// Do without the damaged free list until a compaction makes a new one.
+    fn give_up_free_list(&self, py: Python<'_>) -> PyResult<()> {
+        let engine = self.engine()?;
+        py.detach(|| engine.give_up_free_list())
+            .map_err(|e| raise(&engine, e))
+    }
+
+    /// Account for every page: (used, free, lost).
+    fn check_space(&self, py: Python<'_>) -> PyResult<(u64, u64, u64)> {
+        let engine = self.engine()?;
+        let space = py
+            .detach(|| engine.check_space())
+            .map_err(|e| raise(&engine, e))?;
+        Ok((space.used, space.free, space.lost))
+    }
+
+    fn scrub_from(&self, page: u64) -> PyResult<()> {
+        let engine = self.engine()?;
+        engine.scrub_from(page).map_err(to_py)
+    }
+
+    /// Check up to `pages` pages on the disk. Returns (pages checked, pages
+    /// healed, pages damaged, whether the end was reached).
+    fn scrub_step(&self, py: Python<'_>, pages: u64) -> PyResult<(u64, Vec<u64>, Vec<u64>, bool)> {
+        let engine = self.engine()?;
+        let step = py
+            .detach(|| engine.scrub_step(pages))
+            .map_err(|e| raise(&engine, e))?;
+        Ok((step.checked, step.healed, step.damaged, step.finished))
+    }
+
+    /// Copy the cluster into the empty folder `dir`. `since`: only pages
+    /// changed since there. `key`: (provider, secret) that open the copy.
+    /// Returns the facts for its manifest.
+    #[pyo3(signature = (dir, since = None, key = None))]
+    fn backup<'py>(
+        &self,
+        py: Python<'py>,
+        dir: PathBuf,
+        since: Option<u64>,
+        key: Option<(String, Option<Vec<u8>>)>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let engine = self.engine()?;
+        let key = key
+            .map(|(provider, secret)| key_source(&provider, secret.as_deref()))
+            .transpose()?;
+        let report = py
+            .detach(|| engine.backup(&dir, since, key.as_ref()))
+            .map_err(|e| raise(&engine, e))?;
+        let out = PyDict::new(py);
+        out.set_item("history", report.history)?;
+        out.set_item("from", report.from)?;
+        out.set_item("to", report.to)?;
+        out.set_item("page_size", report.page_size)?;
+        out.set_item("page_count", report.page_count)?;
+        out.set_item("pages", report.pages)?;
+        out.set_item("last_ts", report.last_ts)?;
+        out.set_item("last_time", report.last_time)?;
+        out.set_item("encrypted", report.encrypted)?;
+        let files = PyDict::new(py);
+        for file in report.files {
+            let facts = PyDict::new(py);
+            facts.set_item("size", file.size)?;
+            facts.set_item("sha256", file.sha256)?;
+            files.set_item(file.name, facts)?;
+        }
+        out.set_item("files", files)?;
+        Ok(out)
     }
 
     /// Verify every tree; returns {tree: entry count}.
     fn check<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let engine = self.engine()?;
-        let trees = py.detach(|| engine.check()).map_err(to_py)?;
+        let trees = py
+            .detach(|| engine.check())
+            .map_err(|e| raise(&engine, e))?;
         let out = PyDict::new(py);
         for (tree, entries) in trees {
             out.set_item(tree, entries)?;
@@ -665,25 +894,197 @@ impl PyEngine {
         out.set_item("oldest_snapshot_ts", s.oldest_snapshot_ts)?;
         out.set_item("commits", s.commits)?;
         out.set_item("wal_syncs", s.wal_syncs)?;
+        out.set_item("sync_times", summary_dict(py, &s.sync_times)?)?;
+        out.set_item("wal_written", s.wal_written)?;
+        out.set_item("last_commit_time", s.last_commit_time)?;
+        out.set_item("dirty_pages", s.dirty_pages)?;
+        out.set_item("history", hex(&s.history))?;
         Ok(out)
     }
 
-    /// Checkpoint and release the cluster lock. Idempotent.
-    fn close(&self, py: Python<'_>) -> PyResult<()> {
+    /// Pages of the data file.
+    fn page_count(&self) -> PyResult<u64> {
+        Ok(self.engine()?.page_count())
+    }
+
+    /// Make everything durable, checkpoint and release the cluster lock.
+    /// Idempotent. Returns why the checkpoint failed, if it did: that loses
+    /// nothing.
+    fn close(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let taken = self
             .inner
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let Some(engine) = taken else {
-            return Ok(());
+            return Ok(None);
         };
-        py.detach(|| match Arc::try_unwrap(engine) {
-            Ok(engine) => engine.close(),
-            // Another thread is mid-call; checkpoint now, release when it ends.
-            Err(shared) => shared.checkpoint(),
+        let failure = py
+            .detach(|| match Arc::try_unwrap(engine) {
+                Ok(engine) => engine.close(),
+                // Another thread is mid-call: the lock goes when that ends.
+                Err(shared) => shared.finish(),
+            })
+            .map_err(to_py)?;
+        Ok(failure.map(|e| e.to_string()))
+    }
+}
+
+/// Make a cluster from backups: the full one, then the incremental ones on
+/// top, in order. `end`: where the log of the last one ends. `until`: ("time",
+/// microseconds since 1970) or ("ts", commit timestamp). Returns (last commit
+/// timestamp, its time, whether the log reached `until`).
+#[pyfunction]
+#[pyo3(signature = (backups, target, *, end, archive = None, until = None, encryption = None,
+                    cache_pages = 4096))]
+#[allow(clippy::too_many_arguments)]
+fn restore(
+    py: Python<'_>,
+    backups: Vec<PathBuf>,
+    target: PathBuf,
+    end: u64,
+    archive: Option<PathBuf>,
+    until: Option<(String, u64)>,
+    encryption: Option<RawKey>,
+    cache_pages: usize,
+) -> PyResult<(u64, u64, bool)> {
+    let until = match until {
+        None => None,
+        Some((kind, value)) if kind == "time" => Some(Until::Time(value)),
+        Some((_, value)) => Some(Until::Ts(value)),
+    };
+    let key = encryption.map(key_options).transpose()?;
+    let mut options = EngineOptions::default();
+    options.store.pager.cache_pages = cache_pages;
+    let plan = Plan {
+        backups: &backups,
+        end,
+        archive: archive.as_deref(),
+        until,
+        key: key.as_ref(),
+        options,
+    };
+    let restored = py
+        .detach(|| {
+            let vfs: Arc<dyn Vfs> = Arc::new(OsVfs::new());
+            senorita_core::restore::restore(&vfs, &target, &plan)
         })
-        .map_err(to_py)
+        .map_err(to_py)?;
+    Ok((restored.last_ts, restored.last_time, restored.reached))
+}
+
+/// What `Salvage.rows` returns: entries, how many were lost, whether they were
+/// the last, and the keys of those whose value may be older than it was.
+type SalvagedRows<'py> = (Bound<'py, PyList>, u64, bool, Vec<Bound<'py, PyBytes>>);
+
+/// A damaged cluster, opened for reading what is left of it.
+#[pyclass(frozen, name = "Salvage", module = "senorita._core")]
+struct PySalvage {
+    inner: Mutex<Option<Salvage>>,
+}
+
+impl PySalvage {
+    fn with<T>(&self, f: impl FnOnce(&mut Salvage) -> T) -> PyResult<T> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.as_mut().map(f).ok_or_else(closed_error)
+    }
+}
+
+#[pymethods]
+impl PySalvage {
+    #[new]
+    #[pyo3(signature = (path, owner, encryption = None))]
+    fn new(
+        py: Python<'_>,
+        path: PathBuf,
+        owner: &str,
+        encryption: Option<RawKey>,
+    ) -> PyResult<Self> {
+        let key = encryption.map(key_options).transpose()?;
+        let salvage = py
+            .detach(|| Salvage::open(&OsVfs::new(), &path, owner, key.as_ref()))
+            .map_err(to_py)?;
+        Ok(Self {
+            inner: Mutex::new(Some(salvage)),
+        })
+    }
+
+    /// What was found: counts of pages, damaged pages, leaves of unknown
+    /// trees, commits in the log, damaged or missing places in it, and bytes
+    /// at its end that cannot be read.
+    fn found<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let found = self.with(|s| s.found())?;
+        let out = PyDict::new(py);
+        out.set_item("pages", found.pages)?;
+        out.set_item("damaged_pages", found.damaged_pages)?;
+        out.set_item("unknown_leaves", found.unknown_leaves)?;
+        out.set_item("log_records", found.log_records)?;
+        out.set_item("log_gaps", found.log_gaps)?;
+        out.set_item("log_tail", found.log_tail)?;
+        Ok(out)
+    }
+
+    /// The trees that have entries left.
+    fn trees(&self) -> PyResult<Vec<u64>> {
+        self.with(|s| s.trees())
+    }
+
+    /// Start to read a tree: call `rows` until it is done.
+    fn start(&self, tree: u64) -> PyResult<()> {
+        self.with(|s| s.start(tree))
+    }
+
+    /// The next entries: ([(key, value)], keys whose value is lost, whether
+    /// these were the last ones, [keys of those entries whose value may be
+    /// older than it was]).
+    fn rows<'py>(
+        &self,
+        py: Python<'py>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> PyResult<SalvagedRows<'py>> {
+        let rescued = py.detach(|| self.with(|s| s.rows(limit, max_bytes)))?;
+        let unsure = rescued.unsure.iter().map(|k| PyBytes::new(py, k));
+        let unsure = unsure.collect();
+        Ok((
+            bytes_list(py, rescued.rows)?,
+            rescued.lost,
+            rescued.done,
+            unsure,
+        ))
+    }
+
+    /// Let go of the cluster's lock.
+    fn close(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+}
+
+/// How long something took, many times over: cheap, thread-safe, fixed size.
+#[pyclass(frozen, name = "Histogram", module = "senorita._core")]
+struct PyHistogram {
+    inner: Histogram,
+}
+
+#[pymethods]
+impl PyHistogram {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: Histogram::default(),
+        }
+    }
+
+    fn record(&self, nanoseconds: u64) {
+        self.inner.record(nanoseconds);
+    }
+
+    /// `count`, and in seconds `sum`, `max`, `p50`, `p95`, `p99`, `p999`.
+    fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        summary_dict(py, &self.inner.summary())
     }
 }
 
@@ -691,7 +1092,10 @@ impl PyEngine {
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", senorita_core::VERSION)?;
     m.add_function(wrap_pyfunction!(crc32c, m)?)?;
+    m.add_function(wrap_pyfunction!(restore, m)?)?;
     m.add_class::<PyEngine>()?;
+    m.add_class::<PyHistogram>()?;
     m.add_class::<PyRegex>()?;
+    m.add_class::<PySalvage>()?;
     Ok(())
 }
