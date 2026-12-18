@@ -273,10 +273,10 @@ Damage comes from a failing disk, a bad cable or memory, or a program that wrote
 
    ```python
    report = senorita.salvage("D:/data/shop", "D:/data/shop-rescued")
-   print(report.records, report.lost, report.damaged_pages, report.notes)
+   print(report.records, report.lost, report.unsure, report.damaged_pages, report.notes)
    ```
 
-   This makes a new cluster and leaves the damaged one as it is. Compare the number of records, read the notes, and keep the old folder until you are sure.
+   This makes a new cluster and leaves the damaged one as it is. Compare the number of records, read the notes, and keep the old folder until you are sure. `unsure` counts records that came back but may be older than they were, because their newest version may have been on a damaged page; the notes give their `_id`s, so you can check them against another source.
 
 Whatever helped: find out why it happened before you trust the disk again.
 

@@ -1,6 +1,6 @@
 # M5 design: reliability and operations
 
-**Status:** design. Written 2026-12-15 from the code at the end of M4 (7e5aadc).
+**Status:** built and tested (2026-12-18). Written as a design on 2026-12-15 from the code at the end of M4 (7e5aadc); section 13 says what turned out differently.
 
 Read this with readme sections 6.8, 8.5, 8.14 and 8.16.
 
@@ -230,3 +230,11 @@ What turned out differently, and why:
 - **Upkeep runs as separate jobs.** One that fails is logged once, and tried again after longer and longer pauses, while the others go on.
 - **Salvage keeps the applied migrations and the settings file.** Without the first, the next start of the program would apply every migration again.
 - **An `up` in a migration can be an `async def`.** It gets the async database. Both kinds can be in one list.
+
+Found by the first test run, which came after all of it was written (section 11):
+
+- **A vacuum step stays within its pages.** It looked at its page budget only between chunks of 256 versions, and one chunk can change more pages than the cache holds. Such a step failed, and the next one failed the same way, so vacuum never finished on a small cache. Now the budget is checked before every removal, and the versions of a key go oldest first: until the newest of them goes, it hides the others, so a step can stop anywhere.
+- **Salvage and the log.** A damaged end of a segment counts as a gap if a newer segment exists, because a segment is begun only once the one before is complete; so does a segment missing between two others. A damaged end of the newest segment cannot be told from a commit that a crash cut off, so the report mentions it apart. The page size can also come from the images in the log: a cluster whose data file is lost can be salvaged from its log.
+- **Salvage and the versions of a key.** The newer versions of a key come before its older ones, and may be on the leaf before. If that leaf is damaged, the first key of the next one comes back with the newest version that is left, and the report names it as unsure (`SalvageReport.unsure`, with its `_id` in the notes). Leaving it out would lose a record that the damage did not touch, which is the usual case; bringing it back silently could bring back an older value.
+- **`check(deep=True)` does not account for the free space while a tree is damaged.** Its pages cannot all be found, so the damaged page was also reported as damaged free space, and `repair()` gave up the free list for nothing.
+- **`doctor()` and the archive.** The log that the archive does not have yet is kept until it is there, so it counts as archived: right after writes, the archive is behind, not missing anything. What is archived must reach that log, though: a gap between the two is reported now.
