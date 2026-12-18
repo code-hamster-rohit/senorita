@@ -193,6 +193,9 @@ class Worker:
         self.cluster.compact()
 
     def rotate(self) -> None:
+        # Said before, not after: a kill can come once the new key is in use,
+        # and then no older backup may be brought forward past it.
+        self.say("ROTATE")
         self.cluster.encryption.rotate_data_key()
 
     def check(self) -> None:
@@ -264,10 +267,10 @@ class Soak:
                     self.done["writes"] += 1
                 elif what == "MEM":
                     most = max(most, int(words[0]))
+                elif what == "ROTATE":
+                    self.rotated = time.time()
                 elif what == "DID":
                     self.done[words[0]] += 1
-                    if words[0] == "rotate":
-                        self.rotated = time.time()
                 elif what == "END":
                     ended = True
             if kill:
