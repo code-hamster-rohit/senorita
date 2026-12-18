@@ -159,6 +159,14 @@ def restore(
     """Returns (last commit timestamp, its time, whether the log reached
     ``until``)."""
 
+def encode_record(doc: object, max_size: int, max_depth: int, check_names: bool) -> bytes | None:
+    """The record codec (``senorita.codec``) in Rust: the bytes of a usual
+    record, or ``None`` to leave it to the Python codec."""
+
+def decode_record(data: object) -> dict[str, Any] | None:
+    """The record in ``data``, or ``None`` to leave it to the Python codec,
+    also when it is malformed."""
+
 class Salvage:
     """A damaged cluster, opened for reading what is left of it."""
 

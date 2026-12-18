@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any, Literal
 
+from . import _core
 from .errors import (
     CorruptionError,
     IncompatibleFormatError,
@@ -200,6 +201,25 @@ def encode_record(
     check_names: bool = True,
 ) -> bytes:
     """Encode a record (a mapping) to bytes, enforcing size, depth and type rules."""
+    # The usual records go through the Rust codec (M6). It leaves everything
+    # else to the Python one, which raises the errors.
+    data = _core.encode_record(doc, max_size, max_depth, check_names)
+    if data is not None:
+        return data
+    return python_encode_record(
+        doc, max_size=max_size, max_depth=max_depth, naive=naive, check_names=check_names
+    )
+
+
+def python_encode_record(
+    doc: Mapping[str, Any],
+    *,
+    max_size: int = 16 * 2**20,
+    max_depth: int = 100,
+    naive: NaivePolicy = "reject",
+    check_names: bool = True,
+) -> bytes:
+    """:func:`encode_record` in Python: the reference for the Rust codec."""
     if not isinstance(doc, Mapping):
         raise ValidationError(f"a record must be a mapping (dict), got {type(doc).__name__}")
     enc = _Encoder(max_size, max_depth, naive, check_names)
@@ -209,6 +229,12 @@ def encode_record(
 
 def decode_record(data: bytes) -> dict[str, Any]:
     """Decode bytes produced by :func:`encode_record`. Raises CorruptionError on bad input."""
+    record: dict[str, Any] | None = _core.decode_record(data)  # M6, as above
+    return record if record is not None else python_decode_record(data)
+
+
+def python_decode_record(data: bytes) -> dict[str, Any]:
+    """:func:`decode_record` in Python: the reference for the Rust codec."""
     if not data:
         raise CorruptionError("empty record")
     if data[0] != FORMAT_VERSION:

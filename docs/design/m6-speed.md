@@ -45,7 +45,7 @@ The in-memory engine is just as slow, so the M2 finding still holds: the Python 
 
 Written as a whole, then tested once, as agreed on 2026-12-15. Each step notes its numbers here when it is measured.
 
-1. **Codec and keys in Rust.**
+1. **Codec and keys in Rust.** The record codec (2026-12-18, the benchmark record of about 300 bytes): encoding 10.7 → 1.2 µs, decoding 7.1 → 1.1 µs; `find_one` by `_id` 108 → 72 µs. Rust handles the usual records, and leaves the rest to the Python codec: subclasses and other mappings, naive or non-UTC datetimes, integers beyond 64 bits, and everything that is an error, so every message stays as it was. Property tests hold the two to the same bytes and values, also for damaged records.
 2. **Fast paths by `_id`.**
 3. **Plan cache.**
 4. **Filters and projections on encoded records.**

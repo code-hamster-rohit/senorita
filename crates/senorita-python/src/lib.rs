@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
+mod codec;
+
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
@@ -1092,6 +1094,8 @@ impl PyHistogram {
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", senorita_core::VERSION)?;
     m.add_function(wrap_pyfunction!(crc32c, m)?)?;
+    m.add_function(wrap_pyfunction!(codec::encode_record, m)?)?;
+    m.add_function(wrap_pyfunction!(codec::decode_record, m)?)?;
     m.add_function(wrap_pyfunction!(restore, m)?)?;
     m.add_class::<PyEngine>()?;
     m.add_class::<PyHistogram>()?;
