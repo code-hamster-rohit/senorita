@@ -1,0 +1,64 @@
+# M6 design: speed
+
+**Status:** design. Written 2026-12-18 from the code at the end of M5 (1a356a7).
+
+Read this with readme sections 8.8, 9 and 10.1.
+
+## 1. Where the time goes
+
+A `find_one({"_id": ...})` on the btree engine takes 108 µs on the benchmark machine (2026-12-18). The storage engine's part of it is 4 µs. The rest is Python:
+
+| Share | What |
+|---|---|
+| ~20% | Decoding the record (`codec._decode`) |
+| ~14% | Encoding the `_id`, three times per call (`keys.encode_key`, with `Decimal` for numbers) |
+| ~40% | Making a plan and a cursor for this one call |
+| ~10% | Compiling the filter |
+
+The in-memory engine is just as slow, so the M2 finding still holds: the Python layer is the cost, not storage. Reads and queries run at 0.09–0.3× SQLite, durable writes from many threads already well above it (readme 9.4).
+
+## 2. Goals and exit criteria
+
+1. **The work per record runs in Rust:** encoding and decoding records and keys, byte for byte in today's formats.
+2. **Simple operations skip the machinery:** reads, updates, replacements and deletes of one record by `_id` go straight to the record.
+3. **Plans are cached** by the shape of the query, and dropped when indexes change.
+4. **Filters and projections** run on the encoded records in Rust for scans, where they can.
+5. **Each step is measured before and after** on the operations it targets: a few seconds on this machine, and the numbers go into this document. The full benchmark run, the comparison with SQLite and MongoDB and the readme 9.4 targets come after v1.0, as decided on 2026-12-15.
+
+**Out of scope:** new features, the server mode, and anything that changes results. M6 must not change what any operation returns or raises.
+
+## 3. Decisions
+
+| Question | Decision |
+|---|---|
+| Codec | Rust, in the same format (version 1). The Python codec stays as the reference: tests compare both on random records |
+| Keys | Rust, in the same format. The `_id` of an operation is encoded once |
+| Fast path | `{"_id": value}` and nothing else, with `find_one`, `update_one`, `replace_one`, `delete_one` and their `find_one_and_*` forms. Everything else takes the general path |
+| What the fast path keeps | Transactions, TTL, read-only, time limits, metrics and the slow log: it calls the same functions as the general path, minus the planning |
+| Plan cache | Per collection, by the shape of filter, sort, projection and hint; a new catalog version empties it |
+| Filters in Rust | Top-level fields first: equality, ranges, `$in`, `$exists`. Anything else stays in Python |
+| Async | Short operations complete their future directly, without `wrap_future` and `shield` layers (readme 8.8) |
+| Log records | The first change of a page after a checkpoint logs the page; later ones log the bytes that changed. Needs WAL version 3 |
+| Allocator | mimalloc in the extension; PGO if the Windows wheels can be built with it in CI |
+
+## 4. Steps
+
+Written as a whole, then tested once, as agreed on 2026-12-15. Each step notes its numbers here when it is measured.
+
+1. **Codec and keys in Rust.**
+2. **Fast paths by `_id`.**
+3. **Plan cache.**
+4. **Filters and projections on encoded records.**
+5. **Async without layers.**
+6. **Smaller log records.**
+7. **Allocator and PGO.**
+
+## 5. Risks
+
+| Risk | Answer |
+|---|---|
+| The Rust codec differs from the Python one by a byte, and old files read wrong | Property tests encode and decode random records with both: every type, NaN and -0.0, big integers, dates at the limits, deep nesting, long texts |
+| A fast path skips a check that the general path makes | It goes through the same functions for TTL, limits, transactions and health. The shared test suite runs with and without it |
+| A cached plan outlives an index | The cache key includes the catalog version |
+| Delta log records cannot repair a torn page | The first change after each checkpoint logs the whole page, as PostgreSQL does with full-page writes |
+| Speed work hides bugs | Nothing is dropped from the tests; the long randomized runs and the soak program run at the end, as in M5 |
