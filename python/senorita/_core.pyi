@@ -167,6 +167,10 @@ def decode_record(data: object) -> dict[str, Any] | None:
     """The record in ``data``, or ``None`` to leave it to the Python codec,
     also when it is malformed."""
 
+def encode_key(value: object) -> bytes | None:
+    """``senorita.keys.encode_key`` in Rust: the key of a usual value, or
+    ``None`` to leave it to the Python code."""
+
 class Salvage:
     """A damaged cluster, opened for reading what is left of it."""
 
