@@ -237,3 +237,17 @@ def test_the_limits_of_numbers() -> None:
     ]:
         got = _core.encode_key(value)
         assert got is not None and got == python_encode_key(value), value
+
+
+@settings(max_examples=300)
+@given(st.lists(key_values, max_size=4))
+def test_tuple_keys_are_the_python_ones(parts: list[Any]) -> None:
+    try:
+        want: bytes | None = b"".join(python_encode_key(part, "utc") for part in parts)
+    except SenoritaError:
+        want = None
+    if want is None:
+        with pytest.raises(SenoritaError):
+            tuple_key(*parts)
+    else:
+        assert tuple_key(*parts) == want

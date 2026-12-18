@@ -74,7 +74,11 @@ def tuple_key(*parts: Any) -> bytes:
     """Concatenated encodings: orders exactly like the tuple ``parts``."""
     out = bytearray()
     for part in parts:
-        _key(part, out, "utc", 0)
+        key = _core.encode_key(part)  # as in encode_key; naive datetimes count as UTC here
+        if key is None:
+            _key(part, out, "utc", 0)
+        else:
+            out += key
     return bytes(out)
 
 
