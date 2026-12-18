@@ -638,7 +638,8 @@ impl BTree {
             let left_id = pointer(&entries, rightmost, left_index);
             let right_id = pointer(&entries, rightmost, left_index + 1);
             let separator = entries[left_index].0.clone();
-            let merged = match (self.load(left_id)?, self.load(right_id)?) {
+            let (left, right) = (self.load(left_id)?, self.load(right_id)?);
+            let merged = match (left.clone(), right.clone()) {
                 (
                     Node::Leaf {
                         entries: mut l,
@@ -680,7 +681,11 @@ impl BTree {
                 }
             };
             if merged.size() > self.body_size() {
-                return Ok(()); // the pair does not fit in one page; leave it
+                // The pair does not fit in one page. Either may stay underfull,
+                // but an inner node needs a separator.
+                let parent = Node::Internal { entries, rightmost };
+                let pair = ((left_id, left), (right_id, right));
+                return self.borrow(path, parent_id, parent, left_index, pair);
             }
             if let Node::Leaf { next, .. } = &merged
                 && *next != 0
@@ -697,6 +702,74 @@ impl BTree {
             set_pointer(&mut parent, left_index, left_id);
             self.store(parent_id, &parent)?;
             id = parent_id;
+        }
+    }
+
+    /// Of two inner nodes side by side under `parent`, with separator `at`
+    /// between them, one has no separator left, and the two do not fit in one
+    /// page. The lonely one takes the nearest child of the other through the
+    /// parent, whose separator changes: it is split if it does not fit any
+    /// more. Anything else is left as it is.
+    fn borrow(
+        &self,
+        path: Path,
+        parent_id: PageId,
+        mut parent: Node,
+        at: usize,
+        ((left_id, left), (right_id, right)): ((PageId, Node), (PageId, Node)),
+    ) -> Result<()> {
+        let (
+            Node::Internal {
+                entries: mut l,
+                rightmost: l_right,
+            },
+            Node::Internal {
+                entries: mut r,
+                rightmost: r_right,
+            },
+        ) = (left, right)
+        else {
+            return Ok(()); // leaves may stay underfull
+        };
+        let Node::Internal { entries: up, .. } = &mut parent else {
+            unreachable!("a parent is an internal node")
+        };
+        let separator = &mut up[at].0;
+        let (left, right) = if l.is_empty() && !r.is_empty() {
+            // The right one's first child comes over, below the old separator.
+            let (key, child) = r.remove(0);
+            let old = std::mem::replace(separator, key);
+            let left = Node::Internal {
+                entries: vec![(old, l_right)],
+                rightmost: child,
+            };
+            let right = Node::Internal {
+                entries: r,
+                rightmost: r_right,
+            };
+            (left, right)
+        } else if r.is_empty() && !l.is_empty() {
+            // The left one's last child comes over.
+            let (key, child) = l.pop().expect("not empty");
+            let old = std::mem::replace(separator, key);
+            let left = Node::Internal {
+                entries: l,
+                rightmost: child,
+            };
+            let right = Node::Internal {
+                entries: vec![(old, l_right)],
+                rightmost: r_right,
+            };
+            (left, right)
+        } else {
+            return Ok(());
+        };
+        self.store(left_id, &left)?;
+        self.store(right_id, &right)?;
+        if parent.size() <= self.body_size() {
+            self.store(parent_id, &parent)
+        } else {
+            self.split_internal(path, parent_id, parent)
         }
     }
 

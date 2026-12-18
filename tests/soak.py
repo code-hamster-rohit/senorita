@@ -373,8 +373,11 @@ def main() -> Any:
     parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
     seed = args.seed if args.seed is not None else random.randrange(10**6)
-    os.environ.setdefault("SENORITA_MASTER_KEY", senorita.generate_key())
+    key = os.environ.setdefault("SENORITA_MASTER_KEY", senorita.generate_key())
     folder = args.dir or Path(tempfile.mkdtemp(prefix="senorita-soak-"))
+    # When something is wrong, the files stay for a look, and that needs the key.
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "master-key.txt").write_text(key + "\n", encoding="utf-8")
     print(f"seed {seed}, in {folder}", flush=True)
     soak = Soak(folder, random.Random(seed))
     soak.run(args.minutes, args.seconds)

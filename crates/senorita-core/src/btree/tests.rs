@@ -404,3 +404,169 @@ fn concurrent_readers_with_a_writer() {
     });
     assert_eq!(tree.check().unwrap().entries, 4000);
 }
+
+#[test]
+fn deletes_keep_every_inner_node_whole() {
+    // Long keys, so an inner node holds only a few: a merge below can leave
+    // one with a single child, next to a sibling too full to merge with.
+    let seeds: u64 = std::env::var("SENORITA_TEST_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(12);
+    for seed in 0..seeds {
+        let (_vfs, tree) = new_tree(256);
+        let mut rng = Rng(seed);
+        let longest = tree.max_key_len();
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        for n in 0..600u64 {
+            let mut key = format!("{:08}", rng.below(100_000_000)).into_bytes();
+            // Any length, or (every other seed) short and longest keys mixed,
+            // so that a borrowed separator can be too long for its new place.
+            let len = match (seed % 2, rng.below(2)) {
+                (0, _) => rng.below(longest as u64 - 8),
+                (_, 0) => rng.below(8),
+                _ => longest as u64 - 8,
+            };
+            key.extend(std::iter::repeat_n(b'k', usize::try_from(len).unwrap()));
+            let value = n.to_le_bytes().to_vec();
+            tree.insert(&key, &value).unwrap();
+            model.insert(key, value);
+        }
+        tree.check().unwrap();
+        let mut keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+        // Delete in a random order, checking the whole tree each time.
+        while !keys.is_empty() {
+            let key = keys.swap_remove(usize::try_from(rng.below(keys.len() as u64)).unwrap());
+            assert!(tree.delete(&key).unwrap());
+            model.remove(&key);
+            let stats = tree
+                .check()
+                .unwrap_or_else(|e| panic!("seed {seed}, {} keys left: {e}", model.len()));
+            assert_eq!(stats.entries as usize, model.len());
+        }
+    }
+}
+
+/// A tree of depth 3, built by hand: inner nodes under the root, each with its
+/// leaves, each with its keys. Separators are the first keys to their right.
+fn build(tree: &BTree, layout: &[Vec<Vec<Vec<u8>>>]) {
+    let leaf = |keys: &[Vec<u8>], prev, next| Node::Leaf {
+        entries: keys
+            .iter()
+            .map(|k| (k.clone(), Value::Inline(k[..6].to_vec())))
+            .collect(),
+        prev,
+        next,
+    };
+    let leaves: Vec<&Vec<Vec<u8>>> = layout.iter().flatten().collect();
+    let ids: Vec<PageId> = leaves
+        .iter()
+        .map(|keys| tree.allocate(&leaf(keys, 0, 0)).unwrap())
+        .collect();
+    for (i, keys) in leaves.iter().enumerate() {
+        let prev = if i == 0 { 0 } else { ids[i - 1] };
+        let next = ids.get(i + 1).copied().unwrap_or(0);
+        tree.store(ids[i], &leaf(keys, prev, next)).unwrap();
+    }
+    let inner = |children: &[(Vec<u8>, PageId)]| Node::Internal {
+        entries: children
+            .windows(2)
+            .map(|pair| (pair[1].0.clone(), pair[0].1))
+            .collect(),
+        rightmost: children[children.len() - 1].1,
+    };
+    let mut ids = ids.into_iter();
+    let mut tops = Vec::new();
+    for node in layout {
+        let children: Vec<_> = node
+            .iter()
+            .map(|keys| (keys[0].clone(), ids.next().unwrap()))
+            .collect();
+        tops.push((
+            node[0][0].clone(),
+            tree.allocate(&inner(&children)).unwrap(),
+        ));
+    }
+    tree.store(tree.root(), &inner(&tops)).unwrap();
+}
+
+/// Keys in order, short or of the longest kind, for [`build`].
+struct Keys {
+    n: usize,
+    longest: usize,
+}
+
+impl Keys {
+    fn key(&mut self, long: bool) -> Vec<u8> {
+        self.n += 1;
+        let mut key = format!("{:06}", self.n).into_bytes();
+        if long {
+            key.resize(self.longest, b'x');
+        }
+        key
+    }
+
+    /// A leaf of two keys.
+    fn leaf(&mut self, first_long: bool) -> Vec<Vec<u8>> {
+        vec![self.key(first_long), self.key(false)]
+    }
+
+    /// An inner node whose separators are long or short as `longs` says.
+    fn inner(&mut self, first_long: bool, longs: &[bool]) -> Vec<Vec<Vec<u8>>> {
+        let mut leaves = vec![self.leaf(first_long)];
+        leaves.extend(longs.iter().map(|&long| self.leaf(long)));
+        leaves
+    }
+}
+
+#[test]
+fn a_lonely_inner_node_borrows_even_if_its_parent_must_split() {
+    // Too rare to come up at random. Under the root, `c` loses its only
+    // separator when its two leaves merge, and cannot merge with its
+    // neighbour `s`, which is full: it takes a child of `s`. A separator of
+    // `s` goes up to replace a short one, so the root does not fit any more.
+    // An inner node holds four separators of the longest kind and a short one.
+    for borrow_from_right in [true, false] {
+        let (_vfs, tree) = new_tree(256);
+        let mut keys = Keys {
+            n: 0,
+            longest: tree.max_key_len(),
+        };
+        // `s` is full, and the separator that goes up from it is long.
+        let longs: &[bool] = if borrow_from_right {
+            &[true, true, true, true, false]
+        } else {
+            &[false, true, true, true, true]
+        };
+        let mut layout = vec![keys.inner(false, &[false])];
+        if borrow_from_right {
+            // a, b, d, e, c and s: the root's separator before `s` is short.
+            for _ in 0..4 {
+                layout.push(keys.inner(true, &[false]));
+            }
+            layout.push(keys.inner(false, longs));
+        } else {
+            // a, b, d, e, s and c: the one before `c` is short.
+            for _ in 0..3 {
+                layout.push(keys.inner(true, &[false]));
+            }
+            layout.push(keys.inner(true, longs));
+            layout.push(keys.inner(false, &[false]));
+        }
+        build(&tree, &layout);
+        assert_eq!(tree.check().unwrap().depth, 3);
+        let mut model: Vec<Vec<u8>> = layout.iter().flatten().flatten().cloned().collect();
+        // A key of `c` goes, so its two leaves merge.
+        let c = if borrow_from_right {
+            layout.len() - 2
+        } else {
+            layout.len() - 1
+        };
+        let gone = layout[c][1][1].clone();
+        assert!(tree.delete(&gone).unwrap());
+        model.retain(|k| *k != gone);
+        assert_eq!(tree.check().unwrap().depth, 4, "the root split");
+        let found: Vec<Vec<u8>> = all(&tree).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(found, model);
+    }
+}
