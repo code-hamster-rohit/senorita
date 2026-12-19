@@ -17,6 +17,12 @@ A `find_one({"_id": ...})` on the btree engine takes 108 µs on the benchmark ma
 
 The in-memory engine is just as slow, so the M2 finding still holds: the Python layer is the cost, not storage. Reads and queries run at 0.09–0.3× SQLite, durable writes from many threads already well above it (readme 9.4).
 
+### The machine that matters
+
+The target is a Windows server with a 12th or 13th generation Intel Core i5 or i7: hybrid performance and efficiency cores, AVX2 but no AVX-512, so the x86-64-v3 level. It serves web applications to a few hundred users, at most about 250 at once at peak. At that load the durable writes of group commit cost nothing a user notices; what can hurt is a query that scans a whole collection, or returns a large result. Speed leads the trade-offs since 2026-12-18, so the steps below come in the order of what they give: first what every operation gains, then the query path, then async, then the log.
+
+The timings in this document come from the development machine, an 8th generation Core i5 laptop. The server is faster, but the before and after ratios hold.
+
 ## 2. Goals and exit criteria
 
 1. **The work per record runs in Rust:** encoding and decoding records and keys, byte for byte in today's formats.
@@ -47,11 +53,11 @@ Written as a whole, then tested once, as agreed on 2026-12-15. Each step notes i
 
 1. **Codec and keys in Rust.** The record codec (2026-12-18, the benchmark record of about 300 bytes): encoding 10.7 → 1.2 µs, decoding 7.1 → 1.1 µs; `find_one` by `_id` 108 → 72 µs. Rust handles the usual records, and leaves the rest to the Python codec: subclasses and other mappings, naive or non-UTC datetimes, integers beyond 64 bits, and everything that is an error, so every message stays as it was. Property tests hold the two to the same bytes and values, also for damaged records. Keys: an int 2.56 → 0.49 µs, a str 0.91 → 0.32 µs, a float 3.75 2.94 → 0.62 µs, in the same way: floats get their exact decimal digits in Rust too, and `Decimal`, `UUID` and the rest are left to Python. `find_one` by `_id`: 108 → 60 µs after both.
 2. **Fast paths by `_id`.** `find_one({"_id": value})`: 60 → 16 µs (108 at the start of M6). It reads the record by its key, then applies TTL and the projection, and it is counted, timed and logged as a find with the plan the planner would choose (`IDHACK`). Only values whose key means the same whatever the settings take it: `int`, `str`, `bytes`, `UUID`, `date`, finite floats and aware datetimes. Anything else, and any other filter, goes to the planner. Writes to `{"_id": value}` (`update_one`, `update_many`, `replace_one`, `delete_one`, `find_one_and_*`) find their record the same way and go on as before; `update_one` with `$inc` on the in-memory engine: 107 → 72 µs, the rest being the update, the indexes and the commit.
-3. **Plan cache.**
-4. **Filters and projections on encoded records.**
-5. **Async without layers.**
-6. **Smaller log records.**
-7. **Allocator and PGO.**
+3. **Built for the server's CPU.** The extension is compiled for x86-64-v3, then with mimalloc as its allocator, then with profile-guided optimisation, each kept only if it is measurably faster.
+4. **Plan cache.**
+5. **Filters and projections on encoded records.**
+6. **Async without layers.**
+7. **Smaller log records.**
 
 ## 5. Risks
 
