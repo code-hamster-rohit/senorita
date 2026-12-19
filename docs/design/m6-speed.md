@@ -41,8 +41,8 @@ The timings in this document come from the development machine, an 8th generatio
 | Keys | Rust, in the same format. The `_id` of an operation is encoded once |
 | Fast path | `{"_id": value}` and nothing else, with `find_one`, `update_one`, `replace_one`, `delete_one` and their `find_one_and_*` forms. Everything else takes the general path |
 | What the fast path keeps | Transactions, TTL, read-only, time limits, metrics and the slow log: it calls the same functions as the general path, minus the planning |
-| Plan cache | Per collection, by the shape of filter, sort, projection and hint; a new catalog version empties it |
-| Filters in Rust | Top-level fields first: equality, ranges, `$in`, `$exists`. Anything else stays in Python |
+| Plan cache | Per cluster, by the filter's exact key (structure, values and their types); plans kept with the collection layout they were made for, one per sort and hint, so a change to the indexes makes them again (step 4) |
+| Filters in Rust | On the stored bytes, with three answers: matches, does not, cannot tell. Comparisons, `$in`, `$exists`, `$not` and the logical operators, on fields and paths through dicts; anything else, and every record it cannot vouch for, goes to the Python predicate (step 5) |
 | Async | Short operations complete their future directly, without `wrap_future` and `shield` layers (readme 8.8) |
 | Log records | The first change of a page after a checkpoint logs the page; later ones log the bytes that changed. Needs WAL version 3 |
 | Allocator and build | mimalloc in the extension. Profile-guided optimisation for the wheel that is deployed (`benchmarks/pgo.py`); development builds and CI stay plain. x86-64-v3 was measured and is not used (step 3) |
@@ -65,7 +65,15 @@ Written as a whole, then tested once, as agreed on 2026-12-15. Each step notes i
    - **The plan cache.** Inside a real call, compiling, bounding and planning cost 23 µs of the 51 left, more than they cost alone. A filter that comes again is not compiled, bounded or planned again: the cluster keeps its compiled form by the filter's exact key, and its plans with the layout they were made for, one for each sort and hint. A new layout is a new object, so a plan is made again after any change to the indexes. The key holds the filter's structure and each value with its type, so two filters share an entry only when they are the same filter, shown the same way: `1`, `1.0` and `True` have different keys. Values that `==` does not pin down that far keep a filter out of the cache, and it is compiled every time as before: a float zero (its sign) or NaN, a `Decimal` (its exponent), a datetime in a zone other than UTC, a dict compared whole (the cache would keep the caller's dict), objects of other types, keys longer than 512 items. The cache holds 1,024 filters per cluster and starts again empty when full. It holds the filters' values, in memory only. `explain()` returns a copy, because plans are shared.
 
    Measured on 2026-12-19 with the mimalloc build, 30,000 records, memory engine / disk: `find_one` by `_id` 21.2 / 22.2 → 12.1 / 12.7 µs; `find_one` through an index 78 / 85 → 32 / 38 µs; `update_one` by `_id` 103 / 169 → 76 / 139 µs; `find(...).limit(10)` without an index 11–13% faster. Scans and counts are unchanged: their cost is in each record, which is step 5.
-5. **Filters and projections on encoded records.**
+5. **Filters on encoded records.** A scan decoded every record into a Python dict and ran the compiled predicate on it: about 4 µs a record, 120 ms for 30,000 records. Now the compiler also describes the filter to a `Matcher` in Rust (`crates/senorita-python/src/matcher.rs`), node by node, from the same values and keys as the predicate. The matcher looks at the bytes of each stored record: it matches, it does not, or the matcher cannot tell. Only the records that match are decoded; for those it cannot tell about, the predicate decides on the decoded record, as before.
+   - It knows `$eq`, `$ne`, `$in`, `$nin`, `$gt`, `$gte`, `$lt`, `$lte`, `$exists`, `$not`, `$and`, `$or` and `$nor`, on fields and on dotted paths through dicts. It leaves to the predicate `$regex`, `$type`, `$all`, `$size` and `$elemMatch`, paths that go into an array, and values whose keys Python makes (`Decimal`, integers beyond 64 bits).
+   - It answers for no record that the decoder would refuse, so a damaged record still raises `CorruptionError` when it is read. In the one pass that finds the fields it checks the whole record as the decoder does, and of a field named twice it takes the last, as the decoded dict does.
+   - It compares by the keys of `keys.encode_key`, as the predicate does; an int target is compared with stored ints, and a str with stored strs, as they are, because they order as their keys do.
+   - `count()` does not decode the records that the matcher says match. `explain()` counts the records examined as before: up to the last one looked at.
+   - The matcher is made when a query first scans more than a few records, and kept in the plan cache. Lookups of one record never make one.
+   - Property tests hold the matcher to the predicate on random records and filters, and on damaged records.
+
+   Measured on 2026-12-19, 30,000 records, memory engine / disk: a scan with a filter on two fields 116 / 123 → 21 / 26 ms; `count()` with a filter 105 / 114 → 26 / 31 ms; `find(...).limit(10)` without an index 279 / 313 → 115 / 144 µs. The matcher looks at a record of about 200 bytes in 0.26 µs. Lookups through an index are unchanged.
 6. **Async without layers.**
 7. **Smaller log records.**
 
@@ -75,6 +83,8 @@ Written as a whole, then tested once, as agreed on 2026-12-15. Each step notes i
 |---|---|
 | The Rust codec differs from the Python one by a byte, and old files read wrong | Property tests encode and decode random records with both: every type, NaN and -0.0, big integers, dates at the limits, deep nesting, long texts |
 | A fast path skips a check that the general path makes | It goes through the same functions for TTL, limits, transactions and health. The shared test suite runs with and without it |
-| A cached plan outlives an index | The cache key includes the catalog version |
+| A cached plan outlives an index | A plan is kept with the layout object it was made for, and a changed catalog record is a new layout. Tests change indexes and expiry between queries |
+| Two different filters share a cache entry | The key holds every value with its type; values that `==` does not pin down keep a filter out of the cache |
+| The matcher answers otherwise than the predicate | It answers only where it is exact, and says "cannot tell" for everything else, damaged records included. Property tests hold it to the predicate on random records, random filters and damaged bytes |
 | Delta log records cannot repair a torn page | The first change after each checkpoint logs the whole page, as PostgreSQL does with full-page writes |
 | Speed work hides bugs | Nothing is dropped from the tests; the long randomized runs and the soak program run at the end, as in M5 |

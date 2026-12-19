@@ -249,9 +249,18 @@ class Collection:
                 layout = self._layout(view)
                 if layout is None:
                     return None
-                plan = query.plan(layout, order)
-                live = self._live(query.pred, layout.expiring)
-                found = _planner.execute(view, layout.tree, plan, live, order, 0, 1, budget)
+                found = _planner.execute(
+                    view,
+                    layout.tree,
+                    query.plan(layout, order),
+                    query.pred,
+                    order,
+                    0,
+                    1,
+                    budget,
+                    alive=self._alive(layout.expiring) if layout.expiring else None,
+                    matcher_of=query.matcher,
+                )
                 try:
                     match = next(found, None)
                 finally:
@@ -361,8 +370,7 @@ class Collection:
                         now = self._ctx.now() if ttl else None
                         gone = {pk for s in ttl for pk in _ttl.expired_keys(view, s, now)}  # type: ignore[arg-type]
                         return view.count(layout.tree, budget.check) - len(gone)
-            cursor = Cursor(self, filter, budget=budget, running=True)
-            return sum(1 for _ in cursor._resume())
+            return Cursor(self, filter, budget=budget, running=True)._count()
 
     def distinct(self, field: str, filter: Filter = None, *, timeout: Timeout = None) -> list[Any]:
         """Distinct values of ``field`` (array elements counted one by one), in sort order."""
@@ -871,6 +879,14 @@ class Collection:
     def _ctx(self) -> Context:
         return self._db._ctx
 
+    def _alive(self, expiring: Sequence[_indexes.IndexSpec]) -> Predicate | None:
+        """Whether no index of ``expiring`` (``Layout.expiring``) says a record
+        is expired; ``None`` when none can say so."""
+        if not expiring:
+            return None
+        now = self._ctx.now()
+        return lambda doc: not _ttl.is_expired(expiring, doc, now)
+
     def _live(self, pred: Predicate, expiring: Sequence[_indexes.IndexSpec]) -> Predicate:
         """``pred``, for records that no index of ``expiring`` (``Layout.expiring``)
         says are expired."""
@@ -918,9 +934,18 @@ class Collection:
             layout = self._layout(view)
             if layout is None:
                 return iter(())
-            plan = query.plan(layout, sort_fields)
-            live = self._live(query.pred, layout.expiring)
-            found = _planner.execute(view, layout.tree, plan, live, sort_fields, 0, limit, budget)
+            found = _planner.execute(
+                view,
+                layout.tree,
+                query.plan(layout, sort_fields),
+                query.pred,
+                sort_fields,
+                0,
+                limit,
+                budget,
+                alive=self._alive(layout.expiring) if layout.expiring else None,
+                matcher_of=query.matcher,
+            )
             return found if limit == 1 else _several_at_a_time(found)
 
         return run

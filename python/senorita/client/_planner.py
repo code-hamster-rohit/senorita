@@ -35,6 +35,7 @@ from operator import itemgetter
 from time import monotonic
 from typing import Any
 
+from .._core import Matcher
 from ..codec import NaivePolicy, decode_record
 from ..errors import ValidationError, shown
 from ..keys import K_LIST, K_NAN, K_POS_INF, encode_key, invert
@@ -486,9 +487,25 @@ def _fetch(view: Snapshot, tree: TreeId, keys: list[bytes]) -> Iterator[bytes | 
 
 
 def _source(
-    view: Snapshot, tree: TreeId, plan: Plan, accept: Accept, stats: Explain, budget: Budget
+    view: Snapshot,
+    tree: TreeId,
+    plan: Plan,
+    accept: Accept,
+    stats: Explain,
+    budget: Budget,
+    matcher_of: Callable[[], Matcher | None] | None = None,
+    rest: Accept | None = None,
+    docs: bool = True,
 ) -> Iterator[Match]:
-    """Accepted records, in the plan's read order, read lazily."""
+    """Accepted records, in the plan's read order, read lazily.
+
+    ``matcher_of`` gives the matcher of stored records for the filter of
+    ``accept`` (M6 design, step 5), which answers for most records without
+    decoding them. A record it says matches needs only ``rest``: what
+    ``accept`` asks besides the filter (``None``: nothing). It is asked for
+    when there are enough records at once to gain from it. Without ``docs``,
+    such a record comes undecoded: its record is ``UNREAD``.
+    """
     if plan.kind == "IDHACK":
         keys = plan.keys or []
         for pk, raw in zip(keys, _fetch(view, tree, keys), strict=True):
@@ -504,6 +521,10 @@ def _source(
     if plan.kind == "COLLSCAN":
         for lo, hi in plan.ranges:
             for rows in _scan_chunks(view, tree, lo, hi, plan.reverse):
+                matcher = matcher_of() if matcher_of and len(rows) > _FEW else None
+                if matcher is not None:
+                    yield from _selected(rows, matcher, accept, rest, stats, budget, docs)
+                    continue
                 for few in batched(rows, _CHECK_EVERY, strict=False):
                     if monotonic() > budget.deadline:
                         raise budget.out_of_time()
@@ -522,7 +543,30 @@ def _source(
             pks = [pk for _, pk in entries]
             # A multikey index can list a record several times: fetch it once.
             fresh = pks if seen is None else [pk for pk in dict.fromkeys(pks) if pk not in seen]
-            records = _fetch(view, tree, fresh)  # in the order the loop below asks for them
+            records = _fetch(view, tree, fresh)  # in the order the loops below ask for them
+            matcher = matcher_of() if matcher_of and len(fresh) > _FEW else None
+            if matcher is None:
+                for some in batched(pks, _CHECK_EVERY, strict=False):
+                    if monotonic() > budget.deadline:
+                        raise budget.out_of_time()
+                    for pk in some:
+                        stats.keys_examined += 1
+                        if seen is not None:
+                            if pk in seen:
+                                continue
+                            seen.add(pk)
+                        raw = next(records)
+                        if raw is None:
+                            continue  # an index entry without its record: never in a snapshot
+                        stats.records_examined += 1
+                        doc = decode_record(raw)
+                        if accept(pk, doc):
+                            yield pk, raw, doc
+                continue
+            # The same, with the matcher's answer for each record fetched.
+            raws = list(records)
+            verdicts = matcher.verdicts(raws)
+            fetched = 0
             for some in batched(pks, _CHECK_EVERY, strict=False):
                 if monotonic() > budget.deadline:
                     raise budget.out_of_time()
@@ -532,13 +576,62 @@ def _source(
                         if pk in seen:
                             continue
                         seen.add(pk)
-                    raw = next(records)
+                    raw = raws[fetched]
+                    verdict = verdicts[fetched]
+                    fetched += 1
                     if raw is None:
-                        continue  # an index entry without its record: never in a snapshot
+                        continue
                     stats.records_examined += 1
+                    if verdict == _NO:
+                        continue
+                    if verdict == _YES and rest is None and not docs:
+                        yield pk, raw, UNREAD
+                        continue
                     doc = decode_record(raw)
-                    if accept(pk, doc):
+                    if verdict == _UNSURE:
+                        if accept(pk, doc):
+                            yield pk, raw, doc
+                    elif rest is None or rest(pk, doc):
                         yield pk, raw, doc
+
+
+#: ``Matcher.verdicts``: the record does not match, it does, the predicate decides.
+_NO, _YES, _UNSURE = 0, 1, 2
+#: Fewer records at once do not gain from the matcher.
+_FEW = 8
+#: The record of a match that was counted, not decoded (``execute(docs=False)``).
+UNREAD: dict[str, Any] = {}
+
+
+def _selected(
+    rows: list[tuple[bytes, bytes]],
+    matcher: Matcher,
+    accept: Accept,
+    rest: Accept | None,
+    stats: Explain,
+    budget: Budget,
+    docs: bool,
+) -> Iterator[Match]:
+    """The ``rows`` of one chunk that the filter accepts (see ``_source``).
+    They count as examined up to the last one looked at, as one by one."""
+    if monotonic() > budget.deadline:
+        raise budget.out_of_time()
+    counted = 0
+    for n, pick in enumerate(matcher.select(rows), 1):
+        if n % _CHECK_EVERY == 0 and monotonic() > budget.deadline:
+            raise budget.out_of_time()
+        sure = pick >= 0
+        i = pick if sure else ~pick
+        stats.records_examined += i + 1 - counted
+        counted = i + 1
+        pk, raw = rows[i]
+        if sure and rest is None and not docs:
+            yield pk, raw, UNREAD
+            continue
+        doc = decode_record(raw)
+        if (rest is None or rest(pk, doc)) if sure else accept(pk, doc):
+            yield pk, raw, doc
+    stats.records_examined += len(rows) - counted
 
 
 def _seek(plan: Plan, sort_fields: SortFields | None, pk: bytes) -> Plan:
@@ -636,8 +729,17 @@ def execute(
     budget: Budget,
     stats: Explain | None = None,
     after: tuple[tuple[bytes, ...], bytes] | None = None,
+    *,
+    alive: Predicate | None = None,
+    matcher_of: Callable[[], Matcher | None] | None = None,
+    docs: bool = True,
 ) -> Generator[Match]:
     """Run ``plan``, within ``budget``; ``limit=None`` or ``0`` means no limit.
+
+    ``pred`` is the filter. ``alive``, if given, must accept a record too
+    (records that expire). ``matcher_of`` gives the matcher of stored records
+    for the same filter as ``pred`` (see ``_source``). ``docs=False``: the
+    caller counts the matches, and needs no records (no sort either).
 
     ``after`` (keyset pagination) keeps only records whose (sort key, primary
     key) comes after it; ``sort_fields`` must be set when it is given.
@@ -646,17 +748,19 @@ def execute(
     if budget.stats is None:
         budget.stats = stats
     key = compile_sort(sort_fields) if sort_fields else None
-    if after is None:
+    if after is not None:
+        assert key is not None, "pagination needs a sort"
+        plan = _seek(plan, sort_fields, after[1])
+    rest = None if after is None and alive is None else _rest_of(alive, key, after)
+    if rest is None:
 
         def accept(pk: bytes, doc: dict[str, Any]) -> bool:
             return pred(doc)
 
     else:
-        assert key is not None, "pagination needs a sort"
-        plan = _seek(plan, sort_fields, after[1])
 
         def accept(pk: bytes, doc: dict[str, Any]) -> bool:
-            return pred(doc) and (key(doc), pk) > after
+            return pred(doc) and rest(pk, doc)
 
     stop = skip + limit if limit else None
     in_memory_sort = key is not None and not plan.provides_sort
@@ -666,7 +770,8 @@ def execute(
         and plan.kind == "IXSCAN"
         and not plan.ties_in_pk_order
     )
-    source = _source(view, tree, plan, accept, stats, budget)
+    assert docs or key is None, "a sort needs the records"
+    source = _source(view, tree, plan, accept, stats, budget, matcher_of, rest, docs)
     if in_memory_sort:
         assert key is not None
         result: Iterator[Match] = iter(_sorted(source, key, stop, budget)[skip:])
@@ -678,6 +783,23 @@ def execute(
     for match in result:
         stats.returned += 1
         yield match
+
+
+def _rest_of(
+    alive: Predicate | None,
+    key: SortKey | None,
+    after: tuple[tuple[bytes, ...], bytes] | None,
+) -> Accept | None:
+    """What a record needs besides the filter: to be alive, and to come
+    after ``after``. ``None``: nothing."""
+    if after is None:
+        if alive is None:
+            return None
+        return lambda pk, doc: alive(doc)
+    assert key is not None
+    if alive is None:
+        return lambda pk, doc: (key(doc), pk) > after
+    return lambda pk, doc: alive(doc) and (key(doc), pk) > after
 
 
 def explain_of(plan: Plan, sort_fields: SortFields | None = None) -> Explain:

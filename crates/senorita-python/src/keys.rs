@@ -12,21 +12,21 @@ use pyo3::types::{
     PyTimeAccess, PyTuple, PyTzInfo, PyTzInfoAccess,
 };
 
-const K_NULL: u8 = 0x05;
-const K_NAN: u8 = 0x0F;
-const K_NEG_INF: u8 = 0x10;
-const K_NEG: u8 = 0x11;
-const K_ZERO: u8 = 0x12;
-const K_POS: u8 = 0x13;
-const K_POS_INF: u8 = 0x14;
-const K_STR: u8 = 0x20;
-const K_DICT: u8 = 0x30;
-const K_LIST: u8 = 0x40;
-const K_BYTES: u8 = 0x50;
-const K_BOOL: u8 = 0x60;
-const K_DATETIME: u8 = 0x70;
-const K_DATE: u8 = 0x71;
-const END: u8 = 0x00;
+pub(crate) const K_NULL: u8 = 0x05;
+pub(crate) const K_NAN: u8 = 0x0F;
+pub(crate) const K_NEG_INF: u8 = 0x10;
+pub(crate) const K_NEG: u8 = 0x11;
+pub(crate) const K_ZERO: u8 = 0x12;
+pub(crate) const K_POS: u8 = 0x13;
+pub(crate) const K_POS_INF: u8 = 0x14;
+pub(crate) const K_STR: u8 = 0x20;
+pub(crate) const K_DICT: u8 = 0x30;
+pub(crate) const K_LIST: u8 = 0x40;
+pub(crate) const K_BYTES: u8 = 0x50;
+pub(crate) const K_BOOL: u8 = 0x60;
+pub(crate) const K_DATETIME: u8 = 0x70;
+pub(crate) const K_DATE: u8 = 0x71;
+pub(crate) const END: u8 = 0x00;
 
 const DAY: i64 = 86_400_000_000;
 /// `date(1970, 1, 1).toordinal()`.
@@ -88,7 +88,7 @@ impl Big {
 
 /// The exact decimal digits of a finite, non-zero `x`, and the power of ten of
 /// the last one: what `Decimal(x).as_tuple()` holds, without the sign.
-fn float_digits(x: f64) -> (Vec<u8>, i64) {
+pub(crate) fn float_digits(x: f64) -> (Vec<u8>, i64) {
     let bits = x.abs().to_bits();
     let biased = i64::try_from((bits >> 52) & 0x7FF).expect("11 bits");
     let fraction = bits & ((1 << 52) - 1);
@@ -121,7 +121,7 @@ fn float_digits(x: f64) -> (Vec<u8>, i64) {
 
 /// A number from its decimal digits (no leading zeros) and the power of ten of
 /// the last digit.
-fn number(out: &mut Vec<u8>, negative: bool, mut digits: &[u8], mut exponent: i64) {
+pub(crate) fn number(out: &mut Vec<u8>, negative: bool, mut digits: &[u8], mut exponent: i64) {
     while let [rest @ .., 0] = digits {
         digits = rest;
         exponent += 1;
@@ -131,25 +131,59 @@ fn number(out: &mut Vec<u8>, negative: bool, mut digits: &[u8], mut exponent: i6
         return;
     }
     let adjusted = exponent + i64::try_from(digits.len()).expect("few digits") - 1;
-    let mut body = Vec::with_capacity(9 + digits.len());
-    body.extend_from_slice(&((adjusted as u64) ^ (1 << 63)).to_be_bytes());
-    body.extend(digits.iter().map(|d| d + 1));
-    body.push(0);
+    out.push(if negative { K_NEG } else { K_POS });
+    let body = out.len();
+    out.extend_from_slice(&((adjusted as u64) ^ (1 << 63)).to_be_bytes());
+    out.extend(digits.iter().map(|d| d + 1));
+    out.push(0);
     if negative {
-        out.push(K_NEG);
-        out.extend(body.iter().map(|b| !b)); // a bigger magnitude sorts first
-    } else {
-        out.push(K_POS);
-        out.extend(body);
+        // A bigger magnitude sorts first.
+        for byte in &mut out[body..] {
+            *byte = !*byte;
+        }
     }
 }
 
-fn escaped(out: &mut Vec<u8>, data: &[u8]) {
-    for &b in data {
-        out.push(b);
-        if b == 0 {
-            out.push(0xFF);
+/// The key of a float: NaN first, then the numbers with their exact value.
+pub(crate) fn float_key(out: &mut Vec<u8>, x: f64) {
+    if x.is_nan() {
+        out.push(K_NAN);
+    } else if x.is_infinite() {
+        out.push(if x > 0.0 { K_POS_INF } else { K_NEG_INF });
+    } else if x == 0.0 {
+        out.push(K_ZERO);
+    } else {
+        let (digits, exponent) = float_digits(x);
+        number(out, x < 0.0, &digits, exponent);
+    }
+}
+
+/// The key of an integer.
+pub(crate) fn int_key(out: &mut Vec<u8>, n: i128) {
+    let mut digits = [0u8; 40]; // an i128 has at most 39
+    let mut rest = n.unsigned_abs();
+    let mut first = digits.len();
+    loop {
+        first -= 1;
+        digits[first] = (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
         }
+    }
+    number(out, n < 0, &digits[first..], 0);
+}
+
+pub(crate) fn escaped(out: &mut Vec<u8>, data: &[u8]) {
+    if data.contains(&0) {
+        for &b in data {
+            out.push(b);
+            if b == 0 {
+                out.push(0xFF);
+            }
+        }
+    } else {
+        out.extend_from_slice(data);
     }
     out.extend_from_slice(&[0x00, 0x01]);
 }
@@ -164,26 +198,9 @@ fn key(out: &mut Vec<u8>, v: &Bound<'_, PyAny>, utc: &Bound<'_, PyTzInfo>, depth
         out.push(K_BOOL);
         out.push(u8::from(v.extract::<bool>().ok()?));
     } else if v.is_exact_instance_of::<PyInt>() {
-        let n = v.extract::<i128>().ok()?;
-        let digits: Vec<u8> = n
-            .unsigned_abs()
-            .to_string()
-            .bytes()
-            .map(|b| b - b'0')
-            .collect();
-        number(out, n < 0, &digits, 0);
+        int_key(out, v.extract::<i128>().ok()?);
     } else if v.is_exact_instance_of::<PyFloat>() {
-        let x = v.extract::<f64>().ok()?;
-        if x.is_nan() {
-            out.push(K_NAN);
-        } else if x.is_infinite() {
-            out.push(if x > 0.0 { K_POS_INF } else { K_NEG_INF });
-        } else if x == 0.0 {
-            out.push(K_ZERO);
-        } else {
-            let (digits, exponent) = float_digits(x);
-            number(out, x < 0.0, &digits, exponent);
-        }
+        float_key(out, v.extract::<f64>().ok()?);
     } else if let Ok(text) = v.cast_exact::<PyString>() {
         out.push(K_STR);
         escaped(out, text.to_str().ok()?.as_bytes());

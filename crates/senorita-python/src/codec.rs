@@ -12,32 +12,32 @@ use pyo3::types::{
     PyTimeAccess, PyTuple, PyTzInfo, PyTzInfoAccess,
 };
 
-const FORMAT_VERSION: u8 = 1;
-const T_NONE: u8 = 0;
-const T_FALSE: u8 = 1;
-const T_TRUE: u8 = 2;
-const T_INT: u8 = 3;
-const T_BIGINT: u8 = 4;
-const T_FLOAT: u8 = 5;
-const T_STR: u8 = 6;
-const T_BYTES: u8 = 7;
-const T_LIST: u8 = 8;
-const T_DICT: u8 = 9;
-const T_DATETIME: u8 = 10;
-const T_DATE: u8 = 11;
-const T_DECIMAL: u8 = 12;
-const T_UUID: u8 = 13;
+pub(crate) const FORMAT_VERSION: u8 = 1;
+pub(crate) const T_NONE: u8 = 0;
+pub(crate) const T_FALSE: u8 = 1;
+pub(crate) const T_TRUE: u8 = 2;
+pub(crate) const T_INT: u8 = 3;
+pub(crate) const T_BIGINT: u8 = 4;
+pub(crate) const T_FLOAT: u8 = 5;
+pub(crate) const T_STR: u8 = 6;
+pub(crate) const T_BYTES: u8 = 7;
+pub(crate) const T_LIST: u8 = 8;
+pub(crate) const T_DICT: u8 = 9;
+pub(crate) const T_DATETIME: u8 = 10;
+pub(crate) const T_DATE: u8 = 11;
+pub(crate) const T_DECIMAL: u8 = 12;
+pub(crate) const T_UUID: u8 = 13;
 
 const DAY: i64 = 86_400_000_000;
 /// `date(1970, 1, 1).toordinal()`.
 const EPOCH_ORDINAL: i64 = 719_163;
 /// `date(9999, 12, 31).toordinal()`.
-const LAST_ORDINAL: i64 = 3_652_059;
+pub(crate) const LAST_ORDINAL: i64 = 3_652_059;
 /// What a datetime can hold, in microseconds since the epoch in UTC.
-const FIRST_MICROS: i64 = (1 - EPOCH_ORDINAL) * DAY;
-const LAST_MICROS: i64 = (LAST_ORDINAL - EPOCH_ORDINAL + 1) * DAY - 1;
+pub(crate) const FIRST_MICROS: i64 = (1 - EPOCH_ORDINAL) * DAY;
+pub(crate) const LAST_MICROS: i64 = (LAST_ORDINAL - EPOCH_ORDINAL + 1) * DAY - 1;
 /// Deeper records are left to Python, which keeps the stack of a thread safe.
-const MAX_DECODE_DEPTH: usize = 256;
+pub(crate) const MAX_DECODE_DEPTH: usize = 256;
 
 /// Days since 1970-01-01 of a date in the proleptic Gregorian calendar
 /// (H. Hinnant's algorithm).

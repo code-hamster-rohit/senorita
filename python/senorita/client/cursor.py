@@ -269,30 +269,58 @@ class Cursor(Results):
             planned = self._plan(snapshot)
             if planned is None:
                 return Explain("EOF", None, {}, False, False)  # the collection does not exist
-            plan, tree, pred = planned
+            plan, tree, alive = planned
             order = self._order()
             stats = explain_of(plan, order)
             for _ in execute(
                 snapshot,
                 tree,
                 plan,
-                pred,
+                self._query.pred,
                 order,
                 self._skip,
                 self._limit,
                 budget,
                 stats,
                 self._position(),
+                alive=alive,
+                matcher_of=self._query.matcher,
             ):
                 pass
             return copy.deepcopy(stats)
 
-    def _plan(self, snapshot: Any) -> tuple[Plan, int, Predicate] | None:
+    def _plan(self, snapshot: Any) -> tuple[Plan, int, Predicate | None] | None:
+        """The plan, the tree, and what keeps expired records out (``None``:
+        none can expire); ``None`` if the collection does not exist."""
         layout = self._collection._layout(snapshot)
         if layout is None:
             return None
         plan = self._query.plan(layout, self._order(), self._hint)
-        return plan, layout.tree, self._collection._live(self._query.pred, layout.expiring)
+        alive = self._collection._alive(layout.expiring) if layout.expiring else None
+        return plan, layout.tree, alive
+
+    def _count(self) -> int:
+        """How many records the query finds (``Collection.count``, whose clock
+        runs already). Those the matcher says match are not decoded."""
+        with self._collection._ctx.read() as snapshot:
+            planned = self._plan(snapshot)
+            if planned is None:
+                return 0
+            plan, tree, alive = planned
+            found = execute(
+                snapshot,
+                tree,
+                plan,
+                self._query.pred,
+                None,
+                self._skip,
+                self._limit,
+                self._budget,
+                alive=alive,
+                matcher_of=self._query.matcher,
+                docs=False,
+            )
+            return sum(1 for _ in found)
 
     def _details(self) -> dict[str, Any]:
         order = self._order()
@@ -322,7 +350,7 @@ class Cursor(Results):
             planned = self._plan(snapshot)
             if planned is None:
                 return
-            plan, tree, pred = planned
+            plan, tree, alive = planned
             order = self._order()
             position_key = compile_sort(order) if order is not None else None
             project = self._project
@@ -330,13 +358,15 @@ class Cursor(Results):
                 snapshot,
                 tree,
                 plan,
-                pred,
+                self._query.pred,
                 order,
                 self._skip,
                 self._limit,
                 self._budget,
                 None,
                 position,
+                alive=alive,
+                matcher_of=self._query.matcher,
             ):
                 if position_key is not None:
                     self._last = (position_key(doc), pk)

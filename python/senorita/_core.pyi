@@ -203,3 +203,18 @@ class Regex:
     def pattern(self) -> str: ...
     @property
     def flags(self) -> str: ...
+
+class Matcher:
+    """A filter for stored records, answering without decoding them (M6 design,
+    step 5). Made from ``query.compile_query``'s description of a filter."""
+
+    def __init__(self, program: tuple[Any, ...]) -> None: ...
+    def matches(self, record: bytes) -> bool | None:
+        """``True``, ``False``, or ``None`` when the Python predicate has to decide."""
+    def select(self, items: list[Any]) -> list[int]:
+        """The items worth decoding, in order: ``i`` for one that matches, ``~i``
+        for one the Python predicate has to decide. An item is a stored record,
+        a ``(key, record)`` pair, or ``None`` (never picked)."""
+    def verdicts(self, items: list[Any]) -> bytes:
+        """One answer per item: 1 matches, 0 does not (or ``None``: no record),
+        2 the Python predicate has to decide."""

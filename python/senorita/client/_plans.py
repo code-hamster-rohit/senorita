@@ -15,10 +15,11 @@ memory only.
 from __future__ import annotations
 
 from collections.abc import Hashable, Mapping
-from typing import Any
+from typing import Any, Literal
 
+from .._core import Matcher
 from ..config import Config
-from ..query import Predicate, compile_filter, filter_key
+from ..query import Node, Predicate, compile_query, filter_key, knows_something
 from ._catalog import Layout
 from ._planner import Bounds, Plan, SortFields, extract_bounds, plan_query
 
@@ -32,19 +33,33 @@ _PLANS = 8
 
 
 class Compiled:
-    """A filter compiled for a cluster: its predicate, its bounds, and the
-    plans made for it so far.
+    """A filter compiled for a cluster: its predicate, its bounds, its
+    description for the matcher of stored records (M6 design, step 5), and
+    the plans made for it so far.
 
     Shared between threads and calls. Nothing in it changes but the plans,
-    and each of those is replaced whole, together with its layout.
+    each replaced whole with its layout, and the matcher, made once when a
+    scan first needs it (two threads may both make it; either will do).
     """
 
-    __slots__ = ("_plans", "bounds", "pred")
+    __slots__ = ("_matcher", "_plans", "bounds", "pred", "program")
 
-    def __init__(self, pred: Predicate, bounds: dict[str, Bounds]) -> None:
+    def __init__(self, pred: Predicate, bounds: dict[str, Bounds], program: Node) -> None:
         self.pred = pred
         self.bounds = bounds
+        self.program = program
         self._plans: dict[Hashable, tuple[Layout, Plan]] = {}
+        self._matcher: Matcher | Literal[False] | None = None  # False: none
+
+    def matcher(self) -> Matcher | None:
+        """The matcher of stored records for this filter, or ``None`` when it
+        could answer for no record (an empty filter, unknown operators)."""
+        matcher = self._matcher
+        if matcher is None:
+            matcher = self._matcher = (
+                Matcher(self.program) if knows_something(self.program) else False
+            )
+        return None if matcher is False else matcher
 
     def plan(self, layout: Layout, order: SortFields | None, hint: str | None = None) -> Plan:
         """The plan for this filter on ``layout``, with ``order`` and ``hint``."""
@@ -78,9 +93,8 @@ class Plans:
             if kept is not None:
                 return kept
         config = self._config
-        compiled = Compiled(
-            compile_filter(spec, config), extract_bounds(spec, config.naive_datetime)
-        )
+        pred, program = compile_query(spec, config)
+        compiled = Compiled(pred, extract_bounds(spec, config.naive_datetime), program)
         if key is not None:
             if len(self._entries) >= _ENTRIES:
                 self._entries.clear()
