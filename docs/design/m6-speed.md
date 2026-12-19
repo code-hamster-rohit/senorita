@@ -1,6 +1,6 @@
 # M6 design: speed
 
-**Status:** built and tested (2026-12-19). Written as a design on 2026-12-18 from the code at the end of M5 (1a356a7); each step says what it measured, and step 7 what the soak test found.
+**Status:** built and tested (2026-12-20). Written as a design on 2026-12-18 from the code at the end of M5 (1a356a7); each step says what it measured, and step 7 what the soak test found.
 
 Read this with readme sections 8.8, 9 and 10.1.
 
