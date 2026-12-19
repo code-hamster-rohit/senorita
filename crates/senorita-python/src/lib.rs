@@ -1103,6 +1103,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(crc32c, m)?)?;
     m.add_function(wrap_pyfunction!(codec::encode_record, m)?)?;
     m.add_function(wrap_pyfunction!(codec::decode_record, m)?)?;
+    m.add_class::<codec::Fields>()?;
     m.add_function(wrap_pyfunction!(keys::encode_key, m)?)?;
     m.add_class::<matcher::Matcher>()?;
     m.add_function(wrap_pyfunction!(restore, m)?)?;

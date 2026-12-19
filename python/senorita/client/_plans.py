@@ -34,20 +34,28 @@ _PLANS = 8
 
 class Compiled:
     """A filter compiled for a cluster: its predicate, its bounds, its
-    description for the matcher of stored records (M6 design, step 5), and
-    the plans made for it so far.
+    description for the matcher of stored records (M6 design, step 5), the
+    top-level fields that the predicate reads (step 8), and the plans made
+    for it so far.
 
     Shared between threads and calls. Nothing in it changes but the plans,
     each replaced whole with its layout, and the matcher, made once when a
     scan first needs it (two threads may both make it; either will do).
     """
 
-    __slots__ = ("_matcher", "_plans", "bounds", "pred", "program")
+    __slots__ = ("_matcher", "_plans", "bounds", "fields", "pred", "program")
 
-    def __init__(self, pred: Predicate, bounds: dict[str, Bounds], program: Node) -> None:
+    def __init__(
+        self,
+        pred: Predicate,
+        bounds: dict[str, Bounds],
+        program: Node,
+        fields: frozenset[str],
+    ) -> None:
         self.pred = pred
         self.bounds = bounds
         self.program = program
+        self.fields = fields
         self._plans: dict[Hashable, tuple[Layout, Plan]] = {}
         self._matcher: Matcher | Literal[False] | None = None  # False: none
 
@@ -93,8 +101,10 @@ class Plans:
             if kept is not None:
                 return kept
         config = self._config
-        pred, program = compile_query(spec, config)
-        compiled = Compiled(pred, extract_bounds(spec, config.naive_datetime), program)
+        read: set[str] = set()
+        pred, program = compile_query(spec, config, read)
+        bounds = extract_bounds(spec, config.naive_datetime)
+        compiled = Compiled(pred, bounds, program, frozenset(read))
         if key is not None:
             if len(self._entries) >= _ENTRIES:
                 self._entries.clear()

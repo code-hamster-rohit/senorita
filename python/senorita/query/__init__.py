@@ -11,7 +11,15 @@ from .filter import (
     knows_something,
 )
 from .operators import Literal, Trusted, literal, trusted
-from .shape import ASC, DESC, compile_projection, compile_sort, normalize_sort
+from .shape import (
+    ASC,
+    DESC,
+    compile_projection,
+    compile_sort,
+    compiled_projection,
+    normalize_sort,
+    projection_fields,
+)
 from .update import Updater, compile_update
 
 __all__ = [
@@ -29,10 +37,12 @@ __all__ = [
     "compile_query",
     "compile_sort",
     "compile_update",
+    "compiled_projection",
     "filter_key",
     "filter_spec",
     "knows_something",
     "literal",
     "normalize_sort",
+    "projection_fields",
     "trusted",
 ]

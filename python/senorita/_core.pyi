@@ -1,6 +1,7 @@
 """Type stubs for the compiled extension (crates/senorita-python)."""
 
 import os
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 __version__: str
@@ -203,6 +204,15 @@ class Regex:
     def pattern(self) -> str: ...
     @property
     def flags(self) -> str: ...
+
+class Fields:
+    """Decodes only the top-level fields of records that a query needs (M6
+    design, step 8): ``names``, or with ``keep`` false, all but ``names``."""
+
+    def __init__(self, names: AbstractSet[str], keep: bool) -> None: ...
+    def decode(self, record: bytes) -> dict[str, Any] | None:
+        """The record with only those fields, in its order, as ``decode_record``
+        makes them; ``None`` where ``decode_record`` would leave it to Python."""
 
 class Matcher:
     """A filter for stored records, answering without decoding them (M6 design,

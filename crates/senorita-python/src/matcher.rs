@@ -194,7 +194,8 @@ fn plain_decimal(text: &[u8]) -> bool {
 
 /// The end of the value at `pos`, checked as the decoder checks it: `None`
 /// if the decoder would refuse it, or it is deeper than the matcher goes.
-fn check(data: &[u8], pos: usize, depth: usize) -> Option<usize> {
+/// `codec::Fields` checks the fields it leaves out with it, too.
+pub(crate) fn check(data: &[u8], pos: usize, depth: usize) -> Option<usize> {
     if depth > MAX_DECODE_DEPTH {
         return None;
     }

@@ -40,7 +40,7 @@ from ..query import (
 from ..query.limits import Budget
 from ..query.operators import operators_in, unwrap
 from ..query.paths import resolve, split_path
-from ..query.shape import compile_projection
+from ..query.shape import compiled_projection
 from ..query.update import _set
 from ..storage import CHUNK_BYTES, Snapshot, TreeId, WriteBatch
 from . import _catalog, _indexes, _ndjson, _planner, _plans, _ttl
@@ -239,7 +239,7 @@ class Collection:
         budget = self._budget(timeout)
         spec = None if filter is None else filter_spec(filter)
         query = self._compiled(spec)
-        project = compile_projection(projection)
+        project, projected = compiled_projection(projection)
         order = None if sort is None else normalize_sort(sort)
         self._db.cluster._check_open()  # as a cursor does, before its clock starts
         budget.start()
@@ -260,6 +260,7 @@ class Collection:
                     budget,
                     alive=self._alive(layout.expiring) if layout.expiring else None,
                     matcher_of=query.matcher,
+                    fields=_planner.decoded_fields(projected, query.fields, order, layout.expiring),
                 )
                 try:
                     match = next(found, None)
@@ -285,7 +286,7 @@ class Collection:
         step 2): the record by its key. It is counted, timed and logged as the
         find that it is, and its plan is the one the planner would choose."""
         budget = self._budget(timeout)
-        project = compile_projection(projection)
+        project, projected = compiled_projection(projection)
         key = encode_key(pk, self._naive)
         plan = _planner.Plan(kind="IDHACK", keys=[key], bounds={"_id": pk})
         budget.stats = stats = _planner.explain_of(plan)
@@ -301,8 +302,13 @@ class Collection:
                 if layout is None or raw is None:
                     return None
                 stats.records_examined = 1
-                doc = decode_record(raw)
                 ttl = layout.expiring
+                fields = (
+                    None if projected is None else _planner.decoded_fields(projected, (), None, ttl)
+                )
+                doc = None if fields is None else fields.decode(raw)
+                if doc is None:
+                    doc = decode_record(raw)
                 if ttl and _ttl.is_expired(ttl, doc, self._ctx.now()):
                     return None
                 stats.returned = 1
@@ -473,7 +479,7 @@ class Collection:
         timeout: Timeout = None,
     ) -> dict[str, Any] | None:
         """Atomically update one record and return it (before or after the update)."""
-        project = compile_projection(projection)
+        project = compiled_projection(projection)[0]
         out = self._update(
             filter, update, many=False, upsert=upsert, sort=sort, timeout=timeout, returning=True
         )
@@ -535,7 +541,7 @@ class Collection:
         sort: Any = None,
         timeout: Timeout = None,
     ) -> dict[str, Any] | None:
-        project = compile_projection(projection)
+        project = compiled_projection(projection)[0]
         _, deleted = self._delete(filter, many=False, sort=sort, timeout=timeout)
         if deleted is None:
             return None

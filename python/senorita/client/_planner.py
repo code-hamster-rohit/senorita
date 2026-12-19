@@ -28,20 +28,22 @@ from __future__ import annotations
 import heapq
 import itertools
 import re
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from itertools import batched, islice
 from operator import itemgetter
 from time import monotonic
 from typing import Any
 
-from .._core import Matcher
+from .._core import Fields, Matcher
 from ..codec import NaivePolicy, decode_record
 from ..errors import ValidationError, shown
 from ..keys import K_LIST, K_NAN, K_POS_INF, encode_key, invert
 from ..query import Predicate, compile_sort, filter_spec
 from ..query.limits import Budget
 from ..query.operators import operators_in, unwrap
+from ..query.paths import split_path
 from ..query.shape import SortKey
 from ..storage import Snapshot, TreeId
 from ._indexes import ID_INDEX, IndexSpec
@@ -496,8 +498,10 @@ def _source(
     matcher_of: Callable[[], Matcher | None] | None = None,
     rest: Accept | None = None,
     docs: bool = True,
+    decode: Callable[[bytes], dict[str, Any]] = decode_record,
 ) -> Iterator[Match]:
-    """Accepted records, in the plan's read order, read lazily.
+    """Accepted records, in the plan's read order, read lazily, each decoded
+    with ``decode``.
 
     ``matcher_of`` gives the matcher of stored records for the filter of
     ``accept`` (M6 design, step 5), which answers for most records without
@@ -514,7 +518,7 @@ def _source(
             stats.keys_examined += 1
             if raw is not None:
                 stats.records_examined += 1
-                doc = decode_record(raw)
+                doc = decode(raw)
                 if accept(pk, doc):
                     yield pk, raw, doc
         return
@@ -523,14 +527,14 @@ def _source(
             for rows in _scan_chunks(view, tree, lo, hi, plan.reverse):
                 matcher = matcher_of() if matcher_of and len(rows) > _FEW else None
                 if matcher is not None:
-                    yield from _selected(rows, matcher, accept, rest, stats, budget, docs)
+                    yield from _selected(rows, matcher, accept, rest, stats, budget, docs, decode)
                     continue
                 for few in batched(rows, _CHECK_EVERY, strict=False):
                     if monotonic() > budget.deadline:
                         raise budget.out_of_time()
                     for pk, raw in few:
                         stats.records_examined += 1
-                        doc = decode_record(raw)
+                        doc = decode(raw)
                         if accept(pk, doc):
                             yield pk, raw, doc
         return
@@ -559,7 +563,7 @@ def _source(
                         if raw is None:
                             continue  # an index entry without its record: never in a snapshot
                         stats.records_examined += 1
-                        doc = decode_record(raw)
+                        doc = decode(raw)
                         if accept(pk, doc):
                             yield pk, raw, doc
                 continue
@@ -587,7 +591,7 @@ def _source(
                     if verdict == _YES and rest is None and not docs:
                         yield pk, raw, UNREAD
                         continue
-                    doc = decode_record(raw)
+                    doc = decode(raw)
                     if verdict == _UNSURE:
                         if accept(pk, doc):
                             yield pk, raw, doc
@@ -611,6 +615,7 @@ def _selected(
     stats: Explain,
     budget: Budget,
     docs: bool,
+    decode: Callable[[bytes], dict[str, Any]],
 ) -> Iterator[Match]:
     """The ``rows`` of one chunk that the filter accepts (see ``_source``).
     They count as examined up to the last one looked at, as one by one."""
@@ -628,10 +633,56 @@ def _selected(
         if sure and rest is None and not docs:
             yield pk, raw, UNREAD
             continue
-        doc = decode_record(raw)
+        doc = decode(raw)
         if (rest is None or rest(pk, doc)) if sure else accept(pk, doc):
             yield pk, raw, doc
     stats.records_examined += len(rows) - counted
+
+
+def decoded_fields(
+    projection: tuple[frozenset[str], bool] | None,
+    read: Iterable[str],
+    order: SortFields | None,
+    expiring: Sequence[IndexSpec],
+) -> Fields | None:
+    """What a query decodes of each record (M6 design, step 8): the top-level
+    fields that its projection (``query.projection_fields``) looks at, and
+    those that its filter (``Compiled.fields``), its sort and the expiry of
+    records read. ``None``: all of them."""
+    if projection is None:
+        return None
+    names, keep = projection
+    if not read and not order and not expiring:  # the usual find_one
+        return _fields(names, keep) if keep or names else None
+    used = set(read)
+    if order:
+        used.update(parts[0] for parts, _ in order)
+    for spec in expiring:
+        used.add(split_path(spec.fields[0][0])[0])
+    if keep:
+        return _fields(names | used, True)
+    left_out = names - used
+    return _fields(left_out, False) if left_out else None
+
+
+@lru_cache(maxsize=256)
+def _fields(names: frozenset[str], keep: bool) -> Fields:
+    return Fields(names, keep)
+
+
+def decoder(fields: Fields | None) -> Callable[[bytes], dict[str, Any]]:
+    """How to decode records: only ``fields`` of each, or all of a record
+    where those cannot be decoded alone. That is where the record is unusual
+    or damaged, and ``decode_record`` decides, raising what it raises."""
+    if fields is None:
+        return decode_record
+    partial = fields.decode
+
+    def decode(raw: bytes) -> dict[str, Any]:
+        doc = partial(raw)
+        return decode_record(raw) if doc is None else doc
+
+    return decode
 
 
 def _seek(plan: Plan, sort_fields: SortFields | None, pk: bytes) -> Plan:
@@ -733,6 +784,7 @@ def execute(
     alive: Predicate | None = None,
     matcher_of: Callable[[], Matcher | None] | None = None,
     docs: bool = True,
+    fields: Fields | None = None,
 ) -> Generator[Match]:
     """Run ``plan``, within ``budget``; ``limit=None`` or ``0`` means no limit.
 
@@ -740,6 +792,7 @@ def execute(
     (records that expire). ``matcher_of`` gives the matcher of stored records
     for the same filter as ``pred`` (see ``_source``). ``docs=False``: the
     caller counts the matches, and needs no records (no sort either).
+    ``fields`` (from ``decoded_fields``): decode only those of each record.
 
     ``after`` (keyset pagination) keeps only records whose (sort key, primary
     key) comes after it; ``sort_fields`` must be set when it is given.
@@ -771,7 +824,9 @@ def execute(
         and not plan.ties_in_pk_order
     )
     assert docs or key is None, "a sort needs the records"
-    source = _source(view, tree, plan, accept, stats, budget, matcher_of, rest, docs)
+    source = _source(
+        view, tree, plan, accept, stats, budget, matcher_of, rest, docs, decoder(fields)
+    )
     if in_memory_sort:
         assert key is not None
         result: Iterator[Match] = iter(_sorted(source, key, stop, budget)[skip:])

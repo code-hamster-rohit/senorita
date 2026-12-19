@@ -258,14 +258,17 @@ _KNOWN = frozenset({"eq", "in", "cmp", "exists"})
 
 
 def compile_query(
-    spec: Mapping[str, Any] | Condition | None, config: Config = _DEFAULTS
+    spec: Mapping[str, Any] | Condition | None,
+    config: Config = _DEFAULTS,
+    fields: set[str] | None = None,
 ) -> tuple[Predicate, Node]:
     """:func:`compile_filter`, and the same filter described for the matcher
     of stored records: each node from the same values and keys as the
-    predicate it stands for, so the two cannot disagree."""
+    predicate it stands for, so the two cannot disagree. ``fields``, if
+    given, gets the top-level fields that the predicate reads."""
     if spec is None:
         return _always, ("and", [])
-    return _Compiler(config).filter(spec, 0)
+    return _Compiler(config, fields=fields).filter(spec, 0)
 
 
 def _plain(value: Any) -> int | str | None:
@@ -307,7 +310,12 @@ def _both(compiled: list[tuple[Predicate, Node]]) -> tuple[Predicate, Node]:
 class _Compiler:
     """Compiles a filter into a predicate, and a node for the matcher."""
 
-    def __init__(self, config: Config, element_of: tuple[str, ...] | None = None) -> None:
+    def __init__(
+        self,
+        config: Config,
+        element_of: tuple[str, ...] | None = None,
+        fields: set[str] | None = None,
+    ) -> None:
         self.config = config
         self.naive = config.naive_datetime
         self.strict = config.strict_values
@@ -321,6 +329,10 @@ class _Compiler:
         self.expand: Callable[[list[Any]], Iterator[Any]] = (
             candidates if element_of is None else iter
         )
+        # If asked for: the top-level fields that the predicate reads, all
+        # that a record decoded for it needs (M6 design, step 8). Fields are
+        # read only through ``field``; an element's are inside its own.
+        self.fields = fields
 
     def key(self, value: Any) -> bytes:
         return encode_key(unwrap(value), self.naive)
@@ -367,6 +379,8 @@ class _Compiler:
         return ValidationError(f"unknown operator {shown(op)}")
 
     def field(self, parts: tuple[str, ...], cond: Any, depth: int) -> tuple[Predicate, Node]:
+        if self.fields is not None:
+            self.fields.add(parts[0])
         if isinstance(cond, re.Pattern):
             return self.regex(parts, self.compile_regex(cond)), _UNKNOWN
         if isinstance(cond, Condition):

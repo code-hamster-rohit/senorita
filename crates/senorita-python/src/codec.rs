@@ -6,11 +6,15 @@
 //! messages, and handles what is rare (subclasses, other mappings, naive or
 //! non-UTC datetimes, integers beyond 64 bits when encoding).
 
+use std::collections::HashSet;
+
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString,
     PyTimeAccess, PyTuple, PyTzInfo, PyTzInfoAccess,
 };
+
+use crate::matcher::check;
 
 pub(crate) const FORMAT_VERSION: u8 = 1;
 pub(crate) const T_NONE: u8 = 0;
@@ -339,6 +343,58 @@ pub fn decode_record<'py>(py: Python<'py>, data: &Bound<'py, PyAny>) -> Option<B
     };
     let value = decoder.value(0)?;
     (decoder.pos == data.len() && value.is_exact_instance_of::<PyDict>()).then_some(value)
+}
+
+/// A decoder of the top-level fields of records that a query needs (M6
+/// design, step 8): `names` only, or with `keep` false, all but `names`.
+/// Made once for a query, used for each record it reads.
+#[pyclass(frozen, module = "senorita._core")]
+pub struct Fields {
+    names: HashSet<String>,
+    keep: bool,
+}
+
+#[pymethods]
+impl Fields {
+    #[new]
+    fn new(names: HashSet<String>, keep: bool) -> Self {
+        Self { names, keep }
+    }
+
+    /// The record in `data` with only the fields this keeps, in the record's
+    /// order, each as `decode_record` makes it; or `None` where
+    /// `decode_record` would leave the record to the Python codec. The fields
+    /// left out are checked as the decoder checks them, without making them,
+    /// so a damaged record is still left to Python, which raises the error.
+    fn decode<'py>(&self, py: Python<'py>, data: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
+        let data = data.cast_exact::<PyBytes>().ok()?.as_bytes();
+        if data.first() != Some(&FORMAT_VERSION) {
+            return None;
+        }
+        let mut decoder = Decoder {
+            py,
+            data,
+            pos: 1,
+            utc: PyTzInfo::utc(py).ok()?.to_owned(),
+        };
+        let [tag] = decoder.array()?;
+        if tag != T_DICT {
+            return None;
+        }
+        let n = decoder.count()?;
+        let dict = PyDict::new(py);
+        for _ in 0..n {
+            let name = decoder.text()?;
+            if self.names.contains(name) == self.keep {
+                // A name met twice: its last value in its first place, as in
+                // the whole record.
+                dict.set_item(name, decoder.value(1)?).ok()?;
+            } else {
+                decoder.pos = check(data, decoder.pos, 1)?;
+            }
+        }
+        (decoder.pos == data.len()).then_some(dict.into_any())
+    }
 }
 
 #[cfg(test)]

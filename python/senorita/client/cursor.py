@@ -10,10 +10,17 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
 from ..errors import InvalidOperation, TransactionExpired, ValidationError, types_of
-from ..query import Predicate, compile_projection, compile_sort, filter_spec, normalize_sort
+from ..query import (
+    Predicate,
+    compile_sort,
+    compiled_projection,
+    filter_spec,
+    normalize_sort,
+)
 from ..query.limits import Budget
 from . import _paging
-from ._planner import Explain, Plan, SortFields, execute, explain_of
+from ._indexes import IndexSpec
+from ._planner import Explain, Plan, SortFields, decoded_fields, execute, explain_of
 
 if TYPE_CHECKING:
     from .collection import Collection, Filter
@@ -178,7 +185,7 @@ class Cursor(Results):
         spec = None if filter is None else filter_spec(filter)
         self._filter = spec
         self._query = collection._compiled(spec)
-        self._project = compile_projection(projection)
+        self._project, self._projected = compiled_projection(projection)
         self._hint = hint
         self._after = after
         self._last: _paging.Position | None = None
@@ -269,7 +276,7 @@ class Cursor(Results):
             planned = self._plan(snapshot)
             if planned is None:
                 return Explain("EOF", None, {}, False, False)  # the collection does not exist
-            plan, tree, alive = planned
+            plan, tree, alive, _ = planned
             order = self._order()
             stats = explain_of(plan, order)
             for _ in execute(
@@ -289,15 +296,18 @@ class Cursor(Results):
                 pass
             return copy.deepcopy(stats)
 
-    def _plan(self, snapshot: Any) -> tuple[Plan, int, Predicate | None] | None:
-        """The plan, the tree, and what keeps expired records out (``None``:
-        none can expire); ``None`` if the collection does not exist."""
+    def _plan(
+        self, snapshot: Any
+    ) -> tuple[Plan, int, Predicate | None, Sequence[IndexSpec]] | None:
+        """The plan, the tree, what keeps expired records out (``None``: none
+        can expire) and the indexes that make them expire; ``None`` if the
+        collection does not exist."""
         layout = self._collection._layout(snapshot)
         if layout is None:
             return None
         plan = self._query.plan(layout, self._order(), self._hint)
         alive = self._collection._alive(layout.expiring) if layout.expiring else None
-        return plan, layout.tree, alive
+        return plan, layout.tree, alive, layout.expiring
 
     def _count(self) -> int:
         """How many records the query finds (``Collection.count``, whose clock
@@ -306,7 +316,7 @@ class Cursor(Results):
             planned = self._plan(snapshot)
             if planned is None:
                 return 0
-            plan, tree, alive = planned
+            plan, tree, alive, _ = planned
             found = execute(
                 snapshot,
                 tree,
@@ -350,10 +360,11 @@ class Cursor(Results):
             planned = self._plan(snapshot)
             if planned is None:
                 return
-            plan, tree, alive = planned
+            plan, tree, alive, expiring = planned
             order = self._order()
             position_key = compile_sort(order) if order is not None else None
             project = self._project
+            fields = decoded_fields(self._projected, self._query.fields, order, expiring)
             for pk, raw, doc in execute(
                 snapshot,
                 tree,
@@ -367,6 +378,7 @@ class Cursor(Results):
                 position,
                 alive=alive,
                 matcher_of=self._query.matcher,
+                fields=fields,
             ):
                 if position_key is not None:
                     self._last = (position_key(doc), pk)
