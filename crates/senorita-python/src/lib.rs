@@ -30,6 +30,11 @@ use senorita_core::store::StoreOptions;
 use senorita_core::vfs::{OsVfs, Vfs};
 use senorita_core::wal::WalOptions;
 
+/// mimalloc serves the allocations of the Rust code (M6 design, step 3): pages,
+/// keys, records and log records. Python's objects keep Python's allocator.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Inputs at least this large are checksummed with the GIL released, so other
 /// Python threads keep running.
 const DETACH_THRESHOLD: usize = 64 * 1024;

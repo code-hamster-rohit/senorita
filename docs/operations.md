@@ -31,6 +31,17 @@ for finding in cluster.doctor():
 
 ## 2. Setting up
 
+### Installing
+
+On the server, install a wheel built with profile-guided optimisation: reads, inserts and scans run 6–9% faster than with a plain build. Build it on a development machine (see the readme's development setup), with the Python version that the server runs:
+
+```
+rustup component add llvm-tools     # once
+python benchmarks/pgo.py --test     # builds dist/senorita-<version>-<tags>.whl and tests it
+```
+
+Then, on the server, `pip install` that file.
+
 ### The folder
 
 Let Senorita create it. A new folder is readable by the account that creates it, the system and administrators only. For an existing one, look at what `doctor()` says about `permissions`.

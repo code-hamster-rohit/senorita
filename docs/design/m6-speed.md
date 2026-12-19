@@ -45,7 +45,7 @@ The timings in this document come from the development machine, an 8th generatio
 | Filters in Rust | Top-level fields first: equality, ranges, `$in`, `$exists`. Anything else stays in Python |
 | Async | Short operations complete their future directly, without `wrap_future` and `shield` layers (readme 8.8) |
 | Log records | The first change of a page after a checkpoint logs the page; later ones log the bytes that changed. Needs WAL version 3 |
-| Allocator | mimalloc in the extension; PGO if the Windows wheels can be built with it in CI |
+| Allocator and build | mimalloc in the extension. Profile-guided optimisation for the wheel that is deployed (`benchmarks/pgo.py`); development builds and CI stay plain. x86-64-v3 was measured and is not used (step 3) |
 
 ## 4. Steps
 
@@ -53,7 +53,10 @@ Written as a whole, then tested once, as agreed on 2026-12-15. Each step notes i
 
 1. **Codec and keys in Rust.** The record codec (2026-12-18, the benchmark record of about 300 bytes): encoding 10.7 → 1.2 µs, decoding 7.1 → 1.1 µs; `find_one` by `_id` 108 → 72 µs. Rust handles the usual records, and leaves the rest to the Python codec: subclasses and other mappings, naive or non-UTC datetimes, integers beyond 64 bits, and everything that is an error, so every message stays as it was. Property tests hold the two to the same bytes and values, also for damaged records. Keys: an int 2.56 → 0.49 µs, a str 0.91 → 0.32 µs, a float 3.75 2.94 → 0.62 µs, in the same way: floats get their exact decimal digits in Rust too, and `Decimal`, `UUID` and the rest are left to Python. `find_one` by `_id`: 108 → 60 µs after both.
 2. **Fast paths by `_id`.** `find_one({"_id": value})`: 60 → 16 µs (108 at the start of M6). It reads the record by its key, then applies TTL and the projection, and it is counted, timed and logged as a find with the plan the planner would choose (`IDHACK`). Only values whose key means the same whatever the settings take it: `int`, `str`, `bytes`, `UUID`, `date`, finite floats and aware datetimes. Anything else, and any other filter, goes to the planner. Writes to `{"_id": value}` (`update_one`, `update_many`, `replace_one`, `delete_one`, `find_one_and_*`) find their record the same way and go on as before; `update_one` with `$inc` on the in-memory engine: 107 → 72 µs, the rest being the update, the indexes and the commit.
-3. **Built for the server's CPU.** The extension is compiled for x86-64-v3, then with mimalloc as its allocator, then with profile-guided optimisation, each kept only if it is measurably faster.
+3. **Built for the server's CPU.** Measured on 2026-12-19, each build against the plain release build (fat LTO, one codegen unit), alternately in fresh processes, the median of four or five rounds:
+   - **x86-64-v3** (AVX2): no change, within ±2% everywhere. The Rust code is at most a fifth of these operations, and none of it is a loop that wider vectors speed up. Not used for now: the package would have to refuse every CPU without AVX2, for nothing. It is measured again once filters run in Rust (step 5).
+   - **mimalloc** as the allocator of the extension's Rust code: `insert_many` on disk 78 → 43 µs a record, `update_one` on disk 197 → 170 µs, `find_one` through an index on disk 100 → 85 µs, a scan with a filter 137 → 126 ms for 30,000 records, encoding a record 1.09 → 0.65 µs, an int key 0.46 → 0.22 µs. Kept.
+   - **Profile-guided optimisation** on top, trained on `benchmarks/bench.py`: another 6–9%. On disk, `find_one` by `_id` 21.3 → 19.8 µs, `insert_many` 42.9 → 39.6 µs a record, `find_one` through an index 84 → 79 µs, scans and counts 6–9% faster; decoding and encoding records 8–11%; `update_one` 3%. Development builds and CI stay plain; `python benchmarks/pgo.py` builds the wheel to deploy, and with `--test` runs the test suite against it. The instrumented build and the final one must both name their target: otherwise Cargo hashes the crates differently, the names of the functions change, and most of the profile finds nothing to apply to.
 4. **Plan cache.**
 5. **Filters and projections on encoded records.**
 6. **Async without layers.**

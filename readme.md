@@ -17,6 +17,7 @@ pip install -e ".[dev]"           # compiles the Rust engine with maturin
 pytest                            # HYPOTHESIS_PROFILE=ci pytest runs 500 examples per property
 ruff check . && ruff format --check . && mypy
 cargo test -p senorita-core       # SENORITA_TEST_SEEDS=200 runs the long randomized crash tests
+python benchmarks/pgo.py          # the wheel to deploy, built with PGO (needs: rustup component add llvm-tools)
 ```
 
 Keep test data out of cloud-synced folders; `senorita.open` warns (`CloudSyncWarning`) when a cluster is inside one. The tests use in-memory clusters and pytest's temporary directories.
@@ -1154,7 +1155,7 @@ No engine is fastest at everything. B+trees win reads, LSM trees win writes, and
 | 14 | **Parallel scans and aggregation** (`rayon`) | Large queries use every core |
 | 15 | **Rate-limited background work** | Checkpoints, compaction and vacuum never cause latency spikes |
 | 16 | **Hardware-accelerated primitives** | CRC32C, AES-NI and ARMv8 crypto, SIMD UTF-8 validation (`simdutf8`), `xxh3` hashing |
-| 17 | **Better allocator and compiler flags** | `mimalloc` in the core; release builds with LTO and profile-guided optimisation (PGO) |
+| 17 | **Better allocator and compiler flags** | `mimalloc` in the extension; release builds with LTO, and the wheel to deploy with profile-guided optimisation (PGO, `benchmarks/pgo.py`) |
 | 18 | **Modern async I/O** (Later) | IOCP, or I/O rings on recent Windows, through the Rust runtime |
 | 19 | **Free-threaded Python support** | On CPython 3.15t+, the Python layer itself scales across threads |
 | 20 | **Local transport in server mode** | Named pipes skip the TCP stack for same-machine clients |

@@ -75,3 +75,24 @@ def test_harness_runs_every_workload_on_every_system(
     assert all(r.ops > 0 and r.ops_per_sec > 0 for r in report.results)
     assert out.exists() and '"environment"' in out.read_text(encoding="utf-8")
     assert "| Workload |" in capsys.readouterr().out
+
+
+def test_pgo_builds_add_their_flags_to_the_configured_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A whole PGO build takes minutes: `python benchmarks/pgo.py --test` runs
+    # it. This checks the part that could go wrong without failing: the flags.
+    spec = importlib.util.spec_from_file_location("senorita_pgo", BENCH.parent / "pgo.py")
+    assert spec is not None and spec.loader is not None
+    pgo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pgo)
+    triple = "x86_64-pc-windows-msvc"
+    name = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"
+    monkeypatch.setenv("RUSTFLAGS", "-C opt-level=0")  # would replace config.toml's flags
+    monkeypatch.setenv(name, "-C debuginfo=1")
+    env = pgo.build_env(triple, "-Cprofile-use=C:/p/senorita.profdata", tmp_path)
+    assert "RUSTFLAGS" not in env
+    assert env[name] == "-C debuginfo=1 -Cprofile-use=C:/p/senorita.profdata"
+    assert env["CARGO_BUILD_TARGET"] == triple  # build scripts get no profile flags
+    assert env["CARGO_TARGET_DIR"] == str(tmp_path)
+    assert env["PYO3_PYTHON"] == sys.executable
