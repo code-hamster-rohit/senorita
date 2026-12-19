@@ -163,7 +163,11 @@ class _Inbox:
                 if error is None:
                     future.set_result(call.result)
                 elif isinstance(error, StopIteration):  # a future refuses it
-                    future.set_exception(RuntimeError(f"the call raised {error!r}"))
+                    # As Python does for generators (PEP 479). Not its repr:
+                    # that would show the value it carries.
+                    wrapped = RuntimeError("the call raised StopIteration")
+                    wrapped.__cause__ = error
+                    future.set_exception(wrapped)
                 else:
                     future.set_exception(error)
             if call.after is not None and not call.after.done():

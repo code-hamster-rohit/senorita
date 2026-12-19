@@ -77,7 +77,8 @@ def test_different_filters_have_different_keys(one: dict[str, Any], other: dict[
         {"a": float("nan")},
         {"a": Decimal("1.0")},  # equal to Decimal("1")
         {"a": dt.datetime(2020, 1, 1, tzinfo=PLUS_2)},
-        {"a": dt.datetime(2020, 1, 1, tzinfo=dt.timezone(dt.timedelta(0)))},  # == UTC
+        # == UTC, but shown otherwise. (timezone(timedelta(0)) is UTC itself.)
+        {"a": dt.datetime(2020, 1, 1, tzinfo=dt.timezone(dt.timedelta(0), "GMT"))},
         {"a": dt.datetime(2020, 1, 1, fold=1)},
         {"a": {"x": 1}},  # a dict compared whole: the cache would keep the caller's dict
         {"a": trusted({"$in": [{"x": 1}]})},
