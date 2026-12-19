@@ -126,6 +126,15 @@ async def metrics(request: Request):
 
 Do not let the outside world reach `/metrics`. Show the details of `health()` only to administrators: they name folders.
 
+Every call of the async API runs in one of the cluster's threads, so that the event loop never waits for the disk. Handing the call over and back costs about 0.13 ms on the benchmark machine when calls come one at a time, and about 0.03 ms each when 64 run at once, as under load. A read by `_id` itself takes about 0.012 ms. So an endpoint that makes several calls in a row can run faster as a plain `def` endpoint with the sync API: FastAPI runs it in a thread of its own, one hand-over for the whole request, and every call inside costs only what it does:
+
+```python
+@app.get("/orders/{order_id}")
+def order(order_id: int, request: Request):
+    orders = request.app.state.cluster.sync["shop"]["orders"]  # the AsyncCluster's Cluster
+    return orders.find_one({"_id": order_id})
+```
+
 ## 3. Backups
 
 | | What it protects from | How much you lose |

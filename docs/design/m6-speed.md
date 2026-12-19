@@ -74,7 +74,9 @@ Written as a whole, then tested once, as agreed on 2026-12-15. Each step notes i
    - Property tests hold the matcher to the predicate on random records and filters, and on damaged records.
 
    Measured on 2026-12-19, 30,000 records, memory engine / disk: a scan with a filter on two fields 116 / 123 → 21 / 26 ms; `count()` with a filter 105 / 114 → 26 / 31 ms; `find(...).limit(10)` without an index 279 / 313 → 115 / 144 µs. The matcher looks at a record of about 200 bytes in 0.26 µs. Lookups through an index are unchanged.
-6. **Async without layers.**
+6. **Async without layers.** Every async call went to a `ThreadPoolExecutor` through `run_in_executor`, and its result came back through a `concurrent.futures` future, `wrap_future`, a chain of callbacks and `asyncio.shield`: 125 µs for a call that does nothing, on the benchmark machine. `find_one` by `_id` took 168 µs through the async API, 10 µs sync. The cluster's runner now has threads of its own. They take calls from a queue and hand each result straight to the event loop's future, and the loop takes every result that is ready each time it is woken, so calls that finish together share one wakeup. Cancellation keeps its meaning without `shield`: a cancelled caller waits until its call's thread is done with it. The threads are daemons; at exit the runner lets them make the calls they were given, as an executor would.
+
+   Measured on 2026-12-19, memory engine / disk with relaxed durability, µs a call: `find_one` by `_id` one at a time 168 / 164 → 136 / 137, 16 at once 110 / 111 → 50 / 50, 64 at once 99 / 97 → 30 / 30; `update_one` one at a time 233 / 306 → 200 / 265, 16 at once 178 / 243 → 109 / 179; `insert_one` 16 at once 148 / 194 → 84 / 144. What is left of a call is mostly the operating system waking a thread, then the event loop. Running short reads on the loop's own thread would save that, but the loop must never call the engine: a read may wait for the disk or for a lock. So it is not done. An endpoint that makes several calls in a row runs faster as a plain `def` endpoint with the sync API (`docs/operations.md`).
 7. **Smaller log records.**
 
 ## 5. Risks

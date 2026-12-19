@@ -197,11 +197,12 @@ async def test_every_thread_starts_at_open(open_cluster: Opener) -> None:
     """Operations never start a thread: the event loop would wait for it."""
     async with open_cluster() as cluster:
         runner = cluster._runner
-        threads = runner._pool._threads
+        threads = runner._threads
         assert len(threads) == runner._size
+        assert all(thread.is_alive() for thread in threads)
         before = set(threads)
         await gather_gradually(cluster["db"]["c"].insert_one({"_id": i}) for i in range(100))
-        assert threads == before
+        assert set(threads) == before
 
 
 async def test_a_fastapi_style_lifespan(open_cluster: Opener) -> None:
