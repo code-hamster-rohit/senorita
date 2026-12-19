@@ -146,7 +146,7 @@ Taken from the numbers above, following readme section 9.2:
 3. **Shrink commit records:** log the changed byte ranges of each page instead of whole images. Commits then spend less time under the latch, so group commit batches more of them, and durable inserts and updates get faster.
 4. **Take the thread hop out of the async API** (readme section 8.8's faster path): about 0.17 ms per operation today, and a ceiling near 5,900 operations/s from one event loop.
 
-M6 did most of this, and measured each step ([M6 design](design/m6-speed.md)): records, keys and filters in Rust, the `_id` fast paths, the plan cache, smaller commit records, and an async path without executor layers. Two things are left: decoding only the fields a projection needs, and the thread hop itself, which the async API still makes for every call, at a lower cost. The numbers on this page are from before M6; they are measured again after v1.0.
+M6 did most of this, and measured each step ([M6 design](design/m6-speed.md)): records, keys, filters and projections in Rust, the `_id` fast paths, the plan cache, smaller commit records, and an async path without executor layers. One thing is left: the thread hop itself, which the async API still makes for every call, at a lower cost. The numbers on this page are from before M6; they are measured again after v1.0.
 
 Of the readme's v1.0 targets (section 9.4), only the one for concurrent durable inserts is met (M3). Measuring the gap was the purpose of the M2 baseline.
 

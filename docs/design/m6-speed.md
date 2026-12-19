@@ -43,6 +43,7 @@ The timings in this document come from the development machine, an 8th generatio
 | What the fast path keeps | Transactions, TTL, read-only, time limits, metrics and the slow log: it calls the same functions as the general path, minus the planning |
 | Plan cache | Per cluster, by the filter's exact key (structure, values and their types); plans kept with the collection layout they were made for, one per sort and hint, so a change to the indexes makes them again (step 4) |
 | Filters in Rust | On the stored bytes, with three answers: matches, does not, cannot tell. Comparisons, `$in`, `$exists`, `$not` and the logical operators, on fields and paths through dicts; anything else, and every record it cannot vouch for, goes to the Python predicate (step 5) |
+| Projections | Records are decoded with only the top-level fields that the query needs: those its projection looks at, and those its filter, sort and record expiry read. The projection then runs on that part, as before, so it gives what it gives on the whole record (step 8) |
 | Async | Short operations complete their future directly, without `wrap_future` and `shield` layers (readme 8.8) |
 | Log records | The first change of a page after a checkpoint logs the page; later ones log the bytes that changed. Commit records get format 2; the log segments keep version 2, and records of format 1 are still read (step 7) |
 | Allocator and build | mimalloc in the extension. Profile-guided optimisation for the wheel that is deployed (`benchmarks/pgo.py`); development builds and CI stay plain. x86-64-v3 was measured and is not used (step 3) |
@@ -85,6 +86,14 @@ Written as a whole, then tested once, as agreed on 2026-12-15. Each step notes i
 
    A first run had the durable `update_one` at 1,671 µs after the change. That was the disk. On this machine, one or two `fsync` calls take 100–500 ms about once in ten runs, before the change as well as after it, with encryption and without, and 400 updates then average four times their usual time. Plain writes and `fsync` calls in a loop, without Senorita, do the same after a burst of writes.
 
+8. **Projections on encoded records.** A query with a projection decoded each record whole, then threw most of it away: for 30,000 records of about 300 bytes, keeping 2 fields took as long as keeping all. Now Rust decodes only the top-level fields that the query needs (`Fields`, in `crates/senorita-python/src/codec.rs`): those its projection looks at, and those that its filter, its sort and the expiry of records read, for the records the matcher cannot vouch for, for sorting in memory and for the token of the next page. Then the projection runs on what was decoded, and gives what it gives on the whole record.
+   - Each list of fields comes from the code that reads them. The filter compiler records the fields that the predicate reads, as it compiles them; the projection's own parser gives those it looks at. A field excluded only in part is decoded whole.
+   - The fields left out are checked as the decoder checks them (the matcher's `check`), without making Python objects. A record the decoder would refuse is decoded whole, and raises what it raised.
+   - Compiled projections are kept by their spec, as filters are since step 4: compiling one again took 2.5 µs of every call.
+   - Writes, `find_one_and_*` and aggregations decode whole records, as before.
+
+   Measured on 2026-12-20 with the PGO build, memory engine / disk, before → after: a scan of 30,000 records keeping 2 fields 96 / 101 → 75 / 78 ms; leaving out one field 106 / 108 → 102 / 103 ms; a filtered scan keeping one field 24.0 / 27.4 → 21.9 / 25.6 ms; 3,000 records of 10 KB keeping one field 11.9 / 29.4 → 8.7 / 27.0 ms; `find_one` by `_id` with a projection 20.4 / 20.4 → 15.9 / 15.9 µs. Without a projection, lookups by `_id` are unchanged (12.5 µs). A `find_one` through the matcher without a projection measures 45.6–46.0 → 46.3–46.4 µs, within the spread of the scans that did not change. In the plain build the same query was 3% slower, but a fresh build of the old code reproduced the old time, forcing `check` inline changed nothing, and the PGO build lays the code out by profile: the plain build's difference is where the new code put the old.
+
 ## 5. Risks
 
 | Risk | Answer |
@@ -94,6 +103,7 @@ Written as a whole, then tested once, as agreed on 2026-12-15. Each step notes i
 | A cached plan outlives an index | A plan is kept with the layout object it was made for, and a changed catalog record is a new layout. Tests change indexes and expiry between queries |
 | Two different filters share a cache entry | The key holds every value with its type; values that `==` does not pin down keep a filter out of the cache |
 | The matcher answers otherwise than the predicate | It answers only where it is exact, and says "cannot tell" for everything else, damaged records included. Property tests hold it to the predicate on random records, random filters and damaged bytes |
+| A query decodes too few fields of a record | Each list comes from the code that reads the fields: the filter compiler records those the predicate reads, the projection's own parser those it looks at, and the sort and the expiry add theirs. Property tests hold each to it, and the tests of queries fail when any one is left out |
 | Delta log records cannot repair a torn page | The first change after each checkpoint logs the whole page, as PostgreSQL does with full-page writes |
 | Speed work hides bugs | Nothing is dropped from the tests; the long randomized runs and the soak program run at the end, as in M5 |
 
@@ -102,6 +112,6 @@ Written as a whole, then tested once, as agreed on 2026-12-15. Each step notes i
 Not done in M6, for later:
 
 - **Vacuum holds writers up.** While a vacuum round runs, every read and commit waits for the engine's latch: 20–60 ms twice a second, as long as something was written since the last pass, because a pass looks at every version, live ones too. Steps of 2,000 versions instead of 10,000 hold the latch at most 5 ms instead of 21 in a step alone, but did not remove the waits inside a workload (2026-12-19): something else in a round holds the latch that long, and it needs a profile first.
-- **Decoding only the fields of a projection** in Rust (goal 4 asked for it with filters), and a count through an index that makes no Python rows.
+- **A count through an index** that makes no Python rows.
 - **Cost-based plans,** which the readme's roadmap lists for M6: plans are still chosen by rules.
 - **The async API's thread hop**, about 0.1 ms a call (step 6).
