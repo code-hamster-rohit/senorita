@@ -1,6 +1,6 @@
 # M6 design: speed
 
-**Status:** design. Written 2026-12-18 from the code at the end of M5 (1a356a7).
+**Status:** built and tested (2026-12-19). Written as a design on 2026-12-18 from the code at the end of M5 (1a356a7); each step says what it measured, and step 7 what the soak test found.
 
 Read this with readme sections 8.8, 9 and 10.1.
 
@@ -44,7 +44,7 @@ The timings in this document come from the development machine, an 8th generatio
 | Plan cache | Per cluster, by the filter's exact key (structure, values and their types); plans kept with the collection layout they were made for, one per sort and hint, so a change to the indexes makes them again (step 4) |
 | Filters in Rust | On the stored bytes, with three answers: matches, does not, cannot tell. Comparisons, `$in`, `$exists`, `$not` and the logical operators, on fields and paths through dicts; anything else, and every record it cannot vouch for, goes to the Python predicate (step 5) |
 | Async | Short operations complete their future directly, without `wrap_future` and `shield` layers (readme 8.8) |
-| Log records | The first change of a page after a checkpoint logs the page; later ones log the bytes that changed. Needs WAL version 3 |
+| Log records | The first change of a page after a checkpoint logs the page; later ones log the bytes that changed. Commit records get format 2; the log segments keep version 2, and records of format 1 are still read (step 7) |
 | Allocator and build | mimalloc in the extension. Profile-guided optimisation for the wheel that is deployed (`benchmarks/pgo.py`); development builds and CI stay plain. x86-64-v3 was measured and is not used (step 3) |
 
 ## 4. Steps
@@ -77,7 +77,13 @@ Written as a whole, then tested once, as agreed on 2026-12-15. Each step notes i
 6. **Async without layers.** Every async call went to a `ThreadPoolExecutor` through `run_in_executor`, and its result came back through a `concurrent.futures` future, `wrap_future`, a chain of callbacks and `asyncio.shield`: 125 µs for a call that does nothing, on the benchmark machine. `find_one` by `_id` took 168 µs through the async API, 10 µs sync. The cluster's runner now has threads of its own. They take calls from a queue and hand each result straight to the event loop's future, and the loop takes every result that is ready each time it is woken, so calls that finish together share one wakeup. Cancellation keeps its meaning without `shield`: a cancelled caller waits until its call's thread is done with it. The threads are daemons; at exit the runner lets them make the calls they were given, as an executor would.
 
    Measured on 2026-12-19, memory engine / disk with relaxed durability, µs a call: `find_one` by `_id` one at a time 168 / 164 → 136 / 137, 16 at once 110 / 111 → 50 / 50, 64 at once 99 / 97 → 30 / 30; `update_one` one at a time 233 / 306 → 200 / 265, 16 at once 178 / 243 → 109 / 179; `insert_one` 16 at once 148 / 194 → 84 / 144. What is left of a call is mostly the operating system waking a thread, then the event loop. Running short reads on the loop's own thread would save that, but the loop must never call the engine: a read may wait for the disk or for a lock. So it is not done. An endpoint that makes several calls in a row runs faster as a plain `def` endpoint with the sync API (`docs/operations.md`).
-7. **Smaller log records.** A commit logged every page it changed whole: an `update_one` wrote 12.5 KB to the log, 35 KB when it changed an indexed field. Now a page goes in whole only the first time it changes after the redo point of the last checkpoint, where replay starts; after that only the runs of bytes that each commit changed go in, with a checksum of the version they were made to, which replay checks before it patches (`pager::delta`). Replay therefore meets every page whole before any change of it, and the whole page still repairs a page torn by a crash. A change of more than half a page is logged whole. The commit record's format byte goes from 1 to 2 (the segments keep version 2), and records of format 1 are still read. Salvage rebuilds a page from its newest whole image and the changes after it. Numbers: to be measured (`walbench.py`).
+7. **Smaller log records.** A commit logged every page it changed whole: an `update_one` wrote 9 to 12.5 KB to the log, depending on the pages it changed, and 31 to 35 KB when it changed an indexed field. Now a page goes in whole only the first time it changes after the redo point of the last checkpoint, where replay starts; after that only the runs of bytes that each commit changed go in, with a checksum of the version they were made to, which replay checks before it patches (`pager::delta`). Replay therefore meets every page whole before any change of it, and the whole page still repairs a page torn by a crash. A change of more than half a page is logged whole. The commit record's format byte goes from 1 to 2 (the segments keep version 2), and records of format 1 are still read. Salvage rebuilds a page from its newest whole image and the changes after it.
+   - **Why replay always finds the whole page first.** A checkpoint takes its redo point while it holds the store's writer mutex, and a commit chooses between whole page and changed bytes, and appends its record, while it holds the same mutex. A page's LSN is the start of the record that last changed it. So a record of changed bytes always follows a record of the same page at or after the redo point it was made against. Recovery replays from the last saved checkpoint, a backup from the checkpoint it began with, and a restore to a point in time from its backup: none of them starts after a redo point that a later record was made against.
+   - **Found by the soak test:** that alone was not enough. A page got its id only on its way to the disk, in memory and unlogged, so a new page was logged with none; after it was evicted, its next change named a version with the id as its base, and recovery refused the log. Pages now get their id when they are logged, and a test writes a new page out between two changes before a crash.
+
+   Measured on 2026-12-19 with `walbench.py` (20,000 records of about 300 bytes with an index on one field, on disk, before → after, median of three rounds in fresh processes): an `update_one` with `$inc` logs 9.0 → 4.1 KB, and 31 → 10–12 KB when it changes the indexed field. It still changes several pages, because each update also keeps the old version for snapshots. In µs an operation, with relaxed durability: `update_one` 134 → 120, of the indexed field 276 → 198, `insert_one` 219 → 163. With durable commits: 443 → 379, 627 → 504 and 555 → 374. Encrypted clusters gain as much.
+
+   A first run had the durable `update_one` at 1,671 µs after the change. That was the disk. On this machine, one or two `fsync` calls take 100–500 ms about once in ten runs, before the change as well as after it, with encryption and without, and 400 updates then average four times their usual time. Plain writes and `fsync` calls in a loop, without Senorita, do the same after a burst of writes.
 
 ## 5. Risks
 
@@ -90,3 +96,12 @@ Written as a whole, then tested once, as agreed on 2026-12-15. Each step notes i
 | The matcher answers otherwise than the predicate | It answers only where it is exact, and says "cannot tell" for everything else, damaged records included. Property tests hold it to the predicate on random records, random filters and damaged bytes |
 | Delta log records cannot repair a torn page | The first change after each checkpoint logs the whole page, as PostgreSQL does with full-page writes |
 | Speed work hides bugs | Nothing is dropped from the tests; the long randomized runs and the soak program run at the end, as in M5 |
+
+## 6. Left for later
+
+Not done in M6, for later:
+
+- **Vacuum holds writers up.** While a vacuum round runs, every read and commit waits for the engine's latch: 20–60 ms twice a second, as long as something was written since the last pass, because a pass looks at every version, live ones too. Steps of 2,000 versions instead of 10,000 hold the latch at most 5 ms instead of 21 in a step alone, but did not remove the waits inside a workload (2026-12-19): something else in a round holds the latch that long, and it needs a profile first.
+- **Decoding only the fields of a projection** in Rust (goal 4 asked for it with filters), and a count through an index that makes no Python rows.
+- **Cost-based plans,** which the readme's roadmap lists for M6: plans are still chosen by rules.
+- **The async API's thread hop**, about 0.1 ms a call (step 6).

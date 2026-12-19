@@ -157,7 +157,7 @@ Keep all backups of a cluster in one parent folder: an incremental one needs tho
 senorita.prune_backups("E:/backups/shop", archive="E:/archive")
 ```
 
-This keeps the newest backup of each of the last 7 days, 4 weeks and 12 months, what those build on, and the archive from the oldest backup on. `dry_run=True` only shows what would go. To find out how big the archive gets, look at `metrics()["log"]["written_bytes"]` after a normal day. The log holds whole pages, so it is much more than the data that was written.
+This keeps the newest backup of each of the last 7 days, 4 weeks and 12 months, what those build on, and the archive from the oldest backup on. `dry_run=True` only shows what would go. To find out how big the archive gets, look at `metrics()["log"]["written_bytes"]` after a normal day. The log holds each page whole the first time it changes after a checkpoint, and only the changed bytes after that, so it is still much more than the data that was written.
 
 **Copies elsewhere.** A finished backup is an ordinary folder that never changes. Copy it to another building or a cloud storage with whatever you like. Copy only those with a `BACKUP.json`: without it, a backup is not complete. Of an encrypted cluster, the backup is encrypted, and opens with the same key.
 

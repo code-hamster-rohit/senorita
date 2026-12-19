@@ -4,8 +4,9 @@
 //! durable commit: that is what a crash leaves behind. A backup makes such a
 //! pair on purpose. It copies the pages in any order while commits go on, and
 //! then the log from that checkpoint to a moment after the last page was read.
-//! Whatever changed meanwhile is in that log as a whole page, so it does not
-//! matter if a page was copied before, after, or in the middle of a change.
+//! A page that changed meanwhile is in that log whole at its first change,
+//! before any record of only its changed bytes (M6 design, step 7), so it does
+//! not matter if a page was copied before, after, or in the middle of a change.
 //!
 //! An incremental backup has only the pages changed since the *checkpoint* of
 //! the backup before it. Since its end would not do: that backup's copy of a
