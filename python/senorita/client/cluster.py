@@ -35,6 +35,7 @@ from . import backup as _backup
 from ._health import Health
 from ._maintenance import Lease, LeaseKind, Maintenance, archive
 from ._metrics import Metrics, prometheus
+from ._plans import Plans
 from .compaction import Compacting, CompactReport
 from .database import Database
 from .doctor import Finding, examine
@@ -248,6 +249,8 @@ class Cluster:
         self._gate = _Gate()
         self._auto = AutoCommit(self)
         self._metrics = Metrics(config.slow_query_threshold, config.redact_literals)
+        #: Compiled filters and their plans (M6 design, step 4).
+        self._plans = Plans(config)
         self._health = Health(
             self._core,
             getattr(engine, "path", None),

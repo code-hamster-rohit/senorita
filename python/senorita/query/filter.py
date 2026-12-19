@@ -22,6 +22,7 @@ keys of a filter are not: no value could stand there.
 from __future__ import annotations
 
 import datetime as _dt
+import enum
 import re
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -32,10 +33,10 @@ from ..config import Config
 from ..errors import ResourceLimitExceeded, ValidationError, shown, types_of
 from ..keys import encode_key, type_class
 from .builder import Condition, Field
-from .operators import Trusted, operators_in, unwrap
+from .operators import Literal, Trusted, operators_in, unwrap
 from .paths import candidates, resolve, split_path
 
-__all__ = ["Predicate", "compile_filter", "element_filter", "filter_spec"]
+__all__ = ["Predicate", "compile_filter", "element_filter", "filter_key", "filter_spec"]
 
 Predicate = Callable[[Mapping[str, Any]], bool]
 
@@ -94,6 +95,125 @@ def filter_spec(filter: Any) -> Mapping[str, Any]:
     raise ValidationError(
         f"a filter must be a dict or a condition built with F, got {type(filter).__name__}"
     )
+
+
+# --- keys for the plan cache (M6 design, step 4) ------------------------------------------
+
+#: Values that ``==`` tells apart as finely as anything can: two equal ones
+#: compile to the same predicate, and are shown the same way.
+_EXACT = frozenset({str, int, bool, bytes, type(None), uuid.UUID, _dt.date})
+_LISTS = frozenset({list, tuple, set, frozenset})
+#: A filter with more than this in its key is compiled every time: a long
+#: list of values costs memory in the cache, and compiling it costs more than
+#: the cache saves.
+_MAX_KEY = 512
+
+
+def filter_key(spec: Mapping[str, Any] | None) -> tuple[Any, ...] | None:
+    """The plan cache's key of a filter (as ``filter_spec`` gives it).
+
+    Two filters get the same key exactly when they are the same filter: the
+    same fields and operators in the same order, holding the same values of
+    the same types, which are shown the same way. A value that ``==`` does not
+    pin down that far makes the key ``None``, and the filter is compiled every
+    time: a float zero (its sign) or NaN, a ``Decimal`` (its exponent), a
+    datetime in a zone other than UTC, a dict compared as a whole (the cache
+    would keep the caller's dict), and objects of any other type.
+    """
+    if spec is None:
+        return ()
+    out: list[Any] = []
+    if not _filter_key(spec, out, 0) or len(out) > _MAX_KEY:
+        return None
+    return tuple(out)
+
+
+def _filter_key(spec: Any, out: list[Any], depth: int) -> bool:
+    if type(spec) is Condition:
+        spec = spec.spec
+    if type(spec) is not dict or depth > _MAX_FILTER_DEPTH:
+        return False
+    out.append(dict)
+    out.append(len(spec))
+    for name, cond in spec.items():
+        if type(name) is not str:
+            return False
+        out.append(name)
+        if name in _LOGICAL:
+            if type(cond) not in (list, tuple):
+                return False
+            out.append(len(cond))
+            for sub in cond:
+                if not _filter_key(sub, out, depth + 1):
+                    return False
+        elif not _condition_key(cond, out, depth + 1):
+            return False
+    return True
+
+
+def _condition_key(cond: Any, out: list[Any], depth: int) -> bool:
+    """A field's condition: operators, or a value."""
+    kind = type(cond)
+    if kind is Trusted:
+        out.append(Trusted)
+        return _operators_key(cond.operators, out, depth)
+    if kind is dict and cond and all(type(op) is str and op.startswith("$") for op in cond):
+        out.append(dict)  # operators in a plain dict (strict_values = false)
+        return _operators_key(cond, out, depth)
+    if kind is Condition:  # $elemMatch takes one
+        out.append(Condition)
+        return _filter_key(cond.spec, out, depth + 1)
+    return _value_key(cond, out, depth)
+
+
+def _operators_key(ops: Mapping[str, Any], out: list[Any], depth: int) -> bool:
+    if depth > _MAX_FILTER_DEPTH:
+        return False
+    out.append(len(ops))
+    for op, arg in ops.items():
+        out.append(op)
+        if op in ("$not", "$elemMatch"):
+            if not _condition_key(arg, out, depth + 1):
+                return False
+        elif not _value_key(arg, out, depth + 1):
+            return False
+    return True
+
+
+def _value_key(value: Any, out: list[Any], depth: int) -> bool:
+    kind = type(value)
+    out.append(kind)
+    if kind in _EXACT:
+        out.append(value)
+        return True
+    if depth > _MAX_FILTER_DEPTH:
+        return False
+    if kind is float:
+        out.append(value)
+        return bool(value != 0.0 and value == value)  # not a zero (its sign), not NaN
+    if kind is _dt.datetime:
+        out.append(value)
+        # UTC itself or no zone: another zone with the same offset is equal,
+        # but is shown otherwise. Equal times may differ in fold.
+        zone = value.tzinfo
+        return (zone is None or zone is _dt.UTC) and not value.fold
+    if kind in _LISTS:
+        out.append(len(value))
+        return all(_value_key(item, out, depth + 1) for item in value)
+    if kind is Literal:
+        inner = value.value
+        out.append(type(inner))
+        out.append(inner)
+        return type(inner) in _EXACT
+    if kind is re.Pattern:
+        out.append(value.pattern)
+        out.append(value.flags)
+        return True
+    if isinstance(value, enum.Enum):  # its members are singletons
+        out.append(value)
+        return True
+    # A dict compared as a whole, a Decimal, an object of another type.
+    return False
 
 
 def element_filter(value: Any) -> Mapping[str, Any] | None:

@@ -28,7 +28,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from itertools import batched, islice
 from operator import itemgetter
@@ -114,7 +114,7 @@ def _class_range(key: bytes) -> tuple[int, int]:
     return key[0], key[0]
 
 
-@dataclass
+@dataclass(slots=True)
 class Bounds:
     """Index-usable conditions on one field."""
 
@@ -177,46 +177,58 @@ def extract_bounds(spec: Mapping[str, Any] | None, naive: NaivePolicy) -> dict[s
     ``spec`` has been through ``compile_filter()``, which refuses operators
     that the cluster's ``strict_values`` does not allow."""
     out: dict[str, Bounds] = {}
-
-    def bounds(path: str) -> Bounds:
-        return out.setdefault(path, Bounds())
-
-    def equal(path: str, value: Any) -> None:
-        if _is_listy(value) or isinstance(value, re.Pattern):
-            return  # whole-array equality and regexes cannot use index points
-        bounds(path).add_points({encode_key(value, naive): value})
-        bounds(path).display.setdefault("eq", []).append(value)
-
-    def visit(node: Mapping[str, Any]) -> None:
-        for name, cond in node.items():
-            if name == "$and":
-                for sub in cond:
-                    visit(filter_spec(sub))
-                continue
-            if name.startswith("$"):
-                continue  # $or / $nor: not used for bounds in M2
-            ops = operators_in(cond)
-            if ops is None:
-                equal(name, unwrap(cond))
-                continue
-            for op, arg in ops.items():
-                value = unwrap(arg)
-                if op == "$eq":
-                    equal(name, value)
-                elif op == "$in":
-                    values = [unwrap(v) for v in value]
-                    if not any(_is_listy(v) for v in values):
-                        bounds(name).add_points({encode_key(v, naive): v for v in values})
-                        bounds(name).display.setdefault("in", []).extend(values)
-                elif op in ("$gt", "$gte", "$lt", "$lte"):
-                    key = encode_key(value, naive)
-                    if key[0] != K_LIST:
-                        bounds(name).add_range(op, key)
-                        bounds(name).display[op.lstrip("$")] = value
-
     if spec:
-        visit(spec)
+        _visit(spec, out, naive)
     return out
+
+
+# Plain functions, not closures: a recursive closure refers to itself, and
+# every query would leave a reference cycle for the garbage collector.
+
+
+def _bounds_of(out: dict[str, Bounds], path: str) -> Bounds:
+    found = out.get(path)
+    if found is None:
+        found = out[path] = Bounds()
+    return found
+
+
+def _equal(out: dict[str, Bounds], path: str, value: Any, naive: NaivePolicy) -> None:
+    if _is_listy(value) or isinstance(value, re.Pattern):
+        return  # whole-array equality and regexes cannot use index points
+    on = _bounds_of(out, path)
+    on.add_points({encode_key(value, naive): value})
+    on.display.setdefault("eq", []).append(value)
+
+
+def _visit(node: Mapping[str, Any], out: dict[str, Bounds], naive: NaivePolicy) -> None:
+    for name, cond in node.items():
+        if name == "$and":
+            for sub in cond:
+                _visit(filter_spec(sub), out, naive)
+            continue
+        if name.startswith("$"):
+            continue  # $or / $nor: not used for bounds in M2
+        ops = operators_in(cond)
+        if ops is None:
+            _equal(out, name, unwrap(cond), naive)
+            continue
+        for op, arg in ops.items():
+            value = unwrap(arg)
+            if op == "$eq":
+                _equal(out, name, value, naive)
+            elif op == "$in":
+                values = [unwrap(v) for v in value]
+                if not any(_is_listy(v) for v in values):
+                    on = _bounds_of(out, name)
+                    on.add_points({encode_key(v, naive): v for v in values})
+                    on.display.setdefault("in", []).extend(values)
+            elif op in ("$gt", "$gte", "$lt", "$lte"):
+                key = encode_key(value, naive)
+                if key[0] != K_LIST:
+                    on = _bounds_of(out, name)
+                    on.add_range(op, key)
+                    on.display[op.lstrip("$")] = value
 
 
 def id_keys(found: dict[str, Bounds]) -> list[bytes] | None:
@@ -624,7 +636,7 @@ def execute(
     budget: Budget,
     stats: Explain | None = None,
     after: tuple[tuple[bytes, ...], bytes] | None = None,
-) -> Iterator[Match]:
+) -> Generator[Match]:
     """Run ``plan``, within ``budget``; ``limit=None`` or ``0`` means no limit.
 
     ``after`` (keyset pagination) keeps only records whose (sort key, primary
