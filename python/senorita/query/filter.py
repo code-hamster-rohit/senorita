@@ -22,6 +22,7 @@ keys of a filter are not: no value could stand there.
 from __future__ import annotations
 
 import datetime as _dt
+import enum
 import re
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -32,10 +33,19 @@ from ..config import Config
 from ..errors import ResourceLimitExceeded, ValidationError, shown, types_of
 from ..keys import encode_key, type_class
 from .builder import Condition, Field
-from .operators import Trusted, operators_in, unwrap
+from .operators import Literal, Trusted, operators_in, unwrap
 from .paths import candidates, resolve, split_path
 
-__all__ = ["Predicate", "compile_filter", "element_filter", "filter_spec"]
+__all__ = [
+    "Node",
+    "Predicate",
+    "compile_filter",
+    "compile_query",
+    "element_filter",
+    "filter_key",
+    "filter_spec",
+    "knows_something",
+]
 
 Predicate = Callable[[Mapping[str, Any]], bool]
 
@@ -96,6 +106,125 @@ def filter_spec(filter: Any) -> Mapping[str, Any]:
     )
 
 
+# --- keys for the plan cache (M6 design, step 4) ------------------------------------------
+
+#: Values that ``==`` tells apart as finely as anything can: two equal ones
+#: compile to the same predicate, and are shown the same way.
+_EXACT = frozenset({str, int, bool, bytes, type(None), uuid.UUID, _dt.date})
+_LISTS = frozenset({list, tuple, set, frozenset})
+#: A filter with more than this in its key is compiled every time: a long
+#: list of values costs memory in the cache, and compiling it costs more than
+#: the cache saves.
+_MAX_KEY = 512
+
+
+def filter_key(spec: Mapping[str, Any] | None) -> tuple[Any, ...] | None:
+    """The plan cache's key of a filter (as ``filter_spec`` gives it).
+
+    Two filters get the same key exactly when they are the same filter: the
+    same fields and operators in the same order, holding the same values of
+    the same types, which are shown the same way. A value that ``==`` does not
+    pin down that far makes the key ``None``, and the filter is compiled every
+    time: a float zero (its sign) or NaN, a ``Decimal`` (its exponent), a
+    datetime in a zone other than UTC, a dict compared as a whole (the cache
+    would keep the caller's dict), and objects of any other type.
+    """
+    if spec is None:
+        return ()
+    out: list[Any] = []
+    if not _filter_key(spec, out, 0) or len(out) > _MAX_KEY:
+        return None
+    return tuple(out)
+
+
+def _filter_key(spec: Any, out: list[Any], depth: int) -> bool:
+    if type(spec) is Condition:
+        spec = spec.spec
+    if type(spec) is not dict or depth > _MAX_FILTER_DEPTH:
+        return False
+    out.append(dict)
+    out.append(len(spec))
+    for name, cond in spec.items():
+        if type(name) is not str:
+            return False
+        out.append(name)
+        if name in _LOGICAL:
+            if type(cond) not in (list, tuple):
+                return False
+            out.append(len(cond))
+            for sub in cond:
+                if not _filter_key(sub, out, depth + 1):
+                    return False
+        elif not _condition_key(cond, out, depth + 1):
+            return False
+    return True
+
+
+def _condition_key(cond: Any, out: list[Any], depth: int) -> bool:
+    """A field's condition: operators, or a value."""
+    kind = type(cond)
+    if kind is Trusted:
+        out.append(Trusted)
+        return _operators_key(cond.operators, out, depth)
+    if kind is dict and cond and all(type(op) is str and op.startswith("$") for op in cond):
+        out.append(dict)  # operators in a plain dict (strict_values = false)
+        return _operators_key(cond, out, depth)
+    if kind is Condition:  # $elemMatch takes one
+        out.append(Condition)
+        return _filter_key(cond.spec, out, depth + 1)
+    return _value_key(cond, out, depth)
+
+
+def _operators_key(ops: Mapping[str, Any], out: list[Any], depth: int) -> bool:
+    if depth > _MAX_FILTER_DEPTH:
+        return False
+    out.append(len(ops))
+    for op, arg in ops.items():
+        out.append(op)
+        if op in ("$not", "$elemMatch"):
+            if not _condition_key(arg, out, depth + 1):
+                return False
+        elif not _value_key(arg, out, depth + 1):
+            return False
+    return True
+
+
+def _value_key(value: Any, out: list[Any], depth: int) -> bool:
+    kind = type(value)
+    out.append(kind)
+    if kind in _EXACT:
+        out.append(value)
+        return True
+    if depth > _MAX_FILTER_DEPTH:
+        return False
+    if kind is float:
+        out.append(value)
+        return bool(value != 0.0 and value == value)  # not a zero (its sign), not NaN
+    if kind is _dt.datetime:
+        out.append(value)
+        # UTC itself or no zone: another zone with the same offset is equal,
+        # but is shown otherwise. Equal times may differ in fold.
+        zone = value.tzinfo
+        return (zone is None or zone is _dt.UTC) and not value.fold
+    if kind in _LISTS:
+        out.append(len(value))
+        return all(_value_key(item, out, depth + 1) for item in value)
+    if kind is Literal:
+        inner = value.value
+        out.append(type(inner))
+        out.append(inner)
+        return type(inner) in _EXACT
+    if kind is re.Pattern:
+        out.append(value.pattern)
+        out.append(value.flags)
+        return True
+    if isinstance(value, enum.Enum):  # its members are singletons
+        out.append(value)
+        return True
+    # A dict compared as a whole, a Decimal, an object of another type.
+    return False
+
+
 def element_filter(value: Any) -> Mapping[str, Any] | None:
     """The filter that ``value`` puts on array elements that are dicts, such as
     ``{"sku": "x"}`` or ``{"$or": [...]}``. ``None`` if it is not a filter: a
@@ -117,9 +246,45 @@ def compile_filter(
 ) -> Predicate:
     """Validate ``spec`` by the rules of ``config`` and return a predicate over
     records. What the caller does to ``spec`` afterwards changes nothing."""
+    return compile_query(spec, config)[0]
+
+
+#: A filter described for ``senorita._core.Matcher``, which answers on stored
+#: records without decoding them (M6 design, step 5; see ``matcher.rs``).
+Node = tuple[Any, ...]
+#: What the matcher does not know: for those records the predicate decides.
+_UNKNOWN: Node = ("unknown",)
+_KNOWN = frozenset({"eq", "in", "cmp", "exists"})
+
+
+def compile_query(
+    spec: Mapping[str, Any] | Condition | None,
+    config: Config = _DEFAULTS,
+    fields: set[str] | None = None,
+) -> tuple[Predicate, Node]:
+    """:func:`compile_filter`, and the same filter described for the matcher
+    of stored records: each node from the same values and keys as the
+    predicate it stands for, so the two cannot disagree. ``fields``, if
+    given, gets the top-level fields that the predicate reads."""
     if spec is None:
-        return _always
-    return _Compiler(config).filter(spec, 0)
+        return _always, ("and", [])
+    return _Compiler(config, fields=fields).filter(spec, 0)
+
+
+def _plain(value: Any) -> int | str | None:
+    """A target that the matcher may compare with stored values as it is,
+    without their keys: an int or a str, which order as their keys do."""
+    return value if type(value) in (int, str) else None
+
+
+def knows_something(node: Node) -> bool:
+    """Whether a matcher of ``node`` can answer for some record."""
+    kind = node[0]
+    if kind in _KNOWN:
+        return True
+    if kind == "not":
+        return knows_something(node[1])
+    return kind in ("and", "or") and any(knows_something(sub) for sub in node[1])
 
 
 def _always(doc: Mapping[str, Any]) -> bool:
@@ -134,12 +299,29 @@ def _all_of(preds: list[Predicate]) -> Predicate:
     return lambda doc: all(p(doc) for p in preds)
 
 
+def _both(compiled: list[tuple[Predicate, Node]]) -> tuple[Predicate, Node]:
+    """All of ``compiled``: the predicate and the node of their conjunction."""
+    nodes = [node for _, node in compiled]
+    return _all_of([pred for pred, _ in compiled]), (
+        nodes[0] if len(nodes) == 1 else ("and", nodes)
+    )
+
+
 class _Compiler:
-    def __init__(self, config: Config, element_of: tuple[str, ...] | None = None) -> None:
+    """Compiles a filter into a predicate, and a node for the matcher."""
+
+    def __init__(
+        self,
+        config: Config,
+        element_of: tuple[str, ...] | None = None,
+        fields: set[str] | None = None,
+    ) -> None:
         self.config = config
         self.naive = config.naive_datetime
         self.strict = config.strict_values
         # Set while testing the elements of this field one by one ($elemMatch).
+        # The nodes made then are not used: the matcher leaves $elemMatch to
+        # the predicate.
         self.element_of = element_of
         # The values a comparison looks at: a field that holds an array also
         # offers its elements (``{"a": 1}`` matches ``[1, 2]``). An element is
@@ -147,6 +329,10 @@ class _Compiler:
         self.expand: Callable[[list[Any]], Iterator[Any]] = (
             candidates if element_of is None else iter
         )
+        # If asked for: the top-level fields that the predicate reads, all
+        # that a record decoded for it needs (M6 design, step 8). Fields are
+        # read only through ``field``; an element's are inside its own.
+        self.fields = fields
 
     def key(self, value: Any) -> bytes:
         return encode_key(unwrap(value), self.naive)
@@ -159,29 +345,31 @@ class _Compiler:
         if depth > _MAX_FILTER_DEPTH:
             raise ResourceLimitExceeded("filter is nested too deeply")
 
-    def filter(self, spec: Any, depth: int) -> Predicate:
+    def filter(self, spec: Any, depth: int) -> tuple[Predicate, Node]:
         self.check_depth(depth)
-        preds: list[Predicate] = []
+        compiled: list[tuple[Predicate, Node]] = []
         for name, cond in filter_spec(spec).items():
             if not isinstance(name, str):
                 raise ValidationError(f"filter keys must be str, got {types_of(name)}")
             if name.startswith("$"):
-                preds.append(self.logical(name, cond, depth))
+                compiled.append(self.logical(name, cond, depth))
             else:
-                preds.append(self.field(split_path(name), cond, depth))
-        return _all_of(preds)
+                compiled.append(self.field(split_path(name), cond, depth))
+        return _both(compiled)
 
-    def logical(self, op: str, cond: Any, depth: int) -> Predicate:
+    def logical(self, op: str, cond: Any, depth: int) -> tuple[Predicate, Node]:
         if op not in _LOGICAL:
             raise self.unknown(op)
         if not isinstance(cond, (list, tuple)) or not cond:
             raise ValidationError(f"{op} needs a non-empty list of filters")
-        subs = [self.filter(c, depth + 1) for c in cond]
+        compiled = [self.filter(c, depth + 1) for c in cond]
+        subs = [pred for pred, _ in compiled]
+        nodes = [node for _, node in compiled]
         if op == "$and":
-            return _all_of(subs)
+            return _all_of(subs), ("and", nodes)
         if op == "$or":
-            return lambda doc: any(p(doc) for p in subs)
-        return lambda doc: not any(p(doc) for p in subs)
+            return (lambda doc: any(p(doc) for p in subs)), ("or", nodes)
+        return (lambda doc: not any(p(doc) for p in subs)), ("not", ("or", nodes))
 
     def unknown(self, op: str) -> ValidationError:
         if op in _NEVER:
@@ -190,9 +378,11 @@ class _Compiler:
             return ValidationError(f"{op} is not available yet; planned for {_LATER[op]}")
         return ValidationError(f"unknown operator {shown(op)}")
 
-    def field(self, parts: tuple[str, ...], cond: Any, depth: int) -> Predicate:
+    def field(self, parts: tuple[str, ...], cond: Any, depth: int) -> tuple[Predicate, Node]:
+        if self.fields is not None:
+            self.fields.add(parts[0])
         if isinstance(cond, re.Pattern):
-            return self.regex(parts, self.compile_regex(cond))
+            return self.regex(parts, self.compile_regex(cond)), _UNKNOWN
         if isinstance(cond, Condition):
             raise ValidationError(
                 f"field {shown('.'.join(parts))} got a condition built with F, which is a whole "
@@ -201,21 +391,23 @@ class _Compiler:
         ops = operators_in(cond, self.strict, "field", parts)
         return self.eq(parts, cond) if ops is None else self.operators(parts, ops, depth)
 
-    def operators(self, parts: tuple[str, ...], ops: Mapping[str, Any], depth: int) -> Predicate:
+    def operators(
+        self, parts: tuple[str, ...], ops: Mapping[str, Any], depth: int
+    ) -> tuple[Predicate, Node]:
         """Every operator of one dict, applied to the field at ``parts``."""
         self.check_depth(depth)
-        preds = []
+        compiled: list[tuple[Predicate, Node]] = []
         if "$regex" in ops:
             pattern, options = unwrap(ops["$regex"]), unwrap(ops.get("$options"))
-            preds.append(self.regex(parts, self.compile_regex(pattern, options)))
+            compiled.append((self.regex(parts, self.compile_regex(pattern, options)), _UNKNOWN))
         elif "$options" in ops:
             raise ValidationError("$options needs a $regex next to it")
-        preds += [
+        compiled += [
             self.operator(parts, op, arg, depth)
             for op, arg in ops.items()
             if op not in ("$regex", "$options")
         ]
-        return _all_of(preds)
+        return _both(compiled)
 
     def compile_regex(self, pattern: Any, options: Any = None) -> Any:
         return compile_regex(pattern, options, self.config.max_regex_length)
@@ -228,49 +420,53 @@ class _Compiler:
             isinstance(c, str) and is_match(c) for c in expand(resolve(doc, parts))
         )
 
-    def operator(self, parts: tuple[str, ...], op: str, arg: Any, depth: int) -> Predicate:
+    def operator(
+        self, parts: tuple[str, ...], op: str, arg: Any, depth: int
+    ) -> tuple[Predicate, Node]:
         # These two take a condition, so their operand is not unwrapped: a
         # literal() there must not turn back into operators.
         if op == "$not":
             return self.not_(parts, arg, depth)
         if op == "$elemMatch":
-            return self.elem_match(parts, arg, depth)
+            return self.elem_match(parts, arg, depth), _UNKNOWN
         arg = unwrap(arg)
         if op == "$eq":
             return self.eq(parts, arg)
         if op == "$ne":
-            eq = self.eq(parts, arg)
-            return lambda doc: not eq(doc)
+            eq, node = self.eq(parts, arg)
+            return (lambda doc: not eq(doc)), ("not", node)
         if op in ("$in", "$nin"):
-            pred = self.in_(parts, op, arg)
-            return pred if op == "$in" else (lambda doc: not pred(doc))
+            pred, node = self.in_(parts, op, arg)
+            if op == "$in":
+                return pred, node
+            return (lambda doc: not pred(doc)), ("not", node)
         if op in ("$gt", "$gte", "$lt", "$lte"):
             return self.compare(parts, op, arg)
         if op == "$exists":
             if not isinstance(arg, (bool, int)):
                 raise ValidationError("$exists needs true or false")
             want = bool(arg)
-            return lambda doc: bool(resolve(doc, parts)) == want
+            return (lambda doc: bool(resolve(doc, parts)) == want), ("exists", parts, want)
         if op == "$type":
-            return self.type_(parts, arg)
+            return self.type_(parts, arg), _UNKNOWN
         if op == "$all":
-            return self.all_(parts, arg)
+            return self.all_(parts, arg), _UNKNOWN
         if op == "$size":
             if isinstance(arg, bool) or not isinstance(arg, int) or arg < 0:
                 raise ValidationError("$size needs a non-negative int")
-            return lambda doc: any(
-                isinstance(v, list) and len(v) == arg for v in resolve(doc, parts)
-            )
+            return (
+                lambda doc: any(isinstance(v, list) and len(v) == arg for v in resolve(doc, parts))
+            ), _UNKNOWN
         raise self.unknown(op)
 
-    def not_(self, parts: tuple[str, ...], arg: Any, depth: int) -> Predicate:
+    def not_(self, parts: tuple[str, ...], arg: Any, depth: int) -> tuple[Predicate, Node]:
         ops = operators_in(arg, self.strict, "$not on", self.shown(parts))
         if ops is None:
             raise ValidationError("$not needs an operator dict, e.g. {'$not': {'$gt': 5}}")
-        inner = self.operators(parts, ops, depth + 1)
-        return lambda doc: not inner(doc)
+        inner, node = self.operators(parts, ops, depth + 1)
+        return (lambda doc: not inner(doc)), ("not", node)
 
-    def eq(self, parts: tuple[str, ...], target: Any) -> Predicate:
+    def eq(self, parts: tuple[str, ...], target: Any) -> tuple[Predicate, Node]:
         target = unwrap(target)
         tkey = encode_key(target, self.naive)
         match_missing = target is None
@@ -282,7 +478,7 @@ class _Compiler:
                 return match_missing
             return any(encode_key(c, "utc") == tkey for c in expand(values))
 
-        return pred
+        return pred, ("eq", parts, tkey, match_missing, _plain(target))
 
     def check_count(self, op: str, values: Any) -> None:
         limit = self.config.max_in_values
@@ -308,7 +504,7 @@ class _Compiler:
 
         return pred
 
-    def in_(self, parts: tuple[str, ...], op: str, arg: Any) -> Predicate:
+    def in_(self, parts: tuple[str, ...], op: str, arg: Any) -> tuple[Predicate, Node]:
         if not isinstance(arg, (list, tuple, set, frozenset)):
             raise ValidationError(f"{op} needs a list")
         self.check_count(op, arg)
@@ -322,9 +518,9 @@ class _Compiler:
                 return match_missing
             return any(encode_key(c, "utc") in tkeys for c in expand(values))
 
-        return pred
+        return pred, ("in", parts, list(tkeys), match_missing)
 
-    def compare(self, parts: tuple[str, ...], op: str, arg: Any) -> Predicate:
+    def compare(self, parts: tuple[str, ...], op: str, arg: Any) -> tuple[Predicate, Node]:
         tkey = self.key(arg)
         tclass = type_class(tkey)
         test: Callable[[bytes], bool] = {
@@ -342,7 +538,7 @@ class _Compiler:
                     return True
             return False
 
-        return pred
+        return pred, ("cmp", op, parts, tkey, _plain(unwrap(arg)))
 
     def type_(self, parts: tuple[str, ...], arg: Any) -> Predicate:
         names = list(arg) if isinstance(arg, (list, tuple)) else [arg]
@@ -361,7 +557,7 @@ class _Compiler:
         spec = element_filter(arg)
         if spec:
             # A filter on the fields of each element, with the rules of any filter.
-            sub = _Compiler(self.config).filter(spec, depth + 1)
+            sub = _Compiler(self.config).filter(spec, depth + 1)[0]
 
             def element_ok(element: Any) -> bool:
                 return isinstance(element, Mapping) and sub(element)
@@ -372,7 +568,7 @@ class _Compiler:
             # Each element is one value: an element that is itself an array
             # is not searched (MongoDB: [[1, 2]] has no element equal to 2).
             tester = _Compiler(self.config, element_of=self.shown(parts))
-            inner = tester.operators(("e",), ops, depth + 1)
+            inner = tester.operators(("e",), ops, depth + 1)[0]
 
             def element_ok(element: Any) -> bool:
                 return inner({"e": element})

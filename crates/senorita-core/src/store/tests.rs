@@ -214,7 +214,9 @@ fn checkpoint_truncates_the_wal_and_recovery_starts_there() {
     let vfs = MemVfs::new();
     let store = with_tree(&vfs);
     let tree = tree_of(&store);
-    for i in 0..200u32 {
+    // Enough for more than one segment, also when most commits log only the
+    // bytes they changed.
+    for i in 0..600u32 {
         let txn = store.begin().unwrap();
         tree.insert(&i.to_be_bytes(), &[5u8; 200]).unwrap();
         txn.commit().unwrap();
@@ -231,7 +233,7 @@ fn checkpoint_truncates_the_wal_and_recovery_starts_there() {
     let (store, recovery) = reopen(&vfs);
     assert_eq!(recovery.records, 1, "only the commit after the checkpoint");
     let tree = tree_of(&store);
-    assert_eq!(tree.check().unwrap().entries, 201);
+    assert_eq!(tree.check().unwrap().entries, 601);
 }
 
 #[test]
@@ -398,4 +400,129 @@ fn random_transactions_and_crashes_never_lose_committed_data() {
         seeds_without_crash <= seeds / 100 + 1,
         "{seeds_without_crash} of {seeds} seeds never crashed mid-run"
     );
+}
+
+#[test]
+fn pages_are_logged_whole_after_the_redo_point_then_by_their_changes() {
+    let vfs = MemVfs::new();
+    let store = with_tree(&vfs);
+    let tree = tree_of(&store);
+    let put = |key: u32| {
+        let before = store.wal().next_lsn();
+        let txn = store.begin().unwrap();
+        tree.insert(&key.to_be_bytes(), &[7u8; 80]).unwrap();
+        txn.commit().unwrap();
+        store.wal().next_lsn() - before
+    };
+    for key in 0..30 {
+        put(key); // most of the one leaf is records now
+    }
+    store.checkpoint().unwrap();
+    let whole = put(100);
+    let changed = put(101);
+    assert!(
+        changed * 4 < whole,
+        "the leaf whole: {whole} bytes, its changes: {changed}"
+    );
+    store.checkpoint().unwrap();
+    let again = put(102);
+    assert!(
+        again > changed * 4,
+        "after a checkpoint, the leaf whole again: {again}"
+    );
+    let more = put(103);
+    drop(tree);
+    drop(store);
+    vfs.crash(Crash::LoseUnsynced);
+    let (store, recovery) = reopen(&vfs);
+    assert_eq!(
+        recovery.records, 2,
+        "the commits after the last checkpoint: {more} bytes"
+    );
+    let tree = tree_of(&store);
+    let keys: Vec<u32> = contents(&tree)
+        .into_keys()
+        .map(|k| u32::from_be_bytes(k.try_into().unwrap()))
+        .collect();
+    assert_eq!(
+        keys,
+        [(0..30).collect::<Vec<_>>(), vec![100, 101, 102, 103]].concat()
+    );
+    assert_eq!(tree.check().unwrap().entries, 34);
+}
+
+#[test]
+fn a_new_page_written_out_between_two_changes_is_replayed() {
+    // A new page gets its id on the way to the disk, too. The commit after
+    // that logs only its changes, made to the page with its id, so the whole
+    // page in the log must have the id as well: found by the soak test.
+    let vfs = MemVfs::new();
+    let store = with_tree(&vfs); // a page of LSN 0 is always logged whole
+    store.checkpoint().unwrap();
+    let txn = store.begin().unwrap();
+    let id = {
+        let mut page = txn.pager().allocate(PageType::Raw).unwrap();
+        page.body_mut().fill(7); // not zeros: the whole page is big in the log
+        page.body_mut()[0] = 1;
+        page.id()
+    };
+    txn.commit().unwrap();
+    assert!(store.pager().rewrite(id).unwrap()); // as eviction would
+    let txn = store.begin().unwrap();
+    txn.pager().write(id).unwrap().body_mut()[1] = 2;
+    let before = store.wal().next_lsn();
+    txn.commit().unwrap();
+    let logged = store.wal().next_lsn() - before;
+    assert!(logged < 1000, "its changes only: {logged} bytes");
+    drop(store);
+    vfs.crash(Crash::LoseUnsynced);
+    let (store, recovery) = reopen(&vfs);
+    assert_eq!(recovery.records, 2);
+    let page = store.pager().read(id).unwrap();
+    assert_eq!(page::read_u64(page.bytes(), 8), id, "the id in the page");
+    assert_eq!(&page.body()[..3], &[1, 2, 7]);
+}
+
+#[test]
+fn a_change_made_to_another_version_of_a_page_is_corruption() {
+    let vfs = MemVfs::new();
+    let store = with_tree(&vfs);
+    let pager = store.pager();
+    let id = pager.root(0);
+    let err = pager.patch_page(id, 0xDEAD_BEEF, &[], 999).unwrap_err();
+    assert!(matches!(err, Error::Corruption(_)), "{err:?}");
+    // The version it was made to: the change applies, with the record's LSN.
+    let page = pager.read(id).unwrap().bytes().to_vec();
+    let mut runs = 100u32.to_le_bytes().to_vec();
+    runs.extend_from_slice(&1u32.to_le_bytes());
+    runs.push(page[100] ^ 0xFF);
+    pager
+        .patch_page(id, delta::base_crc(&page), &runs, 999)
+        .unwrap();
+    let patched = pager.read(id).unwrap().bytes().to_vec();
+    assert_eq!(patched[100], page[100] ^ 0xFF);
+    assert_eq!(page::lsn(&patched), 999);
+}
+
+#[test]
+fn records_of_the_first_format_are_still_read() {
+    let image: Vec<u8> = (0..4096u32).map(|i| (i % 7) as u8).collect();
+    let packed = compress_zeros(&image).unwrap();
+    let mut payload = vec![WHOLE_PAGES_FORMAT];
+    for value in [10u64, 0, 0].into_iter().chain([0; ROOT_SLOTS]) {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    payload.extend_from_slice(&5u64.to_le_bytes());
+    payload.extend_from_slice(&u32::try_from(packed.len()).unwrap().to_le_bytes());
+    payload.extend_from_slice(&packed);
+    let record = Record {
+        lsn: 77,
+        kind: KIND_COMMIT,
+        payload,
+    };
+    let (meta, pages) = split_commit(&record).unwrap();
+    assert_eq!(meta.page_count, 10);
+    assert_eq!(pages, vec![(5, PageChange::Whole(packed.clone()))]);
+    assert_eq!(unpack_image(&packed, 4096, 77).unwrap(), image);
 }

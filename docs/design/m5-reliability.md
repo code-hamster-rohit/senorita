@@ -57,7 +57,7 @@ senorita.restore("D:/backups/monday-noon", "D:/data/shop")  # finds monday by it
 At any moment, the data file plus the log since the last checkpoint *C* recovers to every durable commit: that is what a crash leaves behind. A backup makes such a pair on purpose:
 
 1. Checkpoint, note the meta page written then, and **hold** the log: no segment from *C* on is deleted until the backup is done.
-2. Copy every page that existed at *C*, in any order, while writes go on. A page written in the meantime is newer than *C* or even half old, half new. That does no harm, because every change after *C* is in the log as a whole page.
+2. Copy every page that existed at *C*, in any order, while writes go on. A page written in the meantime is newer than *C* or even half old, half new. That does no harm, because every change after *C* is in the log as a whole page. (Since M6, the first change of each page after *C* is; later ones are its changed bytes, applied on top of that whole page: M6 design, step 7.)
 3. Make the log durable up to its end *E* and copy it from *C* to *E*. Every copied page is older than *E* (the write-ahead rule).
 
 Restoring replays the log, and the result is the state at *E*. Each page's checksum, and its tag if the cluster is encrypted, is checked while it is copied. A damaged page stops the backup: a damaged backup that looks fine is worse than none.

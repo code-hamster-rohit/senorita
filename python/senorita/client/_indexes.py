@@ -21,7 +21,7 @@ prefix-free, so the concatenation sorts like a tuple.
 from __future__ import annotations
 
 import itertools
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -108,7 +108,7 @@ def specs_of(meta: Mapping[str, Any] | None) -> list[IndexSpec]:
     return [IndexSpec.from_meta(m) for m in meta.get("indexes", [])]
 
 
-def with_specs(meta: Mapping[str, Any], specs: list[IndexSpec]) -> dict[str, Any]:
+def with_specs(meta: Mapping[str, Any], specs: Sequence[IndexSpec]) -> dict[str, Any]:
     return {**meta, "indexes": [s.to_meta() for s in specs]}
 
 
@@ -193,7 +193,7 @@ class IndexWriter:
         collection: str,
         view: Snapshot,
         batch: WriteBatch,
-        specs: list[IndexSpec],
+        specs: Sequence[IndexSpec],
     ) -> None:
         self._collection = collection
         self._view = view
@@ -209,7 +209,7 @@ class IndexWriter:
         return bool(self._specs)
 
     @property
-    def specs(self) -> list[IndexSpec]:
+    def specs(self) -> Sequence[IndexSpec]:
         return self._specs
 
     def make_way(self, primary: TreeId, expired: Callable[[Mapping[str, Any]], bool]) -> None:
@@ -274,7 +274,7 @@ class IndexWriter:
                 self._batch.put(spec.tree, key, pk)
                 overlay[key] = pk
 
-    def updated_specs(self, specs: list[IndexSpec]) -> list[IndexSpec] | None:
+    def updated_specs(self, specs: Sequence[IndexSpec]) -> list[IndexSpec] | None:
         """``specs`` with new multikey flags, or ``None`` if nothing changed."""
         if not self.became_multikey:
             return None
@@ -286,14 +286,15 @@ def maintain(
     view: Snapshot,
     batch: WriteBatch,
     meta: Mapping[str, Any] | None,
+    specs: Sequence[IndexSpec],
 ) -> tuple[IndexWriter, Callable[[], dict[str, Any] | None]]:
-    """An ``IndexWriter`` for every index of the collection, plus a function
-    that returns updated metadata (multikey flags) to store, if any.
+    """An ``IndexWriter`` for ``specs``, every index of the collection (from
+    ``meta``), plus a function that returns updated metadata (multikey flags)
+    to store, if any.
 
     Indexes still being built are maintained too: an online build relies on
     writers keeping up every record they touch (see ``Collection._build_index``).
     """
-    specs = specs_of(meta)
     writer = IndexWriter(collection, view, batch, specs)
 
     def finished_meta() -> dict[str, Any] | None:

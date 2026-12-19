@@ -3,24 +3,24 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from time import monotonic
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
 from ..errors import InvalidOperation, TransactionExpired, ValidationError, types_of
-from ..query import Predicate, compile_projection, compile_sort, filter_spec, normalize_sort
-from ..query.limits import Budget
-from . import _indexes, _paging
-from ._planner import (
-    Explain,
-    Plan,
-    SortFields,
-    execute,
-    explain_of,
-    extract_bounds,
-    plan_query,
+from ..query import (
+    Predicate,
+    compile_sort,
+    compiled_projection,
+    filter_spec,
+    normalize_sort,
 )
+from ..query.limits import Budget
+from . import _paging
+from ._indexes import IndexSpec
+from ._planner import Explain, Plan, SortFields, decoded_fields, execute, explain_of
 
 if TYPE_CHECKING:
     from .collection import Collection, Filter
@@ -184,9 +184,8 @@ class Cursor(Results):
         # changes before the query runs must not change half of the query.
         spec = None if filter is None else filter_spec(filter)
         self._filter = spec
-        self._pred = collection._compile_filter(spec)
-        self._bounds = extract_bounds(spec, collection._naive)
-        self._project = compile_projection(projection)
+        self._query = collection._compiled(spec)
+        self._project, self._projected = compiled_projection(projection)
         self._hint = hint
         self._after = after
         self._last: _paging.Position | None = None
@@ -268,7 +267,8 @@ class Cursor(Results):
     def explain(self) -> Explain:
         """Run the query and report the plan and the work it did.
 
-        Does not consume this cursor, nor its time limit.
+        Does not consume this cursor, nor its time limit. The report is the
+        caller's own: plans are shared (the plan cache), the report is a copy.
         """
         budget = Budget(self._budget.timeout, self._budget.memory)
         budget.start()
@@ -276,31 +276,61 @@ class Cursor(Results):
             planned = self._plan(snapshot)
             if planned is None:
                 return Explain("EOF", None, {}, False, False)  # the collection does not exist
-            plan, tree, pred = planned
+            plan, tree, alive, _ = planned
             order = self._order()
             stats = explain_of(plan, order)
             for _ in execute(
                 snapshot,
                 tree,
                 plan,
-                pred,
+                self._query.pred,
                 order,
                 self._skip,
                 self._limit,
                 budget,
                 stats,
                 self._position(),
+                alive=alive,
+                matcher_of=self._query.matcher,
             ):
                 pass
-            return stats
+            return copy.deepcopy(stats)
 
-    def _plan(self, snapshot: Any) -> tuple[Plan, int, Predicate] | None:
-        meta = self._collection._meta(snapshot)
-        if meta is None:
+    def _plan(
+        self, snapshot: Any
+    ) -> tuple[Plan, int, Predicate | None, Sequence[IndexSpec]] | None:
+        """The plan, the tree, what keeps expired records out (``None``: none
+        can expire) and the indexes that make them expire; ``None`` if the
+        collection does not exist."""
+        layout = self._collection._layout(snapshot)
+        if layout is None:
             return None
-        specs = _indexes.specs_of(meta)
-        plan = plan_query(self._bounds, specs, self._order(), self._hint)
-        return plan, int(meta["tree"]), self._collection._live(self._pred, specs)
+        plan = self._query.plan(layout, self._order(), self._hint)
+        alive = self._collection._alive(layout.expiring) if layout.expiring else None
+        return plan, layout.tree, alive, layout.expiring
+
+    def _count(self) -> int:
+        """How many records the query finds (``Collection.count``, whose clock
+        runs already). Those the matcher says match are not decoded."""
+        with self._collection._ctx.read() as snapshot:
+            planned = self._plan(snapshot)
+            if planned is None:
+                return 0
+            plan, tree, alive, _ = planned
+            found = execute(
+                snapshot,
+                tree,
+                plan,
+                self._query.pred,
+                None,
+                self._skip,
+                self._limit,
+                self._budget,
+                alive=alive,
+                matcher_of=self._query.matcher,
+                docs=False,
+            )
+            return sum(1 for _ in found)
 
     def _details(self) -> dict[str, Any]:
         order = self._order()
@@ -330,21 +360,25 @@ class Cursor(Results):
             planned = self._plan(snapshot)
             if planned is None:
                 return
-            plan, tree, pred = planned
+            plan, tree, alive, expiring = planned
             order = self._order()
             position_key = compile_sort(order) if order is not None else None
             project = self._project
+            fields = decoded_fields(self._projected, self._query.fields, order, expiring)
             for pk, raw, doc in execute(
                 snapshot,
                 tree,
                 plan,
-                pred,
+                self._query.pred,
                 order,
                 self._skip,
                 self._limit,
                 self._budget,
                 None,
                 position,
+                alive=alive,
+                matcher_of=self._query.matcher,
+                fields=fields,
             ):
                 if position_key is not None:
                     self._last = (position_key(doc), pk)

@@ -6,11 +6,12 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from senorita.errors import ValidationError
-from senorita.keys import encode_key, invert, tuple_key
+from senorita import _core
+from senorita.errors import SenoritaError, ValidationError
+from senorita.keys import encode_key, invert, python_encode_key, tuple_key
 
 
 def sign(x: int) -> int:
@@ -123,3 +124,130 @@ def test_naive_datetime_policy() -> None:
 def test_unsupported_key_type() -> None:
     with pytest.raises(ValidationError):
         encode_key(object())
+
+
+# --- the Rust keys against the Python ones (M6) ---------------------------------------------
+
+
+class Number(int):
+    pass
+
+
+offsets = st.integers(-12 * 60, 12 * 60).map(lambda m: dt.timezone(dt.timedelta(minutes=m)))
+key_scalars = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(),
+    st.integers(-(2**130), 2**130),
+    st.floats(),  # NaN, infinities, -0.0 and subnormals too
+    st.floats(width=32),
+    st.decimals(),
+    st.text(),
+    st.sampled_from(["\ud800", "a\x00b", "\x00"]),
+    st.binary(),
+    st.binary().map(bytearray),
+    st.uuids(),
+    st.datetimes(),  # naive
+    st.datetimes(timezones=st.just(dt.UTC)),
+    st.datetimes(timezones=offsets),
+    st.dates(),
+    st.builds(Number, st.integers()),
+    st.sampled_from([1j, object(), {1, 2}]),
+)
+key_values = st.recursive(
+    key_scalars,
+    lambda children: (
+        st.lists(children, max_size=4)
+        | st.lists(children, max_size=4).map(tuple)
+        | st.dictionaries(st.text(max_size=4), children, max_size=4)
+        | st.dictionaries(st.integers(0, 3), children, max_size=2)
+    ),
+    max_leaves=15,
+)
+
+
+@settings(max_examples=800)
+@given(key_values)
+def test_the_rust_keys_are_the_python_keys(value: Any) -> None:
+    try:
+        want: bytes | None = python_encode_key(value)
+    except SenoritaError:
+        want = None
+    got = _core.encode_key(value)
+    assert got is None or got == want, "never a key that Python refuses, nor another one"
+    if want is None:
+        with pytest.raises(SenoritaError):
+            encode_key(value)
+    else:
+        assert encode_key(value) == want
+
+
+usual_keys = st.recursive(
+    st.one_of(
+        st.none(),
+        st.booleans(),
+        st.integers(-(2**127), 2**127 - 1),
+        st.floats(),
+        st.text().filter(lambda s: not any("\ud800" <= c <= "\udfff" for c in s)),
+        st.binary(),
+        st.datetimes(timezones=st.just(dt.UTC)),
+        st.dates(),
+    ),
+    lambda children: (
+        st.lists(children, max_size=4)
+        | st.dictionaries(
+            st.text(max_size=4).filter(lambda s: not any("\ud800" <= c <= "\udfff" for c in s)),
+            children,
+            max_size=4,
+        )
+    ),
+    max_leaves=15,
+)
+
+
+@settings(max_examples=500)
+@given(usual_keys)
+def test_usual_keys_take_the_rust_path(value: Any) -> None:
+    got = _core.encode_key(value)
+    assert got is not None and got == python_encode_key(value)
+
+
+def test_the_limits_of_numbers() -> None:
+    for value in [
+        0,
+        -0.0,
+        2**63,
+        -(2**63),
+        2**127 - 1,
+        -(2**127),
+        5e-324,
+        -5e-324,
+        1.7976931348623157e308,
+        0.1,
+        -0.1,
+        1e-7,
+        123.456,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        dt.datetime.min.replace(tzinfo=dt.UTC),
+        dt.datetime.max.replace(tzinfo=dt.UTC),
+        dt.date.min,
+        dt.date.max,
+    ]:
+        got = _core.encode_key(value)
+        assert got is not None and got == python_encode_key(value), value
+
+
+@settings(max_examples=300)
+@given(st.lists(key_values, max_size=4))
+def test_tuple_keys_are_the_python_ones(parts: list[Any]) -> None:
+    try:
+        want: bytes | None = b"".join(python_encode_key(part, "utc") for part in parts)
+    except SenoritaError:
+        want = None
+    if want is None:
+        with pytest.raises(SenoritaError):
+            tuple_key(*parts)
+    else:
+        assert tuple_key(*parts) == want

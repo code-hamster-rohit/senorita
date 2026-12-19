@@ -15,11 +15,14 @@ Keys (tuple encodings, so they sort like tuples)::
 from __future__ import annotations
 
 import datetime as _dt
+import functools
+from dataclasses import dataclass
 from typing import Any
 
 from ..codec import decode_record, encode_record
 from ..keys import tuple_key
 from ..storage import Snapshot, TreeId, WriteBatch
+from ._indexes import IndexSpec, specs_of
 
 CATALOG_TREE: TreeId = 0
 _NEXT_TREE_KEY = tuple_key("meta", "next_tree")
@@ -50,8 +53,47 @@ def list_dbs(view: Snapshot) -> list[str]:
 
 
 def get_coll(view: Snapshot, db: str, coll: str) -> dict[str, Any] | None:
-    raw = view.get(CATALOG_TREE, tuple_key("coll", db, coll))
+    raw = view.get(CATALOG_TREE, coll_key(db, coll))
     return None if raw is None else decode_record(raw)
+
+
+def coll_key(db: str, coll: str) -> bytes:
+    """The catalog key of a collection."""
+    return tuple_key("coll", db, coll)
+
+
+@dataclass(frozen=True, slots=True)
+class Layout:
+    """A collection's catalog record, decoded once for all the operations that
+    read it (M6 design, step 4).
+
+    Layouts are shared between operations and threads: nothing may change
+    ``meta``. Code that writes new metadata builds a new dict from it.
+    """
+
+    meta: dict[str, Any]
+    tree: TreeId
+    specs: tuple[IndexSpec, ...]
+    #: The indexes that make records expire (``expire_after``), also while
+    #: they are being built.
+    expiring: tuple[IndexSpec, ...]
+
+
+def coll_layout(view: Snapshot, key: bytes) -> Layout | None:
+    """The layout of the collection whose catalog key is ``key``, as ``view`` sees it."""
+    raw = view.get(CATALOG_TREE, key)
+    return None if raw is None else _layout_of(raw)
+
+
+# Keyed by the record's bytes: whatever snapshot read them, the same bytes say
+# the same thing, so an entry never goes stale. Metadata changes rarely, so a
+# few hundred entries hold every collection that is in use.
+@functools.lru_cache(maxsize=512)
+def _layout_of(raw: bytes) -> Layout:
+    meta = decode_record(raw)
+    specs = tuple(specs_of(meta))
+    expiring = tuple(spec for spec in specs if spec.expire_after is not None)
+    return Layout(meta, int(meta["tree"]), specs, expiring)
 
 
 def list_colls(view: Snapshot, db: str) -> list[dict[str, Any]]:
@@ -68,18 +110,19 @@ def delete_db(batch: WriteBatch, db: str) -> None:
 
 
 def put_coll(batch: WriteBatch, db: str, coll: str, meta: dict[str, Any]) -> None:
-    batch.put(CATALOG_TREE, tuple_key("coll", db, coll), _encode({**meta, "name": coll}))
+    batch.put(CATALOG_TREE, coll_key(db, coll), _encode({**meta, "name": coll}))
 
 
 def delete_coll(batch: WriteBatch, db: str, coll: str) -> None:
-    batch.delete(CATALOG_TREE, tuple_key("coll", db, coll))
+    batch.delete(CATALOG_TREE, coll_key(db, coll))
 
 
-def check_coll(batch: WriteBatch, db: str, coll: str) -> None:
+def check_coll(batch: WriteBatch, db: str, coll: str, key: bytes | None = None) -> None:
     """Make ``batch`` conflict with any change to the collection's metadata
     since its snapshot (an index added, dropped or finished, a rename...), so
-    a write is never based on metadata that changed under it."""
-    batch.check(CATALOG_TREE, tuple_key("coll", db, coll))
+    a write is never based on metadata that changed under it. ``key``: the
+    collection's catalog key, if the caller has it."""
+    batch.check(CATALOG_TREE, coll_key(db, coll) if key is None else key)
 
 
 def drop_db(view: Snapshot, batch: WriteBatch, db: str) -> bool:

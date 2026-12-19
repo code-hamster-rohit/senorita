@@ -1,6 +1,7 @@
 """Type stubs for the compiled extension (crates/senorita-python)."""
 
 import os
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 __version__: str
@@ -159,6 +160,18 @@ def restore(
     """Returns (last commit timestamp, its time, whether the log reached
     ``until``)."""
 
+def encode_record(doc: object, max_size: int, max_depth: int, check_names: bool) -> bytes | None:
+    """The record codec (``senorita.codec``) in Rust: the bytes of a usual
+    record, or ``None`` to leave it to the Python codec."""
+
+def decode_record(data: object) -> dict[str, Any] | None:
+    """The record in ``data``, or ``None`` to leave it to the Python codec,
+    also when it is malformed."""
+
+def encode_key(value: object) -> bytes | None:
+    """``senorita.keys.encode_key`` in Rust: the key of a usual value, or
+    ``None`` to leave it to the Python code."""
+
 class Salvage:
     """A damaged cluster, opened for reading what is left of it."""
 
@@ -191,3 +204,27 @@ class Regex:
     def pattern(self) -> str: ...
     @property
     def flags(self) -> str: ...
+
+class Fields:
+    """Decodes only the top-level fields of records that a query needs (M6
+    design, step 8): ``names``, or with ``keep`` false, all but ``names``."""
+
+    def __init__(self, names: AbstractSet[str], keep: bool) -> None: ...
+    def decode(self, record: bytes) -> dict[str, Any] | None:
+        """The record with only those fields, in its order, as ``decode_record``
+        makes them; ``None`` where ``decode_record`` would leave it to Python."""
+
+class Matcher:
+    """A filter for stored records, answering without decoding them (M6 design,
+    step 5). Made from ``query.compile_query``'s description of a filter."""
+
+    def __init__(self, program: tuple[Any, ...]) -> None: ...
+    def matches(self, record: bytes) -> bool | None:
+        """``True``, ``False``, or ``None`` when the Python predicate has to decide."""
+    def select(self, items: list[Any]) -> list[int]:
+        """The items worth decoding, in order: ``i`` for one that matches, ``~i``
+        for one the Python predicate has to decide. An item is a stored record,
+        a ``(key, record)`` pair, or ``None`` (never picked)."""
+    def verdicts(self, items: list[Any]) -> bytes:
+        """One answer per item: 1 matches, 0 does not (or ``None``: no record),
+        2 the Python predicate has to decide."""

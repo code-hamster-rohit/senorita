@@ -31,6 +31,17 @@ for finding in cluster.doctor():
 
 ## 2. Setting up
 
+### Installing
+
+On the server, install a wheel built with profile-guided optimisation: reads, inserts and scans run 6–9% faster than with a plain build. Build it on a development machine (see the readme's development setup), with the Python version that the server runs:
+
+```
+rustup component add llvm-tools     # once
+python benchmarks/pgo.py --test     # builds dist/senorita-<version>-<tags>.whl and tests it
+```
+
+Then, on the server, `pip install` that file.
+
 ### The folder
 
 Let Senorita create it. A new folder is readable by the account that creates it, the system and administrators only. For an existing one, look at what `doctor()` says about `permissions`.
@@ -115,6 +126,15 @@ async def metrics(request: Request):
 
 Do not let the outside world reach `/metrics`. Show the details of `health()` only to administrators: they name folders.
 
+Every call of the async API runs in one of the cluster's threads, so that the event loop never waits for the disk. Handing the call over and back costs about 0.13 ms on the benchmark machine when calls come one at a time, and about 0.03 ms each when 64 run at once, as under load. A read by `_id` itself takes about 0.012 ms. So an endpoint that makes several calls in a row can run faster as a plain `def` endpoint with the sync API: FastAPI runs it in a thread of its own, one hand-over for the whole request, and every call inside costs only what it does:
+
+```python
+@app.get("/orders/{order_id}")
+def order(order_id: int, request: Request):
+    orders = request.app.state.cluster.sync["shop"]["orders"]  # the AsyncCluster's Cluster
+    return orders.find_one({"_id": order_id})
+```
+
 ## 3. Backups
 
 | | What it protects from | How much you lose |
@@ -137,7 +157,7 @@ Keep all backups of a cluster in one parent folder: an incremental one needs tho
 senorita.prune_backups("E:/backups/shop", archive="E:/archive")
 ```
 
-This keeps the newest backup of each of the last 7 days, 4 weeks and 12 months, what those build on, and the archive from the oldest backup on. `dry_run=True` only shows what would go. To find out how big the archive gets, look at `metrics()["log"]["written_bytes"]` after a normal day. The log holds whole pages, so it is much more than the data that was written.
+This keeps the newest backup of each of the last 7 days, 4 weeks and 12 months, what those build on, and the archive from the oldest backup on. `dry_run=True` only shows what would go. To find out how big the archive gets, look at `metrics()["log"]["written_bytes"]` after a normal day. The log holds each page whole the first time it changes after a checkpoint, and only the changed bytes after that, so it is still much more than the data that was written.
 
 **Copies elsewhere.** A finished backup is an ordinary folder that never changes. Copy it to another building or a cloud storage with whatever you like. Copy only those with a `BACKUP.json`: without it, a backup is not complete. Of an encrypted cluster, the backup is encrypted, and opens with the same key.
 

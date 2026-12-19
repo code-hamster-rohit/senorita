@@ -26,6 +26,7 @@ from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any
 
+from . import _core
 from .codec import NaivePolicy, to_utc_micros, to_utf8
 from .errors import ResourceLimitExceeded, ValidationError
 
@@ -56,6 +57,14 @@ _INVERT_TABLE = bytes(range(255, -1, -1))
 
 def encode_key(value: Any, naive: NaivePolicy = "reject") -> bytes:
     """Encode one value into an order-preserving byte string."""
+    # The usual values go through Rust (M6). It leaves everything else, errors
+    # and naive datetimes included, to the Python code.
+    key: bytes | None = _core.encode_key(value)
+    return key if key is not None else python_encode_key(value, naive)
+
+
+def python_encode_key(value: Any, naive: NaivePolicy = "reject") -> bytes:
+    """:func:`encode_key` in Python: the reference for the Rust code."""
     out = bytearray()
     _key(value, out, naive, 0)
     return bytes(out)
@@ -65,7 +74,11 @@ def tuple_key(*parts: Any) -> bytes:
     """Concatenated encodings: orders exactly like the tuple ``parts``."""
     out = bytearray()
     for part in parts:
-        _key(part, out, "utc", 0)
+        key = _core.encode_key(part)  # as in encode_key; naive datetimes count as UTC here
+        if key is None:
+            _key(part, out, "utc", 0)
+        else:
+            out += key
     return bytes(out)
 
 

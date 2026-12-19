@@ -12,6 +12,8 @@ name = "_core"
 crate-type = ["cdylib"]
 
 [dependencies]
+# The allocator of the extension's Rust code (M6 design, step 3).
+mimalloc = "0.1.52"
 pyo3 = "0.30.1"
 regex = "1.13.2"
 senorita-core = { path = "../senorita-core" }

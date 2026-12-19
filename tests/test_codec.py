@@ -1,20 +1,28 @@
 from __future__ import annotations
 
 import datetime as dt
+import struct
 import uuid
 from decimal import Decimal
 from typing import Any
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from senorita import F
-from senorita.codec import FORMAT_VERSION, decode_record, encode_record
+from senorita import F, _core
+from senorita.codec import (
+    FORMAT_VERSION,
+    decode_record,
+    encode_record,
+    python_decode_record,
+    python_encode_record,
+)
 from senorita.errors import (
     CorruptionError,
     IncompatibleFormatError,
     ResourceLimitExceeded,
+    SenoritaError,
     ValidationError,
 )
 from senorita.query import compile_filter
@@ -188,3 +196,175 @@ def test_every_datetime_that_is_stored_can_be_read_back(when: dt.datetime) -> No
 def test_a_filter_may_compare_with_a_datetime_out_of_range() -> None:
     end = dt.datetime.max.replace(tzinfo=dt.timezone(dt.timedelta(hours=-5)))
     assert compile_filter(F.t <= end)({"t": dt.datetime(2026, 1, 1, tzinfo=dt.UTC)})
+
+
+# --- the Rust codec against the Python one (M6) ---------------------------------------------
+
+
+def same(a: Any, b: Any) -> bool:
+    """Equal, of the same types all the way down: True is not 1, and floats
+    are compared by their bits, so -0.0 is not 0.0 and NaN is NaN."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return list(a) == list(b) and all(same(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(map(same, a, b, strict=True))
+    if isinstance(a, float):
+        return struct.pack("<d", a) == struct.pack("<d", b)
+    if isinstance(a, dt.datetime):
+        return a == b and a.tzinfo is b.tzinfo
+    if isinstance(a, Decimal):
+        return str(a) == str(b)
+    return bool(a == b)
+
+
+class Number(int):
+    pass
+
+
+class Text(str):
+    pass
+
+
+#: Everything a record may hold, and much that it may not.
+any_names = st.one_of(st.text(max_size=6), st.sampled_from(["", "$x", "a.b", "n\x00", "_id"]))
+wide_scalars = st.one_of(
+    scalars,
+    st.floats(),  # NaN and infinities too
+    st.integers(-(2**64), 2**64),
+    st.sampled_from([2**63 - 1, -(2**63), 2**63, -(2**63) - 1, -0.0, "\ud800"]),
+    st.datetimes(),  # naive
+    st.datetimes(
+        timezones=st.builds(
+            dt.timezone,
+            st.timedeltas(dt.timedelta(hours=-12), dt.timedelta(hours=12)).map(
+                lambda d: dt.timedelta(minutes=d // dt.timedelta(minutes=1))
+            ),
+        )
+    ),
+    st.sampled_from(
+        [
+            dt.datetime.min.replace(tzinfo=dt.UTC),
+            dt.datetime.max.replace(tzinfo=dt.UTC),
+            dt.date.min,
+            dt.date.max,
+        ]
+    ),
+    st.builds(Number, st.integers()),
+    st.builds(Text, st.text(max_size=5)),
+    st.binary().map(bytearray),
+    st.sampled_from([{1, 2}, 1j, object()]),
+)
+wide_values = st.recursive(
+    wide_scalars,
+    lambda children: (
+        st.lists(children, max_size=4)
+        | st.lists(children, max_size=4).map(tuple)
+        | st.dictionaries(any_names, children, max_size=4)
+        | st.dictionaries(st.integers(0, 3), children, max_size=2)
+    ),
+    max_leaves=20,
+)
+
+
+@settings(max_examples=500)
+@given(
+    st.dictionaries(any_names, wide_values, max_size=6),
+    st.booleans(),
+    st.integers(1, 6),
+    st.integers(8, 3000),
+)
+def test_the_rust_encoder_writes_what_python_writes(
+    doc: dict[str, Any], check_names: bool, depth: int, size: int
+) -> None:
+    try:
+        want = python_encode_record(doc, max_size=size, max_depth=depth, check_names=check_names)
+    except SenoritaError:
+        want = None
+    got = _core.encode_record(doc, size, depth, check_names)
+    assert got is None or got == want, "never a record that Python refuses, nor other bytes"
+    if want is None:
+        with pytest.raises(SenoritaError):
+            encode_record(doc, max_size=size, max_depth=depth, check_names=check_names)
+    else:
+        assert encode_record(doc, max_size=size, max_depth=depth, check_names=check_names) == want
+
+
+usual_scalars = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(-(2**63), 2**63 - 1),
+    st.floats(),
+    st.text().filter(lambda s: not any("\ud800" <= c <= "\udfff" for c in s)),
+    st.binary(),
+    st.datetimes(timezones=st.just(dt.UTC)),
+    st.dates(),
+)
+usual_records = st.dictionaries(
+    field_names,
+    st.recursive(
+        usual_scalars,
+        lambda children: (
+            st.lists(children, max_size=5) | st.dictionaries(field_names, children, max_size=5)
+        ),
+        max_leaves=25,
+    ),
+    max_size=8,
+)
+
+
+@settings(max_examples=300)
+@given(usual_records)
+def test_usual_records_take_the_rust_path(doc: dict[str, Any]) -> None:
+    data = _core.encode_record(doc, 2**24, 100, True)
+    assert data is not None and data == python_encode_record(doc)
+    got = _core.decode_record(data)
+    assert got is not None and same(got, python_decode_record(data))
+
+
+@settings(max_examples=300)
+@given(records)
+def test_the_rust_decoder_reads_what_python_reads(doc: dict[str, Any]) -> None:
+    data = python_encode_record(doc)
+    got = _core.decode_record(data)
+    assert got is not None, "every type is read in Rust"
+    assert same(got, python_decode_record(data))
+
+
+@settings(max_examples=500)
+@given(records, st.data())
+def test_damaged_records_are_never_read_differently(doc: dict[str, Any], data: Any) -> None:
+    raw = bytearray(python_encode_record(doc))
+    match data.draw(st.sampled_from(["flip", "cut", "add"])):
+        case "flip":
+            at = data.draw(st.integers(0, len(raw) - 1))
+            raw[at] ^= data.draw(st.integers(1, 255))
+        case "cut":
+            del raw[data.draw(st.integers(0, len(raw) - 1)) :]
+        case _:
+            raw += data.draw(st.binary(min_size=1, max_size=4))
+    damaged = bytes(raw)
+    try:
+        want: dict[str, Any] | None = python_decode_record(damaged)
+    except SenoritaError:
+        want = None
+    got = _core.decode_record(damaged)
+    assert got is None or (want is not None and same(got, want))
+    if want is None:
+        with pytest.raises(SenoritaError):
+            decode_record(damaged)
+
+
+def test_the_limits_of_dates_and_numbers() -> None:
+    doc = {
+        "first": dt.datetime.min.replace(tzinfo=dt.UTC),
+        "last": dt.datetime.max.replace(tzinfo=dt.UTC),
+        "days": [dt.date.min, dt.date(1969, 12, 31), dt.date(2000, 2, 29), dt.date.max],
+        "ints": [2**63 - 1, -(2**63), 0, -1],
+        "floats": [-0.0, float("inf"), float("-inf"), float("nan"), 5e-324],
+    }
+    data = _core.encode_record(doc, 2**24, 100, True)
+    assert data is not None and data == python_encode_record(doc)
+    got = _core.decode_record(data)
+    assert got is not None and same(got, python_decode_record(data))

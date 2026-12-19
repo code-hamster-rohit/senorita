@@ -10,6 +10,8 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from decimal import Decimal
+from functools import cached_property
+from time import monotonic
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..codec import decode_record, encode_record
@@ -38,10 +40,10 @@ from ..query import (
 from ..query.limits import Budget
 from ..query.operators import operators_in, unwrap
 from ..query.paths import resolve, split_path
-from ..query.shape import compile_projection
+from ..query.shape import compiled_projection
 from ..query.update import _set
 from ..storage import CHUNK_BYTES, Snapshot, TreeId, WriteBatch
-from . import _catalog, _indexes, _ndjson, _planner, _ttl
+from . import _catalog, _indexes, _ndjson, _planner, _plans, _ttl
 from ._metrics import Timer
 from .aggregation import AggregationCursor
 from .cursor import Cursor
@@ -57,6 +59,21 @@ Filter = Mapping[str, Any] | Condition | None
 Projection = Mapping[str, Any] | Sequence[str] | None
 Timeout = float | str | None
 _ID_TYPES = (str, int, float, Decimal, bytes, uuid.UUID, _dt.date)
+
+
+_NO_ID = object()
+
+
+def _plain_id(value: Any) -> bool:
+    """Whether ``{"_id": value}`` means one key, whatever the cluster's
+    settings: then the filter matches exactly the record with that key, because
+    keys are equal exactly when values are (``senorita.keys``)."""
+    kind = type(value)
+    if kind in (int, str, bytes, uuid.UUID, _dt.date):
+        return True
+    if kind is float:
+        return math.isfinite(value)
+    return kind is _dt.datetime and value.utcoffset() is not None
 
 
 class _Prepared(NamedTuple):
@@ -89,6 +106,10 @@ class Collection:
     def __init__(self, database: Database, name: str) -> None:
         self._db = database
         self._name = name
+
+    @cached_property
+    def _catalog_key(self) -> bytes:
+        return _catalog.coll_key(self._db.name, self._name)
 
     # --- identity -----------------------------------------------------------------
 
@@ -143,8 +164,12 @@ class Collection:
         cluster = self._db.cluster
 
         def op(view: Snapshot, batch: WriteBatch) -> list[Any]:
-            tree = cluster._ensure_collection(view, batch, self._db.name, self._name)
-            writer, finished_meta = self._index_writer(view, batch)
+            layout = self._layout(view)
+            if layout is None:
+                tree = cluster._ensure_collection(view, batch, self._db.name, self._name)
+            else:
+                tree = layout.tree
+            writer, finished_meta = self._index_writer(view, batch, layout)
             for p in prepared:
                 expired = self._check_unique(view, tree, p, writer)
                 batch.put(tree, p.key, p.raw)
@@ -199,8 +224,102 @@ class Collection:
         sort: Any = None,
         timeout: Timeout = None,
     ) -> dict[str, Any] | None:
-        with self.find(filter, projection, sort=sort, limit=1, timeout=timeout) as cursor:
-            return next(cursor, None)
+        if sort is None and type(filter) is dict and len(filter) == 1:
+            pk = filter.get("_id", _NO_ID)
+            if _plain_id(pk):
+                return self._find_by_id(filter, pk, projection, timeout)
+        return self._find_first(filter, projection, sort, timeout)
+
+    def _find_first(
+        self, filter: Filter, projection: Projection, sort: Any, timeout: Timeout
+    ) -> dict[str, Any] | None:
+        """``find(...).limit(1)`` without a cursor (M6 design, step 4): the same
+        checks in the same order, the same plan, and it is counted, timed and
+        logged the same way. Only the cursor's machinery is left out."""
+        budget = self._budget(timeout)
+        spec = None if filter is None else filter_spec(filter)
+        query = self._compiled(spec)
+        project, projected = compiled_projection(projection)
+        order = None if sort is None else normalize_sort(sort)
+        self._db.cluster._check_open()  # as a cursor does, before its clock starts
+        budget.start()
+        error: Exception | None = None
+        try:
+            with self._ctx.read() as view:
+                layout = self._layout(view)
+                if layout is None:
+                    return None
+                found = _planner.execute(
+                    view,
+                    layout.tree,
+                    query.plan(layout, order),
+                    query.pred,
+                    order,
+                    0,
+                    1,
+                    budget,
+                    alive=self._alive(layout.expiring) if layout.expiring else None,
+                    matcher_of=query.matcher,
+                    fields=_planner.decoded_fields(projected, query.fields, order, layout.expiring),
+                )
+                try:
+                    match = next(found, None)
+                finally:
+                    found.close()
+                if match is None:
+                    return None
+                doc = match[2]
+                return doc if project is None else project(doc)
+        except Exception as exc:
+            error = exc
+            raise
+        finally:
+            took = int((monotonic() - budget.began) * 1e9)
+            shown_sort = None if order is None else {".".join(p): way for p, way in order}
+            details = {"filter": spec, "sort": shown_sort}
+            self._db.cluster._metrics.finish("find", took, error, self, budget, details)
+
+    def _find_by_id(
+        self, filter: dict[str, Any], pk: Any, projection: Projection, timeout: Timeout
+    ) -> dict[str, Any] | None:
+        """``find_one({"_id": pk})`` without a planner or a cursor (M6 design,
+        step 2): the record by its key. It is counted, timed and logged as the
+        find that it is, and its plan is the one the planner would choose."""
+        budget = self._budget(timeout)
+        project, projected = compiled_projection(projection)
+        key = encode_key(pk, self._naive)
+        plan = _planner.Plan(kind="IDHACK", keys=[key], bounds={"_id": pk})
+        budget.stats = stats = _planner.explain_of(plan)
+        budget.start()
+        error: Exception | None = None
+        try:
+            with self._ctx.read() as view:
+                if monotonic() > budget.deadline:
+                    raise budget.out_of_time()
+                layout = self._layout(view)
+                raw = None if layout is None else view.get(layout.tree, key)
+                stats.keys_examined = int(layout is not None)
+                if layout is None or raw is None:
+                    return None
+                stats.records_examined = 1
+                ttl = layout.expiring
+                fields = (
+                    None if projected is None else _planner.decoded_fields(projected, (), None, ttl)
+                )
+                doc = None if fields is None else fields.decode(raw)
+                if doc is None:
+                    doc = decode_record(raw)
+                if ttl and _ttl.is_expired(ttl, doc, self._ctx.now()):
+                    return None
+                stats.returned = 1
+                return doc if project is None else project(doc)
+        except Exception as exc:
+            error = exc
+            raise
+        finally:
+            took = int((monotonic() - budget.began) * 1e9)
+            details = {"filter": filter, "sort": None}
+            self._db.cluster._metrics.finish("find", took, error, self, budget, details)
 
     def aggregate(
         self,
@@ -246,19 +365,18 @@ class Collection:
         with Timer(self, "count", budget, filter=filter):
             budget.start()
             with self._ctx.read() as view:
-                meta = self._meta(view)
-                if meta is None:
+                layout = self._layout(view)
+                if layout is None:
                     self._compile_filter(filter)  # still report an invalid filter
                     return 0
                 if filter is None or not filter_spec(filter):
-                    ttl = _ttl.expiring(_indexes.specs_of(meta))
+                    ttl = layout.expiring
                     if all(spec.ready for spec in ttl):
                         # The expired ones are few, and all in one place.
                         now = self._ctx.now() if ttl else None
                         gone = {pk for s in ttl for pk in _ttl.expired_keys(view, s, now)}  # type: ignore[arg-type]
-                        return view.count(int(meta["tree"]), budget.check) - len(gone)
-            cursor = Cursor(self, filter, budget=budget, running=True)
-            return sum(1 for _ in cursor._resume())
+                        return view.count(layout.tree, budget.check) - len(gone)
+            return Cursor(self, filter, budget=budget, running=True)._count()
 
     def distinct(self, field: str, filter: Filter = None, *, timeout: Timeout = None) -> list[Any]:
         """Distinct values of ``field`` (array elements counted one by one), in sort order."""
@@ -291,7 +409,9 @@ class Collection:
         sort: Any = None,
         timeout: Timeout = None,
     ) -> UpdateResult:
-        out = self._update(filter, update, many=False, upsert=upsert, sort=sort, timeout=timeout)
+        out = self._update(
+            filter, update, many=False, upsert=upsert, sort=sort, timeout=timeout, returning=False
+        )
         return UpdateResult(out.matched, out.modified, out.upserted_id)
 
     def update_many(
@@ -302,7 +422,9 @@ class Collection:
         upsert: bool = False,
         timeout: Timeout = None,
     ) -> UpdateResult:
-        out = self._update(filter, update, many=True, upsert=upsert, sort=None, timeout=timeout)
+        out = self._update(
+            filter, update, many=True, upsert=upsert, sort=None, timeout=timeout, returning=False
+        )
         return UpdateResult(out.matched, out.modified, out.upserted_id)
 
     def replace_one(
@@ -341,6 +463,7 @@ class Collection:
             sort=None,
             build=build if upsert else None,
             timeout=timeout,
+            returning=False,
         )
         return UpdateResult(out.matched, out.modified, out.upserted_id)
 
@@ -356,8 +479,10 @@ class Collection:
         timeout: Timeout = None,
     ) -> dict[str, Any] | None:
         """Atomically update one record and return it (before or after the update)."""
-        project = compile_projection(projection)
-        out = self._update(filter, update, many=False, upsert=upsert, sort=sort, timeout=timeout)
+        project = compiled_projection(projection)[0]
+        out = self._update(
+            filter, update, many=False, upsert=upsert, sort=sort, timeout=timeout, returning=True
+        )
         doc = out.after if return_document is ReturnDocument.AFTER else out.before
         if doc is None:
             return None
@@ -372,6 +497,7 @@ class Collection:
         upsert: bool,
         sort: Any,
         timeout: Timeout,
+        returning: bool,
     ) -> _Outcome:
         updater = compile_update(update, self._db.cluster.config)
 
@@ -392,6 +518,7 @@ class Collection:
             build=build if upsert else None,
             timeout=timeout,
             update=update,
+            returning=returning,
         )
 
     # --- delete ---------------------------------------------------------------------
@@ -414,7 +541,7 @@ class Collection:
         sort: Any = None,
         timeout: Timeout = None,
     ) -> dict[str, Any] | None:
-        project = compile_projection(projection)
+        project = compiled_projection(projection)[0]
         _, deleted = self._delete(filter, many=False, sort=sort, timeout=timeout)
         if deleted is None:
             return None
@@ -430,13 +557,14 @@ class Collection:
         budget = self._budget(timeout)
 
         def op(view: Snapshot, batch: WriteBatch) -> tuple[int, dict[str, Any] | None]:
-            tree = self._tree(view)
+            layout = self._layout(view)
+            tree = None if layout is None else layout.tree
             writer: _indexes.IndexWriter | None = None
             deleted, last = 0, None
             # As they are found: the matches may not all fit in memory.
             for key, _, doc in query(view, budget):
                 if writer is None:
-                    writer, _ = self._index_writer(view, batch)
+                    writer, _ = self._index_writer(view, batch, layout)
                 batch.delete(tree, key)  # type: ignore[arg-type]
                 writer.change(key, doc, None)
                 deleted, last = deleted + 1, doc
@@ -450,12 +578,12 @@ class Collection:
         """Delete up to ``limit`` expired records. Returns how many."""
 
         def op(view: Snapshot, batch: WriteBatch) -> int:
-            meta = self._meta(view)
-            ttl = [s for s in _ttl.expiring(_indexes.specs_of(meta)) if s.ready]
-            if meta is None or not ttl:
+            layout = self._layout(view)
+            ttl = [] if layout is None else [s for s in layout.expiring if s.ready]
+            if layout is None or not ttl:
                 return 0
-            tree = int(meta["tree"])
-            writer, _ = self._index_writer(view, batch)
+            tree = layout.tree
+            writer, _ = self._index_writer(view, batch, layout)
             now = self._ctx.now()
             done: set[bytes] = set()
             for spec in ttl:
@@ -730,8 +858,15 @@ class Collection:
         return self._db.cluster.config.naive_datetime
 
     def _compile_filter(self, filter: Filter) -> Predicate:
-        """Validate ``filter`` by the cluster's rules. Every filter goes through here."""
+        """Validate ``filter`` by the cluster's rules. Every filter goes through
+        here, or through ``_compiled``."""
         return compile_filter(filter, self._db.cluster.config)
+
+    def _compiled(self, spec: Mapping[str, Any] | None) -> _plans.Compiled:
+        """``spec`` (from ``filter_spec``) validated by the cluster's rules and
+        compiled, with the plans made for it: from the plan cache if it was
+        compiled before."""
+        return self._db.cluster._plans.compiled(self._catalog_key, spec)
 
     def _budget(self, timeout: Timeout) -> Budget:
         """The limits of one operation."""
@@ -750,10 +885,18 @@ class Collection:
     def _ctx(self) -> Context:
         return self._db._ctx
 
-    def _live(self, pred: Predicate, specs: list[_indexes.IndexSpec]) -> Predicate:
-        """``pred``, for records that are not expired by one of ``specs``."""
-        ttl = _ttl.expiring(specs)
-        return _ttl.unexpired(pred, ttl, self._ctx.now()) if ttl else pred
+    def _alive(self, expiring: Sequence[_indexes.IndexSpec]) -> Predicate | None:
+        """Whether no index of ``expiring`` (``Layout.expiring``) says a record
+        is expired; ``None`` when none can say so."""
+        if not expiring:
+            return None
+        now = self._ctx.now()
+        return lambda doc: not _ttl.is_expired(expiring, doc, now)
+
+    def _live(self, pred: Predicate, expiring: Sequence[_indexes.IndexSpec]) -> Predicate:
+        """``pred``, for records that no index of ``expiring`` (``Layout.expiring``)
+        says are expired."""
+        return _ttl.unexpired(pred, expiring, self._ctx.now()) if expiring else pred
 
     def _no_index_changes_in_transactions(self) -> None:
         if self._ctx.in_transaction:
@@ -763,51 +906,104 @@ class Collection:
 
     def _specs(self) -> list[_indexes.IndexSpec]:
         with self._ctx.read() as view:
-            return _indexes.specs_of(self._meta(view))
+            layout = self._layout(view)
+            return [] if layout is None else list(layout.specs)
+
+    def _layout(self, view: Snapshot) -> _catalog.Layout | None:
+        """The collection's tree and indexes as ``view`` sees them; ``None`` if
+        it does not exist there. Shared: change nothing in it."""
+        return _catalog.coll_layout(view, self._catalog_key)
 
     def _meta(self, view: Snapshot) -> dict[str, Any] | None:
-        return _catalog.get_coll(view, self._db.name, self._name)
+        """The collection's catalog record. Shared (see ``_layout``): new
+        metadata is a new dict."""
+        layout = self._layout(view)
+        return None if layout is None else layout.meta
 
     def _tree(self, view: Snapshot) -> TreeId | None:
-        meta = self._meta(view)
-        return None if meta is None else int(meta["tree"])
+        layout = self._layout(view)
+        return None if layout is None else layout.tree
 
     def _query(
         self, filter: Filter, sort: Any, limit: int | None
     ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
         """Validate the query of a write. The function returned runs it on a
         view, with the planner, and yields the matching records one by one."""
-        pred = self._compile_filter(filter)
-        bounds = _planner.extract_bounds(
-            None if filter is None else filter_spec(filter), self._naive
-        )
+        if sort is None and type(filter) is dict and len(filter) == 1:
+            pk = filter.get("_id", _NO_ID)
+            if _plain_id(pk):
+                return self._by_id(pk)
+        query = self._compiled(None if filter is None else filter_spec(filter))
         sort_fields = normalize_sort(sort) if sort is not None else None
 
         def run(view: Snapshot, budget: Budget) -> Iterator[_planner.Match]:
-            meta = self._meta(view)
-            if meta is None:
+            layout = self._layout(view)
+            if layout is None:
                 return iter(())
-            specs = _indexes.specs_of(meta)
-            plan = _planner.plan_query(bounds, specs, sort_fields)
-            tree, live = int(meta["tree"]), self._live(pred, specs)
-            found = _planner.execute(view, tree, plan, live, sort_fields, 0, limit, budget)
+            found = _planner.execute(
+                view,
+                layout.tree,
+                query.plan(layout, sort_fields),
+                query.pred,
+                sort_fields,
+                0,
+                limit,
+                budget,
+                alive=self._alive(layout.expiring) if layout.expiring else None,
+                matcher_of=query.matcher,
+            )
             return found if limit == 1 else _several_at_a_time(found)
 
         return run
 
+    def _by_id(self, pk: Any) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
+        """The query of a write to ``{"_id": pk}`` (M6 design, step 2): the
+        record by its key, as the planner's IDHACK plan reads it, without
+        planning (see ``_plain_id``)."""
+        key = encode_key(pk, self._naive)
+        plan = _planner.Plan(kind="IDHACK", keys=[key], bounds={"_id": pk})
+
+        def run(view: Snapshot, budget: Budget) -> Iterator[_planner.Match]:
+            stats = _planner.explain_of(plan)
+            if budget.stats is None:  # the first attempt is the one logged
+                budget.stats = stats
+            layout = self._layout(view)
+            if layout is None:
+                return iter(())
+            if monotonic() > budget.deadline:
+                raise budget.out_of_time()
+            raw = view.get(layout.tree, key)
+            stats.keys_examined += 1
+            if raw is None:
+                return iter(())
+            stats.records_examined += 1
+            doc = decode_record(raw)
+            ttl = layout.expiring
+            if ttl and _ttl.is_expired(ttl, doc, self._ctx.now()):
+                return iter(())
+            stats.returned += 1
+            return iter([(key, raw, doc)])
+
+        return run
+
     def _index_writer(
-        self, view: Snapshot, batch: WriteBatch
+        self, view: Snapshot, batch: WriteBatch, layout: _catalog.Layout | None = None
     ) -> tuple[_indexes.IndexWriter, Callable[[], dict[str, Any] | None]]:
-        meta = self._meta(view)
-        if meta is not None:
-            # The writes depend on the collection's indexes: conflict with any
-            # change to them since the snapshot (an index build starting...).
-            _catalog.check_coll(batch, self._db.name, self._name)
-        writer, finished_meta = _indexes.maintain(self.full_name, view, batch, meta)
-        ttl = _ttl.expiring(writer.specs)
-        if meta is not None and ttl:
+        """``layout``: the collection's, from ``view``, if the caller has it."""
+        if layout is None:
+            layout = self._layout(view)
+        if layout is None:
+            return _indexes.maintain(self.full_name, view, batch, None, ())
+        # The writes depend on the collection's indexes: conflict with any
+        # change to them since the snapshot (an index build starting...).
+        _catalog.check_coll(batch, self._db.name, self._name, self._catalog_key)
+        writer, finished_meta = _indexes.maintain(
+            self.full_name, view, batch, layout.meta, layout.specs
+        )
+        ttl = layout.expiring
+        if ttl:
             now = self._ctx.now()
-            writer.make_way(int(meta["tree"]), lambda doc: _ttl.is_expired(ttl, doc, now))
+            writer.make_way(layout.tree, lambda doc: _ttl.is_expired(ttl, doc, now))
         return writer, finished_meta
 
     def _store_meta(self, batch: WriteBatch, meta: dict[str, Any] | None) -> None:
@@ -857,25 +1053,34 @@ class Collection:
         build: Callable[[], dict[str, Any]] | None,
         timeout: Timeout,
         update: Mapping[str, Any] | None = None,
+        returning: bool,
     ) -> _Outcome:
-        """Select, transform and write back atomically; insert ``build()`` when nothing matched."""
+        """Select, transform and write back atomically; insert ``build()`` when nothing matched.
+
+        ``returning``: the outcome holds the record before and after (one
+        record only); otherwise it holds neither, and the record is decoded
+        only as often as the indexes need."""
         if filter is None:
             raise ValidationError("update needs a filter; use {} to match every record")
         query = self._query(filter, sort, None if many else 1)
         budget = self._budget(timeout)
         cluster = self._db.cluster
 
+        returns = returning and not many
+
         def op(view: Snapshot, batch: WriteBatch) -> _Outcome:
-            tree = self._tree(view)
-            writer, finished_meta = self._index_writer(view, batch)
+            layout = self._layout(view)
+            tree = None if layout is None else layout.tree
+            writer, finished_meta = self._index_writer(view, batch, layout)
             matched = modified = 0
             before = after = None
             upserted_id = None
             # As they are found: the matches may not all fit in memory.
             for key, raw, doc in query(view, budget):
                 matched += 1
-                old = decode_record(raw) if (writer.active or not many) else None
-                if not many:
+                # transform() changes doc: the indexes need the record as it was.
+                old = decode_record(raw) if (writer.active or returns) else None
+                if returns:
                     before = old  # an independent copy
                 new_doc = transform(doc)
                 new_raw = self._encode(new_doc)
@@ -883,7 +1088,7 @@ class Collection:
                     batch.put(tree, key, new_raw)  # type: ignore[arg-type]
                     writer.change(key, old, new_doc)
                     modified += 1
-                if not many:
+                if returns:
                     after = decode_record(new_raw)
             if not matched and build is not None:
                 p = self._prepare(build())
@@ -892,7 +1097,8 @@ class Collection:
                 batch.put(tree, p.key, p.raw)
                 writer.change(p.key, expired, p.doc)
                 upserted_id = p.record_id
-                after = decode_record(p.raw)
+                if returns:
+                    after = decode_record(p.raw)
             self._store_meta(batch, finished_meta())
             return _Outcome(matched, modified, upserted_id, before, after)
 

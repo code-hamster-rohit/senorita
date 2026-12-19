@@ -197,11 +197,26 @@ async def test_every_thread_starts_at_open(open_cluster: Opener) -> None:
     """Operations never start a thread: the event loop would wait for it."""
     async with open_cluster() as cluster:
         runner = cluster._runner
-        threads = runner._pool._threads
+        threads = runner._threads
         assert len(threads) == runner._size
+        assert all(thread.is_alive() for thread in threads)
         before = set(threads)
         await gather_gradually(cluster["db"]["c"].insert_one({"_id": i}) for i in range(100))
-        assert threads == before
+        assert set(threads) == before
+
+
+async def test_a_call_that_raises_stop_iteration(open_cluster: Opener) -> None:
+    """A future refuses StopIteration: it becomes a RuntimeError, as in a
+    generator, whose message does not show the value it carried."""
+
+    def stop() -> None:
+        raise StopIteration("a value")
+
+    async with open_cluster() as cluster:
+        with pytest.raises(RuntimeError, match=r"^the call raised StopIteration$") as raised:
+            await cluster._runner.run(stop)
+        assert isinstance(raised.value.__cause__, StopIteration)
+        assert await cluster["db"]["c"].find_one() is None  # the runner goes on
 
 
 async def test_a_fastapi_style_lifespan(open_cluster: Opener) -> None:

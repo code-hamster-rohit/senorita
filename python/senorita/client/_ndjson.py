@@ -23,7 +23,6 @@ from .. import ejson
 from ..codec import decode_record
 from ..errors import SenoritaError, ValidationError
 from ..query import literal
-from ._indexes import specs_of
 
 if TYPE_CHECKING:
     from .collection import Collection
@@ -74,11 +73,11 @@ def export_ndjson(coll: Collection, target: Target, filter: Any = None) -> int:
         lo: bytes | None = None
         while True:
             with coll._ctx.read() as snapshot:
-                meta = coll._meta(snapshot)
-                if meta is None:
+                layout = coll._layout(snapshot)
+                if layout is None:
                     break
-                rows, lo = snapshot.chunk(int(meta["tree"]), lo, None, limit=_EXPORT_CHUNK)
-            live = coll._live(pred, specs_of(meta))
+                rows, lo = snapshot.chunk(layout.tree, lo, None, limit=_EXPORT_CHUNK)
+            live = coll._live(pred, layout.expiring)
             for _, raw in rows:
                 doc = decode_record(raw)
                 if live(doc):

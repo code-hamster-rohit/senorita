@@ -24,15 +24,17 @@ engine releases the GIL for real work, so those threads run in parallel.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import contextvars
 import functools
 import inspect
 import os
+import queue
 import threading
+import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from types import TracebackType
 from typing import Any, Self, TypeVar
 
@@ -109,50 +111,189 @@ async def _settle[R](future: asyncio.Future[R]) -> R:
         raise
 
 
+class _Call:
+    """One call that a runner's thread makes for an event loop."""
+
+    __slots__ = ("after", "error", "finished", "fn", "future", "inbox", "result")
+
+    def __init__(self, fn: Callable[[], Any], inbox: _Inbox) -> None:
+        self.fn: Callable[[], Any] | None = fn
+        self.inbox = inbox
+        self.future: asyncio.Future[Any] = inbox.loop.create_future()
+        self.result: Any = None
+        self.error: BaseException | None = None
+        #: Set on the loop once the thread is done with the call.
+        self.finished = False
+        #: Waits for that, after the caller was cancelled.
+        self.after: asyncio.Future[None] | None = None
+
+
+class _Inbox:
+    """The calls finished for one event loop. The loop takes all of them
+    each time it is woken, so under load many calls share one wakeup."""
+
+    __slots__ = ("calls", "lock", "loop", "woken")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.lock = threading.Lock()
+        self.calls: list[_Call] = []
+        self.woken = False  # the loop was asked to take the calls
+
+    def put(self, call: _Call) -> None:
+        """From a runner's thread: hand over a finished call."""
+        with self.lock:
+            self.calls.append(call)
+            if self.woken:
+                return
+            self.woken = True
+        with contextlib.suppress(RuntimeError):  # the loop is closed: nobody waits
+            self.loop.call_soon_threadsafe(self.take)
+
+    def take(self) -> None:
+        """On the loop: give the finished calls their outcome."""
+        with self.lock:
+            calls, self.calls = self.calls, []
+            self.woken = False
+        for call in calls:
+            call.finished = True
+            future = call.future
+            if not future.done():
+                error = call.error
+                if error is None:
+                    future.set_result(call.result)
+                elif isinstance(error, StopIteration):  # a future refuses it
+                    # As Python does for generators (PEP 479). Not its repr:
+                    # that would show the value it carries.
+                    wrapped = RuntimeError("the call raised StopIteration")
+                    wrapped.__cause__ = error
+                    future.set_exception(wrapped)
+                else:
+                    future.set_exception(error)
+            if call.after is not None and not call.after.done():
+                call.after.set_result(None)
+
+
+#: Runners whose threads may still run, for the end of the interpreter.
+_RUNNERS: weakref.WeakSet[_Runner] = weakref.WeakSet()
+
+
+@atexit.register
+def _stop_runners() -> None:
+    """At exit, let every runner finish the calls it was given, as a
+    ``ThreadPoolExecutor`` would: its threads are daemons, so nothing else
+    waits for them."""
+    for runner in list(_RUNNERS):
+        runner.shutdown()
+        runner.join()
+
+
 class _Runner:
-    """Runs one cluster's blocking calls off the event loop."""
+    """Runs one cluster's blocking calls off the event loop (M6 design, step 6).
+
+    Its threads take calls from a queue and hand each result straight to the
+    event loop's future: no ``concurrent.futures`` future, no chain of
+    callbacks, no ``asyncio.shield``. A call costs two thread wakeups at
+    most, and the results of calls that finish together share one.
+    """
 
     def __init__(self) -> None:
         self._size = _threads()
-        self._pool = ThreadPoolExecutor(max_workers=self._size, thread_name_prefix="senorita")
+        self._work: queue.SimpleQueue[_Call | None] = queue.SimpleQueue()
+        self._threads: list[threading.Thread] = []
+        self._inboxes: dict[asyncio.AbstractEventLoop, _Inbox] = {}
         self._slots: asyncio.Semaphore | None = None
         self._closed = False
+        self._start_thread()  # the first: it starts the others (start_threads)
+        _RUNNERS.add(self)
 
     def limit(self, ops: int) -> None:
         """At most ``ops`` operations run or wait for a thread at once."""
         self._slots = asyncio.Semaphore(ops)
 
-    def start_threads(self) -> None:
-        """Start the rest of the pool's threads. Call it once, from the
-        pool's first thread, while it is the only one.
+    def _start_thread(self) -> None:
+        name = f"senorita_{len(self._threads)}"
+        thread = threading.Thread(target=self._serve, name=name, daemon=True)
+        thread.start()
+        self._threads.append(thread)
 
-        A pool starts a thread when work arrives and none is idle, and the
-        caller waits until the new thread runs. From the event loop, on a
-        busy machine, that wait has taken over 100 ms (a scheduler time
-        slice), so every thread starts here, off the loop, at open.
+    def start_threads(self) -> None:
+        """Start the rest of the threads. Call it once, from the first
+        thread, while it is the only one.
+
+        The caller of ``Thread.start()`` waits until the new thread runs.
+        From the event loop, on a busy machine, that wait has taken over
+        100 ms (a scheduler time slice), so every thread but the first
+        starts here, off the loop, at open.
         """
-        go = threading.Event()
-        try:
-            for _ in range(self._size - 1):
-                self._pool.submit(go.wait)  # each finds the others busy: a new thread
-        finally:
-            go.set()
+        while len(self._threads) < self._size:
+            self._start_thread()
+
+    def _serve(self) -> None:
+        """A thread: make calls until the runner shuts down."""
+        while (call := self._work.get()) is not None:
+            fn, call.fn = call.fn, None
+            assert fn is not None
+            try:
+                call.result = fn()
+            except BaseException as exc:
+                call.error = exc
+            del fn
+            call.inbox.put(call)
+
+    def _inbox(self, loop: asyncio.AbstractEventLoop) -> _Inbox:
+        inbox = self._inboxes.get(loop)
+        if inbox is None:
+            inbox = self._inboxes[loop] = _Inbox(loop)
+        return inbox
 
     async def run(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
         if self._closed:
             raise InvalidOperation("cluster is closed")
-        loop = asyncio.get_running_loop()
         # With the caller's context variables, such as senorita.request_id.
-        context = contextvars.copy_context()
-        call = functools.partial(context.run, fn, *args, **kwargs)
+        call = _Call(
+            functools.partial(contextvars.copy_context().run, fn, *args, **kwargs),
+            self._inbox(asyncio.get_running_loop()),
+        )
         if self._slots is None:  # while the cluster opens
-            return await _settle(loop.run_in_executor(self._pool, call))
+            return await self._make(call)  # type: ignore[no-any-return]
         async with self._slots:
-            return await _settle(loop.run_in_executor(self._pool, call))
+            return await self._make(call)  # type: ignore[no-any-return]
+
+    async def _make(self, call: _Call) -> Any:
+        """Have a thread make ``call``, and wait for it.
+
+        If the caller is cancelled meanwhile, the call cannot be stopped
+        midway, so wait until its thread is done with it and only then let
+        the cancellation through. When ``CancelledError`` reaches the caller,
+        nothing still runs on its behalf: a commit has happened or failed, a
+        cursor is not mid-fetch.
+        """
+        if self._closed:  # closed while the caller waited for a slot
+            raise InvalidOperation("cluster is closed")
+        self._work.put(call)
+        try:
+            return await call.future
+        except asyncio.CancelledError:
+            while not call.finished:
+                call.after = call.inbox.loop.create_future()
+                with contextlib.suppress(asyncio.CancelledError):  # cancelled again
+                    await call.after
+            raise
 
     def shutdown(self) -> None:
-        self._closed = True
-        self._pool.shutdown(wait=False)
+        """Take no more calls. Those given already are made first."""
+        if not self._closed:
+            self._closed = True
+            for _ in self._threads:
+                self._work.put(None)
+
+    def join(self) -> None:
+        """Wait until the threads have made every call given (after ``shutdown``)."""
+        current = threading.current_thread()
+        for thread in self._threads:
+            if thread is not current:
+                thread.join()
 
 
 def open_async(
