@@ -6,14 +6,16 @@
 //! ```
 //!
 //! Changes happen inside a [`WriteTxn`]. Committing writes **one** WAL record
-//! holding the final image of every page the transaction changed, plus the
-//! pager's meta state, and waits for it to be durable. Recovery restores those
-//! images in order. Whole-page images also repair pages torn by a crash
-//! during a checkpoint, so no separate torn-page mechanism is needed.
+//! holding every page the transaction changed, plus the pager's meta state,
+//! and waits for it to be durable. Recovery applies those records in order.
 //!
-//! Images are zero-run compressed: slotted pages are often half empty, and
-//! the empty half is zeros. Logging only the changed bytes of each page is a
-//! later optimisation.
+//! A page goes in whole the first time it changes after the redo point of the
+//! last checkpoint, where replay starts; after that only the bytes that each
+//! commit changed go in (M6 design, step 7; [`crate::pager::delta`]). So
+//! replay meets every page whole before any change of it, and the whole page
+//! also repairs a page torn by a crash while it was being written: no separate
+//! torn-page mechanism is needed. Whole pages are zero-run compressed:
+//! slotted pages are often half empty, and the empty half is zeros.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::crypto::KeyRing;
 use crate::error::{Error, Result};
-use crate::pager::{Lsn, MetaState, PageId, PageImages, Pager, PagerOptions, ROOT_SLOTS, Saved};
+use crate::pager::{Lsn, MetaState, PageId, Pager, PagerOptions, ROOT_SLOTS, Saved, delta, page};
 use crate::vfs::Vfs;
 use crate::wal::{Hold, KIND_COMMIT, Record, Replay, Wal, WalLog, WalOptions, WalRecovery};
 
@@ -37,7 +39,13 @@ pub const DATA_FILE: &str = "data.sdb";
 /// complete, so a crash in between leaves nothing that looks like a store.
 pub const NEW_DATA_FILE: &str = "data.sdb.new";
 pub const WAL_DIR: &str = "wal";
-const COMMIT_FORMAT: u8 = 1;
+/// The commit record's format: 2 (M6) logs changed bytes of pages; records
+/// of format 1 hold every page whole, and are still read.
+const COMMIT_FORMAT: u8 = 2;
+const WHOLE_PAGES_FORMAT: u8 = 1;
+/// How a page is in a record of format 2.
+const PAGE_WHOLE: u8 = 0;
+const PAGE_DELTA: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StoreOptions {
@@ -263,10 +271,8 @@ impl WriteTxn<'_> {
     pub fn append(mut self) -> Result<Lsn> {
         self.done = true;
         let pager = &self.store.pager;
-        let result = pager.batch_images().and_then(|(meta, images)| {
-            let payload = encode_commit(&meta, &images, pager.page_size())?;
-            self.store.wal.append(KIND_COMMIT, &payload)
-        });
+        let result =
+            encode_commit(pager).and_then(|payload| self.store.wal.append(KIND_COMMIT, &payload));
         match result {
             Ok(record) => {
                 pager.end_batch(Some(record.lsn));
@@ -287,10 +293,8 @@ impl WriteTxn<'_> {
     pub fn commit(mut self) -> Result<Lsn> {
         self.done = true;
         let pager = &self.store.pager;
-        let result = pager.batch_images().and_then(|(meta, images)| {
-            let payload = encode_commit(&meta, &images, pager.page_size())?;
-            self.store.wal.commit(KIND_COMMIT, &payload)
-        });
+        let result =
+            encode_commit(pager).and_then(|payload| self.store.wal.commit(KIND_COMMIT, &payload));
         match result {
             Ok(lsn) => {
                 pager.end_batch(Some(lsn));
@@ -321,7 +325,11 @@ impl Drop for WriteTxn<'_> {
 // --- commit record --------------------------------------------------------------------
 //
 // u8 format | u64 page_count | u64 free_head | u64 free_count | 8 x u64 roots
-// | u32 page count n | n x (u64 page id | u32 compressed length | bytes)
+// | u32 page count n | n x page
+//
+// format 2 page: u64 page id | u8 PAGE_WHOLE | u32 length | zero-run packed page
+//                u64 page id | u8 PAGE_DELTA | u32 base crc | u32 length | runs
+// format 1 page: u64 page id | u32 length | zero-run packed page
 
 fn put_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -334,12 +342,48 @@ fn put_u32(out: &mut Vec<u8>, v: usize) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn encode_commit(
-    meta: &MetaState,
-    images: &[(PageId, Vec<u8>)],
-    page_size: usize,
-) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(128 + images.len() * page_size / 2);
+/// A page in a commit record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PageChange {
+    /// The page whole, zero-run packed ([`unpack_image`] makes it a page).
+    Whole(Vec<u8>),
+    /// The runs of bytes that changed ([`delta`]), and the checksum of the
+    /// version they were made to.
+    Delta { base_crc: u32, runs: Vec<u8> },
+}
+
+/// The commit record of the pager's open batch.
+fn encode_commit(pager: &Pager) -> Result<Vec<u8>> {
+    let redo = pager.redo_lsn();
+    let page_size = pager.page_size();
+    let mut pages = Vec::new();
+    let mut count = 0usize;
+    let meta = pager.batch_changes(&mut |id, before, now| {
+        count += 1;
+        put_u64(&mut pages, id);
+        // Changed since the redo point: replay meets the page whole before.
+        let base = page::lsn(before);
+        if base != 0 && base >= redo {
+            let start = pages.len();
+            pages.push(PAGE_DELTA);
+            pages.extend_from_slice(&delta::base_crc(before).to_le_bytes());
+            pages.extend_from_slice(&[0; 4]); // the length, below
+            delta::diff(before, now, &mut pages);
+            let length = pages.len() - start - 9;
+            if length <= page_size / 2 {
+                let at = start + 5;
+                put_u32_at(&mut pages, at, length)?;
+                return Ok(());
+            }
+            pages.truncate(start); // most of the page changed: log it whole
+        }
+        pages.push(PAGE_WHOLE);
+        let packed = compress_zeros(now)?;
+        put_u32(&mut pages, packed.len())?;
+        pages.extend_from_slice(&packed);
+        Ok(())
+    })?;
+    let mut out = Vec::with_capacity(128 + pages.len());
     out.push(COMMIT_FORMAT);
     put_u64(&mut out, meta.page_count);
     put_u64(&mut out, meta.free_head);
@@ -347,14 +391,16 @@ pub(crate) fn encode_commit(
     for root in meta.roots {
         put_u64(&mut out, root);
     }
-    put_u32(&mut out, images.len())?;
-    for (id, image) in images {
-        put_u64(&mut out, *id);
-        let packed = compress_zeros(image)?;
-        put_u32(&mut out, packed.len())?;
-        out.extend_from_slice(&packed);
-    }
+    put_u32(&mut out, count)?;
+    out.extend_from_slice(&pages);
     Ok(out)
+}
+
+fn put_u32_at(out: &mut [u8], at: usize, v: usize) -> Result<()> {
+    let v = u32::try_from(v)
+        .map_err(|_| Error::InvalidArgument("commit record field too large".into()))?;
+    out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    Ok(())
 }
 
 struct Reader<'a> {
@@ -388,18 +434,9 @@ impl Reader<'_> {
     }
 }
 
-pub(crate) fn decode_commit(record: &Record, page_size: usize) -> Result<(MetaState, PageImages)> {
-    let (meta, packed) = split_commit(record)?;
-    let images = packed
-        .into_iter()
-        .map(|(id, image)| Ok((id, expand_zeros(&image, page_size, record.lsn)?)))
-        .collect::<Result<_>>()?;
-    Ok((meta, images))
-}
-
-/// The page images in a commit record, still packed: [`unpack_image`] makes
-/// pages of them. For salvage.
-pub(crate) fn packed_images(record: &Record) -> Result<PageImages> {
+/// The pages of a commit record, as they are in it. For salvage, which
+/// rebuilds pages from the log.
+pub(crate) fn page_changes(record: &Record) -> Result<Vec<(PageId, PageChange)>> {
     if record.kind != KIND_COMMIT {
         return Ok(Vec::new());
     }
@@ -427,14 +464,14 @@ pub(crate) fn image_size(packed: &[u8]) -> Option<usize> {
     Some(size)
 }
 
-fn split_commit(record: &Record) -> Result<(MetaState, PageImages)> {
+fn split_commit(record: &Record) -> Result<(MetaState, Vec<(PageId, PageChange)>)> {
     let mut r = Reader {
         data: &record.payload,
         pos: 0,
         lsn: record.lsn,
     };
     let format = r.take(1)?[0];
-    if format != COMMIT_FORMAT {
+    if format != COMMIT_FORMAT && format != WHOLE_PAGES_FORMAT {
         return Err(Error::Format(format!(
             "unknown commit record format {format} at LSN {}",
             record.lsn
@@ -448,11 +485,35 @@ fn split_commit(record: &Record) -> Result<(MetaState, PageImages)> {
         *root = r.u64()?;
     }
     let n = r.u32()?;
-    let mut images = Vec::with_capacity(n.min(1 << 16));
+    let mut pages = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
         let id = r.u64()?;
-        let len = r.u32()?;
-        images.push((id, r.take(len)?.to_vec()));
+        let how = if format == WHOLE_PAGES_FORMAT {
+            PAGE_WHOLE
+        } else {
+            r.take(1)?[0]
+        };
+        let change = match how {
+            PAGE_WHOLE => {
+                let len = r.u32()?;
+                PageChange::Whole(r.take(len)?.to_vec())
+            }
+            PAGE_DELTA => {
+                let base_crc = u32::from_le_bytes(r.take(4)?.try_into().expect("4 bytes"));
+                let len = r.u32()?;
+                PageChange::Delta {
+                    base_crc,
+                    runs: r.take(len)?.to_vec(),
+                }
+            }
+            other => {
+                return Err(Error::Corruption(format!(
+                    "unknown kind of page {other} in the WAL record at LSN {}",
+                    record.lsn
+                )));
+            }
+        };
+        pages.push((id, change));
     }
     Ok((
         MetaState {
@@ -461,7 +522,7 @@ fn split_commit(record: &Record) -> Result<(MetaState, PageImages)> {
             free_count,
             roots,
         },
-        images,
+        pages,
     ))
 }
 
@@ -476,13 +537,21 @@ fn apply_commit(
             record.kind, record.lsn
         )));
     }
-    let (meta, images) = decode_commit(record, pager.page_size())?;
+    let (meta, pages) = split_commit(record)?;
     if stop(record.lsn, &meta) {
         return Ok(Replay::Stop);
     }
     pager.set_meta_state(meta);
-    for (id, image) in images {
-        pager.restore_page(id, &image, record.lsn)?;
+    for (id, change) in pages {
+        match change {
+            PageChange::Whole(packed) => {
+                let image = expand_zeros(&packed, pager.page_size(), record.lsn)?;
+                pager.restore_page(id, &image, record.lsn)?;
+            }
+            PageChange::Delta { base_crc, runs } => {
+                pager.patch_page(id, base_crc, &runs, record.lsn)?;
+            }
+        }
     }
     Ok(Replay::Continue)
 }

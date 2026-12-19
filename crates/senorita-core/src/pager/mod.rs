@@ -30,6 +30,7 @@ use crate::crypto::{KeyRing, random};
 use crate::error::{Error, Result};
 use crate::vfs::{OpenMode, Vfs, VfsFile};
 
+pub(crate) mod delta;
 pub mod page;
 mod pool;
 mod space;
@@ -281,8 +282,9 @@ pub struct MetaState {
     pub roots: [PageId; ROOT_SLOTS],
 }
 
-/// Full page images, as carried by a WAL commit record.
-pub type PageImages = Vec<(PageId, Vec<u8>)>;
+/// What [`Pager::batch_changes`] calls for each page that the open batch
+/// changed: with its id, its contents before the batch, and now.
+pub type EachChange<'a> = dyn FnMut(PageId, &[u8], &[u8]) -> Result<()> + 'a;
 
 /// A page changed by the open batch: its frame (kept pinned, so it cannot be
 /// evicted before commit) and its contents before the batch touched it.
@@ -510,6 +512,15 @@ impl Pager {
 
     pub fn set_checkpoint_lsn(&self, lsn: Lsn) {
         lock(&self.meta).checkpoint_lsn = lsn;
+    }
+
+    /// Where replay starts if the store crashes now: the checkpoint begun
+    /// last (it may still be in progress). A page changed after it for the
+    /// first time is logged whole (M6 design, step 7).
+    #[must_use]
+    pub fn redo_lsn(&self) -> Lsn {
+        let started = lock(&self.meta).checkpoint_lsn;
+        started.max(lock(&self.saved).checkpoint_lsn)
     }
 
     #[must_use]
@@ -987,29 +998,26 @@ impl Pager {
         Ok(())
     }
 
-    /// The meta state and the current image of every page the open batch
-    /// changed: the contents of the WAL commit record.
-    pub fn batch_images(&self) -> Result<(MetaState, PageImages)> {
-        let touched: Vec<(PageId, usize)> = {
+    /// Call `each` with every page the open batch changed: its id, its
+    /// contents before the batch, and now. Then returns the meta state. For
+    /// the WAL commit record.
+    pub fn batch_changes(&self, each: &mut EachChange<'_>) -> Result<MetaState> {
+        {
             let batch = lock(&self.batch);
             if !batch.active {
                 return Err(Error::InvalidArgument("no batch is open".into()));
             }
-            batch.pages.iter().map(|(&id, t)| (id, t.frame)).collect()
-        };
-        let images = touched
-            .into_iter()
-            .map(|(id, frame)| {
+            for (&id, touched) in &batch.pages {
                 let data = self
                     .pool
-                    .frame(frame)
+                    .frame(touched.frame)
                     .data
                     .read()
                     .unwrap_or_else(PoisonError::into_inner);
-                (id, data.to_vec())
-            })
-            .collect();
-        Ok((self.meta_state(), images))
+                each(id, &touched.pre_image, &data)?;
+            }
+        }
+        Ok(self.meta_state())
     }
 
     /// Close the open batch.
@@ -1095,6 +1103,38 @@ impl Pager {
     }
 }
 
+impl Pager {
+    /// Replay: change a page by the runs of a delta ([`delta`]), and give it
+    /// the LSN of the WAL record that holds them. `base_crc` names the version
+    /// that the change was made to; any other is corruption.
+    pub fn patch_page(&self, id: PageId, base_crc: u32, runs: &[u8], lsn: Lsn) -> Result<()> {
+        self.check_id(id)?;
+        let frame = self.pool.pin(&self.disk, id, Load::FromDisk)?;
+        let f = self.pool.frame(frame);
+        let result = {
+            let mut data = f.data.write().unwrap_or_else(PoisonError::into_inner);
+            if delta::base_crc(&data) != base_crc {
+                Err(Error::Corruption(format!(
+                    "the WAL record at LSN {lsn} changes page {id}, but not the version of it \
+                     that the change was made to"
+                )))
+            } else if delta::patch(&mut data, runs).is_none() {
+                Err(Error::Corruption(format!(
+                    "damaged change of page {id} in the WAL record at LSN {lsn}"
+                )))
+            } else {
+                page::set_lsn(&mut data, lsn);
+                Ok(())
+            }
+        };
+        if result.is_ok() {
+            f.dirty.store(true, Ordering::Release);
+        }
+        self.pool.unpin(frame);
+        result
+    }
+}
+
 fn body_of(buf: &[u8]) -> &[u8] {
     &buf[HEADER_SIZE..buf.len() - TRAILER_SIZE]
 }
@@ -1108,7 +1148,8 @@ pub struct PageRef<'a> {
 }
 
 impl PageRef<'_> {
-    fn bytes(&self) -> &[u8] {
+    /// The whole page, header and trailer included.
+    pub(crate) fn bytes(&self) -> &[u8] {
         self.guard.as_ref().expect("guard held until drop")
     }
 

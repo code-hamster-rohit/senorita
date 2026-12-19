@@ -20,8 +20,10 @@ use crate::engine::{
 use crate::error::{Error, Result};
 use crate::mvcc;
 use crate::pager::page::{self, MAX_PAGE_SIZE, MIN_PAGE_SIZE};
-use crate::pager::{FIRST_DATA_PAGE, HEADER_SIZE, Lsn, PageId, PageType, Pager, TRAILER_SIZE};
-use crate::store::{self, DATA_FILE, WAL_DIR};
+use crate::pager::{
+    FIRST_DATA_PAGE, HEADER_SIZE, Lsn, PageId, PageType, Pager, TRAILER_SIZE, delta,
+};
+use crate::store::{self, DATA_FILE, PageChange, WAL_DIR};
 use crate::vfs::{OpenMode, Vfs, VfsFile, VfsLock, read_file};
 use crate::wal;
 
@@ -71,18 +73,22 @@ struct Pages {
     file: Option<Box<dyn VfsFile>>,
     size: usize,
     keys: Arc<KeyRing>,
-    /// From the log: the LSN of the newest image, and the image, still packed.
-    logged: HashMap<PageId, (Lsn, Vec<u8>)>,
+    /// From the log: the changes of each page since its newest whole image,
+    /// with the LSNs of their records.
+    logged: HashMap<PageId, Vec<(Lsn, PageChange)>>,
     count: u64,
 }
 
 impl Pages {
-    /// The page size, as the images in the log tell it.
+    /// The page size, as the whole images in the log tell it.
     fn logged_page_size(&self) -> Option<usize> {
         let valid =
             |size: &usize| size.is_power_of_two() && (MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(size);
-        let mut sizes = self.logged.values();
-        sizes.find_map(|(_, packed)| store::image_size(packed).filter(valid))
+        let mut changes = self.logged.values().flatten();
+        changes.find_map(|(_, change)| match change {
+            PageChange::Whole(packed) => store::image_size(packed).filter(valid),
+            PageChange::Delta { .. } => None,
+        })
     }
 
     fn read(&self, id: PageId) -> Option<Vec<u8>> {
@@ -92,13 +98,43 @@ impl Pages {
             page::open(&mut buf, id, &self.keys).ok()?;
             Some(buf)
         });
-        match (on_disk, self.logged.get(&id)) {
-            (Some(page), Some((lsn, _))) if page::lsn(&page) >= *lsn => Some(page),
-            (page, Some((lsn, packed))) => {
-                store::unpack_image(packed, self.size, *lsn).ok().or(page)
-            }
-            (page, None) => page,
+        let Some(changes) = self.logged.get(&id) else {
+            return on_disk;
+        };
+        // The newer copy: the log's, unless the data file's is as new.
+        let logged = self.rebuild(changes, on_disk.as_deref());
+        match (on_disk, logged) {
+            (Some(page), Some(logged)) if page::lsn(&page) >= page::lsn(&logged) => Some(page),
+            (page, logged) => logged.or(page),
         }
+    }
+
+    /// The page as the log makes it, as replay would: its newest whole image,
+    /// then each change after it, as long as each finds the version that it
+    /// was made to. Without a whole image, the changes may start from the data
+    /// file's copy, if that is what the first was made to.
+    fn rebuild(&self, changes: &[(Lsn, PageChange)], on_disk: Option<&[u8]>) -> Option<Vec<u8>> {
+        let whole = changes
+            .iter()
+            .rposition(|(_, change)| matches!(change, PageChange::Whole(_)));
+        let mut page = match whole.map(|i| &changes[i]) {
+            Some((lsn, PageChange::Whole(packed))) => {
+                let mut page = store::unpack_image(packed, self.size, *lsn).ok()?;
+                page::set_lsn(&mut page, *lsn);
+                page
+            }
+            _ => on_disk?.to_vec(),
+        };
+        for (lsn, change) in &changes[whole.map_or(0, |i| i + 1)..] {
+            let PageChange::Delta { base_crc, runs } = change else {
+                break;
+            };
+            if delta::base_crc(&page) != *base_crc || delta::patch(&mut page, runs).is_none() {
+                break; // a change of the log is missing: keep what was made
+            }
+            page::set_lsn(&mut page, *lsn);
+        }
+        Some(page)
     }
 }
 
@@ -320,14 +356,21 @@ impl Salvage {
 
     fn take_images(&mut self, stored: &[u8]) -> Result<()> {
         let record = wal::open_stored(stored, &self.pages.keys)?;
-        for (id, image) in store::packed_images(&record)? {
-            let newest = self
-                .pages
-                .logged
-                .entry(id)
-                .or_insert_with(|| (record.lsn, Vec::new()));
-            if record.lsn >= newest.0 {
-                *newest = (record.lsn, image);
+        for (id, change) in store::page_changes(&record)? {
+            let changes = self.pages.logged.entry(id).or_default();
+            if changes.iter().any(|(lsn, _)| *lsn == record.lsn) {
+                continue; // the same record again
+            }
+            let whole = matches!(change, PageChange::Whole(_));
+            changes.push((record.lsn, change));
+            changes.sort_by_key(|(lsn, _)| *lsn);
+            if whole {
+                // What came before the newest whole image changes nothing.
+                let newest = changes
+                    .iter()
+                    .rposition(|(_, change)| matches!(change, PageChange::Whole(_)))
+                    .unwrap_or_default();
+                changes.drain(..newest);
             }
         }
         Ok(())
