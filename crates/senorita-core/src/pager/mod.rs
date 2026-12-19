@@ -1001,6 +1001,13 @@ impl Pager {
     /// Call `each` with every page the open batch changed: its id, its
     /// contents before the batch, and now. Then returns the meta state. For
     /// the WAL commit record.
+    ///
+    /// Each page gets its id here. Writing it to the disk would set the id
+    /// otherwise ([`Disk::put`]): in memory, unlogged, after a new page was
+    /// logged with none, or a moved one with the id of its old place. A later
+    /// commit that logs only the bytes it changed names the version with the
+    /// id as its base, and replay, which rebuilds the page from the log, would
+    /// not find it.
     pub fn batch_changes(&self, each: &mut EachChange<'_>) -> Result<MetaState> {
         {
             let batch = lock(&self.batch);
@@ -1008,12 +1015,13 @@ impl Pager {
                 return Err(Error::InvalidArgument("no batch is open".into()));
             }
             for (&id, touched) in &batch.pages {
-                let data = self
+                let mut data = self
                     .pool
                     .frame(touched.frame)
                     .data
-                    .read()
+                    .write()
                     .unwrap_or_else(PoisonError::into_inner);
+                page::set_id(&mut data, id);
                 each(id, &touched.pre_image, &data)?;
             }
         }

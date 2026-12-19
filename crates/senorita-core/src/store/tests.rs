@@ -452,6 +452,38 @@ fn pages_are_logged_whole_after_the_redo_point_then_by_their_changes() {
 }
 
 #[test]
+fn a_new_page_written_out_between_two_changes_is_replayed() {
+    // A new page gets its id on the way to the disk, too. The commit after
+    // that logs only its changes, made to the page with its id, so the whole
+    // page in the log must have the id as well: found by the soak test.
+    let vfs = MemVfs::new();
+    let store = with_tree(&vfs); // a page of LSN 0 is always logged whole
+    store.checkpoint().unwrap();
+    let txn = store.begin().unwrap();
+    let id = {
+        let mut page = txn.pager().allocate(PageType::Raw).unwrap();
+        page.body_mut().fill(7); // not zeros: the whole page is big in the log
+        page.body_mut()[0] = 1;
+        page.id()
+    };
+    txn.commit().unwrap();
+    assert!(store.pager().rewrite(id).unwrap()); // as eviction would
+    let txn = store.begin().unwrap();
+    txn.pager().write(id).unwrap().body_mut()[1] = 2;
+    let before = store.wal().next_lsn();
+    txn.commit().unwrap();
+    let logged = store.wal().next_lsn() - before;
+    assert!(logged < 1000, "its changes only: {logged} bytes");
+    drop(store);
+    vfs.crash(Crash::LoseUnsynced);
+    let (store, recovery) = reopen(&vfs);
+    assert_eq!(recovery.records, 2);
+    let page = store.pager().read(id).unwrap();
+    assert_eq!(page::read_u64(page.bytes(), 8), id, "the id in the page");
+    assert_eq!(&page.body()[..3], &[1, 2, 7]);
+}
+
+#[test]
 fn a_change_made_to_another_version_of_a_page_is_corruption() {
     let vfs = MemVfs::new();
     let store = with_tree(&vfs);
