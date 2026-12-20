@@ -371,6 +371,23 @@ impl Pool {
             .collect()
     }
 
+    /// Write a frame's page to disk if it is dirty and was last changed before
+    /// `redo`: a checkpoint's page ([`super::Pager::checkpoint_page`]). One
+    /// changed since is skipped: the log has it whole from its first change
+    /// after `redo` on. Returns whether it wrote.
+    pub(crate) fn write_back_before(&self, disk: &Disk, index: usize, redo: Lsn) -> Result<bool> {
+        let frame = &self.frames[index];
+        let mut data = frame.data.write().unwrap_or_else(PoisonError::into_inner);
+        let id = frame.page.load(Ordering::Acquire);
+        if id == NO_PAGE || !frame.dirty.load(Ordering::Acquire) || page::lsn(&data) >= redo {
+            return Ok(false);
+        }
+        disk.write_page(id, &mut data)?;
+        frame.dirty.store(false, Ordering::Release);
+        self.counters.writes.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
     /// Write a frame's page to disk if it is dirty.
     pub(crate) fn write_back(&self, disk: &Disk, index: usize) -> Result<()> {
         let frame = &self.frames[index];

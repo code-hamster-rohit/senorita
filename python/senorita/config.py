@@ -180,8 +180,8 @@ class Config:
     #: Checkpoint automatically once the WAL holds this much.
     checkpoint_wal_size: int = 2**30
     #: ...or this many seconds after the last one, if something was written. The
-    #: less log there is, the faster a cluster opens after a crash. Commits wait
-    #: while a checkpoint writes what changed.
+    #: less log there is, the faster a cluster opens after a crash. Reads and
+    #: commits go on while a checkpoint writes what changed.
     checkpoint_interval: float = 300.0
     #: With less than this much left on the disk, the cluster is read-only until
     #: there is room again, so that a checkpoint still fits. 0: never mind.

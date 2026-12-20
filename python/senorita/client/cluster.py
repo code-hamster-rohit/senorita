@@ -517,7 +517,9 @@ class Cluster:
     def metrics(self) -> dict[str, Any]:
         """Numbers since the cluster was opened: how many operations of each
         kind, how long they took (in seconds), commits, the cache, the log, the
-        disk and more. :meth:`metrics_text` has the same for Prometheus."""
+        disk and more. ``latch`` says how long the storage engine's latch was
+        held and waited for, by who held it: reads and commits pause while
+        anyone holds it. :meth:`metrics_text` has the same for Prometheus."""
         self._check_open()
         counts = self._metrics.counts()
         now = time.monotonic()
@@ -555,6 +557,7 @@ class Cluster:
                     "segments": stats["wal_segments"],
                     "sync": stats["sync_times"],
                 },
+                "latch": {"held": stats["latch_held"], "waited": stats["latch_waited"]},
                 "checkpoints": {key: checkpoints[key] for key in ("done", "failed", "age", "took")},
                 "storage": {
                     "file_bytes": stats["page_count"] * page_size,

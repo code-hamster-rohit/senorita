@@ -55,6 +55,7 @@ pub use crate::mvcc::Ts;
 pub use backup::{BackupFile, BackupReport, hex};
 pub use compact::{Compacted, Space};
 pub use keys::{EncryptionInfo, KeyOptions, Reencryption};
+pub use latch::{HOLDERS, Holder, LatchStats};
 pub use scrub::Scrubbed;
 pub use vacuum::VacuumReport;
 
@@ -70,12 +71,14 @@ mod flusher;
 pub(crate) mod keys;
 #[cfg(test)]
 mod keys_tests;
+mod latch;
 mod scrub;
 #[cfg(test)]
 mod tests;
 mod vacuum;
 
 use flusher::Flusher;
+use latch::{Exclusive, LatchTimes};
 
 pub type TreeId = u64;
 pub type SnapshotId = u64;
@@ -114,7 +117,9 @@ pub fn system_clock() -> u64 {
 #[derive(Clone, Copy, Debug)]
 pub struct EngineOptions {
     pub store: StoreOptions,
-    /// Checkpoint automatically once the WAL holds this many bytes.
+    /// Checkpoint once the WAL holds this many bytes: whoever looks after the
+    /// engine calls [`Engine::checkpoint_if_due`]. Commits and vacuum do it
+    /// themselves at twice the size, in case nobody does.
     pub checkpoint_wal_size: u64,
     /// When [`Engine::commit`] returns.
     pub durability: Durability,
@@ -229,6 +234,8 @@ pub struct EngineStats {
     pub wal_syncs: u64,
     /// How long those took.
     pub sync_times: Summary,
+    /// How long the structure latch was held alone and waited for, by whom.
+    pub latch: LatchStats,
     /// Bytes written to the log since the engine opened.
     pub wal_written: u64,
     /// When the last commit happened (see [`TIME_SLOT`]).
@@ -323,6 +330,12 @@ struct DirEntry {
 /// How long one of several reads in a row lets waiting commits go first.
 const PATIENCE: Duration = Duration::from_millis(2);
 
+/// The most pages one slice of a checkpoint writes, holding the latch shared
+/// (M7 design, step 1): commits wait for a slice at most.
+const CHECKPOINT_SLICE_PAGES: usize = 32;
+/// A slice stops before its next page once it has worked this long.
+const CHECKPOINT_SLICE_TIME: Duration = Duration::from_micros(500);
+
 const NO_TREE: DirEntry = DirEntry { ts: 0, root: None };
 
 pub struct Engine {
@@ -334,6 +347,10 @@ pub struct Engine {
     latch: RwLock<()>,
     /// Threads waiting to hold the latch alone ([`Engine::exclusive`]).
     waiting: AtomicUsize,
+    /// Readers waiting for the latch ([`Engine::reader`]).
+    readers_waiting: AtomicUsize,
+    /// How long the latch is held and waited for ([`EngineStats::latch`]).
+    latch_times: LatchTimes,
     /// Newest directory version per tree, filled on first use.
     directory_cache: Mutex<HashMap<TreeId, DirEntry>>,
     last_ts: AtomicU64,
@@ -360,6 +377,9 @@ pub struct Engine {
     scrubber: Mutex<Option<scrub::Scrubber>>,
     archive: Mutex<Option<Archive>>,
     checkpoints: Mutex<Checkpoints>,
+    /// Held through a checkpoint, so that one runs at a time. Never waited
+    /// for while the latch is held: a checkpoint takes the latch inside it.
+    checkpointing: Mutex<()>,
     damage: Mutex<Option<String>>,
     _lock: Box<dyn VfsLock>,
 }
@@ -392,6 +412,15 @@ fn write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `m` if nobody holds it right now.
+fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 fn root_value(root: PageId) -> [u8; 8] {
@@ -554,6 +583,8 @@ impl Engine {
             store,
             latch: RwLock::new(()),
             waiting: AtomicUsize::new(0),
+            readers_waiting: AtomicUsize::new(0),
+            latch_times: LatchTimes::default(),
             directory_cache: Mutex::new(HashMap::new()),
             last_ts: AtomicU64::new(last),
             visible_ts: AtomicU64::new(last),
@@ -580,6 +611,7 @@ impl Engine {
                 took: Duration::ZERO,
                 retry_at: 0,
             }),
+            checkpointing: Mutex::new(()),
             damage: Mutex::new(None),
             _lock: lock,
         })
@@ -710,12 +742,14 @@ impl Engine {
     // older timestamps need. The reads themselves are [`Reader`] methods; the
     // `Engine` ones below wait for the structure latch, then read.
 
-    /// Hold the structure latch alone, once every reader is done.
-    fn exclusive(&self) -> RwLockWriteGuard<'_, ()> {
+    /// Hold the structure latch alone, once every reader is done. The wait
+    /// and the hold count for `holder` ([`EngineStats::latch`]).
+    fn exclusive(&self, holder: Holder) -> Exclusive<'_> {
+        let asked = Instant::now();
         self.waiting.fetch_add(1, Ordering::AcqRel);
         let latch = write(&self.latch);
         self.waiting.fetch_sub(1, Ordering::AcqRel);
-        latch
+        Exclusive::taken(&self.latch_times, holder, asked, latch)
     }
 
     /// A [`Reader`] for one of several reads in a row, such as the slices of
@@ -729,24 +763,45 @@ impl Engine {
         self.reader()
     }
 
-    /// Wait until no thread waits for the latch, for `patience` at most: under
-    /// a steady stream of commits there is always one.
+    /// Wait until no thread waits to hold the latch alone, for `patience` at
+    /// most: under a steady stream of commits there is always one.
     fn let_writers_in(&self, patience: Duration) {
-        if self.waiting.load(Ordering::Acquire) == 0 {
+        self.let_in(patience, || self.waiting.load(Ordering::Acquire));
+    }
+
+    /// Wait until no thread waits for the latch at all, readers included, for
+    /// `patience` at most. For a writer that holds the latch again and again,
+    /// like vacuum's slices, so that everybody else gets in in between.
+    fn let_waiters_in(&self, patience: Duration) {
+        self.let_in(patience, || {
+            self.waiting.load(Ordering::Acquire) + self.readers_waiting.load(Ordering::Acquire)
+        });
+    }
+
+    fn let_in(&self, patience: Duration, waiting: impl Fn() -> usize) {
+        if waiting() == 0 {
             return;
         }
         let start = Instant::now();
-        while self.waiting.load(Ordering::Acquire) > 0 && start.elapsed() < patience {
+        while waiting() > 0 && start.elapsed() < patience {
             std::thread::yield_now(); // the latch is free: one takes it within microseconds
         }
     }
 
     /// A [`Reader`], once no commit, vacuum or checkpoint holds the
-    /// structure latch.
+    /// structure latch. A wait for it is counted ([`LatchStats::read_waited`]).
     pub fn reader(&self) -> Reader<'_> {
+        let latch = try_read(&self.latch).unwrap_or_else(|| {
+            let start = Instant::now();
+            self.readers_waiting.fetch_add(1, Ordering::AcqRel);
+            let latch = read(&self.latch);
+            self.readers_waiting.fetch_sub(1, Ordering::AcqRel);
+            self.latch_times.read_waited(start);
+            latch
+        });
         Reader {
             engine: self,
-            _latch: read(&self.latch),
+            _latch: latch,
         }
     }
 
@@ -848,7 +903,7 @@ impl Engine {
         read_ts: Option<Ts>,
         durability: Durability,
     ) -> Result<Ts> {
-        let latch = self.exclusive();
+        let latch = self.exclusive(Holder::Commit);
         if let Some(read_ts) = read_ts {
             self.check_ts(read_ts)?;
         }
@@ -909,7 +964,7 @@ impl Engine {
                 drop(latch);
             }
         }
-        self.checkpoint_if_due();
+        self.checkpoint_backstop();
         Ok(commit_ts)
     }
 
@@ -1069,39 +1124,59 @@ impl Engine {
             .collect())
     }
 
-    /// Whether the WAL has grown past `checkpoint_wal_size` since the last
-    /// checkpoint. (Read without the latch, a checkpoint may run in between:
-    /// hence the saturating subtraction.)
-    fn checkpoint_due(&self) -> bool {
+    /// Whether the WAL has grown past `times` × `checkpoint_wal_size` since
+    /// the last checkpoint. (Read without the latch, a checkpoint may run in
+    /// between: hence the saturating subtraction.)
+    fn checkpoint_due(&self, times: u64) -> bool {
         let end = self.store.wal().next_lsn();
         let since = end.saturating_sub(self.store.pager().checkpoint_lsn());
-        since >= self.options.checkpoint_wal_size && end >= lock(&self.checkpoints).retry_at
+        since >= self.options.checkpoint_wal_size.saturating_mul(times)
+            && end >= lock(&self.checkpoints).retry_at
     }
 
-    /// Checkpoint if it is due. Takes the latch, so call it without.
+    /// Checkpoint if the WAL has grown past `checkpoint_wal_size` since the
+    /// last one, and no checkpoint is running. Returns whether it did. For
+    /// the maintenance job: commits checkpoint only at twice that size
+    /// ([`Engine::checkpoint_backstop`]), so that no request waits for one.
+    pub fn checkpoint_if_due(&self) -> Result<bool> {
+        if !self.checkpoint_due(1) {
+            return Ok(false);
+        }
+        let Some(_one) = try_lock(&self.checkpointing) else {
+            return Ok(false); // one is running
+        };
+        self.checkpoint_unlatched().map(|()| true)
+    }
+
+    /// After a commit or a slice of vacuum: checkpoint if nobody did, and the
+    /// WAL has grown to twice `checkpoint_wal_size`. Takes the latch, so call
+    /// it without.
     ///
-    /// Who calls this has just committed. That the checkpoint fails does not
-    /// change that, so it only shows in [`Engine::checkpoints`].
-    fn checkpoint_if_due(&self) {
-        if self.checkpoint_due() {
-            let _w = self.exclusive();
-            self.checkpoint_if_due_locked();
+    /// Who calls this has committed already. That the checkpoint fails does
+    /// not change that, so it only shows in [`Engine::checkpoints`].
+    fn checkpoint_backstop(&self) {
+        if self.checkpoint_due(2)
+            && let Some(_one) = try_lock(&self.checkpointing)
+        {
+            let _ = self.checkpoint_unlatched();
         }
     }
 
-    /// Checkpoint if it is due, for a caller that holds the latch.
-    fn checkpoint_if_due_locked(&self) {
-        if self.checkpoint_due() {
-            let _ = self.run_checkpoint();
-        }
-    }
-
-    /// Checkpoint, for a caller that holds the latch.
+    /// Checkpoint, for a caller that holds the latch: the whole checkpoint
+    /// happens under it. For those that must shorten the file, write both
+    /// meta pages or start a new log; every other checkpoint is
+    /// [`Engine::checkpoint_unlatched`].
     fn run_checkpoint(&self) -> Result<()> {
         let start = Instant::now();
         let result = self.store.checkpoint();
+        self.count_checkpoint(start, &result);
+        result
+    }
+
+    /// The checkpoint is done, or failed: remember how it went.
+    fn count_checkpoint(&self, start: Instant, result: &Result<()>) {
         let mut state = lock(&self.checkpoints);
-        match &result {
+        match result {
             Ok(()) => {
                 state.done += 1;
                 state.failure = None;
@@ -1117,11 +1192,52 @@ impl Engine {
                 state.retry_at = self.store.wal().next_lsn() + pause;
             }
         }
+    }
+
+    /// A checkpoint that holds the latch alone only to begin (M7 design, step
+    /// 1). It writes its pages in slices under the shared latch, so reads go
+    /// on and commits wait for a slice at most, and syncs without the latch.
+    /// The caller holds `checkpointing`.
+    fn checkpoint_unlatched(&self) -> Result<()> {
+        let start = Instant::now();
+        let result = self.checkpoint_steps();
+        self.count_checkpoint(start, &result);
         result
     }
 
+    fn checkpoint_steps(&self) -> Result<()> {
+        let begun = {
+            let _w = self.exclusive(Holder::Checkpoint);
+            self.store.begin_checkpoint()?
+        };
+        // Then no page write waits for a sync of the log.
+        self.store.wal().sync(begun.redo_lsn())?;
+        let mut next = 0;
+        while next < begun.pages() {
+            let _reader = self.next_reader();
+            let slice = Instant::now();
+            let end = (next + CHECKPOINT_SLICE_PAGES).min(begun.pages());
+            while next < end && slice.elapsed() < CHECKPOINT_SLICE_TIME {
+                self.store.pager().checkpoint_page(&begun, next)?;
+                next += 1;
+            }
+        }
+        self.store.finish_checkpoint(&begun)
+    }
+
+    /// A checkpoint: what recovery needs moves from the log to the data
+    /// file, and the log before it goes. Reads and commits go on meanwhile
+    /// ([`Engine::checkpoint_unlatched`]).
     pub fn checkpoint(&self) -> Result<()> {
-        let _w = self.exclusive();
+        let _one = lock(&self.checkpointing);
+        self.checkpoint_unlatched()
+    }
+
+    /// A checkpoint under the latch, start to end, which also starts a new
+    /// log segment: re-encryption needs that.
+    fn checkpoint_latched(&self) -> Result<()> {
+        let _one = lock(&self.checkpointing);
+        let _w = self.exclusive(Holder::Checkpoint);
         self.run_checkpoint()
     }
 
@@ -1293,7 +1409,7 @@ impl Engine {
     /// Do without the free list from now on, because it is damaged: the pages
     /// on it are lost until a compaction finds them.
     pub fn give_up_free_list(&self) -> Result<()> {
-        let _w = self.exclusive();
+        let _w = self.exclusive(Holder::Other);
         let txn = self.store.begin()?;
         txn.pager().unlist_free_pages();
         txn.append()?;
@@ -1347,6 +1463,7 @@ impl Engine {
             commits: self.commits.load(Ordering::Relaxed),
             wal_syncs: self.store.wal().sync_count(),
             sync_times: self.store.wal().sync_times().summary(),
+            latch: self.latch_times.summary(),
             wal_written: self.store.wal().appended_bytes(),
             last_commit_time: pager.root(TIME_SLOT),
             dirty_pages: pager.dirty_pages(),

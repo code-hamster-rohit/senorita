@@ -19,7 +19,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::{Engine, TIME_SLOT, Ts, lock};
+use super::{Engine, Holder, TIME_SLOT, Ts, lock};
 use crate::crypto::KeySource;
 use crate::crypto::{KEY_BACKUP, KEY_FILE};
 use crate::error::{Error, Result};
@@ -235,7 +235,7 @@ impl Engine {
 
         // Every page was read by now, so it is older than this point.
         let (mut end, mut last_ts, mut last_time) = {
-            let _w = self.exclusive();
+            let _w = self.exclusive(Holder::Other);
             (
                 self.store.wal().next_lsn(),
                 self.last_ts(),

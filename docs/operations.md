@@ -246,6 +246,7 @@ senorita.restore("E:/backups/shop", "D:/data/shop", encryption=key)
 | `senorita_oldest_snapshot_seconds` | Minutes: something keeps a transaction or a cursor open |
 | `senorita_log_sync_seconds`, p99 | Much more than usual: the disk is busy or failing |
 | `senorita_operation_seconds`, p99 | Slower than your users should have it |
+| `senorita_latch_wait_seconds`, max | Tens of milliseconds: something held the storage engine's latch that long, and reads and commits waited. `senorita_latch_held_seconds` says who: a commit, a checkpoint, vacuum, a compaction or re-encryption |
 
 The age of the last backup is in `doctor()`. Ask it once a day, and tell somebody about everything that is a `problem` or a `warning`.
 

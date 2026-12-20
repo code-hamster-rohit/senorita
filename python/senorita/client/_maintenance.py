@@ -4,7 +4,8 @@ every half second.
 * **snapshots:** expire transactions and cursors that were open too long.
 * **health:** look at the disk, and for damage that a read came across.
 * **archive:** copy new log to ``wal_archive``.
-* **checkpoints:** every ``checkpoint_interval``, if something was written.
+* **checkpoints:** every ``checkpoint_interval`` if something was written, and
+  once the log holds ``checkpoint_wal_size``.
 * **vacuum:** remove versions that nobody can read any more.
 * **expiry:** delete the records that have expired.
 * **encryption, compaction:** go on with what an earlier program left unfinished.
@@ -307,6 +308,10 @@ def _expire_snapshots(cluster: Cluster) -> None:
 def _checkpoint(cluster: Cluster) -> None:
     core, cause = cluster._core, cluster._health.cause
     if core is None or cause not in (None, DISK_FULL):
+        return
+    # Once the log holds checkpoint_wal_size. Commits checkpoint only at twice
+    # that, so that no request waits for a checkpoint.
+    if core.checkpoint_if_due():
         return
     # If the disk is full, the log that a checkpoint deletes may be what fills it.
     age = cluster.config.checkpoint_interval if cause is None else 0.0

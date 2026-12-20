@@ -15,7 +15,7 @@ use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use super::{Engine, lock};
+use super::{Engine, Holder, lock};
 use crate::crypto::{Cipher, KeySource, Keys, Unlock};
 use crate::error::{Error, Result};
 use crate::pager::{FIRST_DATA_PAGE, PageId};
@@ -234,21 +234,24 @@ impl Engine {
                 let limit = budget.clamp(1, (self.options.store.pager.cache_pages / 2).max(1));
                 let (old, next) = self.find_old(from, total, limit)?;
                 if !old.is_empty() {
-                    let _w = self.exclusive();
-                    let txn = self.store.begin()?;
-                    for &id in &old {
-                        drop(txn.pager().write(id)?); // marks it as changed
+                    {
+                        let _w = self.exclusive(Holder::Encryption);
+                        let txn = self.store.begin()?;
+                        for &id in &old {
+                            drop(txn.pager().write(id)?); // marks it as changed
+                        }
+                        txn.append()?; // durable before its pages are: see `vacuum`
                     }
-                    txn.append()?; // durable before its pages are: see `vacuum`
-                    self.checkpoint_if_due_locked();
+                    self.checkpoint_backstop(); // without the latch
                 }
                 if next < total {
                     *at = Phase::Rewrite(next);
                 } else {
                     // Writes what is still in the cache, starts a new log, and
-                    // writes one of the two meta pages: hence twice.
-                    self.checkpoint()?;
-                    self.checkpoint()?;
+                    // writes one of the two meta pages: hence twice, and each
+                    // under the latch, start to end.
+                    self.checkpoint_latched()?;
+                    self.checkpoint_latched()?;
                     *at = Phase::Verify(0);
                 }
                 Ok(progress(next))

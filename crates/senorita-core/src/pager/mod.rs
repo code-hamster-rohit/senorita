@@ -739,6 +739,93 @@ impl Pager {
     }
 }
 
+/// Where a checkpoint began ([`Pager::begin_checkpoint`]): the meta page it
+/// will write, and the pages that were dirty then.
+#[derive(Debug)]
+pub struct CheckpointStart {
+    meta: Meta,
+    frames: Vec<usize>,
+}
+
+impl CheckpointStart {
+    /// Where replay starts once the checkpoint is saved.
+    #[must_use]
+    pub fn redo_lsn(&self) -> Lsn {
+        self.meta.checkpoint_lsn
+    }
+
+    /// The pages to write: [`Pager::checkpoint_page`] takes `0..pages()`.
+    #[must_use]
+    pub fn pages(&self) -> usize {
+        self.frames.len()
+    }
+}
+
+/// Checkpoints that do not hold the engine's latch for their writes and syncs
+/// (M7 design, step 1): [`Pager::flush`] does it all at once instead.
+impl Pager {
+    /// Begin a checkpoint at `redo`, the end of the log. The caller holds the
+    /// engine's latch alone, so no batch is open: the meta state now is what
+    /// the log up to `redo` made of it, and that is what the meta page will
+    /// say. From now on, a page's first change is logged whole
+    /// ([`Pager::redo_lsn`]).
+    pub fn begin_checkpoint(&self, redo: Lsn) -> Result<CheckpointStart> {
+        if lock(&self.batch).active {
+            return Err(Error::InvalidArgument(
+                "cannot checkpoint while a batch is open: commit or roll it back first".into(),
+            ));
+        }
+        let meta = {
+            let mut meta = lock(&self.meta);
+            meta.checkpoint_lsn = redo;
+            *meta
+        };
+        Ok(CheckpointStart {
+            meta,
+            frames: self.pool.dirty_frames(),
+        })
+    }
+
+    /// Write page `i` of the checkpoint, unless it changed since the
+    /// checkpoint began: then the log has it from there, whole. The caller
+    /// holds the engine's latch, shared at least, so no batch is open, and has
+    /// made the log durable up to the redo point, so that no write waits for a
+    /// sync. Returns whether it wrote.
+    pub fn checkpoint_page(&self, start: &CheckpointStart, i: usize) -> Result<bool> {
+        if let Some(why) = self.failure() {
+            return Err(Error::Io(io::Error::other(why)));
+        }
+        self.pool
+            .write_back_before(&self.disk, start.frames[i], start.redo_lsn())
+    }
+
+    /// Finish a checkpoint whose pages were written: sync them, then write and
+    /// sync the meta page that names the redo point. If a checkpoint that
+    /// began later was saved meanwhile, this one writes nothing.
+    pub fn save_checkpoint(&self, start: &CheckpointStart) -> Result<()> {
+        let _flushing = lock(&self.flush_lock);
+        if let Some(why) = self.failure() {
+            return Err(Error::Io(io::Error::other(why)));
+        }
+        // A later one, not one at the same point: a checkpoint with no log
+        // since the last one still saves what changed besides, such as a new
+        // history (`Engine::start_archive`).
+        if lock(&self.saved).checkpoint_lsn > start.redo_lsn() {
+            return Ok(());
+        }
+        self.sync()?;
+        let mut next = start.meta;
+        next.counter = lock(&self.meta).counter + 1;
+        let slot = next.counter % 2;
+        self.disk.put(slot, &mut next.encode(self.disk.page_size))?;
+        self.sync()?;
+        // As in `flush`: only now, so that a failed attempt tries this slot again.
+        lock(&self.meta).counter = next.counter;
+        *lock(&self.saved) = next;
+        Ok(())
+    }
+}
+
 /// Copies of the file while it is in use (M5 design, section 4).
 impl Pager {
     /// What the last flush saved, and the two meta pages that say so, ready

@@ -209,3 +209,15 @@ def _lines(metrics: dict[str, Any]) -> Iterator[str]:
         yield from summary(
             "log_sync_seconds", "Time that syncs of the log took.", {"": log["sync"]}
         )
+    latch = metrics.get("latch")
+    if latch is not None:
+        yield from summary(
+            "latch_held_seconds",
+            "Time that the storage engine's latch was held alone, by holder.",
+            {f'holder="{name}"': times for name, times in latch["held"].items()},
+        )
+        yield from summary(
+            "latch_wait_seconds",
+            "Time spent waiting for the storage engine's latch, by who waited.",
+            {f'holder="{name}"': times for name, times in latch["waited"].items()},
+        )

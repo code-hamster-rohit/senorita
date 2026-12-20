@@ -18,7 +18,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use super::{DIRECTORY_OWNER, DIRECTORY_SLOT, Engine, dir_key, lock, owner_of, read, root_value};
-use super::{TreeId, parse_root, tree_number};
+use super::{Holder, TreeId, parse_root, tree_number};
 use crate::btree::{BTree, Progress};
 use crate::error::{Error, Result};
 use crate::mvcc::{self, Ts};
@@ -255,7 +255,7 @@ impl Engine {
                 Ok(false)
             }
             Phase::Switch => {
-                let _w = self.exclusive();
+                let _w = self.exclusive(Holder::Compaction);
                 let txn = self.store.begin()?;
                 pager.unlist_free_pages();
                 txn.append()?;
@@ -268,7 +268,7 @@ impl Engine {
                 Ok(false)
             }
             Phase::Move { at, limit, pass } => {
-                let _w = self.exclusive();
+                let _w = self.exclusive(Holder::Compaction);
                 let mut left = budget * LOOKS;
                 let end = self.move_some(at, *limit, budget, &mut left, &mut state.moved)?;
                 state.looked += (budget * LOOKS - left) as u64;
@@ -276,11 +276,12 @@ impl Engine {
                     let pass = *pass;
                     state.phase = Phase::Cut { pass };
                 }
-                self.checkpoint_if_due_locked();
+                drop(_w);
+                self.checkpoint_backstop(); // without the latch
                 Ok(false)
             }
             Phase::Cut { pass } => {
-                let _w = self.exclusive();
+                let _w = self.exclusive(Holder::Compaction);
                 let used = pager.used_pages();
                 let gaps = pager.page_count().saturating_sub(used);
                 // Commits may have taken pages behind the limit meanwhile.

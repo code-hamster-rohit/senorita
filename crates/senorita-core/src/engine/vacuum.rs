@@ -1,10 +1,17 @@
 //! Vacuum: removing versions that no snapshot can read any more, and freeing
 //! dropped trees (design doc `docs/design/m3-transactions.md`, section 4.5).
+//!
+//! A call works in slices (M7 design, step 1). Each slice holds the structure
+//! latch once, for about [`SLICE_TIME`] of work and at most [`SLICE_PAGES`]
+//! changed pages, and writes its own log record. Between two slices, the
+//! threads waiting for the latch go first. However much vacuum has to do, a
+//! read or a commit waits for it about a millisecond at most.
 
 use std::ops::Bound;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
-use super::{Engine, TreeId, dir_key, lock, parse_root, tree_number};
+use super::{Engine, Holder, PATIENCE, TreeId, dir_key, lock, parse_root, tree_number};
 use crate::error::{Error, Result};
 use crate::mvcc::{self, Group, StoredVersion, Ts, Version, VersionedTree, garbage_from};
 use crate::pager::{PageId, SPACE_SLOT};
@@ -13,6 +20,14 @@ use crate::pager::{PageId, SPACE_SLOT};
 /// cannot change under its own iterator, so vacuum collects a chunk, applies
 /// it, then seeks on.
 const CHUNK: usize = 256;
+
+/// A slice stops at the first point where it may, once it has worked this
+/// long: after a chunk, or between two trees.
+const SLICE_TIME: Duration = Duration::from_micros(500);
+
+/// The most pages a slice changes. Its log record holds them all, and is
+/// written while the slice holds the latch.
+const SLICE_PAGES: usize = 16;
 
 /// Where an unfinished pass resumes.
 #[derive(Clone, Debug)]
@@ -39,6 +54,17 @@ pub struct VacuumReport {
     pub finished: bool,
 }
 
+impl VacuumReport {
+    /// Add what a slice did.
+    fn add(&mut self, slice: &Self) {
+        self.examined += slice.examined;
+        self.removed += slice.removed;
+        self.trees_freed += slice.trees_freed;
+        self.abandoned += slice.abandoned;
+        self.finished = slice.finished;
+    }
+}
+
 impl Engine {
     /// Remove versions that no snapshot can read any more, and free the
     /// pages of dropped trees.
@@ -51,28 +77,43 @@ impl Engine {
     /// is emptied and freed. Reads and commits at timestamps before `oldest`
     /// are refused from then on ([`crate::Error::SnapshotTooOld`]).
     ///
-    /// Incremental: a call looks at about `budget` versions, and changes at
-    /// most half of the cache's pages, then remembers where it stopped.
-    /// [`VacuumReport::finished`] says when a pass over every tree is
-    /// complete.
+    /// Incremental: a call looks at about `budget` versions, then remembers
+    /// where it stopped. [`VacuumReport::finished`] says when a pass over
+    /// every tree is complete.
     ///
-    /// Each call is one WAL transaction, appended without waiting for a
-    /// sync, so vacuum never holds the latch through an `fsync`. That is safe
-    /// because it removes only what no snapshot can read: a call lost in a
-    /// crash leaves invisible garbage that a later pass removes again. The
-    /// log becomes durable as a prefix, so any later commit's sync covers the
-    /// record, and the write-ahead rule keeps its pages out of the data file
-    /// until then.
+    /// The call works in slices (see the module's documentation). Each slice
+    /// is one WAL transaction, appended without waiting for a sync, so vacuum
+    /// never holds the latch through an `fsync`. That is safe because it
+    /// removes only what no snapshot can read: a slice lost in a crash leaves
+    /// invisible garbage that a later pass removes again. The log becomes
+    /// durable as a prefix, so any later commit's sync covers the record, and
+    /// the write-ahead rule keeps its pages out of the data file until then.
     pub fn vacuum(&self, budget: usize) -> Result<VacuumReport> {
-        let report = self.vacuum_some(budget)?;
+        let budget = u64::try_from(budget.max(1)).unwrap_or(u64::MAX);
+        let mut report = VacuumReport::default();
+        loop {
+            let slice = self.vacuum_slice(budget.saturating_sub(report.examined).max(1))?;
+            report.add(&slice);
+            // Not inside the slice: a checkpoint holds the latch alone only
+            // to begin.
+            self.checkpoint_backstop();
+            if report.finished || report.examined >= budget {
+                break;
+            }
+            self.let_waiters_in(PATIENCE);
+        }
         if report.abandoned > 0 {
             self.start_compaction(); // needs the latch to be free
         }
         Ok(report)
     }
 
-    fn vacuum_some(&self, budget: usize) -> Result<VacuumReport> {
-        let _w = self.exclusive();
+    /// One slice of [`Engine::vacuum`]: one hold of the latch, one WAL
+    /// transaction. It stops where a call stopped before slices, when its
+    /// budget ran out, so stopping is just as safe.
+    fn vacuum_slice(&self, budget: u64) -> Result<VacuumReport> {
+        let _w = self.exclusive(Holder::Vacuum);
+        let started = Instant::now();
         // `visible_ts` is read under the registry lock, like in `snapshot()`,
         // so a snapshot being registered can never fall behind `oldest`.
         let oldest = lock(&self.snapshots)
@@ -84,8 +125,11 @@ impl Engine {
         let mut work = Work {
             engine: self,
             oldest,
-            budget: u64::try_from(budget.max(1)).unwrap_or(u64::MAX),
-            page_budget: (self.options.store.pager.cache_pages / 2).max(1),
+            budget,
+            page_budget: SLICE_PAGES
+                .min(self.options.store.pager.cache_pages / 2)
+                .max(1),
+            started,
             report: VacuumReport::default(),
             dir_deletes: Vec::new(),
             forgotten: Vec::new(),
@@ -112,12 +156,11 @@ impl Engine {
         let mut report = work.report;
         report.finished = next.is_none();
         *cursor = next;
-        self.checkpoint_if_due_locked();
         Ok(report)
     }
 }
 
-/// The budget and running tally of one call.
+/// The budget and running tally of one slice.
 struct Work<'e> {
     engine: &'e Engine,
     /// The oldest timestamp a snapshot may read at.
@@ -126,6 +169,8 @@ struct Work<'e> {
     /// Pages the WAL transaction may change: they stay pinned in the cache
     /// until it commits.
     page_budget: usize,
+    /// When the slice took the latch.
+    started: Instant,
     report: VacuumReport,
     /// Directory versions to delete once the directory walk is over.
     dir_deletes: Vec<Vec<u8>>,
@@ -134,13 +179,17 @@ struct Work<'e> {
 }
 
 impl Work<'_> {
+    /// Whether the slice should stop now. Its time runs out only once it has
+    /// looked at something, so that every slice makes progress.
     fn exhausted(&self) -> bool {
-        self.report.examined >= self.budget || self.pages_full()
+        self.report.examined >= self.budget
+            || self.pages_full()
+            || (self.report.examined > 0 && self.started.elapsed() >= SLICE_TIME)
     }
 
     /// The transaction changed as many pages as it may. Asked before every
-    /// single removal: a chunk of them can change more pages than the cache
-    /// holds, and a call that fails for that would fail again every time.
+    /// single removal: a chunk of them can change many pages, and the slice's
+    /// log record, written under the latch, holds them all.
     fn pages_full(&self) -> bool {
         self.engine.store.pager().batch_len() >= self.page_budget
     }

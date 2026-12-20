@@ -11,8 +11,11 @@
 //!
 //! Lookups search nodes in place: a descent binary-searches each internal
 //! node's slot array and copies nothing until it reaches the cells it needs.
-//! Writes decode a node, change it and re-encode it, which is simple and
-//! robust; in-place slot edits are a later optimisation.
+//! Most writes to a leaf are in place too (M7 design, step 1): an insert that
+//! fits beside the slot array, a value replaced by one of the same size, and
+//! a delete. They change a few hundred bytes, which is what the log records,
+//! instead of the whole page. The rest decode the node, change it and encode
+//! it again: a leaf that must be packed or split, merges, inner nodes.
 
 use std::ops::Bound;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -425,9 +428,33 @@ impl BTree {
             }
         };
 
-        let (path, leaf_id, mut leaf) = self.descend(key)?;
+        let mut path = Path::new();
+        let leaf_id = self.descend_to(Some(key), false, Some(&mut path))?;
+        // In place if the leaf has room (M7 design, step 1): the new cell and
+        // the slots after it change, and nothing else.
+        let found = {
+            let page = self.pager.read(leaf_id)?;
+            node::Cells::new(page.body(), leaf_id)?.search(key)?
+        };
+        {
+            let mut page = self.pager.write(leaf_id)?;
+            let done = match found {
+                Ok(i) => node::replace_leaf_value(page.body_mut(), i, &value, leaf_id)?,
+                Err(i) => node::insert_leaf_cell(page.body_mut(), i, key, &value, leaf_id)?,
+            };
+            if done {
+                if self.owner != 0 {
+                    page.set_owner(self.owner); // pages from before M5 have none
+                }
+                return Ok(found.is_ok());
+            }
+        }
+        // Encode the leaf again, which packs it, or split it.
+        let mut leaf = self.load(leaf_id)?;
         let Node::Leaf { entries, .. } = &mut leaf else {
-            unreachable!("descend ends at a leaf")
+            return Err(Error::Corruption(format!(
+                "B+tree page {leaf_id} should be a leaf"
+            )));
         };
         let (replaced, old) = match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
             Ok(i) => (true, Some(std::mem::replace(&mut entries[i].1, value))),
@@ -593,32 +620,59 @@ impl BTree {
     }
 
     /// Delete `key`. Returns `true` if it existed.
+    ///
+    /// In place (M7 design, step 1): the cell's slot leaves the leaf and its
+    /// bytes become zeros, without decoding the leaf. Only a leaf that
+    /// becomes underfull is merged with a sibling, which decodes them.
     pub fn delete(&self, key: &[u8]) -> Result<bool> {
         let _w = self.write_lock();
-        let (path, leaf_id, mut leaf) = self.descend(key)?;
-        let Node::Leaf { entries, .. } = &mut leaf else {
-            unreachable!("descend ends at a leaf")
+        let mut path = Path::new();
+        let leaf_id = self.descend_to(Some(key), false, Some(&mut path))?;
+        let found = {
+            let page = self.pager.read(leaf_id)?;
+            node::Cells::new(page.body(), leaf_id)?.search(key)?
         };
-        let Ok(i) = entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) else {
+        let Ok(i) = found else {
             return Ok(false);
         };
-        let (_, value) = entries.remove(i);
-        self.store(leaf_id, &leaf)?;
-        if let Value::Overflow { first, .. } = value {
+        let (overflow, size) = {
+            let mut page = self.pager.write(leaf_id)?;
+            if self.owner != 0 {
+                page.set_owner(self.owner); // pages from before M5 have none
+            }
+            let overflow = node::remove_leaf_cell(page.body_mut(), i, leaf_id)?;
+            let size = node::Cells::new(page.body(), leaf_id)?.packed_size(PageType::BTreeLeaf)?;
+            (overflow, size)
+        };
+        if let Some(first) = overflow {
             overflow::free_chain(&self.pager, first)?;
         }
-        self.rebalance(path, leaf_id)?;
+        if leaf_id != self.root && size < self.min_fill() {
+            self.rebalance(path, leaf_id)?;
+        }
         Ok(true)
+    }
+
+    /// Below this many bytes, a node other than the root is underfull.
+    fn min_fill(&self) -> usize {
+        self.body_size() / 4
+    }
+
+    /// Bytes node `id` needs in a page, read in place: [`Node::size`]
+    /// without decoding it.
+    fn node_size(&self, id: PageId) -> Result<usize> {
+        let page = self.pager.read(id)?;
+        node::Cells::new(page.body(), id)?.packed_size(page.page_type())
     }
 
     /// Merge underfull nodes into a sibling, walking up the path.
     fn rebalance(&self, mut path: Path, mut id: PageId) -> Result<()> {
-        let min_fill = self.body_size() / 4;
+        let min_fill = self.min_fill();
         loop {
             if id == self.root {
                 return self.collapse_root();
             }
-            if self.load(id)?.size() >= min_fill {
+            if self.node_size(id)? >= min_fill {
                 return Ok(());
             }
             let (parent_id, index) = path.pop().expect("a non-root node has a parent");

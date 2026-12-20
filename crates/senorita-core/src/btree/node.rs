@@ -18,6 +18,13 @@
 //! ```
 //! An internal cell `(key, child)` means: `child` holds the keys `< key`
 //! (and `>=` the previous cell's key). The rightmost child holds the rest.
+//!
+//! [`Node::encode`] packs the cells at the end of the body, in slot order.
+//! Writes in place change only what they must (M7 design, step 1): an insert
+//! ([`insert_leaf_cell`]) puts its cell in front of the others, and a delete
+//! ([`remove_leaf_cell`]) leaves a hole of zeros, until the next encode packs
+//! the cells again. Cells are found only through their slots, so they may be
+//! in any order, and free space may come in more than one piece.
 
 use crate::error::{Error, Result};
 use crate::pager::page::{read_u64, write_u64};
@@ -109,11 +116,6 @@ impl Node {
         assert!(self.size() <= body.len(), "node does not fit in its page");
         body.fill(0);
         let mut end = body.len();
-        let mut put_cell = |index: usize, cell: &[u8], body: &mut [u8]| {
-            end -= cell.len();
-            body[end..end + cell.len()].copy_from_slice(cell);
-            write_u16(body, NODE_HEADER + index * SLOT, end);
-        };
         match self {
             Self::Leaf {
                 entries,
@@ -121,46 +123,20 @@ impl Node {
                 next,
             } => {
                 for (i, (key, value)) in entries.iter().enumerate() {
-                    let mut cell = Vec::with_capacity(leaf_cell_size(key, value));
-                    cell.extend_from_slice(
-                        &u16::try_from(key.len())
-                            .expect("key length checked")
-                            .to_le_bytes(),
-                    );
-                    match value {
-                        Value::Inline(data) => {
-                            cell.push(0);
-                            cell.extend_from_slice(
-                                &u32::try_from(data.len())
-                                    .expect("inline value fits")
-                                    .to_le_bytes(),
-                            );
-                            cell.extend_from_slice(key);
-                            cell.extend_from_slice(data);
-                        }
-                        Value::Overflow { len, first } => {
-                            cell.push(FLAG_OVERFLOW);
-                            cell.extend_from_slice(&len.to_le_bytes());
-                            cell.extend_from_slice(key);
-                            cell.extend_from_slice(&first.to_le_bytes());
-                        }
-                    }
-                    put_cell(i, &cell, body);
+                    end -= leaf_cell_size(key, value) - SLOT;
+                    put_leaf_cell(body, end, key, value);
+                    write_u16(body, NODE_HEADER + i * SLOT, end);
                 }
                 write_u64(body, 8, *next);
                 write_u64(body, 16, *prev);
             }
             Self::Internal { entries, rightmost } => {
                 for (i, (key, child)) in entries.iter().enumerate() {
-                    let mut cell = Vec::with_capacity(internal_cell_size(key));
-                    cell.extend_from_slice(
-                        &u16::try_from(key.len())
-                            .expect("key length checked")
-                            .to_le_bytes(),
-                    );
-                    cell.extend_from_slice(&child.to_le_bytes());
-                    cell.extend_from_slice(key);
-                    put_cell(i, &cell, body);
+                    end -= internal_cell_size(key) - SLOT;
+                    write_u16(body, end, key.len());
+                    write_u64(body, end + 2, *child);
+                    body[end + INTERNAL_CELL_FIXED..][..key.len()].copy_from_slice(key);
+                    write_u16(body, NODE_HEADER + i * SLOT, end);
                 }
                 write_u64(body, 8, *rightmost);
             }
@@ -318,5 +294,381 @@ impl<'a> Cells<'a> {
             }
         }
         Ok(Err(lo))
+    }
+
+    /// Leaf cell `i`: where it starts, how many bytes it has (without its
+    /// slot), and the first page of its value's overflow chain, if any.
+    fn leaf_cell(&self, i: usize) -> Result<(usize, usize, Option<PageId>)> {
+        let at = self.cell(i)?;
+        let head = self.slice(at, LEAF_CELL_FIXED)?;
+        let key_len = read_u16(head, 0);
+        let overflow = head[2] & FLAG_OVERFLOW != 0;
+        let value_len = if overflow {
+            8
+        } else {
+            u32::from_le_bytes([head[3], head[4], head[5], head[6]]) as usize
+        };
+        let len = LEAF_CELL_FIXED + key_len + value_len;
+        let cell = self.slice(at, len)?;
+        let first = overflow.then(|| read_u64(cell, LEAF_CELL_FIXED + key_len));
+        Ok((at, len, first))
+    }
+
+    /// Bytes the node needs in a page body, as [`Node::size`] counts them
+    /// once it is decoded; read from the cells' headers alone.
+    pub(crate) fn packed_size(&self, kind: PageType) -> Result<usize> {
+        let mut total = NODE_HEADER;
+        for i in 0..self.count {
+            total += SLOT
+                + match kind {
+                    PageType::BTreeLeaf => self.leaf_cell(i)?.1,
+                    PageType::BTreeInternal => {
+                        let at = self.cell(i)?;
+                        let key_len = read_u16(self.slice(at, INTERNAL_CELL_FIXED)?, 0);
+                        self.slice(at, INTERNAL_CELL_FIXED + key_len)?.len()
+                    }
+                    other => {
+                        return Err(corrupt(
+                            self.id,
+                            &format!("expected a B+tree page, found {other:?}"),
+                        ));
+                    }
+                };
+        }
+        Ok(total)
+    }
+}
+
+/// Write the leaf cell of `key` and `value` at `body[at..]`, laid out as the
+/// module's documentation says.
+fn put_leaf_cell(body: &mut [u8], at: usize, key: &[u8], value: &Value) {
+    write_u16(body, at, key.len());
+    let key_at = at + LEAF_CELL_FIXED;
+    body[key_at..key_at + key.len()].copy_from_slice(key);
+    let value_at = key_at + key.len();
+    match value {
+        Value::Inline(data) => {
+            body[at + 2] = 0;
+            let len = u32::try_from(data.len()).expect("inline value fits");
+            body[at + 3..at + 7].copy_from_slice(&len.to_le_bytes());
+            body[value_at..value_at + data.len()].copy_from_slice(data);
+        }
+        Value::Overflow { len, first } => {
+            body[at + 2] = FLAG_OVERFLOW;
+            body[at + 3..at + 7].copy_from_slice(&len.to_le_bytes());
+            write_u64(body, value_at, *first);
+        }
+    }
+}
+
+/// Insert a leaf cell at slot `i` in place, if the free space between the
+/// slot array and the cells holds it and its slot: the cell goes in front of
+/// the others, its slot into the slot array, and no other cell moves. The
+/// caller has found `i` with [`Cells::search`]. Returns `false`, and changes
+/// nothing, if there is not room enough there: the free space in holes left
+/// by deletes counts only once the node is encoded again.
+pub(crate) fn insert_leaf_cell(
+    body: &mut [u8],
+    i: usize,
+    key: &[u8],
+    value: &Value,
+    id: PageId,
+) -> Result<bool> {
+    let count = Cells::new(body, id)?.len();
+    if i > count {
+        return Err(corrupt(id, "cell index past the cell count"));
+    }
+    let start = read_u16(body, 2).min(body.len());
+    let slots_end = NODE_HEADER + (count + 1) * SLOT;
+    let len = leaf_cell_size(key, value) - SLOT;
+    if start < slots_end + len {
+        return Ok(false);
+    }
+    let at = start - len;
+    put_leaf_cell(body, at, key, value);
+    let slot = NODE_HEADER + i * SLOT;
+    body.copy_within(slot..slots_end - SLOT, slot + SLOT);
+    write_u16(body, slot, at);
+    write_u16(body, 0, count + 1);
+    write_u16(body, 2, at);
+    Ok(true)
+}
+
+/// Write `value` over the value of leaf cell `i`, if both are inline and of
+/// the same length. Returns `false`, and changes nothing, otherwise.
+pub(crate) fn replace_leaf_value(
+    body: &mut [u8],
+    i: usize,
+    value: &Value,
+    id: PageId,
+) -> Result<bool> {
+    let Value::Inline(data) = value else {
+        return Ok(false);
+    };
+    let (at, len, first) = Cells::new(body, id)?.leaf_cell(i)?;
+    let value_at = at + LEAF_CELL_FIXED + read_u16(body, at);
+    if first.is_some() || at + len - value_at != data.len() {
+        return Ok(false);
+    }
+    body[value_at..at + len].copy_from_slice(data);
+    Ok(true)
+}
+
+/// Remove leaf cell `i` in place: its slot leaves the slot array, and its
+/// bytes become zeros, a hole that the next [`Node::encode`] packs away.
+/// Nothing else of the node is read or moved. Returns the first page of the
+/// value's overflow chain, if it had one: the caller frees the chain.
+pub(crate) fn remove_leaf_cell(body: &mut [u8], i: usize, id: PageId) -> Result<Option<PageId>> {
+    let (count, at, len, first) = {
+        let cells = Cells::new(body, id)?;
+        let (at, len, first) = cells.leaf_cell(i)?;
+        (cells.len(), at, len, first)
+    };
+    let slot = NODE_HEADER + i * SLOT;
+    let slots_end = NODE_HEADER + count * SLOT;
+    body.copy_within(slot + SLOT..slots_end, slot);
+    body[slots_end - SLOT..slots_end].fill(0);
+    body[at..at + len].fill(0);
+    let count = count - 1;
+    write_u16(body, 0, count);
+    // The cell area begins later if this cell was its first: a hole there
+    // is free space next to the slot array.
+    let start = read_u16(body, 2);
+    if count == 0 {
+        write_u16(body, 2, body.len());
+    } else if at == start {
+        write_u16(body, 2, at + len);
+    }
+    Ok(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BODY: usize = 4000;
+    const ID: PageId = 9;
+
+    fn entries(n: u8) -> Vec<LeafEntry> {
+        (0..n)
+            .map(|i| {
+                (
+                    vec![i; 3],
+                    Value::Inline(vec![i + 100; 40 + usize::from(i)]),
+                )
+            })
+            .collect()
+    }
+
+    fn leaf_body(entries: &[LeafEntry]) -> Vec<u8> {
+        let mut body = vec![0xAA; BODY]; // encode must clear it
+        Node::Leaf {
+            entries: entries.to_vec(),
+            prev: 3,
+            next: 5,
+        }
+        .encode(&mut body);
+        body
+    }
+
+    fn decoded(body: &[u8]) -> Vec<LeafEntry> {
+        match Node::decode(PageType::BTreeLeaf, body, ID).unwrap() {
+            Node::Leaf {
+                entries,
+                prev,
+                next,
+            } => {
+                assert_eq!((prev, next), (3, 5), "the links stay");
+                entries
+            }
+            Node::Internal { .. } => panic!("a leaf decodes as a leaf"),
+        }
+    }
+
+    /// Offset of each cell, by key.
+    fn offsets(body: &[u8]) -> Vec<(Vec<u8>, usize)> {
+        let cells = Cells::new(body, ID).unwrap();
+        (0..cells.len())
+            .map(|i| (cells.leaf_key(i).unwrap().to_vec(), cells.cell(i).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn removing_cells_in_place_leaves_zeros_and_moves_nothing_else() {
+        let mut want = entries(10);
+        let mut body = leaf_body(&want);
+        // Cells are written from the end in slot order: the last one starts
+        // the cell area, the first one ends the page. Then one in the middle.
+        for i in [9, 4, 0] {
+            let (at, len, first) = Cells::new(&body, ID).unwrap().leaf_cell(i).unwrap();
+            let mut stay = offsets(&body);
+            stay.remove(i);
+            assert_eq!(remove_leaf_cell(&mut body, i, ID).unwrap(), first);
+            assert_eq!(first, None);
+            want.remove(i);
+            assert!(body[at..at + len].iter().all(|&b| b == 0), "cell {i}");
+            assert_eq!(offsets(&body), stay, "the other cells stay where they were");
+            assert_eq!(decoded(&body), want);
+            let packed = Node::decode(PageType::BTreeLeaf, &body, ID).unwrap().size();
+            let cells = Cells::new(&body, ID).unwrap();
+            assert_eq!(cells.packed_size(PageType::BTreeLeaf).unwrap(), packed);
+        }
+        // The first removal moved the start of the cell area past its hole.
+        let lowest = offsets(&body).iter().map(|(_, at)| *at).min().unwrap();
+        assert_eq!(read_u16(&body, 2), lowest);
+        // Encoding the node again packs the cells.
+        let again = leaf_body(&decoded(&body));
+        let cells: usize = want.iter().map(|(k, v)| leaf_cell_size(k, v) - SLOT).sum();
+        assert_eq!(read_u16(&again, 2), BODY - cells);
+    }
+
+    #[test]
+    fn inserting_in_place_puts_the_cell_in_front_and_moves_nothing_else() {
+        let mut want = entries(6);
+        let mut body = leaf_body(&want);
+        let start = read_u16(&body, 2);
+        let before = offsets(&body);
+        // Between the keys [2, 2, 2] and [3, 3, 3].
+        let (key, value) = (vec![2, 2, 2, 9], Value::Inline(vec![7; 30]));
+        let i = Cells::new(&body, ID)
+            .unwrap()
+            .search(&key)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(i, 3);
+        assert!(insert_leaf_cell(&mut body, i, &key, &value, ID).unwrap());
+        want.insert(i, (key.clone(), value.clone()));
+        assert_eq!(decoded(&body), want);
+        let len = leaf_cell_size(&key, &value) - SLOT;
+        assert_eq!(read_u16(&body, 2), start - len, "in front of the others");
+        let mut after = offsets(&body);
+        assert_eq!(after.remove(i), (key, start - len));
+        assert_eq!(after, before, "the other cells stay where they were");
+        let packed = Node::decode(PageType::BTreeLeaf, &body, ID).unwrap().size();
+        let cells = Cells::new(&body, ID).unwrap();
+        assert_eq!(cells.packed_size(PageType::BTreeLeaf).unwrap(), packed);
+    }
+
+    #[test]
+    fn inserting_without_room_beside_the_slots_changes_nothing() {
+        // 50 cells of 70 bytes: 376 bytes free beside the slots. With a hole
+        // of 70 more there would be room after packing, but not in place.
+        let mut want: Vec<LeafEntry> = (0..50u8)
+            .map(|i| (vec![i; 3], Value::Inline(vec![i; 60])))
+            .collect();
+        let mut body = leaf_body(&want);
+        remove_leaf_cell(&mut body, 10, ID).unwrap();
+        want.remove(10);
+        let before = body.clone();
+        let (key, value) = (vec![200; 3], Value::Inline(vec![1; 400]));
+        let i = Cells::new(&body, ID)
+            .unwrap()
+            .search(&key)
+            .unwrap()
+            .unwrap_err();
+        assert!(!insert_leaf_cell(&mut body, i, &key, &value, ID).unwrap());
+        assert_eq!(body, before);
+        assert_eq!(decoded(&body), want);
+    }
+
+    #[test]
+    fn a_value_of_the_same_size_is_replaced_in_place() {
+        let mut want = entries(5);
+        let mut body = leaf_body(&want);
+        let before = offsets(&body);
+        let same = Value::Inline(vec![9; 42]); // entry 2 has 42 bytes
+        assert!(replace_leaf_value(&mut body, 2, &same, ID).unwrap());
+        want[2].1 = same;
+        assert_eq!(decoded(&body), want);
+        assert_eq!(offsets(&body), before);
+        let snapshot = body.clone();
+        let longer = Value::Inline(vec![9; 43]);
+        assert!(!replace_leaf_value(&mut body, 2, &longer, ID).unwrap());
+        let chain = Value::Overflow { len: 42, first: 3 };
+        assert!(!replace_leaf_value(&mut body, 2, &chain, ID).unwrap());
+        assert_eq!(body, snapshot);
+    }
+
+    #[test]
+    fn removing_every_cell_leaves_an_empty_leaf() {
+        let mut body = leaf_body(&entries(6));
+        for _ in 0..6 {
+            remove_leaf_cell(&mut body, 0, ID).unwrap();
+        }
+        assert_eq!(read_u16(&body, 0), 0);
+        assert_eq!(read_u16(&body, 2), BODY);
+        assert!(body[NODE_HEADER..].iter().all(|&b| b == 0));
+        assert!(decoded(&body).is_empty());
+        let cells = Cells::new(&body, ID).unwrap();
+        assert_eq!(cells.packed_size(PageType::BTreeLeaf).unwrap(), NODE_HEADER);
+        // The same as an empty leaf encoded from scratch.
+        assert_eq!(body, leaf_body(&[]));
+    }
+
+    #[test]
+    fn removing_an_overflow_cell_returns_its_chain() {
+        let mut want = entries(3);
+        // Between the keys [0, 0, 0] and [1, 1, 1].
+        want.insert(
+            1,
+            (
+                vec![0, 0, 0, 1],
+                Value::Overflow {
+                    len: 90_000,
+                    first: 77,
+                },
+            ),
+        );
+        let mut body = leaf_body(&want);
+        assert_eq!(remove_leaf_cell(&mut body, 1, ID).unwrap(), Some(77));
+        want.remove(1);
+        assert_eq!(decoded(&body), want);
+    }
+
+    #[test]
+    fn packed_size_matches_the_decoded_size() {
+        let internal = Node::Internal {
+            entries: (0..20u8)
+                .map(|i| (vec![i; usize::from(i) + 1], u64::from(i) + 10))
+                .collect(),
+            rightmost: 99,
+        };
+        let mut body = vec![0; BODY];
+        internal.encode(&mut body);
+        let cells = Cells::new(&body, ID).unwrap();
+        assert_eq!(
+            cells.packed_size(PageType::BTreeInternal).unwrap(),
+            internal.size()
+        );
+        assert!(matches!(
+            cells.packed_size(PageType::Free),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    #[test]
+    fn a_damaged_cell_is_refused_and_the_page_left_alone() {
+        let mut body = leaf_body(&entries(5));
+        write_u16(&mut body, NODE_HEADER + 2 * SLOT, 0xFFFF); // slot 2 points outside
+        let before = body.clone();
+        assert!(matches!(
+            remove_leaf_cell(&mut body, 2, ID),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            remove_leaf_cell(&mut body, 7, ID),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(body, before);
+        // A value that claims to run past the page.
+        let mut body = leaf_body(&entries(5));
+        let at = Cells::new(&body, ID).unwrap().cell(1).unwrap();
+        body[at + 3..at + 7].copy_from_slice(&u32::MAX.to_le_bytes());
+        let before = body.clone();
+        assert!(matches!(
+            remove_leaf_cell(&mut body, 1, ID),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(body, before);
     }
 }

@@ -21,7 +21,8 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use senorita_core::Error;
 use senorita_core::crypto::{Cipher, Cost, KeySource, Secret, Zeroizing};
 use senorita_core::engine::{
-    ArchiveStart, Durability, Engine, EngineOptions, KeyOptions, KeyRange, Op, Reader, Trouble, hex,
+    ArchiveStart, Durability, Engine, EngineOptions, Holder, KeyOptions, KeyRange, Op, Reader,
+    Trouble, hex,
 };
 use senorita_core::metrics::{Histogram, Summary};
 use senorita_core::pager::PagerOptions;
@@ -722,6 +723,14 @@ impl PyEngine {
             .map_err(|e| raise(&engine, e))
     }
 
+    /// Checkpoint if the log has grown past `checkpoint_wal_size` since the
+    /// last one, and none is running. Returns whether it did.
+    fn checkpoint_if_due(&self, py: Python<'_>) -> PyResult<bool> {
+        let engine = self.engine()?;
+        py.detach(|| engine.checkpoint_if_due())
+            .map_err(|e| raise(&engine, e))
+    }
+
     fn checkpoints<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let state = self.engine()?.checkpoints();
         let out = PyDict::new(py);
@@ -883,7 +892,9 @@ impl PyEngine {
 
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let engine = self.engine()?;
-        let s = engine.stats();
+        // It waits for the structure latch: without the GIL, so that a commit
+        // or vacuum holding the latch stops no other Python thread.
+        let s = py.detach(|| engine.stats());
         let out = PyDict::new(py);
         out.set_item("page_size", s.page_size)?;
         out.set_item("page_count", s.page_count)?;
@@ -904,6 +915,15 @@ impl PyEngine {
         out.set_item("commits", s.commits)?;
         out.set_item("wal_syncs", s.wal_syncs)?;
         out.set_item("sync_times", summary_dict(py, &s.sync_times)?)?;
+        let held = PyDict::new(py);
+        let waited = PyDict::new(py);
+        for (i, holder) in Holder::ALL.iter().enumerate() {
+            held.set_item(holder.name(), summary_dict(py, &s.latch.held[i])?)?;
+            waited.set_item(holder.name(), summary_dict(py, &s.latch.waited[i])?)?;
+        }
+        waited.set_item("read", summary_dict(py, &s.latch.read_waited)?)?;
+        out.set_item("latch_held", held)?;
+        out.set_item("latch_waited", waited)?;
         out.set_item("wal_written", s.wal_written)?;
         out.set_item("last_commit_time", s.last_commit_time)?;
         out.set_item("dirty_pages", s.dirty_pages)?;

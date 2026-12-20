@@ -314,3 +314,114 @@ fn a_record_larger_than_a_segment_still_fits() {
     let payloads: Vec<_> = records.iter().map(|r| r.payload.len()).collect();
     assert_eq!(payloads, [6, 20_000, 5]);
 }
+
+// --- segments made ahead (M7 design, step 1) ----------------------------------------------------
+
+/// Commit records until the current segment is half full.
+fn fill_half(wal: &Wal, lsns: &mut Vec<Lsn>) {
+    while lock(&wal.writer).offset < small().segment_size / 2 {
+        let i = u32::try_from(lsns.len()).unwrap();
+        lsns.push(wal.commit(KIND_COMMIT, &payload(i)).unwrap());
+    }
+}
+
+#[test]
+fn a_segment_made_ahead_starts_with_one_sync() {
+    let vfs = MemVfs::new();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
+    wal.prepare_segment().unwrap();
+    assert!(
+        !wal.has_spare_segment(),
+        "not before the segment is half full"
+    );
+    let mut lsns = Vec::new();
+    fill_half(&wal, &mut lsns);
+    wal.prepare_segment().unwrap();
+    assert!(wal.has_spare_segment());
+    wal.prepare_segment().unwrap(); // once is enough
+    assert!(vfs.exists(&segment_path(dir(), 1)).unwrap());
+    // The commit that starts it: a sync of the old segment, and one of the new
+    // one for the commit itself. Without the spare, the new file and its folder
+    // would be synced too.
+    loop {
+        let syncs = vfs.sync_count();
+        let i = u32::try_from(lsns.len()).unwrap();
+        lsns.push(wal.commit(KIND_COMMIT, &payload(i)).unwrap());
+        if wal.segment_count() == 2 {
+            assert_eq!(vfs.sync_count() - syncs, 2);
+            break;
+        }
+    }
+    assert!(!wal.has_spare_segment());
+    let end = wal.next_lsn();
+    drop(wal);
+    vfs.crash(Crash::LoseUnsynced);
+    let (wal, report, records) = recover_all(&vfs, 0);
+    assert_eq!(records.len(), lsns.len());
+    assert_eq!(report.end_lsn, end);
+    assert_eq!(wal.segment_count(), 2);
+}
+
+#[test]
+fn a_segment_made_ahead_and_never_started_is_deleted_by_recovery() {
+    let vfs = MemVfs::new();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
+    let mut lsns = Vec::new();
+    fill_half(&wal, &mut lsns);
+    wal.prepare_segment().unwrap();
+    drop(wal);
+    vfs.crash(Crash::LoseUnsynced);
+    let (wal, report, records) = recover_all(&vfs, 0);
+    assert_eq!(records.len(), lsns.len());
+    assert_eq!(report.trailing_garbage, 0);
+    assert!(!vfs.exists(&segment_path(dir(), 1)).unwrap());
+    // And the log goes on: the next segment gets that number again.
+    fill_half(&wal, &mut lsns);
+    wal.prepare_segment().unwrap();
+    assert!(vfs.exists(&segment_path(dir(), 1)).unwrap());
+}
+
+#[test]
+fn a_crash_before_the_new_segment_is_synced_loses_only_what_was_not_synced() {
+    let vfs = MemVfs::new();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
+    let mut lsns = Vec::new();
+    fill_half(&wal, &mut lsns);
+    wal.prepare_segment().unwrap();
+    // Appended, never synced: the rotation syncs the old segment, nothing
+    // syncs the new one, whose header is lost with its records.
+    let durable = lsns.len();
+    while wal.segment_count() == 1 {
+        wal.append(KIND_COMMIT, &payload(7)).unwrap();
+    }
+    wal.append(KIND_COMMIT, &payload(8)).unwrap();
+    drop(wal);
+    vfs.crash(Crash::LoseUnsynced);
+    let (wal, _, records) = recover_all(&vfs, 0);
+    assert!(records.len() >= durable, "{} < {durable}", records.len());
+    assert!(records.iter().all(|r| r.payload != payload(8)));
+    assert_eq!(wal.segment_count(), 1);
+    assert!(!vfs.exists(&segment_path(dir(), 1)).unwrap());
+}
+
+#[test]
+fn a_checkpoint_that_starts_no_segment_deletes_the_ones_before_it() {
+    let vfs = MemVfs::new();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
+    for i in 0..60 {
+        wal.commit(KIND_COMMIT, &payload(i)).unwrap();
+    }
+    let segments = wal.segment_count();
+    assert!(segments > 3);
+    let checkpoint = wal.next_lsn();
+    wal.commit(KIND_COMMIT, b"after checkpoint").unwrap();
+    wal.remove_segments_ending_before(checkpoint).unwrap();
+    // The segment that holds the checkpoint stays, and so do appends to it.
+    assert_eq!(wal.segment_count(), 1);
+    assert_eq!(vfs.list_dir(dir()).unwrap().len(), 1);
+    wal.commit(KIND_COMMIT, b"later").unwrap();
+    drop(wal);
+    let (_, _, records) = recover_all(&vfs, checkpoint);
+    let payloads: Vec<&[u8]> = records.iter().map(|r| r.payload.as_slice()).collect();
+    assert_eq!(payloads, [&b"after checkpoint"[..], b"later"]);
+}

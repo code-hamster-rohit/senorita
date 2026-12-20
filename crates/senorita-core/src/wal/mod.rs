@@ -26,6 +26,11 @@
 //!   it was created, so damage there is reported as corruption instead. So is
 //!   a record with the right checksum that does not decrypt: no crash makes
 //!   one.
+//! * **Segments are made ahead** ([`Wal::prepare_segment`]): the file of the
+//!   next one exists, at its full size and durable, before it is needed, and
+//!   gets its header only when it starts. One that never started has no
+//!   valid header, so recovery deletes it, as a segment whose creation a
+//!   crash interrupted.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -141,6 +146,14 @@ struct SyncState {
     failed: Option<String>,
 }
 
+/// The next segment, made ahead ([`Wal::prepare_segment`]): its file has
+/// its size and is durable, but its header is still empty.
+struct Spare {
+    number: u64,
+    file: Arc<dyn VfsFile>,
+    sync_file: Arc<dyn VfsFile>,
+}
+
 /// The write-ahead log. Thread-safe.
 pub struct Wal {
     vfs: Arc<dyn Vfs>,
@@ -148,6 +161,13 @@ pub struct Wal {
     options: WalOptions,
     keys: Arc<KeyRing>,
     writer: Mutex<Writer>,
+    /// The number of the segment that appends go to: [`Writer::number`], for
+    /// [`Wal::prepare_segment`], which never waits for the writer. It changes
+    /// only while `spare` is locked.
+    current: AtomicU64,
+    /// The next segment, if it was made ahead. Locked after `writer`, never
+    /// before it.
+    spare: Mutex<Option<Spare>>,
     sync_state: Mutex<SyncState>,
     synced: Condvar,
     /// Syncs that made records durable (group commits and segment changes).
@@ -413,6 +433,8 @@ impl Wal {
             dir: dir.to_path_buf(),
             options,
             keys,
+            current: AtomicU64::new(writer.number),
+            spare: Mutex::new(None),
             writer: Mutex::new(writer),
             sync_state: Mutex::new(SyncState {
                 durable,
@@ -649,6 +671,10 @@ impl Wal {
 
     /// Start a new segment. The old one is synced first, which is what lets
     /// recovery treat damage in a non-final segment as corruption.
+    ///
+    /// The engine appends while it holds its latch. A segment made ahead
+    /// ([`Wal::prepare_segment`]) needs only its header then; otherwise the
+    /// segment is created here, which takes two more syncs.
     fn rotate(&self, w: &mut Writer) -> Result<()> {
         self.sync_file(w.sync_file.as_ref())?;
         {
@@ -656,7 +682,20 @@ impl Wal {
             s.durable = s.durable.max(w.next_lsn);
         }
         let number = w.number + 1;
-        (w.file, w.sync_file) = self.create_segment(number, w.next_lsn)?;
+        let mut spare = lock(&self.spare);
+        (w.file, w.sync_file) = match spare.take().filter(|made| made.number == number) {
+            // The header becomes durable with the first sync of the segment,
+            // and with it its first records. Until then a crash leaves a
+            // segment whose header is not valid, which recovery deletes.
+            Some(made) => {
+                made.file
+                    .write_all_at(&segment_header(number, w.next_lsn), 0)?;
+                (made.file, made.sync_file)
+            }
+            None => self.create_segment(number, w.next_lsn)?,
+        };
+        self.current.store(number, Ordering::Release);
+        drop(spare);
         w.number = number;
         w.offset = SEGMENT_HEADER as u64;
         w.segments.push(Segment {
@@ -753,6 +792,93 @@ impl Wal {
             self.vfs.sync_dir(&self.dir)?;
         }
         Ok(())
+    }
+
+    /// After a checkpoint that began at `lsn` and was saved: delete the
+    /// segments that end before it, unless somebody still needs them
+    /// ([`Wal::hold`]). Unlike [`Wal::remove_segments_before`], no segment is
+    /// started, so appends go on meanwhile; the segment that holds `lsn` stays
+    /// until a later checkpoint (M7 design, step 1).
+    pub fn remove_segments_ending_before(&self, lsn: Lsn) -> Result<()> {
+        self.check_failed()?;
+        // Waits out a sync in flight, like `remove_segments_before`.
+        self.sync(self.next_lsn())?;
+        let needed = lsn.min(self.held_from());
+        let old: Vec<u64> = {
+            let mut w = lock(&self.writer);
+            let count = w
+                .segments
+                .iter()
+                .skip(1)
+                .take_while(|next| next.first_lsn <= needed)
+                .count();
+            w.segments.drain(..count).map(|s| s.number).collect()
+        };
+        for number in &old {
+            self.vfs.remove_file(&segment_path(&self.dir, *number))?;
+        }
+        if !old.is_empty() {
+            self.vfs.sync_dir(&self.dir)?;
+        }
+        Ok(())
+    }
+
+    /// Make the next segment ahead, once the current one is half full: create
+    /// its file, give it its size, and sync it and its folder (M7 design, step
+    /// 1). Starting it then costs a header ([`Wal::rotate`]), and the engine's
+    /// latch is not held through those syncs. Its header stays empty until
+    /// then, so one that a crash leaves behind looks like a segment whose
+    /// creation was interrupted, which recovery deletes. A failure here only
+    /// means that the segment is made when it is needed, as before.
+    pub fn prepare_segment(&self) -> Result<()> {
+        let (number, offset) = {
+            let w = lock(&self.writer);
+            (w.number + 1, w.offset)
+        };
+        if offset < self.options.segment_size / 2 {
+            return Ok(());
+        }
+        let mut spare = lock(&self.spare);
+        // A segment was started meanwhile: the next look prepares its successor.
+        if self.current.load(Ordering::Acquire) + 1 != number
+            || spare.as_ref().is_some_and(|made| made.number == number)
+        {
+            return Ok(());
+        }
+        *spare = None;
+        // Holding `spare`, no segment can start: nothing else makes this file.
+        let path = segment_path(&self.dir, number);
+        if self.vfs.exists(&path)? {
+            self.vfs.remove_file(&path)?; // what an attempt that failed left
+        }
+        let made = (|| {
+            let file: Arc<dyn VfsFile> = Arc::from(self.vfs.open(&path, OpenMode::CreateNew)?);
+            file.set_len(self.options.segment_size.max(SEGMENT_HEADER as u64))?;
+            file.sync_all()?;
+            self.vfs.sync_dir(&self.dir)?;
+            let sync_file = sync_handle(self.vfs.as_ref(), &self.dir, number)?;
+            Ok::<_, Error>(Spare {
+                number,
+                file,
+                sync_file,
+            })
+        })();
+        match made {
+            Ok(made) => {
+                *spare = Some(made);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.vfs.remove_file(&path);
+                Err(e)
+            }
+        }
+    }
+
+    /// Whether the next segment was made ahead.
+    #[must_use]
+    pub fn has_spare_segment(&self) -> bool {
+        lock(&self.spare).is_some()
     }
 
     /// Number of segment files the log currently uses.

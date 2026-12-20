@@ -4,7 +4,7 @@
 //! Pages are read past the cache. One that is damaged on the disk but still
 //! cached is written again; any other damage is reported.
 
-use super::{DATA_FILE, Engine, lock};
+use super::{DATA_FILE, Engine, Holder, lock};
 use crate::error::{Error, Result};
 use crate::pager::{FIRST_DATA_PAGE, PageId, RawReader};
 
@@ -75,7 +75,7 @@ impl Engine {
     /// Page `id` is damaged on the disk. Look again while nobody writes, then
     /// write it again if there is a good copy.
     fn heal(&self, reader: &mut RawReader, id: PageId, out: &mut Scrubbed) -> Result<()> {
-        let _w = self.exclusive();
+        let _w = self.exclusive(Holder::Other);
         let pager = self.store.pager();
         let mut stored = Vec::new();
         if id >= pager.saved()?.0.page_count || reader.read(id, &mut stored).is_ok() {

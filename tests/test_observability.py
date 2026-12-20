@@ -109,6 +109,14 @@ def test_numbers_about_the_storage(tmp_path: Path) -> None:
         assert metrics["storage"]["file_bytes"] == (tmp_path / "c" / "data.sdb").stat().st_size
         assert metrics["storage"]["disk_free_bytes"] > 0 and metrics["cache"]["hits"] > 0
         assert "archive" not in metrics
+        # Who held the engine's latch, and for how long (M7 design, step 1).
+        latch = metrics["latch"]
+        holders = {"commit", "checkpoint", "vacuum", "compaction", "encryption", "other"}
+        assert set(latch["held"]) == holders and set(latch["waited"]) == holders | {"read"}
+        assert latch["held"]["commit"]["count"] >= 1 and latch["held"]["checkpoint"]["count"] == 1
+        assert latch["held"]["commit"]["count"] == latch["waited"]["commit"]["count"]
+        for times in [*latch["held"].values(), *latch["waited"].values()]:
+            assert 0 <= times["p50"] <= times["p99"] <= times["max"] <= times["sum"] + 1e-9
     with pytest.raises(InvalidOperation, match="closed"):
         cluster.metrics()
 
@@ -138,6 +146,8 @@ def test_the_format_of_prometheus(cluster: senorita.Cluster) -> None:
     assert 'senorita_operation_seconds_count{operation="insert"} 1' in text.splitlines()
     assert types["senorita_commits_total"] == "counter"
     assert ("senorita_log_sync_seconds" in types) is ("storage" in cluster.metrics())
+    for name in ("senorita_latch_held_seconds", "senorita_latch_wait_seconds"):
+        assert (name in types) is ("storage" in cluster.metrics())
 
 
 # --- the log ----------------------------------------------------------------------------------

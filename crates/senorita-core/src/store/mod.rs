@@ -23,7 +23,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::crypto::KeyRing;
 use crate::error::{Error, Result};
-use crate::pager::{Lsn, MetaState, PageId, Pager, PagerOptions, ROOT_SLOTS, Saved, delta, page};
+use crate::pager::{
+    CheckpointStart, Lsn, MetaState, PageId, Pager, PagerOptions, ROOT_SLOTS, Saved, delta, page,
+};
 use crate::vfs::Vfs;
 use crate::wal::{Hold, KIND_COMMIT, Record, Replay, Wal, WalLog, WalOptions, WalRecovery};
 
@@ -65,6 +67,10 @@ pub struct Store {
     pager: Arc<Pager>,
     wal: Arc<Wal>,
     writer: Mutex<()>,
+    /// Held while a checkpoint that does not hold the writer mutex saves
+    /// itself and deletes old log ([`Store::finish_checkpoint`]), and while a
+    /// copy starts ([`Store::start_copy`]): a copy never begins in between.
+    saving: Mutex<()>,
     /// Copies being made of the data file, which must not get shorter then.
     copies: Arc<AtomicUsize>,
     /// See [`StoreOptions::keep_log`].
@@ -179,6 +185,7 @@ impl Store {
             pager,
             wal,
             writer: Mutex::new(()),
+            saving: Mutex::new(()),
             copies: Arc::new(AtomicUsize::new(0)),
             kept: Mutex::new(None),
             dir: dir.to_path_buf(),
@@ -201,7 +208,7 @@ impl Store {
     }
 
     fn writer_lock(&self) -> MutexGuard<'_, ()> {
-        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
+        lock_unpoisoned(&self.writer)
     }
 
     /// Start the write transaction. Waits while another one is open.
@@ -232,11 +239,39 @@ impl Store {
         self.wal.remove_segments_before(lsn)
     }
 
+    /// Begin a checkpoint at the end of the log ([`Pager::begin_checkpoint`]).
+    /// The caller holds the engine's latch alone. Then: make the log durable
+    /// up to [`CheckpointStart::redo_lsn`], write the pages
+    /// ([`Pager::checkpoint_page`]), and [`Store::finish_checkpoint`]. Unlike
+    /// [`Store::checkpoint`], none of it needs the writer mutex, so commits go
+    /// on meanwhile (M7 design, step 1).
+    pub fn begin_checkpoint(&self) -> Result<CheckpointStart> {
+        self.pager.begin_checkpoint(self.wal.next_lsn())
+    }
+
+    /// Save a checkpoint whose pages were written, then delete the log that
+    /// recovery no longer needs.
+    ///
+    /// A page that was dirty when the checkpoint began and changed after it
+    /// was not written: only the log has it, whole from its first change
+    /// after the redo point on. So the log is made durable to its end before
+    /// the meta page names that point. Otherwise a crash could lose that
+    /// change, and with it the page as the redo point left it.
+    pub fn finish_checkpoint(&self, start: &CheckpointStart) -> Result<()> {
+        self.wal.sync(self.wal.next_lsn())?;
+        let _saving = lock_unpoisoned(&self.saving);
+        self.pager.save_checkpoint(start)?;
+        self.wal.remove_segments_ending_before(start.redo_lsn())
+    }
+
     /// Start to copy the store while it is in use. The pages that the last
     /// checkpoint saved and the log from there on make a copy that recovers
     /// to the moment where that log ends.
     pub fn start_copy(&self) -> Result<Copying> {
-        let _guard = self.writer_lock(); // no checkpoint in between
+        // No checkpoint in between: neither one that saves itself now, nor
+        // one that holds the writer mutex.
+        let _saving = lock_unpoisoned(&self.saving);
+        let _guard = self.writer_lock();
         let (saved, meta_pages) = self.pager.saved()?;
         self.copies.fetch_add(1, Ordering::AcqRel);
         Ok(Copying {
@@ -246,6 +281,10 @@ impl Store {
             copies: Arc::clone(&self.copies),
         })
     }
+}
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The open write transaction. Dropping it without committing rolls it back.

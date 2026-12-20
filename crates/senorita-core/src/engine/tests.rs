@@ -908,9 +908,10 @@ fn dropped_trees_stay_readable_for_older_snapshots_until_vacuum_frees_them() {
 
 #[test]
 fn vacuum_fits_in_a_small_cache_and_may_stop_anywhere() {
-    // Each call changes at most half of the cache's pages, even when one chunk
-    // of versions spans more pages than the whole cache: a call that failed for
-    // that reason would fail again every time.
+    // Each slice changes at most half of the cache's pages, even when one
+    // chunk of versions spans more pages than the whole cache: a slice that
+    // failed for that reason would fail again every time. Small budgets end
+    // the calls often, so the data is looked at between many of them.
     let vfs = MemVfs::new();
     let mut options = options();
     options.store.pager.cache_pages = 16;
@@ -934,7 +935,7 @@ fn vacuum_fits_in_a_small_cache_and_may_stop_anywhere() {
     let mut calls = 0;
     loop {
         calls += 1;
-        let report = engine.vacuum(1000).unwrap();
+        let report = engine.vacuum(40).unwrap();
         // The tombstone goes last, so no older version comes back meanwhile.
         assert_eq!(get(&engine, 1, "hot", None), None, "after {calls} calls");
         assert_eq!(keys(&engine, 1), want, "after {calls} calls");
@@ -1417,6 +1418,34 @@ fn a_failed_sync_fails_every_pending_commit_and_shows_none() {
 }
 
 #[test]
+fn vacuum_holds_the_latch_in_slices() {
+    // M7 design, step 1: a call holds the latch in slices of a few pages,
+    // never for all of its work at once, and removes all the same.
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    for round in 0..2 {
+        let ops: Vec<Op> = (0..2000)
+            .map(|i| put(1, &format!("k{i:04}"), &format!("{round:0100}")))
+            .collect();
+        commit(&engine, &ops);
+    }
+    let vacuum = Holder::ALL
+        .iter()
+        .position(|&h| h == Holder::Vacuum)
+        .unwrap();
+    let holds = || engine.stats().latch.held[vacuum].count;
+    let before = holds();
+    // The old versions of 2,000 keys lie on dozens of pages; a slice changes 16.
+    let report = vacuum_all(&engine);
+    assert_eq!(report.removed, 2000);
+    assert!(holds() - before >= 4, "{} holds", holds() - before);
+    assert_eq!(keys(&engine, 1).len(), 2000);
+    assert_eq!(get(&engine, 1, "k1999", None), Some(format!("{:0100}", 1)));
+    engine.check().unwrap();
+    assert_eq!(stored_versions(&engine), 1 + 2000);
+}
+
+#[test]
 fn vacuum_never_waits_for_a_sync() {
     let vfs = MemVfs::new();
     let engine = open(&vfs, true).unwrap();
@@ -1630,4 +1659,173 @@ fn relaxed_commits_survive_a_crash_of_the_process() {
     drop(engine); // no close, so no checkpoint
     let engine = open(&vfs, false).unwrap();
     assert_eq!(keys(&engine, 1).len(), 10);
+}
+
+// --- checkpoints that do not hold the latch (M7 design, step 1) ------------------------------
+
+#[test]
+fn reads_and_commits_go_on_while_a_checkpoint_waits_for_the_disk() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    for i in 0..100 {
+        commit(&engine, &[put(1, &format!("k{i:03}"), "v")]);
+    }
+    std::thread::scope(|s| {
+        let held = HeldSyncs::new(&vfs);
+        let engine = &engine;
+        let checkpoint = s.spawn(move || engine.checkpoint());
+        wait_until("the checkpoint wrote its pages and syncs", || {
+            vfs.held_syncs() > 0 && engine.stats().dirty_pages == 0
+        });
+        // In a thread of its own: if they waited for the latch, the test
+        // reports it, instead of waiting forever.
+        let (went_on, wait) = std::sync::mpsc::channel();
+        s.spawn(move || {
+            let read = get(engine, 1, "k007", None);
+            // A relaxed commit waits for no sync: only for the latch.
+            engine
+                .commit_with(&[put(1, "new", "x")], None, Durability::Relaxed)
+                .unwrap();
+            went_on.send(read).unwrap();
+        });
+        let read = wait.recv_timeout(std::time::Duration::from_secs(30));
+        let waiting = !checkpoint.is_finished();
+        drop(held);
+        let read = read.expect("a read or a commit waited for the checkpoint");
+        assert_eq!(read.as_deref(), Some("v"));
+        assert!(waiting, "the checkpoint was still syncing");
+        checkpoint.join().unwrap().unwrap();
+    });
+    assert_eq!(get(&engine, 1, "new", None).as_deref(), Some("x"));
+    engine.close().unwrap();
+    let engine = open(&vfs, false).unwrap();
+    assert_eq!(keys(&engine, 1).len(), 101);
+    engine.check().unwrap();
+}
+
+#[test]
+fn a_checkpoint_passes_over_pages_changed_after_it_began() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    for i in 0..200 {
+        commit(&engine, &[put(1, &format!("k{i:03}"), "before")]);
+    }
+    let begun = {
+        let _w = engine.exclusive(Holder::Checkpoint);
+        engine.store.begin_checkpoint().unwrap()
+    };
+    // Committed after the checkpoint began: its leaf goes into the log whole,
+    // and the checkpoint leaves it to the log.
+    commit(&engine, &[put(1, "k100", "after")]);
+    engine.store.wal().sync(begun.redo_lsn()).unwrap();
+    let mut written = 0;
+    for i in 0..begun.pages() {
+        let _reader = engine.reader();
+        written += usize::from(engine.store.pager().checkpoint_page(&begun, i).unwrap());
+    }
+    assert!(written < begun.pages(), "{written} of {}", begun.pages());
+    engine.store.finish_checkpoint(&begun).unwrap();
+    assert_eq!(engine.stats().checkpoint_lsn, begun.redo_lsn());
+    assert!(engine.stats().dirty_pages > 0);
+    // Recovery starts at the checkpoint and finds the leaf in the log.
+    drop(engine);
+    vfs.crash(Crash::LoseUnsynced);
+    let engine = open(&vfs, false).unwrap();
+    assert_eq!(get(&engine, 1, "k100", None).as_deref(), Some("after"));
+    assert_eq!(get(&engine, 1, "k101", None).as_deref(), Some("before"));
+    assert_eq!(keys(&engine, 1).len(), 200);
+    engine.check().unwrap();
+}
+
+#[test]
+fn a_checkpoint_makes_the_log_of_the_pages_it_passed_over_durable() {
+    // A page that was dirty when the checkpoint began and changed after it is
+    // not written: only the log has it. A relaxed commit leaves that log
+    // unsynced; were it lost after the meta page names the new redo point,
+    // the page as that point left it would be lost too.
+    let vfs = MemVfs::new();
+    let options = EngineOptions {
+        sync_interval: std::time::Duration::from_secs(3600),
+        ..relaxed()
+    };
+    let engine = open_with(&vfs, options);
+    for i in 0..200 {
+        commit(&engine, &[put(1, &format!("k{i:03}"), "before")]);
+    }
+    let begun = {
+        let _w = engine.exclusive(Holder::Checkpoint);
+        engine.store.begin_checkpoint().unwrap()
+    };
+    commit(&engine, &[put(1, "k100", "after")]);
+    engine.store.wal().sync(begun.redo_lsn()).unwrap();
+    for i in 0..begun.pages() {
+        let _reader = engine.reader();
+        engine.store.pager().checkpoint_page(&begun, i).unwrap();
+    }
+    engine.store.finish_checkpoint(&begun).unwrap();
+    drop(engine);
+    vfs.crash(Crash::LoseUnsynced);
+    let engine = open(&vfs, false).unwrap();
+    engine.check().unwrap();
+    assert_eq!(get(&engine, 1, "k099", None).as_deref(), Some("before"));
+    assert_eq!(get(&engine, 1, "k101", None).as_deref(), Some("before"));
+    assert_eq!(get(&engine, 1, "k100", None).as_deref(), Some("after"));
+    assert_eq!(keys(&engine, 1).len(), 200);
+}
+
+#[test]
+fn the_maintenance_job_checkpoints_at_the_size_and_commits_at_twice_it() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    let size = options().checkpoint_wal_size;
+    let since = || {
+        let stats = engine.stats();
+        stats.wal_lsn - stats.checkpoint_lsn
+    };
+    let value = "x".repeat(1500);
+    let mut n = 0;
+    let mut commit_one = || {
+        commit(&engine, &[put(1, &format!("k{n:05}"), &value)]);
+        n += 1;
+        assert!(n < 100_000, "the log does not grow");
+    };
+    assert!(!engine.checkpoint_if_due().unwrap());
+    while since() < size {
+        commit_one();
+    }
+    assert_eq!(
+        engine.checkpoints().done,
+        0,
+        "commits wait for twice the size"
+    );
+    assert!(engine.checkpoint_if_due().unwrap());
+    assert_eq!(engine.checkpoints().done, 1);
+    assert!(!engine.checkpoint_if_due().unwrap());
+    // Nobody calls it now: commits do it themselves, at twice the size.
+    let mut most = 0;
+    while engine.checkpoints().done == 1 {
+        most = most.max(since());
+        commit_one();
+    }
+    assert!(most > 2 * size - 64 * 1024, "{most} of {}", 2 * size);
+    engine.check().unwrap();
+}
+
+#[test]
+fn an_update_logs_the_bytes_that_changed_not_the_page() {
+    // A write in place changes a few hundred bytes of its leaf: the new cell,
+    // the slots after it and the leaf's header. The log holds those.
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    let ops: Vec<Op> = (0..300)
+        .map(|i| put(1, &format!("k{i:03}"), &"v".repeat(60)))
+        .collect();
+    commit(&engine, &ops);
+    engine.checkpoint().unwrap();
+    // The first change of a page after a checkpoint logs it whole.
+    commit(&engine, &[put(1, "k150", &"w".repeat(60))]);
+    let before = engine.stats().wal_written;
+    commit(&engine, &[put(1, "k150", &"x".repeat(60))]);
+    let logged = engine.stats().wal_written - before;
+    assert!(logged < 1024, "{logged} bytes, for pages of 4096");
 }
