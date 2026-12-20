@@ -1720,8 +1720,11 @@ fn a_checkpoint_passes_over_pages_changed_after_it_began() {
     engine.store.wal().sync(begun.redo_lsn()).unwrap();
     let mut written = 0;
     for i in 0..begun.pages() {
-        let _reader = engine.reader();
-        written += usize::from(engine.store.pager().checkpoint_page(&begun, i).unwrap());
+        let copy = engine.store.pager().checkpoint_copy(&begun, i);
+        if let Some(copy) = copy {
+            engine.store.pager().checkpoint_write(copy).unwrap();
+            written += 1;
+        }
     }
     assert!(written < begun.pages(), "{written} of {}", begun.pages());
     engine.store.finish_checkpoint(&begun).unwrap();
@@ -1759,8 +1762,9 @@ fn a_checkpoint_makes_the_log_of_the_pages_it_passed_over_durable() {
     commit(&engine, &[put(1, "k100", "after")]);
     engine.store.wal().sync(begun.redo_lsn()).unwrap();
     for i in 0..begun.pages() {
-        let _reader = engine.reader();
-        engine.store.pager().checkpoint_page(&begun, i).unwrap();
+        if let Some(copy) = engine.store.pager().checkpoint_copy(&begun, i) {
+            engine.store.pager().checkpoint_write(copy).unwrap();
+        }
     }
     engine.store.finish_checkpoint(&begun).unwrap();
     drop(engine);
@@ -1828,4 +1832,43 @@ fn an_update_logs_the_bytes_that_changed_not_the_page() {
     commit(&engine, &[put(1, "k150", &"x".repeat(60))]);
     let logged = engine.stats().wal_written - before;
     assert!(logged < 1024, "{logged} bytes, for pages of 4096");
+}
+
+#[test]
+fn a_page_that_changes_while_its_copy_is_written_stays_dirty() {
+    // M7 design, step 1b: a checkpoint writes a copy of a page after letting
+    // the latch go. A commit may change the page meanwhile; then the page is
+    // not marked clean, and its change is not lost.
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    for i in 0..50 {
+        commit(&engine, &[put(1, &format!("k{i:02}"), "v")]);
+    }
+    let begun = {
+        let _w = engine.exclusive(Holder::Checkpoint);
+        engine.store.begin_checkpoint().unwrap()
+    };
+    engine.store.wal().sync(begun.redo_lsn()).unwrap();
+    let pager = engine.store.pager();
+    let copies: Vec<_> = (0..begun.pages())
+        .filter_map(|i| pager.checkpoint_copy(&begun, i))
+        .collect();
+    assert!(!copies.is_empty());
+    commit(&engine, &[put(1, "k10", "changed")]);
+    for copy in copies {
+        pager.checkpoint_write(copy).unwrap();
+    }
+    assert!(
+        engine.stats().dirty_pages > 0,
+        "the changed leaf stays dirty"
+    );
+    engine.store.finish_checkpoint(&begun).unwrap();
+    engine.checkpoint().unwrap();
+    assert_eq!(engine.stats().dirty_pages, 0);
+    drop(engine);
+    vfs.crash(Crash::LoseUnsynced);
+    let engine = open(&vfs, false).unwrap();
+    assert_eq!(get(&engine, 1, "k10", None).as_deref(), Some("changed"));
+    assert_eq!(keys(&engine, 1).len(), 50);
+    engine.check().unwrap();
 }

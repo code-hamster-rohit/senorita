@@ -747,6 +747,15 @@ pub struct CheckpointStart {
     frames: Vec<usize>,
 }
 
+/// A checkpoint's copy of a page ([`Pager::checkpoint_copy`]). Its frame
+/// stays pinned until [`Pager::checkpoint_write`].
+#[derive(Debug)]
+pub struct PageCopy {
+    index: usize,
+    id: PageId,
+    data: Box<[u8]>,
+}
+
 impl CheckpointStart {
     /// Where replay starts once the checkpoint is saved.
     #[must_use]
@@ -786,17 +795,28 @@ impl Pager {
         })
     }
 
-    /// Write page `i` of the checkpoint, unless it changed since the
+    /// Copy page `i` of the checkpoint, unless it changed since the
     /// checkpoint began: then the log has it from there, whole. The caller
-    /// holds the engine's latch, shared at least, so no batch is open, and has
-    /// made the log durable up to the redo point, so that no write waits for a
-    /// sync. Returns whether it wrote.
-    pub fn checkpoint_page(&self, start: &CheckpointStart, i: usize) -> Result<bool> {
-        if let Some(why) = self.failure() {
-            return Err(Error::Io(io::Error::other(why)));
-        }
+    /// holds the engine's latch, shared at least, so no batch is open; it
+    /// writes the copy with [`Pager::checkpoint_write`] after letting the latch
+    /// go, so that a slow write holds up nobody (M7 design, step 1b).
+    #[must_use]
+    pub fn checkpoint_copy(&self, start: &CheckpointStart, i: usize) -> Option<PageCopy> {
+        let index = start.frames[i];
+        let (id, data) = self.pool.checkpoint_copy(index, start.redo_lsn())?;
+        Some(PageCopy { index, id, data })
+    }
+
+    /// Write a copy from [`Pager::checkpoint_copy`]. The caller has made the
+    /// log durable up to the redo point, so the write waits for no sync.
+    pub fn checkpoint_write(&self, mut copy: PageCopy) -> Result<()> {
+        let result = match self.failure() {
+            Some(why) => Err(Error::Io(io::Error::other(why))),
+            None => self.disk.write_page(copy.id, &mut copy.data),
+        };
         self.pool
-            .write_back_before(&self.disk, start.frames[i], start.redo_lsn())
+            .checkpoint_written(copy.index, copy.id, &copy.data, result.is_ok());
+        result
     }
 
     /// Finish a checkpoint whose pages were written: sync them, then write and

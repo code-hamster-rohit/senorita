@@ -425,3 +425,52 @@ fn a_checkpoint_that_starts_no_segment_deletes_the_ones_before_it() {
     let payloads: Vec<&[u8]> = records.iter().map(|r| r.payload.as_slice()).collect();
     assert_eq!(payloads, [&b"after checkpoint"[..], b"later"]);
 }
+
+// --- records placed, then written (M7 design, step 1b) ------------------------------------------
+
+#[test]
+fn records_written_out_of_order_become_durable_as_a_prefix() {
+    let vfs = MemVfs::new();
+    let options = WalOptions {
+        segment_size: 1 << 20,
+    };
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), options, 0, ring()).unwrap();
+    let first = wal.place(KIND_COMMIT, b"first").unwrap();
+    let second = wal.place(KIND_COMMIT, b"second").unwrap();
+    let end = second.end();
+    wal.write(second).unwrap();
+    std::thread::scope(|s| {
+        // Nothing is durable past a record that is not written yet.
+        let syncing = s.spawn(|| wal.sync(end));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!syncing.is_finished());
+        assert_eq!(wal.durable_lsn(), 0);
+        wal.write(first).unwrap();
+        syncing.join().unwrap().unwrap();
+    });
+    assert_eq!(wal.durable_lsn(), end);
+    drop(wal);
+    vfs.crash(Crash::LoseUnsynced);
+    let (_, _, records) = recover_all(&vfs, 0);
+    let payloads: Vec<&[u8]> = records.iter().map(|r| r.payload.as_slice()).collect();
+    assert_eq!(payloads, [&b"first"[..], b"second"]);
+}
+
+#[test]
+fn a_crash_keeps_only_the_records_before_the_first_one_not_written() {
+    let vfs = MemVfs::new();
+    let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
+    wal.commit(KIND_COMMIT, b"kept").unwrap();
+    let lost = wal.place(KIND_COMMIT, b"never written").unwrap();
+    let after = wal.place(KIND_COMMIT, b"written after it").unwrap();
+    wal.write(after).unwrap();
+    drop(lost);
+    drop(wal); // the process ends: what it wrote stays, nothing was synced
+    let (_, report, records) = recover_all(&vfs, 0);
+    let payloads: Vec<&[u8]> = records.iter().map(|r| r.payload.as_slice()).collect();
+    assert_eq!(payloads, [&b"kept"[..]]);
+    assert!(
+        report.trailing_garbage > 0,
+        "the record after the gap is erased"
+    );
+}

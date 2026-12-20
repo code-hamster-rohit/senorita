@@ -32,7 +32,7 @@
 //!   valid header, so recovery deletes it, as a segment whose creation a
 //!   crash interrupted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -138,6 +138,43 @@ struct Writer {
     offset: u64,
     next_lsn: Lsn,
     segments: Vec<Segment>,
+    /// Records that have their place in the log but are not written yet
+    /// ([`Wal::place`]), by LSN: all in the current segment.
+    placed: BTreeSet<Lsn>,
+}
+
+impl Writer {
+    /// Everything before this LSN is written to the operating system.
+    fn written_upto(&self) -> Lsn {
+        self.placed.first().copied().unwrap_or(self.next_lsn)
+    }
+}
+
+/// A record with its place in the log, to be written with [`Wal::write`]
+/// (M7 design, step 1b): the engine places records while it holds its
+/// latch, and writes them after letting it go.
+#[must_use = "a placed record must be written, or the log stops there"]
+pub struct Pending {
+    lsn: Lsn,
+    end: Lsn,
+    file: Arc<dyn VfsFile>,
+    offset: u64,
+    /// `None`: written already, when it was placed.
+    bytes: Option<Vec<u8>>,
+}
+
+impl Pending {
+    /// The record's LSN.
+    #[must_use]
+    pub fn lsn(&self) -> Lsn {
+        self.lsn
+    }
+
+    /// The LSN just past the record: sync up to it to make it durable.
+    #[must_use]
+    pub fn end(&self) -> Lsn {
+        self.end
+    }
 }
 
 struct SyncState {
@@ -168,6 +205,8 @@ pub struct Wal {
     /// The next segment, if it was made ahead. Locked after `writer`, never
     /// before it.
     spare: Mutex<Option<Spare>>,
+    /// Signalled, with `writer`, whenever a placed record is written.
+    written: Condvar,
     sync_state: Mutex<SyncState>,
     synced: Condvar,
     /// Syncs that made records durable (group commits and segment changes).
@@ -416,6 +455,7 @@ impl Wal {
                     number: 0,
                     first_lsn: start_lsn,
                 }],
+                placed: BTreeSet::new(),
             },
         ))
     }
@@ -435,6 +475,7 @@ impl Wal {
             keys,
             current: AtomicU64::new(writer.number),
             spare: Mutex::new(None),
+            written: Condvar::new(),
             writer: Mutex::new(writer),
             sync_state: Mutex::new(SyncState {
                 durable,
@@ -589,6 +630,7 @@ impl Wal {
                     first_lsn: s.first_lsn,
                 })
                 .collect(),
+            placed: BTreeSet::new(),
         };
         Ok((Self::assemble(vfs, dir, options, keys, writer), report))
     }
@@ -638,9 +680,11 @@ impl Wal {
         }
     }
 
-    fn mark_failed(&self, e: &io::Error) -> Error {
+    /// `what` failed: from now on the log refuses all work.
+    fn mark_failed(&self, what: &str, e: &io::Error) -> Error {
         let msg = format!(
-            "WAL fsync failed ({e}); the log refuses further writes until the database is reopened and recovered"
+            "{what} failed ({e}); the log refuses further writes until the database is reopened \
+             and recovered"
         );
         let mut s = lock(&self.sync_state);
         s.failed = Some(msg.clone());
@@ -649,24 +693,96 @@ impl Wal {
         Error::Io(io::Error::other(msg))
     }
 
-    /// Append a record. Not durable until [`Wal::sync`].
+    /// Append a record: [`Wal::place`] it and [`Wal::write`] it at once. Not
+    /// durable until [`Wal::sync`].
     pub fn append(&self, kind: u8, payload: &[u8]) -> Result<Appended> {
+        let pending = self.place(kind, payload)?;
+        let appended = Appended {
+            lsn: pending.lsn,
+            end: pending.end,
+        };
+        self.write(pending)?;
+        Ok(appended)
+    }
+
+    /// Give a record its place in the log (M7 design, step 1b): its LSN and
+    /// where in the current segment it goes, and its bytes, so that a change
+    /// of keys before it is written changes nothing. Records are placed one
+    /// at a time (the engine holds its latch), and written in any order
+    /// ([`Wal::write`]); a sync makes durable only what lies before the first
+    /// record that is not written yet.
+    ///
+    /// A record too big for the room the segment was given is written here
+    /// at once: that write grows the file, which can fail for want of space,
+    /// and then the caller can still undo its changes.
+    pub fn place(&self, kind: u8, payload: &[u8]) -> Result<Pending> {
         self.check_failed()?;
         let mut w = lock(&self.writer);
         let record = encode_record(w.next_lsn, kind, payload, &self.keys)?;
         let length = record.len() as u64;
         if w.offset > SEGMENT_HEADER as u64 && w.offset + length > self.options.segment_size {
+            // What was placed in this segment is written before it is synced
+            // and the next one starts.
+            while !w.placed.is_empty() {
+                self.check_failed()?;
+                w = self.written.wait(w).unwrap_or_else(PoisonError::into_inner);
+            }
             self.rotate(&mut w)?;
         }
-        let lsn = w.next_lsn;
-        w.file.write_all_at(&record, w.offset)?;
+        let room = self.options.segment_size.max(SEGMENT_HEADER as u64);
+        let bytes = if w.offset + length <= room {
+            let lsn = w.next_lsn;
+            w.placed.insert(lsn);
+            Some(record)
+        } else {
+            w.file.write_all_at(&record, w.offset)?;
+            self.appended.fetch_add(length, Ordering::Relaxed);
+            None
+        };
+        let pending = Pending {
+            lsn: w.next_lsn,
+            end: w.next_lsn + length,
+            file: Arc::clone(&w.file),
+            offset: w.offset,
+            bytes,
+        };
         w.offset += length;
         w.next_lsn += length;
-        self.appended.fetch_add(length, Ordering::Relaxed);
-        Ok(Appended {
-            lsn,
-            end: w.next_lsn,
-        })
+        Ok(pending)
+    }
+
+    /// Write a record that [`Wal::place`] placed. If the write fails, the log
+    /// refuses all work from then on, as after a failed sync: its caller has
+    /// let its changes stand, and the log will never have them.
+    pub fn write(&self, pending: Pending) -> Result<()> {
+        let Some(bytes) = pending.bytes else {
+            return Ok(()); // written when it was placed
+        };
+        let result = pending.file.write_all_at(&bytes, pending.offset);
+        let failure = match &result {
+            // First: nobody waiting may take the gap for written.
+            Err(e) => Some(self.mark_failed("a write of the WAL", e)),
+            Ok(()) => {
+                self.appended
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                None
+            }
+        };
+        lock(&self.writer).placed.remove(&pending.lsn);
+        self.written.notify_all();
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Wait until every record before `end` is written to the operating
+    /// system: not durable, but a crash of the process loses none of it.
+    pub fn wait_written(&self, end: Lsn) -> Result<()> {
+        let mut w = lock(&self.writer);
+        while w.written_upto() < end {
+            self.check_failed()?;
+            w = self.written.wait(w).unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(w);
+        self.check_failed()
     }
 
     /// Start a new segment. The old one is synced first, which is what lets
@@ -676,6 +792,7 @@ impl Wal {
     /// ([`Wal::prepare_segment`]) needs only its header then; otherwise the
     /// segment is created here, which takes two more syncs.
     fn rotate(&self, w: &mut Writer) -> Result<()> {
+        debug_assert!(w.placed.is_empty(), "what is placed is written first");
         self.sync_file(w.sync_file.as_ref())?;
         {
             let mut s = lock(&self.sync_state);
@@ -724,10 +841,21 @@ impl Wal {
             }
             s.syncing = true;
             drop(s);
+            // Only what is written can be synced: the records placed before
+            // `target` are written first (M7 design, step 1b).
             let (file, upto) = {
-                let w = lock(&self.writer);
-                (Arc::clone(&w.sync_file), w.next_lsn)
+                let mut w = lock(&self.writer);
+                while w.written_upto() < target && self.failure().is_none() {
+                    w = self.written.wait(w).unwrap_or_else(PoisonError::into_inner);
+                }
+                (Arc::clone(&w.sync_file), w.written_upto())
             };
+            if let Some(why) = self.failure() {
+                let mut s = lock(&self.sync_state);
+                s.syncing = false;
+                self.synced.notify_all();
+                return Err(Error::Io(io::Error::other(why)));
+            }
             self.sync_file(file.as_ref())?;
             s = lock(&self.sync_state);
             s.syncing = false;
@@ -739,7 +867,7 @@ impl Wal {
     fn sync_file(&self, file: &dyn VfsFile) -> Result<()> {
         let start = Instant::now();
         if let Err(e) = file.sync_data() {
-            return Err(self.mark_failed(&e));
+            return Err(self.mark_failed("WAL fsync", &e));
         }
         self.sync_times.since(start);
         self.syncs.fetch_add(1, Ordering::Relaxed);

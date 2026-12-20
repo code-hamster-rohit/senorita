@@ -922,8 +922,10 @@ impl Engine {
             if winner > self.visible_ts() {
                 match durability {
                     Durability::Group => self.publish(pending.0, pending.1)?,
-                    // Relaxed: visible without waiting for a sync.
+                    // Relaxed: visible without waiting for a sync, once its
+                    // record and those before it are written.
                     Durability::Relaxed => {
+                        self.store.wal().wait_written(pending.1)?;
                         self.visible_ts.fetch_max(pending.0, Ordering::AcqRel);
                     }
                 }
@@ -937,7 +939,8 @@ impl Engine {
         // Clocks are set back sometimes. The log's time never goes back.
         let time = (self.options.clock)().max(txn.pager().root(TIME_SLOT));
         txn.pager().set_root(TIME_SLOT, time);
-        let end = txn.append()?;
+        let record = txn.place()?;
+        let end = record.end();
         {
             let mut cache = lock(&self.directory_cache);
             for (tree, root) in created {
@@ -952,16 +955,18 @@ impl Engine {
         }
         self.last_ts.store(commit_ts, Ordering::Release);
         self.commits.fetch_add(1, Ordering::Relaxed);
+        drop(latch);
+        // Written without the latch (M7 design, step 1b): a write can wait
+        // behind a slow sync of the log, and nobody else should.
+        self.store.wal().write(record)?;
         match durability {
-            Durability::Group => {
-                drop(latch);
-                self.publish(commit_ts, end)?;
-            }
+            Durability::Group => self.publish(commit_ts, end)?,
             Durability::Relaxed => {
-                // Visible at once; the flusher makes it durable soon.
+                // Visible once it and every record before it are written; the
+                // flusher makes it durable soon.
+                self.store.wal().wait_written(end)?;
                 self.visible_ts.fetch_max(commit_ts, Ordering::AcqRel);
                 self.flusher.wanted();
-                drop(latch);
             }
         }
         self.checkpoint_backstop();
@@ -1212,14 +1217,30 @@ impl Engine {
         };
         // Then no page write waits for a sync of the log.
         self.store.wal().sync(begun.redo_lsn())?;
+        let pager = self.store.pager();
         let mut next = 0;
         while next < begun.pages() {
-            let _reader = self.next_reader();
-            let slice = Instant::now();
-            let end = (next + CHECKPOINT_SLICE_PAGES).min(begun.pages());
-            while next < end && slice.elapsed() < CHECKPOINT_SLICE_TIME {
-                self.store.pager().checkpoint_page(&begun, next)?;
-                next += 1;
+            // Copied under the shared latch, written after it (step 1b): a
+            // slow write holds up no commit, and no reader of the page.
+            let mut copies = Vec::with_capacity(CHECKPOINT_SLICE_PAGES);
+            {
+                let _reader = self.next_reader();
+                let slice = Instant::now();
+                let end = (next + CHECKPOINT_SLICE_PAGES).min(begun.pages());
+                while next < end && slice.elapsed() < CHECKPOINT_SLICE_TIME {
+                    copies.extend(pager.checkpoint_copy(&begun, next));
+                    next += 1;
+                }
+            }
+            let mut failed = None;
+            for copy in copies {
+                // Every copy is given back, even after a failure.
+                if let Err(e) = pager.checkpoint_write(copy) {
+                    failed.get_or_insert(e);
+                }
+            }
+            if let Some(e) = failed {
+                return Err(e);
             }
         }
         self.store.finish_checkpoint(&begun)

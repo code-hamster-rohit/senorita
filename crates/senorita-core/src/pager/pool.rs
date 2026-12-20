@@ -371,21 +371,44 @@ impl Pool {
             .collect()
     }
 
-    /// Write a frame's page to disk if it is dirty and was last changed before
-    /// `redo`: a checkpoint's page ([`super::Pager::checkpoint_page`]). One
-    /// changed since is skipped: the log has it whole from its first change
-    /// after `redo` on. Returns whether it wrote.
-    pub(crate) fn write_back_before(&self, disk: &Disk, index: usize, redo: Lsn) -> Result<bool> {
+    /// A checkpoint's copy of frame `index`'s page, if it is dirty and was
+    /// last changed before `redo`: its id and bytes. One changed since is
+    /// passed over: the log has it whole from its first change after `redo`.
+    /// The frame stays pinned, so that eviction cannot write a newer version
+    /// that the copy would then overwrite: give it back with
+    /// [`Pool::checkpoint_written`] (M7 design, step 1b).
+    pub(crate) fn checkpoint_copy(&self, index: usize, redo: Lsn) -> Option<(PageId, Box<[u8]>)> {
         let frame = &self.frames[index];
-        let mut data = frame.data.write().unwrap_or_else(PoisonError::into_inner);
+        {
+            let _st = lock(&self.state); // no eviction picks it meanwhile
+            if frame.page.load(Ordering::Acquire) == NO_PAGE {
+                return None;
+            }
+            frame.pins.fetch_add(1, Ordering::AcqRel);
+        }
+        let data = frame.data.read().unwrap_or_else(PoisonError::into_inner);
         let id = frame.page.load(Ordering::Acquire);
         if id == NO_PAGE || !frame.dirty.load(Ordering::Acquire) || page::lsn(&data) >= redo {
-            return Ok(false);
+            drop(data);
+            self.unpin(index);
+            return None;
         }
-        disk.write_page(id, &mut data)?;
-        frame.dirty.store(false, Ordering::Release);
-        self.counters.writes.fetch_add(1, Ordering::Relaxed);
-        Ok(true)
+        Some((id, data.clone()))
+    }
+
+    /// The copy of [`Pool::checkpoint_copy`] was written (`ok`): the page is
+    /// clean, unless it changed meanwhile. Its bytes are compared, since a
+    /// commit changes them before it sets the page's LSN. Unpins the frame.
+    pub(crate) fn checkpoint_written(&self, index: usize, id: PageId, copy: &[u8], ok: bool) {
+        let frame = &self.frames[index];
+        if ok {
+            let data = frame.data.write().unwrap_or_else(PoisonError::into_inner);
+            if frame.page.load(Ordering::Acquire) == id && data[..] == copy[..] {
+                frame.dirty.store(false, Ordering::Release);
+                self.counters.writes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.unpin(index);
     }
 
     /// Write a frame's page to disk if it is dirty.

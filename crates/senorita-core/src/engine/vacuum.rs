@@ -15,6 +15,7 @@ use super::{Engine, Holder, PATIENCE, TreeId, dir_key, lock, parse_root, tree_nu
 use crate::error::{Error, Result};
 use crate::mvcc::{self, Group, StoredVersion, Ts, Version, VersionedTree, garbage_from};
 use crate::pager::{PageId, SPACE_SLOT};
+use crate::wal::Pending;
 
 /// Versions examined before the deletions found so far are applied: a tree
 /// cannot change under its own iterator, so vacuum collects a chunk, applies
@@ -92,7 +93,11 @@ impl Engine {
         let budget = u64::try_from(budget.max(1)).unwrap_or(u64::MAX);
         let mut report = VacuumReport::default();
         loop {
-            let slice = self.vacuum_slice(budget.saturating_sub(report.examined).max(1))?;
+            let (slice, record) =
+                self.vacuum_slice(budget.saturating_sub(report.examined).max(1))?;
+            if let Some(record) = record {
+                self.store.wal().write(record)?; // without the latch (step 1b)
+            }
             report.add(&slice);
             // Not inside the slice: a checkpoint holds the latch alone only
             // to begin.
@@ -110,8 +115,9 @@ impl Engine {
 
     /// One slice of [`Engine::vacuum`]: one hold of the latch, one WAL
     /// transaction. It stops where a call stopped before slices, when its
-    /// budget ran out, so stopping is just as safe.
-    fn vacuum_slice(&self, budget: u64) -> Result<VacuumReport> {
+    /// budget ran out, so stopping is just as safe. Returns its log record,
+    /// placed: the caller writes it once the latch is free.
+    fn vacuum_slice(&self, budget: u64) -> Result<(VacuumReport, Option<Pending>)> {
         let _w = self.exclusive(Holder::Vacuum);
         let started = Instant::now();
         // `visible_ts` is read under the registry lock, like in `snapshot()`,
@@ -142,11 +148,12 @@ impl Engine {
         if work.report.abandoned > 0 {
             self.store.pager().set_root(SPACE_SLOT, 1);
         }
-        if self.store.pager().batch_len() == 0 {
+        let record = if self.store.pager().batch_len() == 0 {
             txn.rollback(); // nothing changed: no WAL record
+            None
         } else {
-            txn.append()?; // no sync: see above
-        }
+            Some(txn.place()?) // no sync: see above
+        };
         {
             let mut cache = lock(&self.directory_cache);
             for tree in &work.forgotten {
@@ -156,7 +163,7 @@ impl Engine {
         let mut report = work.report;
         report.finished = next.is_none();
         *cursor = next;
-        Ok(report)
+        Ok((report, record))
     }
 }
 

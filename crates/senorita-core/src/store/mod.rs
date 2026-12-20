@@ -27,7 +27,9 @@ use crate::pager::{
     CheckpointStart, Lsn, MetaState, PageId, Pager, PagerOptions, ROOT_SLOTS, Saved, delta, page,
 };
 use crate::vfs::Vfs;
-use crate::wal::{Hold, KIND_COMMIT, Record, Replay, Wal, WalLog, WalOptions, WalRecovery};
+use crate::wal::{
+    Hold, KIND_COMMIT, Pending, Record, Replay, Wal, WalLog, WalOptions, WalRecovery,
+};
 
 /// The same tests again, on encrypted files.
 #[cfg(test)]
@@ -316,6 +318,28 @@ impl WriteTxn<'_> {
             Ok(record) => {
                 pager.end_batch(Some(record.lsn));
                 Ok(record.end)
+            }
+            Err(e) => {
+                pager.end_batch(None);
+                Err(e)
+            }
+        }
+    }
+
+    /// [`WriteTxn::append`], but the record is only placed ([`Wal::place`]):
+    /// the caller writes it with [`Wal::write`] once it has let its own locks
+    /// go, so that a slow write holds up nobody else (M7 design, step 1b).
+    /// The changes stay from now on: if that write fails, the log refuses
+    /// all work until the store is opened again and recovered.
+    pub fn place(mut self) -> Result<Pending> {
+        self.done = true;
+        let pager = &self.store.pager;
+        let result =
+            encode_commit(pager).and_then(|payload| self.store.wal.place(KIND_COMMIT, &payload));
+        match result {
+            Ok(pending) => {
+                pager.end_batch(Some(pending.lsn()));
+                Ok(pending)
             }
             Err(e) => {
                 pager.end_batch(None);
