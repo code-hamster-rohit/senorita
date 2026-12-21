@@ -17,6 +17,10 @@ settings.register_profile("default", deadline=None)
 settings.register_profile(
     "ci", deadline=None, max_examples=500, suppress_health_check=[HealthCheck.too_slow]
 )
+#: The long fuzzing run of tests/test_fuzz.py (M7 design, step 6).
+settings.register_profile(
+    "fuzz", deadline=None, max_examples=100_000, suppress_health_check=[HealthCheck.too_slow]
+)
 settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
 
 #: Small on-disk settings, so tests create clusters quickly.

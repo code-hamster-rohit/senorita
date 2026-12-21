@@ -551,10 +551,13 @@ impl Pager {
         lock(&self.failed).clone()
     }
 
+    /// Page ids come from the file itself (a child, a chain, a root, the free
+    /// list, the log) or from allocation, never from a user, so one that is
+    /// not a data page means that what named it is damaged (M7 design, step 6).
     fn check_id(&self, id: PageId) -> Result<()> {
         let count = self.page_count();
         if id < FIRST_DATA_PAGE || id >= count {
-            return Err(Error::InvalidArgument(format!(
+            return Err(Error::Corruption(format!(
                 "page {id} is not a data page (valid: {FIRST_DATA_PAGE}..{count})"
             )));
         }
@@ -1058,8 +1061,8 @@ impl Pager {
         for _ in 0..count {
             let next = {
                 let page = self.read(id).map_err(|e| match e {
-                    Error::InvalidArgument(_) => {
-                        Error::Corruption(format!("the free list points at page {id}"))
+                    Error::Corruption(why) => {
+                        Error::Corruption(format!("the free list points at page {id}: {why}"))
                     }
                     e => e,
                 })?;
@@ -1205,6 +1208,7 @@ impl Pager {
             )));
         }
         self.check_id(id)?;
+        check_replayed(image, id, lsn)?;
         let frame = self.pool.pin(&self.disk, id, Load::Fresh)?;
         let f = self.pool.frame(frame);
         {
@@ -1233,13 +1237,19 @@ impl Pager {
                     "the WAL record at LSN {lsn} changes page {id}, but not the version of it \
                      that the change was made to"
                 )))
-            } else if delta::patch(&mut data, runs).is_none() {
-                Err(Error::Corruption(format!(
-                    "damaged change of page {id} in the WAL record at LSN {lsn}"
-                )))
             } else {
-                page::set_lsn(&mut data, lsn);
-                Ok(())
+                // On a copy: a change that is refused leaves the page as it was.
+                let mut patched = data.to_vec();
+                if delta::patch(&mut patched, runs).is_none() {
+                    Err(Error::Corruption(format!(
+                        "damaged change of page {id} in the WAL record at LSN {lsn}"
+                    )))
+                } else {
+                    check_replayed(&patched, id, lsn).map(|()| {
+                        data.copy_from_slice(&patched);
+                        page::set_lsn(&mut data, lsn);
+                    })
+                }
             }
         };
         if result.is_ok() {
@@ -1248,6 +1258,18 @@ impl Pager {
         self.pool.unpin(frame);
         result
     }
+}
+
+/// A page that recovery made from a WAL record, checked as a page read from
+/// the disk is: the buffer pool does not check it again, and a reader takes
+/// its type as known (M7 design, step 6).
+fn check_replayed(page: &[u8], id: PageId, lsn: Lsn) -> Result<()> {
+    page::check_identity(page, id).map_err(|e| match e {
+        Error::Corruption(why) => {
+            Error::Corruption(format!("{why}, in the WAL record at LSN {lsn}"))
+        }
+        other => other,
+    })
 }
 
 fn body_of(buf: &[u8]) -> &[u8] {

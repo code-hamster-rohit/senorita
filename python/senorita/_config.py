@@ -54,7 +54,9 @@ KEY_PROVIDERS = ("keyring", "passphrase", "env")
 _NAIVE_POLICIES = ("reject", "utc")
 _MAX_DEPTH_CAP = 500  # keeps recursive encoders well inside Python's recursion limit
 
-_SIZE_RE = re.compile(r"\s*(\d+)\s*([KMGT]i?B|B)?\s*", re.IGNORECASE)
+# At most 30 digits: no size has more, and Python refuses to read an int of
+# thousands of them with a ValueError (M7 design, step 6).
+_SIZE_RE = re.compile(r"\s*(\d{1,30})\s*([KMGT]i?B|B)?\s*", re.IGNORECASE)
 _UNITS = {
     "b": 1,
     "kb": 10**3,
@@ -111,7 +113,7 @@ def _parse_int(value: Any) -> int:
         raise ConfigurationError(f"expected an integer, got {value!r}")
     try:
         return int(value)
-    except TypeError, ValueError:
+    except TypeError, ValueError, OverflowError:  # OverflowError: inf (M7 design, step 6)
         raise ConfigurationError(f"expected an integer, got {value!r}") from None
 
 
@@ -346,6 +348,9 @@ def _from_toml(path: Path) -> dict[str, Any]:
         raise ConfigurationError(f"cannot read {path}: {exc}") from exc
     except tomllib.TOMLDecodeError as exc:
         raise ConfigurationError(f"invalid TOML in {path}: {exc}") from exc
+    # Not UTF-8 (a ValueError), or nested too deeply for the parser (M7 design, step 6).
+    except (ValueError, RecursionError) as exc:
+        raise ConfigurationError(f"invalid TOML in {path}: {type(exc).__name__}") from exc
     values: dict[str, Any] = {}
     for section, table in data.items():
         if not isinstance(table, dict):

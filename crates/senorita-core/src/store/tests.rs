@@ -504,6 +504,74 @@ fn a_change_made_to_another_version_of_a_page_is_corruption() {
     assert_eq!(page::lsn(&patched), 999);
 }
 
+/// A page that replay makes is checked as a page read from the disk: a reader
+/// of the pool takes its type as known (M7 design, step 6, finding 1).
+#[test]
+fn a_replayed_page_of_an_unknown_type_or_of_another_page_is_corruption() {
+    let vfs = MemVfs::new();
+    let store = with_tree(&vfs);
+    let pager = store.pager();
+    let id = pager.root(0);
+    let good = pager.read(id).unwrap().bytes().to_vec();
+    let mut unknown_type = good.clone();
+    unknown_type[4] = 99;
+    let mut other_page = good.clone();
+    other_page[8..16].copy_from_slice(&(id + 1).to_le_bytes());
+    for image in [&unknown_type, &other_page] {
+        let err = pager.restore_page(id, image, 999).unwrap_err();
+        assert!(
+            matches!(&err, Error::Corruption(m) if m.contains("LSN 999")),
+            "{err:?}"
+        );
+        assert_eq!(pager.read(id).unwrap().bytes(), &good[..], "the page stays");
+    }
+    // A delta that makes the page one of an unknown type: the same.
+    let mut runs = 4u32.to_le_bytes().to_vec();
+    runs.extend_from_slice(&1u32.to_le_bytes());
+    runs.push(99);
+    let err = pager
+        .patch_page(id, delta::base_crc(&good), &runs, 999)
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Corruption(m) if m.contains("LSN 999")),
+        "{err:?}"
+    );
+    assert_eq!(pager.read(id).unwrap().bytes(), &good[..], "the page stays");
+}
+
+/// The same through recovery: a log changed on purpose, its checksums written
+/// again, with the image of a page of an unknown type. Opening reports damage;
+/// before the fix, the next read of the page panicked.
+#[test]
+fn recovery_refuses_a_page_image_of_an_unknown_type() {
+    let vfs = MemVfs::new();
+    let store = with_tree(&vfs);
+    let id = store.pager().root(0);
+    let mut image = store.pager().read(id).unwrap().bytes().to_vec();
+    image[4] = 99;
+    let meta = store.pager().meta_state();
+    let mut payload = vec![COMMIT_FORMAT];
+    for value in [meta.page_count, meta.free_head, meta.free_count]
+        .into_iter()
+        .chain(meta.roots)
+    {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    payload.extend_from_slice(&id.to_le_bytes());
+    payload.push(PAGE_WHOLE);
+    let packed = compress_zeros(&image).unwrap();
+    payload.extend_from_slice(&u32::try_from(packed.len()).unwrap().to_le_bytes());
+    payload.extend_from_slice(&packed);
+    store.wal().commit(KIND_COMMIT, &payload).unwrap();
+    drop(store);
+    let err = Store::open(vfs_arc(&vfs), dir(), options(), ring()).unwrap_err();
+    assert!(
+        matches!(&err, Error::Corruption(m) if m.contains("unknown page type 99")),
+        "{err:?}"
+    );
+}
+
 #[test]
 fn records_of_the_first_format_are_still_read() {
     let image: Vec<u8> = (0..4096u32).map(|i| (i % 7) as u8).collect();

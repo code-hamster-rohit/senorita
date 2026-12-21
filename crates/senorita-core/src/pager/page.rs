@@ -170,7 +170,9 @@ pub(crate) fn check_crc(buf: &[u8], id: PageId) -> Result<()> {
     Ok(())
 }
 
-fn check_identity(buf: &[u8], id: PageId) -> Result<()> {
+/// The page holds page `id`, and its type is one this build knows: what every
+/// read from the disk checks, and recovery checks of the pages it makes.
+pub(crate) fn check_identity(buf: &[u8], id: PageId) -> Result<()> {
     let found = read_u64(buf, 8);
     if found != id {
         return Err(Error::Corruption(format!(

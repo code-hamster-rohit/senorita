@@ -150,7 +150,8 @@ def _read(path: Path) -> BackupInfo:
     except FileNotFoundError:
         what = "is not complete" if (path / INCOMPLETE).exists() else "is not a backup"
         raise ConfigurationError(f"{path} {what}: it has no {MANIFEST}") from None
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+    # RecursionError: JSON nested too deeply for the parser (M7 design, step 6).
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         raise CorruptionError(f"the manifest of the backup in {path} is damaged") from exc
 
 

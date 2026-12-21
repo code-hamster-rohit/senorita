@@ -354,11 +354,18 @@ fn reused_page_comes_back_zeroed() {
 
 #[test]
 fn meta_pages_and_unallocated_pages_are_off_limits() {
-    let pager = Pager::create(&MemVfs::new(), db(), opts(8)).unwrap();
+    let pager = Arc::new(Pager::create(&MemVfs::new(), db(), opts(8)).unwrap());
+    // Page ids come from the file, never from a user: one that is not a data
+    // page is damage in what named it (M7 design, step 6, finding 2).
     for id in [0, 1, 2, 99] {
         assert!(matches!(
             pager.read(id).err().unwrap(),
-            Error::InvalidArgument(_)
+            Error::Corruption(m) if m.contains("not a data page")
+        ));
+        // As when a tree's root or child is one.
+        assert!(matches!(
+            crate::btree::BTree::open(Arc::clone(&pager), id).unwrap_err(),
+            Error::Corruption(_)
         ));
     }
 }

@@ -74,6 +74,42 @@ jobs:
           EOF
           python -m pip_audit --requirement tools.txt
 
+  # Every fuzz target is linted, built, and replays its corpus, so that a bug
+  # that fuzzing found stays fixed (fuzz/README.md).
+  fuzz:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_FUZZ_VERSION: 0.13.2
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      # The extension, which the record target imports to compare with.
+      - run: python -m pip install -e .
+      - run: cargo install cargo-fuzz --version $env:CARGO_FUZZ_VERSION --locked
+      - name: Lint the fuzz crate
+        working-directory: fuzz
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+      - name: Build every target and replay its corpus
+        shell: bash
+        run: |
+          cargo fuzz build -s none --fuzz-dir fuzz
+          for target in $(cargo fuzz list --fuzz-dir fuzz); do
+            echo "::group::$target"
+            cargo fuzz run -s none --fuzz-dir fuzz "$target" "fuzz/corpus/$target" -- -runs=0
+            echo "::endgroup::"
+          done
+
   lint:
     runs-on: windows-latest
     timeout-minutes: 30
