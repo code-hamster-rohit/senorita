@@ -526,3 +526,46 @@ fn records_of_the_first_format_are_still_read() {
     assert_eq!(pages, vec![(5, PageChange::Whole(packed.clone()))]);
     assert_eq!(unpack_image(&packed, 4096, 77).unwrap(), image);
 }
+
+#[test]
+fn a_commit_record_ends_with_its_last_page() {
+    let mut payload = vec![COMMIT_FORMAT];
+    for value in [10u64, 0, 0].into_iter().chain([0; ROOT_SLOTS]) {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    payload.extend_from_slice(&5u64.to_le_bytes());
+    payload.push(PAGE_DELTA);
+    payload.extend_from_slice(&0xABCDu32.to_le_bytes()); // the base's checksum
+    let runs: Vec<u8> = [
+        &100u32.to_le_bytes()[..],
+        &2u32.to_le_bytes()[..],
+        &[7u8, 8][..],
+    ]
+    .concat();
+    payload.extend_from_slice(&u32::try_from(runs.len()).unwrap().to_le_bytes());
+    payload.extend_from_slice(&runs);
+    let record = |payload: Vec<u8>| Record {
+        lsn: 77,
+        kind: KIND_COMMIT,
+        payload,
+    };
+    let (_, pages) = split_commit(&record(payload.clone())).unwrap();
+    assert_eq!(
+        pages,
+        vec![(
+            5,
+            PageChange::Delta {
+                base_crc: 0xABCD,
+                runs
+            }
+        )]
+    );
+    for extra in [&[0u8][..], &[1u8, 2, 3][..]] {
+        let longer = [&payload[..], extra].concat();
+        match split_commit(&record(longer)) {
+            Err(Error::Corruption(why)) => assert!(why.contains("after its last page"), "{why}"),
+            other => panic!("trailing bytes were taken: {other:?}"),
+        }
+    }
+}

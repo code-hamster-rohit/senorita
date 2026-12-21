@@ -32,10 +32,13 @@ use crate::wal::copy_log;
 pub const MANIFEST: &str = "BACKUP.json";
 /// Marks a backup that is not complete.
 pub const INCOMPLETE: &str = "BACKUP.incomplete";
-/// The pages of an incremental backup: [`PAGES_MAGIC`], the page size (u32),
-/// then for each page its id (u64) and its bytes as they are on the disk.
+/// The pages of an incremental backup: [`PAGES_MAGIC`], a version byte
+/// ([`PAGES_VERSION`]), two zero bytes and the page size (u32); then for each
+/// page its id (u64) and its bytes as they are on the disk: the two meta
+/// pages, then the data pages in ascending order.
 pub(crate) const PAGES_FILE: &str = "pages.sdb";
-pub(crate) const PAGES_MAGIC: &[u8; 12] = b"SNRTPAGES\x01\0\0";
+pub(crate) const PAGES_MAGIC: &[u8; 9] = b"SNRTPAGES";
+pub(crate) const PAGES_VERSION: u8 = 1;
 pub(crate) const PAGES_HEADER: usize = 16;
 
 /// Bytes written at a time.
@@ -201,6 +204,7 @@ impl Engine {
         if since.is_some() {
             let size = u32::try_from(pager.page_size()).expect("page sizes are small");
             out.write(PAGES_MAGIC)?;
+            out.write(&[PAGES_VERSION, 0, 0])?;
             out.write(&size.to_le_bytes())?;
         }
         let mut put = |id: PageId, page: &[u8]| {

@@ -7,9 +7,12 @@ Keys (tuple encodings, so they sort like tuples)::
 
     ("db", <db>)              -> {"name", "created"}
     ("coll", <db>, <coll>)    -> {"name", "tree", "created", "options", "indexes"}
+    ("meta", "format")        -> {"version"}: how the cluster is laid out
     ("meta", "next_tree")     -> {"value"}
     ("meta", "backup")        -> {"time", "history", "to", "ids"}: the last backup
     ("migration", <db>, <n>)  -> {"version", "name", "applied"}
+
+All of it is specified in ``docs/format.md``.
 """
 
 from __future__ import annotations
@@ -20,11 +23,18 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..codec import decode_record, encode_record
+from ..errors import CorruptionError, IncompatibleFormatError
 from ..keys import tuple_key
 from ..storage import Snapshot, TreeId, WriteBatch
 from ._indexes import IndexSpec, specs_of
 
 CATALOG_TREE: TreeId = 0
+#: The version of what Senorita lays out in the engine's trees: the key
+#: encoding, the trees of a collection and the catalog's records (M7 design,
+#: step 3). A cluster without the record is of version 1.
+LAYOUT_VERSION = 1
+#: Encoded as in version 1 in every later version, so that any build finds it.
+_FORMAT_KEY = tuple_key("meta", "format")
 _NEXT_TREE_KEY = tuple_key("meta", "next_tree")
 _BACKUP_KEY = tuple_key("meta", "backup")
 _BACKUPS_KEPT = 100
@@ -176,9 +186,27 @@ def put_backup(
 def allocate_tree(view: Snapshot, batch: WriteBatch) -> TreeId:
     """Reserve a new tree id. Call at most once per batch (ids are never reused)."""
     raw = view.get(CATALOG_TREE, _NEXT_TREE_KEY)
+    if raw is None:  # the cluster's first tree: say how its trees are laid out
+        batch.put(CATALOG_TREE, _FORMAT_KEY, _encode({"version": LAYOUT_VERSION}))
     tree = 1 if raw is None else int(decode_record(raw)["value"])
     batch.put(CATALOG_TREE, _NEXT_TREE_KEY, _encode({"value": tree + 1}))
     return tree
+
+
+def check_layout(view: Snapshot) -> None:
+    """Raise ``IncompatibleFormatError`` if a newer Senorita laid this cluster
+    out, before anything reads or writes it."""
+    raw = view.get(CATALOG_TREE, _FORMAT_KEY)
+    if raw is None:
+        return  # version 1, from before the record existed
+    version = decode_record(raw).get("version")
+    if type(version) is not int or version < 1:
+        raise CorruptionError(f"the catalog's format record is damaged: version {version!r}")
+    if version > LAYOUT_VERSION:
+        raise IncompatibleFormatError(
+            f"written by a newer Senorita (layout version {version}; this build reads up to "
+            f"{LAYOUT_VERSION})"
+        )
 
 
 def new_collection_meta(tree: TreeId) -> dict[str, Any]:

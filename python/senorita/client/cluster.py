@@ -264,6 +264,7 @@ class Cluster:
         self._commits = 0  # commits since the cluster opened (approximate)
         self._backing_up = threading.Lock()
         try:
+            self._check_layout()  # before anything writes
             self._drop_unfinished_indexes()
             self._health.look()
             self._maintenance = Maintenance(self)
@@ -599,6 +600,11 @@ class Cluster:
         return f"<Cluster engine={self._engine.name} {state}>"
 
     # --- internals used by Database, Collection and Cursor ------------------------
+
+    def _check_layout(self) -> None:
+        """Refuse a cluster that a newer Senorita laid out (M7 design, step 3)."""
+        with self._snapshot() as view:
+            _catalog.check_layout(view)
 
     def _drop_unfinished_indexes(self) -> None:
         """Remove indexes whose build was interrupted (crash or kill)."""

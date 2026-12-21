@@ -268,6 +268,69 @@ fn an_incremental_backup_has_only_what_changed() {
 }
 
 #[test]
+fn a_damaged_or_newer_pages_file_is_refused() {
+    use super::backup::{PAGES_FILE, PAGES_HEADER};
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, None);
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(6);
+    for _ in 0..100 {
+        churn(&engine, &mut rng, &history);
+    }
+    let full = engine.backup(Path::new("full"), None, None).unwrap();
+    for _ in 0..20 {
+        churn(&engine, &mut rng, &history);
+    }
+    let next = engine
+        .backup(Path::new("next"), Some(full.from), None)
+        .unwrap();
+    engine.close().unwrap();
+    let chain = [("full", &full), ("next", &next)];
+    restored(&vfs, "good", &chain, None, None, None).unwrap();
+
+    let path = Path::new("next").join(PAGES_FILE);
+    let good = read_file(&vfs, &path).unwrap();
+    let entry = 8 + PS;
+    let id_at = |n: usize| PAGES_HEADER + n * entry;
+    let entries = (good.len() - PAGES_HEADER) / entry;
+    assert!(entries >= 3, "two meta pages and a changed one");
+    let id_of = |n: usize| u64::from_le_bytes(good[id_at(n)..id_at(n) + 8].try_into().unwrap());
+    let with_id = |n: usize, id: u64| {
+        let mut bytes = good.clone();
+        bytes[id_at(n)..id_at(n) + 8].copy_from_slice(&id.to_le_bytes());
+        bytes
+    };
+    let mut newer = good.clone();
+    newer[9] = 2;
+    let mut no_size = good.clone();
+    no_size[12..16].copy_from_slice(&1000u32.to_le_bytes());
+    let cases = [
+        ("newer", newer),
+        ("no size", no_size),
+        ("meta pages swapped", with_id(0, 1)),
+        ("a data page first", with_id(0, 5)),
+        ("a page twice", with_id(entries - 1, id_of(entries - 2))),
+        // Its offset does not fit in 64 bits.
+        ("far away", with_id(entries - 1, u64::MAX / 2)),
+        ("cut short", good[..id_at(1) + 100].to_vec()),
+        ("no meta pages", good[..PAGES_HEADER].to_vec()),
+    ];
+    for (what, bytes) in cases {
+        crate::vfs::write_file_atomic(&vfs, &path, &bytes).unwrap();
+        let target = format!("bad {what}");
+        match restored(&vfs, &target, &chain, None, None, None) {
+            Err(Error::Format(why)) if what == "newer" => {
+                assert!(why.contains("newer Senorita"), "{why}");
+            }
+            Err(Error::Corruption(why)) if what != "newer" => {
+                assert!(why.contains("pages.sdb is damaged"), "{what}: {why}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn every_moment_after_a_backup_can_be_restored() {
     for key in both() {
         let vfs = MemVfs::new();

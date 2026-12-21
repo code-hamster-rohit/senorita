@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::crypto::{KEY_BACKUP, KEY_FILE, KeyRing};
-use crate::engine::backup::{PAGES_FILE, PAGES_HEADER, PAGES_MAGIC};
+use crate::engine::backup::{PAGES_FILE, PAGES_HEADER, PAGES_MAGIC, PAGES_VERSION};
 use crate::engine::{EngineOptions, KeyOptions, TIME_SLOT, TIMESTAMP_SLOT, Ts, give_name, keys};
 use crate::error::{Error, Result};
-use crate::pager::Lsn;
+use crate::pager::{Lsn, PageId, page};
 use crate::store::{DATA_FILE, NEW_DATA_FILE, Store, WAL_DIR};
 use crate::vfs::{OpenMode, Vfs, VfsFile};
 
@@ -68,26 +68,54 @@ fn copy_file(vfs: &dyn Vfs, from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Put the pages of an incremental backup where they belong.
+/// Put the pages of an incremental backup where they belong
+/// ([`PAGES_FILE`] says how they are stored).
 fn apply_pages(vfs: &dyn Vfs, from: &Path, data: &dyn VfsFile) -> Result<()> {
-    let damaged = || Error::Corruption(format!("{} is damaged", from.display()));
+    let damaged = |what: &str| Error::Corruption(format!("{} is damaged: {what}", from.display()));
     let file = vfs.open(from, OpenMode::Open)?;
     let size = file.size()?;
     let mut head = [0; PAGES_HEADER];
-    file.read_exact_at(&mut head, 0).map_err(|_| damaged())?;
-    let (magic, page_size) = head.split_at(PAGES_MAGIC.len());
-    let page_size = u32::from_le_bytes(page_size.try_into().expect("4 bytes")) as usize;
-    if magic != PAGES_MAGIC || !(512..=1 << 20).contains(&page_size) {
-        return Err(damaged());
+    file.read_exact_at(&mut head, 0)
+        .map_err(|_| damaged("it is too short"))?;
+    if head[..PAGES_MAGIC.len()] != *PAGES_MAGIC {
+        return Err(damaged("it does not start like a pages file"));
     }
+    let version = head[PAGES_MAGIC.len()];
+    if version > PAGES_VERSION {
+        return Err(Error::Format(format!(
+            "{} was written by a newer Senorita (version {version}; this build reads version \
+             {PAGES_VERSION})",
+            from.display()
+        )));
+    }
+    if version != PAGES_VERSION || head[10..12] != [0, 0] {
+        return Err(damaged("its header is not one this build wrote"));
+    }
+    let page_size = u32::from_le_bytes(head[12..16].try_into().expect("4 bytes")) as usize;
+    page::validate_page_size(page_size).map_err(|_| damaged("its page size is not valid"))?;
     let mut entry = vec![0; 8 + page_size];
     let mut at = PAGES_HEADER as u64;
+    // The two meta pages come first, then the data pages in ascending order.
+    let mut previous: Option<PageId> = None;
     while at < size {
-        file.read_exact_at(&mut entry, at).map_err(|_| damaged())?;
+        file.read_exact_at(&mut entry, at)
+            .map_err(|_| damaged("its last page is cut short"))?;
         let (id, page) = entry.split_at(8);
         let id = u64::from_le_bytes(id.try_into().expect("8 bytes"));
-        data.write_all_at(page, id * page_size as u64)?;
+        let in_order = match previous {
+            None => id == 0,
+            Some(last) => id == last + 1 || (last >= 1 && id > last),
+        };
+        let offset = id
+            .checked_mul(page_size as u64)
+            .filter(|_| in_order)
+            .ok_or_else(|| damaged(&format!("page {id} is out of place")))?;
+        data.write_all_at(page, offset)?;
+        previous = Some(id);
         at += entry.len() as u64;
+    }
+    if previous.is_none_or(|last| last < 1) {
+        return Err(damaged("its meta pages are missing"));
     }
     Ok(())
 }

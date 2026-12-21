@@ -30,6 +30,7 @@ from senorita import (
     Encryption,
     EncryptionKeyError,
     F,
+    IncompatibleFormatError,
     InvalidOperation,
     ValidationError,
     list_backups,
@@ -418,10 +419,14 @@ def test_a_damaged_manifest_does_not_get_in_the_way_of_others(
         (folder / "1" / "BACKUP.json").write_text("{}", encoding="utf-8")
         (folder / "2" / "BACKUP.json").write_text('{"format": 99}', encoding="utf-8")
         assert list_backups(folder) == infos[:1]
-        assert "is damaged" in caplog.text and "has format 99" in caplog.text
+        assert "is damaged" in caplog.text and "newer Senorita (backup format 99;" in caplog.text
         assert cluster.backup(folder / "4", incremental=True).base == infos[0].id
     with pytest.raises(CorruptionError, match="is damaged"):
         restore(folder / "1", tmp_path / "r")
+    with pytest.raises(
+        IncompatibleFormatError, match=r"backup format 99; this build reads format 1"
+    ):
+        restore(folder / "2", tmp_path / "r")
 
 
 def test_targets_that_are_refused(tmp_path: Path) -> None:

@@ -388,7 +388,7 @@ impl Drop for WriteTxn<'_> {
 // --- commit record --------------------------------------------------------------------
 //
 // u8 format | u64 page_count | u64 free_head | u64 free_count | 8 x u64 roots
-// | u32 page count n | n x page
+// | u32 page count n | n x page      (nothing after the last page)
 //
 // format 2 page: u64 page id | u8 PAGE_WHOLE | u32 length | zero-run packed page
 //                u64 page id | u8 PAGE_DELTA | u32 base crc | u32 length | runs
@@ -577,6 +577,13 @@ fn split_commit(record: &Record) -> Result<(MetaState, Vec<(PageId, PageChange)>
             }
         };
         pages.push((id, change));
+    }
+    if r.pos != r.data.len() {
+        return Err(Error::Corruption(format!(
+            "the WAL commit record at LSN {} goes on for {} bytes after its last page",
+            record.lsn,
+            r.data.len() - r.pos
+        )));
     }
     Ok((
         MetaState {

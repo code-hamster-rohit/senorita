@@ -13,7 +13,9 @@
 //!
 //! leaf cell:      u16 key_len | u8 flags | u32 value_len | key | value
 //!                 (flags bit 0: value is an overflow chain; then the value
-//!                  field is the u64 id of its first page)
+//!                  field is the u64 id of its first page, and value_len the
+//!                  length of the whole value. No other bit is defined: a
+//!                  reader refuses a cell with one.)
 //! internal cell:  u16 key_len | u64 child | key
 //! ```
 //! An internal cell `(key, child)` means: `child` holds the keys `< key`
@@ -226,6 +228,18 @@ impl<'a> Cells<'a> {
         Ok(at)
     }
 
+    /// Whether a leaf cell with these flags keeps its value in an overflow
+    /// chain. No other flag is defined: a cell with one is damaged.
+    fn overflow(&self, flags: u8) -> Result<bool> {
+        if flags & !FLAG_OVERFLOW != 0 {
+            return Err(corrupt(
+                self.id,
+                &format!("leaf cell with unknown flags {flags:#04x}"),
+            ));
+        }
+        Ok(flags == FLAG_OVERFLOW)
+    }
+
     /// Key of leaf cell `i`.
     pub(crate) fn leaf_key(&self, i: usize) -> Result<&'a [u8]> {
         let at = self.cell(i)?;
@@ -238,11 +252,11 @@ impl<'a> Cells<'a> {
         let at = self.cell(i)?;
         let head = self.slice(at, LEAF_CELL_FIXED)?;
         let key_len = read_u16(head, 0);
-        let flags = head[2];
+        let overflow = self.overflow(head[2])?;
         let value_len = u32::from_le_bytes([head[3], head[4], head[5], head[6]]);
         let key = self.slice(at + LEAF_CELL_FIXED, key_len)?.to_vec();
         let value_at = at + LEAF_CELL_FIXED + key_len;
-        let value = if flags & FLAG_OVERFLOW == 0 {
+        let value = if !overflow {
             Value::Inline(self.slice(value_at, value_len as usize)?.to_vec())
         } else {
             Value::Overflow {
@@ -302,7 +316,7 @@ impl<'a> Cells<'a> {
         let at = self.cell(i)?;
         let head = self.slice(at, LEAF_CELL_FIXED)?;
         let key_len = read_u16(head, 0);
-        let overflow = head[2] & FLAG_OVERFLOW != 0;
+        let overflow = self.overflow(head[2])?;
         let value_len = if overflow {
             8
         } else {
@@ -670,5 +684,28 @@ mod tests {
             Err(Error::Corruption(_))
         ));
         assert_eq!(body, before);
+    }
+
+    #[test]
+    fn a_cell_with_an_unknown_flag_is_refused() {
+        for flags in [0x02, 0x80, FLAG_OVERFLOW | 0x04] {
+            let mut body = leaf_body(&entries(4));
+            let at = Cells::new(&body, ID).unwrap().cell(2).unwrap();
+            body[at + 2] = flags;
+            let refused = |result: Result<()>| matches!(result, Err(Error::Corruption(_)));
+            assert!(refused(
+                Node::decode(PageType::BTreeLeaf, &body, ID).map(|_| ())
+            ));
+            {
+                let cells = Cells::new(&body, ID).unwrap();
+                assert!(refused(cells.leaf_entry(2).map(|_| ())));
+                assert!(refused(cells.leaf_cell(2).map(|_| ())));
+                assert!(refused(cells.packed_size(PageType::BTreeLeaf).map(|_| ())));
+                assert!(cells.leaf_entry(1).is_ok(), "the other cells still read");
+            }
+            let before = body.clone();
+            assert!(refused(remove_leaf_cell(&mut body, 2, ID).map(|_| ())));
+            assert_eq!(body, before, "nothing is changed");
+        }
     }
 }

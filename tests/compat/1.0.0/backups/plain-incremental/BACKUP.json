@@ -1,0 +1,26 @@
+{
+  "format": 1,
+  "id": "8a37a15c-bab3-4b5c-b9c3-44f850a28098",
+  "kind": "incremental",
+  "created": "2026-12-21T11:10:00.237904+00:00",
+  "base": "1c132fbd-a0ae-489f-9223-772df0b28ddf",
+  "history": "dbe3c567cb38716170d16726e0101a30",
+  "from": 286191,
+  "to": 286191,
+  "page_size": 4096,
+  "page_count": 67,
+  "pages": 53,
+  "last_ts": 57,
+  "last_time": 1797851400216743,
+  "encrypted": false,
+  "files": {
+    "pages.sdb": {
+      "size": 225736,
+      "sha256": "1fde54738ee00462d1b7918dfbe48738dd9a21c87ab5b67aeda1e21379e3b165"
+    },
+    "senorita.toml": {
+      "size": 138,
+      "sha256": "63ebb42a37a36936071cd70699d750e6640c284fbeef2538ce0f2dee1d67301a"
+    }
+  }
+}

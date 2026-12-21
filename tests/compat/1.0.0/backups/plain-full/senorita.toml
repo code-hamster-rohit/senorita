@@ -1,0 +1,9 @@
+[storage]
+page_size = "4KiB"
+
+[durability]
+wal_segment_size = "64KiB"
+checkpoint_interval = "1d"
+
+[limits]
+query_timeout = "60s"

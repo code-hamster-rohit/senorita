@@ -39,6 +39,7 @@ from ..config import Config, parse_duration
 from ..errors import (
     ConfigurationError,
     CorruptionError,
+    IncompatibleFormatError,
     InvalidOperation,
     SenoritaError,
     ValidationError,
@@ -92,6 +93,8 @@ class BackupInfo:
     log_from: int
     log_to: int
     files: dict[str, dict[str, Any]]
+    #: The cluster's page size, in bytes.
+    page_size: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,8 +124,10 @@ def _read(path: Path) -> BackupInfo:
         data = json.loads((path / MANIFEST).read_text(encoding="utf-8"))
         version = data["format"]
         if version != _FORMAT:
-            raise ConfigurationError(
-                f"the backup in {path} has format {version}; this version reads {_FORMAT}"
+            age = "a newer" if type(version) is int and version > _FORMAT else "another"
+            raise IncompatibleFormatError(
+                f"the backup in {path} was made by {age} Senorita (backup format {version!r}; "
+                f"this build reads format {_FORMAT})"
             )
         files = data["files"]
         return BackupInfo(
@@ -139,6 +144,7 @@ def _read(path: Path) -> BackupInfo:
             log_from=data["from"],
             log_to=data["to"],
             files=files,
+            page_size=data["page_size"],
         )
     except FileNotFoundError:
         what = "is not complete" if (path / INCOMPLETE).exists() else "is not a backup"
@@ -175,6 +181,11 @@ def _chain(backup: BackupInfo) -> list[BackupInfo]:
             raise ConfigurationError(
                 f"the backup in {chain[0].path} builds on one that is missing from "
                 f"{backup.path.parent}"
+            )
+        if (base.history, base.page_size) != (chain[0].history, chain[0].page_size):
+            raise CorruptionError(
+                f"the manifest of the backup in {chain[0].path} or of {base.path}, which it "
+                "builds on, is damaged: they name different clusters or page sizes"
             )
         chain.insert(0, base)
     return chain

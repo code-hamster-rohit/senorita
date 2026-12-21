@@ -1,9 +1,10 @@
 """Record codec, format version 1 (readme section 8.3).
 
 A compact, tagged binary format. It never uses pickle or eval, so decoding
-untrusted bytes cannot run code. Version 2 (with a field index for partial
-decoding) moves to the Rust core; the leading version byte makes that
-migration possible.
+untrusted bytes cannot run code. Version 1 is the record format of 1.0: the
+Rust codec (``crates/senorita-python/src/codec.rs``) writes the same bytes,
+and this module is its reference. The leading version byte lets a later
+format exist beside it; ``docs/format.md`` specifies this one.
 
 Layout: ``[u8 format_version][value]`` where the top-level value is a dict.
 """
