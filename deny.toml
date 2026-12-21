@@ -1,0 +1,47 @@
+# The policy for `cargo deny check`, which CI's audit job runs (M7 design,
+# step 5): security advisories, licenses, banned crates and sources.
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# Senorita builds for Windows only (readme, "Supported platforms"), so a crate
+# that only another platform uses is not checked.
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+
+[advisories]
+# Every advisory of the RustSec database (the one cargo-audit reads) fails the
+# check, for any crate in the graph: a vulnerability, unsound code, an
+# unmaintained crate; and so does a yanked crate. An advisory that does not
+# apply is ignored here, with the reason.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# The licenses of the dependencies, all permissive and compatible with
+# Apache-2.0, Senorita's own. A new one needs a look before it is added.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "Unicode-3.0",
+]
+
+[licenses.private]
+# Senorita's own crates are not published to crates.io (publish = false).
+ignore = true
+
+[bans]
+# Two versions of a crate cost build time and size, but are not wrong:
+# windows-sys has two today (tempfile, a test dependency, brings the older one).
+multiple-versions = "warn"
+# A dependency without a version is refused, except the path from the
+# extension to the engine: both crates are private.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -28,6 +28,10 @@ These help:
 
 Fixes go to the newest minor release of the current major version. When a new major version comes out, the last minor release of the one before gets security fixes for 12 more months. [docs/versioning.md](docs/versioning.md) has the whole policy.
 
+## Checking a release
+
+Releases are published on the repository's [releases page](https://github.com/code-hamster-rohit/senorita/releases). Every file of a release has a Sigstore attestation of the workflow, commit and tag that built it, and the wheels have SBOMs. [docs/releases.md](docs/releases.md) shows how to check them with `gh attestation verify` before you install anything.
+
 ## What counts as a vulnerability
 
 The [security guide](docs/security.md) lists what Senorita protects against and what it does not. Anything that breaks one of those promises counts, for example:

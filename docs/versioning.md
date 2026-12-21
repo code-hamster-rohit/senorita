@@ -58,3 +58,5 @@ Python shows a `DeprecationWarning` when it comes from `__main__` and in test ru
 | Rust, to build from source | 1.100 and later |
 
 A minor release may stop supporting a Python version, an operating system or a Rust version; the changelog says so one minor release ahead. Senorita runs only on Windows (readme, "Supported platforms").
+
+Each release has wheels for both processors, for its Python version with and without the GIL ([releases.md](releases.md)). A newer Python version gets wheels in a new release; until then, pip builds Senorita from the source distribution, which needs Rust.

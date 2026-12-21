@@ -28,7 +28,8 @@ Senorita supports **Windows only**, on the latest Python and Rust:
 
 | | Supported | Tested in CI |
 |---|---|---|
-| Operating system | Windows 10 and later, x86-64 | `windows-latest` |
+| Operating system | Windows 10 and later | `windows-latest` and `windows-11-arm` |
+| Processor | x86-64 and arm64 | both: every test runs on each |
 | Python | CPython 3.15 and later, including the free-threaded build | 3.15 and 3.15t |
 | Rust (to build from source) | 1.100 and later | latest stable |
 
@@ -535,7 +536,7 @@ Tiers: **MVP** is the first usable release, **v1.0** is industry-ready, **Later*
 | | Crypto-shredding: delete a key to make a database or collection's data unreadable | Later |
 | Accountability | Tamper-evident, hash-chained audit log | Later |
 | Hardening | No pickle or eval; operator-injection protection; resource limits; secret redaction in logs | MVP |
-| Supply chain | Signed releases with PyPI attestations, SBOM, dependency audits in CI | v1.0 |
+| Supply chain | Signed releases (Sigstore attestations; Authenticode once a certificate exists), SBOMs, dependency audits in CI | v1.0 |
 
 ### 6.8 Resilience and operations
 
@@ -677,7 +678,7 @@ Rules for the boundary:
 - **Release the GIL for real work, not for tiny calls.** Commits, scans and anything that may wait release it, so other Python threads keep running and several threads use the engine in parallel. Small reads keep it: releasing the GIL for a few microseconds costs more than the read, and doing it in a loop can starve other threads (found in M3 step 3).
 - **Cross the boundary rarely.** Use batch APIs and cursors that fetch hundreds of records per call. One crossing costs roughly a microsecond, so a per-record crossing would erase the Rust advantage.
 - **Rust must not panic across the boundary.** Map every error to a typed Python exception.
-- **Build:** `maturin` produces the wheels and `maturin-action` builds them for Windows on x86-64 and arm64. Ship stable-ABI (`abi3`) wheels plus separate free-threaded wheels (CPython 3.15t and later).
+- **Build:** `maturin` produces the wheels. The release workflow (`.github/workflows/release.yml`, [docs/releases.md](docs/releases.md)) builds them with PGO for Windows on x86-64 and arm64, each on its own processor, one per CPython version, with and without the GIL. Stable-ABI (`abi3`) wheels were measured 1–6% slower, so the wheels are version-specific (M7 design, step 5).
 - **Keep the pure-Python reference engine** (`senorita/storage/reference.py`). Every operation-level test runs against both engines, and their results must be identical. This is how you catch subtle bugs in the fast path.
 
 **Optional fast track.** Implement `StorageEngine` (section 8.2) on top of LMDB, a proven ordered key–value store with ACID transactions. You can then ship a working MVP and build the query, security and server layers first, and develop the native `btree` engine in parallel before swapping it in. Data written by the LMDB-backed MVP can be migrated with `senorita export` and `senorita import`.
@@ -1025,7 +1026,7 @@ Pages and WAL records (later also temp spill files and backups)
 - **File safety:** create directories and files owner-only, warn when the data directory is world-writable, and refuse to follow symlinks out of the data directory.
 - **Data in errors (M4, implemented):** messages name collections, fields, operators and types, never a stored or queried value, because applications log them. `DuplicateKeyError.key` holds the value for code that needs it.
 - **Secrets:** never log passwords, keys or tokens. Connection strings are redacted in logs and exception messages (`senorita://alice:****@host`).
-- **Supply chain:** keep dependencies minimal and pinned for builds, and run `pip-audit`, `cargo audit` and `cargo deny` in CI. Publish with PyPI Trusted Publishing and attestations (PEP 740), plus an SBOM with each release.
+- **Supply chain:** keep dependencies minimal and pinned for builds. CI runs `cargo deny` (the RustSec advisories that `cargo audit` reads, licenses, banned crates and sources; `deny.toml`) and `pip-audit` over the build and development tools. Every file of a release has a Sigstore build-provenance attestation, and each processor's wheels an SBOM (docs/releases.md). Publishing to PyPI with Trusted Publishing and its attestations (PEP 740) can come later.
 - **Fuzzing:** fuzz everything that parses untrusted bytes: the record decoder, the query parser, the wire protocol and the file-format reader (section 11).
 
 ### 8.13 Server mode and wire protocol
@@ -1257,7 +1258,7 @@ The problems this project will hit, and how to solve each one.
 | Cloud-sync folders corrupt live databases | OneDrive, Dropbox and iCloud sync half-written files and take locks | Detect known sync folders and warn (or refuse with `strict_paths=True`); use `backup()` to copy into synced folders |
 | Network file systems | NFS and SMB locks and `fsync` behave unreliably | Refuse or warn on network paths; use server mode instead |
 | Long paths on Windows | The 260-character `MAX_PATH` limit | Use `\\?\` long-path prefixes internally |
-| Shipping a native extension | Two CPUs (x86-64, arm64), regular and free-threaded CPython | `maturin` + `maturin-action`, abi3 wheels plus free-threaded wheels, and the pure-Python fallback engine |
+| Shipping a native extension | Two CPUs (x86-64, arm64), regular and free-threaded CPython | `maturin`, PGO builds on each processor, version-specific wheels with and without the GIL, and the pure-Python fallback engine |
 | Python versions keep moving | New CPython every year | Support only the latest CPython and newer (3.15+ at the time of writing; see [Supported platforms](#supported-platforms)); raise the minimum when a new version ships; test pre-releases in CI |
 
 ### 10.5 Security
@@ -1307,7 +1308,7 @@ A database earns trust through its tests. This is where the "resilient" goal is 
 4. Every checksum is valid, or the damage is reported as corruption (never silently ignored).
 5. The catalog is consistent, and the audit chain verifies.
 
-**CI matrix:** Windows × the latest CPython and its free-threaded build (x86-64 today; arm64 once wheels ship). Coverage target: at least 90% of lines in the core, plus mutation-score goals for critical modules.
+**CI matrix:** Windows × the latest CPython and its free-threaded build × x86-64 and arm64. Coverage target: at least 90% of lines in the core, plus mutation-score goals for critical modules.
 
 ---
 

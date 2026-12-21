@@ -4,8 +4,10 @@
 //! databases. It detects torn writes and bit rot (readme section 8.4).
 //!
 //! x86-64 processors have an instruction for it (SSE4.2), about six times as
-//! fast as the portable table-driven implementation ("slicing-by-8") used
-//! elsewhere. Both give the same result.
+//! fast as the portable table-driven implementation ("slicing-by-8"), and so
+//! do arm64 processors (the CRC instructions of ARMv8.1 and later). Each is
+//! used when the processor has it, the table otherwise. All give the same
+//! result.
 
 const POLY: u32 = 0x82F6_3B78; // reversed Castagnoli polynomial
 
@@ -46,7 +48,7 @@ const fn build_tables() -> [[u32; 256]; 8] {
 /// `crc32c_append(crc32c(a), b) == crc32c(a ++ b)`.
 #[must_use]
 pub fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if let Some(crc) = hardware::append(crc, data) {
         return crc;
     }
@@ -80,6 +82,37 @@ mod hardware {
         let mut crc = wide as u32; // the upper half is always zero
         for &byte in remainder {
             crc = _mm_crc32_u8(crc, byte);
+        }
+        !crc
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod hardware {
+    #![allow(unsafe_code)]
+
+    use std::arch::aarch64::{__crc32cb, __crc32cd};
+    use std::arch::is_aarch64_feature_detected;
+
+    /// The checksum, if this processor has the CRC instructions.
+    pub fn append(crc: u32, data: &[u8]) -> Option<u32> {
+        if is_aarch64_feature_detected!("crc") {
+            // SAFETY: the processor has the CRC instructions, all that `run` needs.
+            Some(unsafe { run(crc, data) })
+        } else {
+            None
+        }
+    }
+
+    #[target_feature(enable = "crc")]
+    fn run(crc: u32, data: &[u8]) -> u32 {
+        let (chunks, remainder) = data.as_chunks::<8>();
+        let mut crc = !crc;
+        for chunk in chunks {
+            crc = __crc32cd(crc, u64::from_le_bytes(*chunk));
+        }
+        for &byte in remainder {
+            crc = __crc32cb(crc, byte);
         }
         !crc
     }
@@ -185,6 +218,44 @@ mod tests {
         for split in 0..=data.len() {
             let (a, b) = data.split_at(split);
             assert_eq!(crc32c_append(crc32c(a), b), crc32c(data));
+        }
+    }
+
+    /// Prints how fast the checksum of a page is, with the processor's
+    /// instructions and with the table. It checks nothing: the arm64 CI job
+    /// runs it, so that its log shows the numbers (M7 design, step 5). Run it with
+    /// `cargo test --release -p senorita-core --lib checksum::tests::speed -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "prints speeds and checks nothing"]
+    fn speed() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let hardware = hardware::append(0, &[]).is_some();
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let hardware = false;
+        println!("crc32c: the processor's instructions are used: {hardware}");
+
+        type Checksum = fn(u32, &[u8]) -> u32;
+        let page: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
+        let pages = 100_000;
+        let implementations: [(&str, Checksum); 2] =
+            [("selected", crc32c_append), ("table", portable)];
+        for (name, checksum) in implementations {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let start = Instant::now();
+                let mut crc = 0;
+                for _ in 0..pages {
+                    crc = checksum(crc, black_box(&page));
+                }
+                black_box(crc);
+                best = best.min(start.elapsed().as_secs_f64());
+            }
+            let per_page = best / f64::from(pages) * 1e9;
+            let rate = 4096.0 * f64::from(pages) / best / 1e9;
+            println!("crc32c {name}: {per_page:.0} ns per 4 KiB page, {rate:.2} GB/s");
         }
     }
 }
