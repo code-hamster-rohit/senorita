@@ -1,0 +1,882 @@
+"""Query planning and execution (readme section 8.10; rule-based in M2).
+
+The planner only decides *where to look*. Every record it fetches is checked
+against the whole filter again, so a plan may look in more places than
+needed, but it must never skip a record that matches.
+
+Plans, best first:
+
+``IDHACK``   point lookups of ``_id`` values in the primary tree
+``IXSCAN``   ranges of one secondary index, then fetch each record
+``COLLSCAN`` the whole primary tree, in ``_id`` order
+
+Index choice ranks: a unique index matched on every field, the longest
+equality prefix, a range on the next field, delivering the requested sort.
+
+Sorted results are identical whatever the plan: when an index delivers the
+order, records with equal sort keys are regrouped into ``_id`` order, which is
+what a full scan with a stable sort produces. Without ``sort()`` the order is
+unspecified (``_id`` order for full scans, index order otherwise).
+
+Every query runs on a :class:`~senorita._query.limits.Budget`: its time is
+checked for each record examined, and a sort may hold only so much. Reads come
+in chunks that stay small however big the records are.
+"""
+
+from __future__ import annotations
+
+import heapq
+import itertools
+import re
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
+from itertools import batched, islice
+from operator import itemgetter
+from time import monotonic
+from typing import Any
+
+from .._codec import NaivePolicy, decode_record
+from .._core import Fields, Matcher
+from .._keys import K_LIST, K_NAN, K_POS_INF, encode_key, invert
+from .._query import Predicate, compile_sort, filter_spec
+from .._query.limits import Budget
+from .._query.operators import operators_in, unwrap
+from .._query.paths import split_path
+from .._query.shape import SortKey
+from ..errors import ValidationError, shown
+from ..storage import Snapshot, TreeId
+from ._indexes import ID_INDEX, IndexSpec
+
+__all__ = [
+    "HINT_NATURAL",
+    "Bounds",
+    "Explain",
+    "Plan",
+    "execute",
+    "extract_bounds",
+    "plan_query",
+]
+
+HINT_NATURAL = "$natural"
+_MAX_POINT_COMBOS = 4096
+#: Records between two looks at the clock. Few, because one can take long: a
+#: chunk of them is at most about 4 MiB, but a filter can have any length.
+_CHECK_EVERY = 16
+_TOP = b"\xff"  # greater than any key byte that can follow a complete component
+
+Match = tuple[bytes, bytes, dict[str, Any]]  # (primary key, raw record, decoded record)
+_PK = itemgetter(0)  # a match's primary key
+SortFields = list[tuple[tuple[str, ...], int]]
+
+
+# --- statistics -----------------------------------------------------------------------
+
+
+@dataclass
+class Explain:
+    """What a query did: returned by ``Cursor.explain()``."""
+
+    plan: str
+    winning_index: str | None
+    bounds: dict[str, Any]
+    reverse: bool
+    sort_in_memory: bool
+    keys_examined: int = 0
+    records_examined: int = 0
+    returned: int = 0
+    candidates: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "plan": self.plan,
+            "winning_index": self.winning_index,
+            "bounds": self.bounds,
+            "reverse": self.reverse,
+            "sort_in_memory": self.sort_in_memory,
+            "keys_examined": self.keys_examined,
+            "records_examined": self.records_examined,
+            "returned": self.returned,
+            "candidates": self.candidates,
+        }
+
+
+# --- bounds from a filter ---------------------------------------------------------------
+
+
+_NUMBER_TAGS = (K_NAN, K_POS_INF)  # first and last of the number tags
+
+
+def _class_range(key: bytes) -> tuple[int, int]:
+    """First-byte range of the type class ``key`` belongs to.
+
+    All number tags (NaN, -inf, negative, zero, positive, +inf) form one class.
+    """
+    if _NUMBER_TAGS[0] <= key[0] <= _NUMBER_TAGS[1]:
+        return _NUMBER_TAGS
+    return key[0], key[0]
+
+
+@dataclass(slots=True)
+class Bounds:
+    """Index-usable conditions on one field."""
+
+    points: dict[bytes, Any] | None = None  # encoded equality values -> display values
+    lower: tuple[bytes, bool] | None = None  # (encoded bound, inclusive)
+    upper: tuple[bytes, bool] | None = None
+    klass: tuple[int, int] | None = None
+    contradiction: bool = False
+    display: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def has_range(self) -> bool:
+        return self.lower is not None or self.upper is not None
+
+    def add_points(self, values: dict[bytes, Any]) -> None:
+        if self.points is None:
+            self.points = dict(values)
+        else:
+            self.points = {k: v for k, v in self.points.items() if k in values}
+
+    def add_range(self, op: str, key: bytes) -> None:
+        klass = _class_range(key)
+        if self.klass is not None and self.klass != klass:
+            self.contradiction = True
+        self.klass = klass
+        inclusive = op in ("$gte", "$lte")
+        if op in ("$gt", "$gte"):
+            if (
+                self.lower is None
+                or key > self.lower[0]
+                or (key == self.lower[0] and not inclusive)
+            ):
+                self.lower = (key, inclusive)
+        elif self.upper is None or key < self.upper[0] or (key == self.upper[0] and not inclusive):
+            self.upper = (key, inclusive)
+
+    def in_range(self, key: bytes) -> bool:
+        if self.contradiction:
+            return False
+        if self.klass is not None and not self.klass[0] <= key[0] <= self.klass[1]:
+            return False
+        if self.lower is not None:
+            lo, inc = self.lower
+            if key < lo or (key == lo and not inc):
+                return False
+        if self.upper is not None:
+            hi, inc = self.upper
+            if key > hi or (key == hi and not inc):
+                return False
+        return True
+
+
+def _is_listy(value: Any) -> bool:
+    return isinstance(value, (list, tuple))
+
+
+def extract_bounds(spec: Mapping[str, Any] | None, naive: NaivePolicy) -> dict[str, Bounds]:
+    """Per-field equality points and ranges from the top level and ``$and``.
+
+    ``spec`` has been through ``compile_filter()``, which refuses operators
+    that the cluster's ``strict_values`` does not allow."""
+    out: dict[str, Bounds] = {}
+    if spec:
+        _visit(spec, out, naive)
+    return out
+
+
+# Plain functions, not closures: a recursive closure refers to itself, and
+# every query would leave a reference cycle for the garbage collector.
+
+
+def _bounds_of(out: dict[str, Bounds], path: str) -> Bounds:
+    found = out.get(path)
+    if found is None:
+        found = out[path] = Bounds()
+    return found
+
+
+def _equal(out: dict[str, Bounds], path: str, value: Any, naive: NaivePolicy) -> None:
+    if _is_listy(value) or isinstance(value, re.Pattern):
+        return  # whole-array equality and regexes cannot use index points
+    on = _bounds_of(out, path)
+    on.add_points({encode_key(value, naive): value})
+    on.display.setdefault("eq", []).append(value)
+
+
+def _visit(node: Mapping[str, Any], out: dict[str, Bounds], naive: NaivePolicy) -> None:
+    for name, cond in node.items():
+        if name == "$and":
+            for sub in cond:
+                _visit(filter_spec(sub), out, naive)
+            continue
+        if name.startswith("$"):
+            continue  # $or / $nor: not used for bounds in M2
+        ops = operators_in(cond)
+        if ops is None:
+            _equal(out, name, unwrap(cond), naive)
+            continue
+        for op, arg in ops.items():
+            value = unwrap(arg)
+            if op == "$eq":
+                _equal(out, name, value, naive)
+            elif op == "$in":
+                values = [unwrap(v) for v in value]
+                if not any(_is_listy(v) for v in values):
+                    on = _bounds_of(out, name)
+                    on.add_points({encode_key(v, naive): v for v in values})
+                    on.display.setdefault("in", []).extend(values)
+            elif op in ("$gt", "$gte", "$lt", "$lte"):
+                key = encode_key(value, naive)
+                if key[0] != K_LIST:
+                    on = _bounds_of(out, name)
+                    on.add_range(op, key)
+                    on.display[op.lstrip("$")] = value
+
+
+def id_keys(found: dict[str, Bounds]) -> list[bytes] | None:
+    """Sorted primary keys when the filter pins ``_id`` to points, else ``None``."""
+    on_id = found.get("_id")
+    if on_id is None or on_id.points is None:
+        return None
+    return sorted(k for k in on_id.points if not on_id.has_range or on_id.in_range(k))
+
+
+# --- plans ------------------------------------------------------------------------------
+
+
+@dataclass
+class Plan:
+    kind: str  # "IDHACK" | "IXSCAN" | "COLLSCAN"
+    index: IndexSpec | None = None
+    ranges: list[tuple[bytes | None, bytes | None]] = field(default_factory=lambda: [(None, None)])
+    keys: list[bytes] | None = None  # IDHACK
+    provides_sort: bool = False
+    reverse: bool = False
+    #: Records with equal sort keys already arrive in primary-key order, so no
+    #: regrouping is needed (and a limited read may stop at exactly the limit).
+    ties_in_pk_order: bool = False
+    bounds: dict[str, Any] = field(default_factory=dict)
+    candidates: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _component(key: bytes, direction: int) -> bytes:
+    return key if direction > 0 else invert(key)
+
+
+def _range_bytes(prefix: bytes, b: Bounds, direction: int, multikey: bool) -> tuple[bytes, bytes]:
+    """Byte interval of keys whose next component satisfies ``b``'s range."""
+    lower, upper = b.lower, b.upper
+    if multikey and lower is not None and upper is not None:
+        # Different array elements may satisfy each side: keep one side only.
+        upper = None
+    assert b.klass is not None
+    cls_lo, cls_hi = b.klass
+    if direction > 0:
+        start = prefix + (lower[0] if lower else bytes([cls_lo]))
+        if lower is not None and not lower[1]:
+            start += _TOP
+        if upper is None:
+            end = prefix + bytes([cls_hi + 1])
+        else:
+            end = prefix + upper[0] + (_TOP if upper[1] else b"")
+    else:  # descending: values reversed, so the upper value bound comes first
+        start = prefix + (invert(upper[0]) if upper else bytes([255 - cls_hi]))
+        if upper is not None and not upper[1]:
+            start += _TOP
+        if lower is None:
+            end = prefix + bytes([256 - cls_lo])
+        else:
+            end = prefix + invert(lower[0]) + (_TOP if lower[1] else b"")
+    return start, end
+
+
+def _sort_order(spec: IndexSpec, constant: set[str], sort_fields: SortFields | None) -> bool | None:
+    """``False``/``True`` (forward/reverse) if scanning ``spec`` yields the
+    requested order; ``None`` if it does not."""
+    if not sort_fields or spec.multikey:
+        return None
+    paths = [p for p, _ in spec.fields]
+    i = 0
+    flip: int | None = None
+    for parts, direction in sort_fields:
+        path = ".".join(parts)
+        if path in constant:
+            continue  # sorting on a field pinned to one value changes nothing
+        while i < len(paths) and paths[i] in constant:
+            i += 1
+        if i >= len(paths) or paths[i] != path:
+            return None
+        relative = direction * spec.fields[i][1]
+        if flip is None:
+            flip = relative
+        elif flip != relative:
+            return None
+        i += 1
+    return flip == -1
+
+
+def _covers_index(spec: IndexSpec, constant: set[str], sort_fields: SortFields) -> bool:
+    """True if every index field is pinned to one value or is a sort field.
+
+    Index keys end with the primary key, so a forward scan of such an index
+    returns records with equal sort keys in primary-key order already.
+    """
+    sorted_paths = {".".join(parts) for parts, _ in sort_fields}
+    return all(path in constant or path in sorted_paths for path, _ in spec.fields)
+
+
+def _index_plan(
+    spec: IndexSpec, found: dict[str, Bounds], sort_fields: SortFields | None
+) -> tuple[tuple[Any, ...], Plan] | None:
+    eq: list[tuple[str, int, list[bytes]]] = []
+    range_field: tuple[str, int, Bounds] | None = None
+    combos = 1
+    for path, direction in spec.fields:
+        b = found.get(path)
+        if b is not None and b.points is not None:
+            points = sorted(
+                b.points
+                if spec.multikey or not b.has_range
+                else [k for k in b.points if b.in_range(k)]
+            )
+            if combos * max(len(points), 1) > _MAX_POINT_COMBOS:
+                break
+            combos *= max(len(points), 1)
+            eq.append((path, direction, [_component(k, direction) for k in points]))
+            continue
+        if b is not None and b.has_range:
+            if b.contradiction and not spec.multikey:
+                eq.append((path, direction, []))  # nothing can match
+            else:
+                range_field = (path, direction, b)
+        break
+
+    constant = {path for path, _, pts in eq if len(pts) == 1}
+    order = _sort_order(spec, constant, sort_fields)
+    if not eq and range_field is None and order is None:
+        return None
+
+    ranges: list[tuple[bytes | None, bytes | None]] = []
+    point_lists = [sorted(pts) for _, _, pts in eq]
+    for combo in itertools.product(*point_lists):
+        prefix = b"".join(combo)
+        if range_field is not None:
+            _, direction, b = range_field
+            ranges.append(_range_bytes(prefix, b, direction, spec.multikey))
+        elif prefix:
+            ranges.append((prefix, prefix + _TOP))
+        else:
+            ranges.append((None, None))
+    if not eq and range_field is None:
+        ranges = [(None, None)]  # sort only: scan the whole index
+
+    full_point = spec.unique and len(eq) == len(spec.fields) and combos == 1
+    score = (full_point, len(eq), range_field is not None, order is not None, -len(spec.fields))
+    bounds = {path: found[path].display for path, _, _ in eq if path in found}
+    if range_field is not None:
+        bounds[range_field[0]] = range_field[2].display
+    return score, Plan(
+        kind="IXSCAN",
+        index=spec,
+        ranges=ranges,
+        provides_sort=order is not None,
+        reverse=bool(order),
+        ties_in_pk_order=order is not None
+        and sort_fields is not None
+        and _covers_index(spec, constant, sort_fields)
+        and (not order or spec.unique),
+        bounds=bounds,
+    )
+
+
+def plan_query(
+    found: dict[str, Bounds],
+    indexes: Iterable[IndexSpec],
+    sort_fields: SortFields | None,
+    hint: str | None = None,
+) -> Plan:
+    """Choose a plan for the bounds of a filter (``extract_bounds``), an
+    optional sort and an optional hint."""
+    ready = [s for s in indexes if s.ready]
+    id_sort = sort_fields is not None and [p for p, _ in sort_fields] == [("_id",)]
+
+    def collscan(use_bounds: bool = True) -> Plan:
+        reverse = bool(id_sort and sort_fields and sort_fields[0][1] < 0)
+        ranges: list[tuple[bytes | None, bytes | None]] = [(None, None)]
+        bounds: dict[str, Any] = {}
+        on_id = found.get("_id")
+        if use_bounds and on_id is not None and on_id.points is None and on_id.has_range:
+            # A range on _id scans only that slice of the primary tree.
+            ranges = [] if on_id.contradiction else [_range_bytes(b"", on_id, 1, False)]
+            bounds = {"_id": on_id.display}
+        return Plan(
+            kind="COLLSCAN",
+            ranges=ranges,
+            provides_sort=bool(id_sort),
+            reverse=reverse,
+            bounds=bounds,
+        )
+
+    if hint is not None:
+        if hint == HINT_NATURAL:
+            return collscan(use_bounds=False)  # a plain full scan
+        if hint == ID_INDEX:
+            keys = id_keys(found)
+            return Plan(kind="IDHACK", keys=keys) if keys is not None else collscan()
+        chosen = next((s for s in ready if s.name == hint), None)
+        if chosen is None:
+            raise ValidationError(f"hint {shown(hint)} does not name an index of this collection")
+        planned = _index_plan(chosen, found, sort_fields)
+        if planned is not None:
+            return planned[1]
+        return Plan(kind="IXSCAN", index=chosen, ranges=[(None, None)])
+
+    keys = id_keys(found)
+    if keys is not None:
+        return Plan(kind="IDHACK", keys=keys, bounds={"_id": found["_id"].display})
+
+    scored: list[tuple[tuple[Any, ...], str, Plan]] = []
+    for index in ready:
+        planned = _index_plan(index, found, sort_fields)
+        if planned is not None:
+            scored.append((planned[0], index.name, planned[1]))
+    candidates = [{"index": name, "score": list(score)} for score, name, _ in scored]
+    if not scored:
+        plan = collscan()
+    else:
+        best = max(scored, key=lambda item: (item[0], item[1]))
+        # An index that only delivers the sort loses to the primary order for _id.
+        plan = collscan() if id_sort and not best[0][1] and not best[0][2] else best[2]
+    plan.candidates = candidates
+    return plan
+
+
+# --- execution --------------------------------------------------------------------------
+
+
+def _scan_chunks(
+    view: Snapshot,
+    tree: TreeId,
+    lo: bytes | None,
+    hi: bytes | None,
+    reverse: bool,
+    batch: int | None = None,
+) -> Iterator[list[tuple[bytes, bytes]]]:
+    """Scan in growing chunks, so a ``limit`` stops early without reading
+    everything: 64 entries, doubling up to 4,096, or ``batch`` each time.
+    Every chunk reads the same snapshot, so they fit together."""
+    size = batch or 64
+    while True:
+        rows, resume = view.chunk(tree, lo, hi, reverse=reverse, limit=size)
+        if rows:
+            yield rows
+        if resume is None:
+            return
+        if reverse:
+            hi = resume
+        else:
+            lo = resume
+        if batch is None:
+            size = min(size * 2, 4096)
+
+
+Accept = Callable[[bytes, dict[str, Any]], bool]
+"""Whether a record (primary key, decoded record) belongs in the result."""
+
+
+def _fetch(view: Snapshot, tree: TreeId, keys: list[bytes]) -> Iterator[bytes | None]:
+    """The values of ``keys``, in order. Each ``get_many`` may stop at a size
+    and leave the rest for the next."""
+    start = 0
+    while start < len(keys):
+        values = view.get_many(tree, keys[start : start + 4096])
+        yield from values
+        start += len(values)
+
+
+def _source(
+    view: Snapshot,
+    tree: TreeId,
+    plan: Plan,
+    accept: Accept,
+    stats: Explain,
+    budget: Budget,
+    matcher_of: Callable[[], Matcher | None] | None = None,
+    rest: Accept | None = None,
+    docs: bool = True,
+    decode: Callable[[bytes], dict[str, Any]] = decode_record,
+    batch: int | None = None,
+) -> Iterator[Match]:
+    """Accepted records, in the plan's read order, read lazily, each decoded
+    with ``decode``.
+
+    ``matcher_of`` gives the matcher of stored records for the filter of
+    ``accept`` (M6 design, step 5), which answers for most records without
+    decoding them. A record it says matches needs only ``rest``: what
+    ``accept`` asks besides the filter (``None``: nothing). It is asked for
+    when there are enough records at once to gain from it. Without ``docs``,
+    such a record comes undecoded: its record is ``UNREAD``.
+    """
+    if plan.kind == "IDHACK":
+        keys = plan.keys or []
+        for pk, raw in zip(keys, _fetch(view, tree, keys), strict=True):
+            if monotonic() > budget.deadline:
+                raise budget.out_of_time()
+            stats.keys_examined += 1
+            if raw is not None:
+                stats.records_examined += 1
+                doc = decode(raw)
+                if accept(pk, doc):
+                    yield pk, raw, doc
+        return
+    if plan.kind == "COLLSCAN":
+        for lo, hi in plan.ranges:
+            for rows in _scan_chunks(view, tree, lo, hi, plan.reverse, batch):
+                matcher = matcher_of() if matcher_of and len(rows) > _FEW else None
+                if matcher is not None:
+                    yield from _selected(rows, matcher, accept, rest, stats, budget, docs, decode)
+                    continue
+                for few in batched(rows, _CHECK_EVERY, strict=False):
+                    if monotonic() > budget.deadline:
+                        raise budget.out_of_time()
+                    for pk, raw in few:
+                        stats.records_examined += 1
+                        doc = decode(raw)
+                        if accept(pk, doc):
+                            yield pk, raw, doc
+        return
+    index = plan.index
+    assert index is not None
+    seen: set[bytes] | None = set() if index.multikey else None
+    ranges = reversed(plan.ranges) if plan.reverse else plan.ranges
+    for lo, hi in ranges:
+        for entries in _scan_chunks(view, index.tree, lo, hi, plan.reverse, batch):
+            pks = [pk for _, pk in entries]
+            # A multikey index can list a record several times: fetch it once.
+            fresh = pks if seen is None else [pk for pk in dict.fromkeys(pks) if pk not in seen]
+            records = _fetch(view, tree, fresh)  # in the order the loops below ask for them
+            matcher = matcher_of() if matcher_of and len(fresh) > _FEW else None
+            if matcher is None:
+                for some in batched(pks, _CHECK_EVERY, strict=False):
+                    if monotonic() > budget.deadline:
+                        raise budget.out_of_time()
+                    for pk in some:
+                        stats.keys_examined += 1
+                        if seen is not None:
+                            if pk in seen:
+                                continue
+                            seen.add(pk)
+                        raw = next(records)
+                        if raw is None:
+                            continue  # an index entry without its record: never in a snapshot
+                        stats.records_examined += 1
+                        doc = decode(raw)
+                        if accept(pk, doc):
+                            yield pk, raw, doc
+                continue
+            # The same, with the matcher's answer for each record fetched.
+            raws = list(records)
+            verdicts = matcher.verdicts(raws)
+            fetched = 0
+            for some in batched(pks, _CHECK_EVERY, strict=False):
+                if monotonic() > budget.deadline:
+                    raise budget.out_of_time()
+                for pk in some:
+                    stats.keys_examined += 1
+                    if seen is not None:
+                        if pk in seen:
+                            continue
+                        seen.add(pk)
+                    raw = raws[fetched]
+                    verdict = verdicts[fetched]
+                    fetched += 1
+                    if raw is None:
+                        continue
+                    stats.records_examined += 1
+                    if verdict == _NO:
+                        continue
+                    if verdict == _YES and rest is None and not docs:
+                        yield pk, raw, UNREAD
+                        continue
+                    doc = decode(raw)
+                    if verdict == _UNSURE:
+                        if accept(pk, doc):
+                            yield pk, raw, doc
+                    elif rest is None or rest(pk, doc):
+                        yield pk, raw, doc
+
+
+#: ``Matcher.verdicts``: the record does not match, it does, the predicate decides.
+_NO, _YES, _UNSURE = 0, 1, 2
+#: Fewer records at once do not gain from the matcher.
+_FEW = 8
+#: The record of a match that was counted, not decoded (``execute(docs=False)``).
+UNREAD: dict[str, Any] = {}
+
+
+def _selected(
+    rows: list[tuple[bytes, bytes]],
+    matcher: Matcher,
+    accept: Accept,
+    rest: Accept | None,
+    stats: Explain,
+    budget: Budget,
+    docs: bool,
+    decode: Callable[[bytes], dict[str, Any]],
+) -> Iterator[Match]:
+    """The ``rows`` of one chunk that the filter accepts (see ``_source``).
+    They count as examined up to the last one looked at, as one by one."""
+    if monotonic() > budget.deadline:
+        raise budget.out_of_time()
+    counted = 0
+    for n, pick in enumerate(matcher.select(rows), 1):
+        if n % _CHECK_EVERY == 0 and monotonic() > budget.deadline:
+            raise budget.out_of_time()
+        sure = pick >= 0
+        i = pick if sure else ~pick
+        stats.records_examined += i + 1 - counted
+        counted = i + 1
+        pk, raw = rows[i]
+        if sure and rest is None and not docs:
+            yield pk, raw, UNREAD
+            continue
+        doc = decode(raw)
+        if (rest is None or rest(pk, doc)) if sure else accept(pk, doc):
+            yield pk, raw, doc
+    stats.records_examined += len(rows) - counted
+
+
+def decoded_fields(
+    projection: tuple[frozenset[str], bool] | None,
+    read: Iterable[str],
+    order: SortFields | None,
+    expiring: Sequence[IndexSpec],
+) -> Fields | None:
+    """What a query decodes of each record (M6 design, step 8): the top-level
+    fields that its projection (``query.projection_fields``) looks at, and
+    those that its filter (``Compiled.fields``), its sort and the expiry of
+    records read. ``None``: all of them."""
+    if projection is None:
+        return None
+    names, keep = projection
+    if not read and not order and not expiring:  # the usual find_one
+        return _fields(names, keep) if keep or names else None
+    used = set(read)
+    if order:
+        used.update(parts[0] for parts, _ in order)
+    for spec in expiring:
+        used.add(split_path(spec.fields[0][0])[0])
+    if keep:
+        return _fields(names | used, True)
+    left_out = names - used
+    return _fields(left_out, False) if left_out else None
+
+
+@lru_cache(maxsize=256)
+def _fields(names: frozenset[str], keep: bool) -> Fields:
+    return Fields(names, keep)
+
+
+def decoder(fields: Fields | None) -> Callable[[bytes], dict[str, Any]]:
+    """How to decode records: only ``fields`` of each, or all of a record
+    where those cannot be decoded alone. That is where the record is unusual
+    or damaged, and ``decode_record`` decides, raising what it raises."""
+    if fields is None:
+        return decode_record
+    partial = fields.decode
+
+    def decode(raw: bytes) -> dict[str, Any]:
+        doc = partial(raw)
+        return decode_record(raw) if doc is None else doc
+
+    return decode
+
+
+def _seek(plan: Plan, sort_fields: SortFields | None, pk: bytes) -> Plan:
+    """For pages in ``_id`` order, start the primary-tree scan right after ``pk``
+    (O(log n)) instead of reading and discarding earlier records."""
+    if plan.kind != "COLLSCAN" or not plan.provides_sort or not sort_fields:
+        return plan
+    ranges: list[tuple[bytes | None, bytes | None]] = []
+    for lo, hi in plan.ranges:
+        if plan.reverse:
+            hi = pk if hi is None else min(hi, pk)
+        else:
+            start = pk + b"\x00"  # the smallest key after pk
+            lo = start if lo is None else max(lo, start)
+        if lo is None or hi is None or lo < hi:
+            ranges.append((lo, hi))
+    return replace(plan, ranges=ranges)
+
+
+def _regroup(
+    source: Iterator[Match], key: SortKey, stop: int | None, budget: Budget
+) -> Iterator[Match]:
+    """Emit runs of equal sort keys in ``_id`` order, as a stable sort would.
+    The caller reads ``stop`` matches at most (``None``: all)."""
+    run: list[Match] = []
+    run_key: tuple[bytes, ...] | None = None
+    held = 0
+    for match in source:
+        k = key(match[2])
+        if run and k != run_key:
+            run.sort(key=_PK)
+            yield from run
+            if stop is not None and (stop := stop - len(run)) <= 0:
+                return
+            run, held = [], 0
+        run_key = k
+        run.append(match)
+        held += len(match[1])
+        full = held > budget.memory
+        if stop is not None and len(run) > stop and (full or len(run) >= 2 * stop + 64):
+            # Only the first ``stop`` can matter, so a long run stays small.
+            run.sort(key=_PK)
+            del run[stop:]
+            held = sum(len(m[1]) for m in run)
+        if held > budget.memory:
+            raise budget.out_of_memory("sorting")
+    run.sort(key=_PK)
+    yield from run
+
+
+def _sorted(source: Iterator[Match], key: SortKey, stop: int | None, budget: Budget) -> list[Match]:
+    """``source`` in the order of ``key``: all of it, or the first ``stop``.
+    Ties go in primary-key order, because the result must not depend on the
+    order the plan happened to read the records in."""
+
+    def order(match: Match) -> tuple[tuple[bytes, ...], bytes]:
+        return key(match[2]), match[0]
+
+    held, memory = 0, budget.memory
+    if stop is None:
+        rows: list[Match] = []
+        for match in source:
+            rows.append(match)
+            held += len(match[1])
+            if held > memory:
+                raise budget.out_of_memory("sorting")
+        rows.sort(key=order)
+        return rows
+    # A heap of the first ``stop`` so far, with the last of them on top.
+    first: list[tuple[tuple[tuple[bytes, ...], bytes], Match]] = []
+    for match in source:
+        k = order(match)
+        if len(first) < stop:
+            heapq.heappush_max(first, (k, match))
+        elif k < first[0][0]:
+            _, dropped = heapq.heapreplace_max(first, (k, match))
+            held -= len(dropped[1])
+        else:
+            continue
+        held += len(match[1])
+        if held > memory:
+            raise budget.out_of_memory("sorting")
+    first.sort(key=itemgetter(0))
+    return [match for _, match in first]
+
+
+def execute(
+    view: Snapshot,
+    tree: TreeId,
+    plan: Plan,
+    pred: Predicate,
+    sort_fields: SortFields | None,
+    skip: int,
+    limit: int | None,
+    budget: Budget,
+    stats: Explain | None = None,
+    after: tuple[tuple[bytes, ...], bytes] | None = None,
+    *,
+    alive: Predicate | None = None,
+    matcher_of: Callable[[], Matcher | None] | None = None,
+    docs: bool = True,
+    fields: Fields | None = None,
+    batch: int | None = None,
+) -> Generator[Match]:
+    """Run ``plan``, within ``budget``; ``limit=None`` or ``0`` means no limit.
+
+    ``pred`` is the filter. ``alive``, if given, must accept a record too
+    (records that expire). ``matcher_of`` gives the matcher of stored records
+    for the same filter as ``pred`` (see ``_source``). ``docs=False``: the
+    caller counts the matches, and needs no records (no sort either).
+    ``fields`` (from ``decoded_fields``): decode only those of each record.
+
+    ``after`` (keyset pagination) keeps only records whose (sort key, primary
+    key) comes after it; ``sort_fields`` must be set when it is given.
+
+    ``batch``: entries read from the engine at a time (``batch_size()`` of a
+    cursor); by default 64, doubling up to 4,096.
+    """
+    stats = stats if stats is not None else explain_of(plan, sort_fields)
+    if budget.stats is None:
+        budget.stats = stats
+    key = compile_sort(sort_fields) if sort_fields else None
+    if after is not None:
+        assert key is not None, "pagination needs a sort"
+        plan = _seek(plan, sort_fields, after[1])
+    rest = None if after is None and alive is None else _rest_of(alive, key, after)
+    if rest is None:
+
+        def accept(pk: bytes, doc: dict[str, Any]) -> bool:
+            return pred(doc)
+
+    else:
+
+        def accept(pk: bytes, doc: dict[str, Any]) -> bool:
+            return pred(doc) and rest(pk, doc)
+
+    stop = skip + limit if limit else None
+    in_memory_sort = key is not None and not plan.provides_sort
+    regroup = (
+        key is not None
+        and not in_memory_sort
+        and plan.kind == "IXSCAN"
+        and not plan.ties_in_pk_order
+    )
+    assert docs or key is None, "a sort needs the records"
+    source = _source(
+        view, tree, plan, accept, stats, budget, matcher_of, rest, docs, decoder(fields), batch
+    )
+    if in_memory_sort:
+        assert key is not None
+        result: Iterator[Match] = iter(_sorted(source, key, stop, budget)[skip:])
+    else:
+        if regroup:
+            assert key is not None
+            source = _regroup(source, key, stop, budget)
+        result = islice(source, skip, stop)
+    for match in result:
+        stats.returned += 1
+        yield match
+
+
+def _rest_of(
+    alive: Predicate | None,
+    key: SortKey | None,
+    after: tuple[tuple[bytes, ...], bytes] | None,
+) -> Accept | None:
+    """What a record needs besides the filter: to be alive, and to come
+    after ``after``. ``None``: nothing."""
+    if after is None:
+        if alive is None:
+            return None
+        return lambda pk, doc: alive(doc)
+    assert key is not None
+    if alive is None:
+        return lambda pk, doc: (key(doc), pk) > after
+    return lambda pk, doc: alive(doc) and (key(doc), pk) > after
+
+
+def explain_of(plan: Plan, sort_fields: SortFields | None = None) -> Explain:
+    return Explain(
+        plan=plan.kind,
+        winning_index=plan.index.name
+        if plan.index
+        else (ID_INDEX if plan.kind == "IDHACK" else None),
+        bounds=plan.bounds,
+        reverse=plan.reverse,
+        sort_in_memory=bool(sort_fields) and not plan.provides_sort,
+        candidates=plan.candidates,
+    )

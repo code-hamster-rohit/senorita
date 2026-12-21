@@ -138,6 +138,36 @@ def test_cursor_is_a_snapshot(stocked: senorita.Collection) -> None:
     assert [first["_id"], *[d["_id"] for d in cursor]] == [1, 2, 3]
 
 
+def test_to_list_takes_a_length_and_leaves_the_rest(stocked: senorita.Collection) -> None:
+    cursor = stocked.find()
+    assert [d["_id"] for d in cursor.to_list(2)] == [1, 2]
+    assert [d["_id"] for d in cursor.to_list(5)] == [3]
+    assert cursor.to_list(1) == []
+    assert [d["_id"] for d in stocked.find().to_list()] == [1, 2, 3]
+    aggregated = stocked.aggregate([{"$sort": {"_id": -1}}])
+    assert [d["_id"] for d in aggregated.to_list(1)] == [3]
+    assert [d["_id"] for d in aggregated.to_list()] == [2, 1]
+    for bad in (0, -1, True, 1.5):
+        with pytest.raises(ValidationError):
+            stocked.find().to_list(bad)
+
+
+def test_batch_size_sets_how_many_records_each_read_fetches(coll: senorita.Collection) -> None:
+    coll.insert_many({"_id": i} for i in range(300))
+    for size in (1, 7, 1000):
+        assert [d["_id"] for d in coll.find().batch_size(size)] == list(range(300))
+        found = coll.find({"_id": trusted({"$gte": 100})}).sort("_id", -1).batch_size(size)
+        assert [d["_id"] for d in found] == list(range(299, 99, -1))
+        assert len(coll.aggregate([{"$match": {}}]).batch_size(size).to_list()) == 300
+    cursor = coll.find()
+    next(cursor)
+    with pytest.raises(InvalidOperation):
+        cursor.batch_size(10)
+    for bad in (0, -3, False):
+        with pytest.raises(ValidationError):
+            coll.find().batch_size(bad)
+
+
 def test_invalid_filter_fails_at_find(stocked: senorita.Collection) -> None:
     with pytest.raises(ValidationError):
         stocked.find({"price": {"$bogus": 1}})
@@ -285,6 +315,50 @@ def test_find_one_and_update(stocked: senorita.Collection) -> None:
         {"_id": 99}, {"$set": {"a": 1}}, upsert=True, return_document=ReturnDocument.AFTER
     )
     assert created == {"_id": 99, "a": 1}
+
+
+def test_replace_one_takes_the_first_match_of_a_sort(stocked: senorita.Collection) -> None:
+    res = stocked.replace_one({"tags": "tech"}, {"name": "Cheap"}, sort=("price", 1))
+    assert (res.matched_count, res.modified_count) == (1, 1)
+    assert stocked.find_one({"_id": 2}) == {"_id": 2, "name": "Cheap"}
+    stocked.replace_one({}, {"name": "Dear"}, sort=("price", -1))
+    assert stocked.find_one({"_id": 1}) == {"_id": 1, "name": "Dear"}
+
+
+def test_find_one_and_replace(stocked: senorita.Collection) -> None:
+    before = stocked.find_one_and_replace({"_id": 3}, {"name": "Standing desk", "price": 499.0})
+    assert before is not None and before["name"] == "Desk"
+    assert stocked.find_one({"_id": 3}) == {"_id": 3, "name": "Standing desk", "price": 499.0}
+    after = stocked.find_one_and_replace(
+        {"tags": "tech"},
+        {"name": "Cheap", "price": 1.0},
+        sort=("price", 1),
+        projection={"name": 1},
+        return_document=ReturnDocument.AFTER,
+    )
+    assert after == {"_id": 2, "name": "Cheap"}
+    assert stocked.find_one_and_replace({"_id": 99}, {"name": "x"}) is None
+    assert stocked.count() == 3
+    created = stocked.find_one_and_replace(
+        {"_id": 99}, {"name": "Lamp"}, upsert=True, return_document=ReturnDocument.AFTER
+    )
+    assert created == {"_id": 99, "name": "Lamp"}
+    for bad in ({"_id": 1, "name": "x"}, {"$set": {"name": "x"}}):
+        with pytest.raises(ValidationError):
+            stocked.find_one_and_replace({"_id": 3}, bad)
+    assert stocked.find_one({"_id": 3}) == {"_id": 3, "name": "Standing desk", "price": 499.0}
+
+
+def test_find_one_takes_skip_and_hint(stocked: senorita.Collection) -> None:
+    stocked.create_index("price")
+    assert stocked.find_one({}, sort=("price", 1), skip=1)["name"] == "Desk"  # type: ignore[index]
+    assert stocked.find_one({}, sort=("price", 1), skip=3) is None
+    found = stocked.find_one({"price": trusted({"$gt": 100})}, hint="price_1")
+    assert found is not None and found["name"] == "Desk"
+    assert stocked.find_one({"_id": 1}, hint="$natural")["name"] == "Laptop"  # type: ignore[index]
+    assert stocked.find_one({"_id": 1}, skip=1) is None
+    with pytest.raises(ValidationError):
+        stocked.find_one({}, skip=-1)
 
 
 # --- delete -------------------------------------------------------------------------

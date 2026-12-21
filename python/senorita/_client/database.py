@@ -1,0 +1,166 @@
+"""Database: a namespace of collections."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
+
+from .._names import validate_collection_name, validate_database_name
+from ..errors import AlreadyExistsError, CollectionNotFound, DatabaseNotFound, shown
+from ..storage import Snapshot, WriteBatch
+from . import _catalog
+from . import migrations as _migrations
+from .collection import Collection
+from .migrations import AppliedMigration, Migration
+
+if TYPE_CHECKING:
+    from .cluster import Cluster
+    from .transaction import Context
+
+__all__ = ["Database"]
+
+
+class Database:
+    """A handle to a database. Cheap to create; it holds no state besides its name.
+
+    It belongs to a context: the cluster (each operation commits on its own)
+    or a transaction (operations are part of it).
+    """
+
+    def __init__(self, cluster: Cluster, name: str, context: Context | None = None) -> None:
+        self._cluster = cluster
+        self._name = name
+        self._ctx: Context = context if context is not None else cluster._auto
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def cluster(self) -> Cluster:
+        return self._cluster
+
+    def collection(self, name: str) -> Collection:
+        """A handle to a collection. It is created on first write if it does not exist."""
+        return Collection(self, validate_collection_name(name))
+
+    def __getitem__(self, name: str) -> Collection:
+        return self.collection(name)
+
+    def exists(self) -> bool:
+        with self._ctx._read() as view:
+            return _catalog.get_db(view, self._name) is not None
+
+    def list_collections(self) -> list[str]:
+        with self._ctx._read() as view:
+            return [m["name"] for m in _catalog.list_colls(view, self._name)]
+
+    def create_collection(self, name: str, *, exist_ok: bool = False) -> Collection:
+        coll = self.collection(name)
+
+        def op(view: Snapshot, batch: WriteBatch) -> None:
+            if _catalog.get_coll(view, self._name, name) is not None:
+                if exist_ok:
+                    return
+                raise AlreadyExistsError(f"collection {self._name}.{name} already exists")
+            self._cluster._ensure_collection(view, batch, self._name, name)
+
+        self._ctx._write(op)
+        return coll
+
+    def drop_collection(self, name: str) -> bool:
+        """Drop a collection and its records. Returns False if it did not exist."""
+        validate_collection_name(name)
+
+        def op(view: Snapshot, batch: WriteBatch) -> bool:
+            meta = _catalog.get_coll(view, self._name, name)
+            if meta is None:
+                return False
+            batch.drop_tree(meta["tree"])
+            for index in meta.get("indexes", []):
+                batch.drop_tree(index["tree"])
+            _catalog.delete_coll(batch, self._name, name)
+            return True
+
+        return self._ctx._write(op)
+
+    def drop(self) -> bool:
+        """Drop this database and all its collections. False if it did not exist."""
+        return self._ctx._write(lambda view, batch: _catalog.drop_db(view, batch, self._name))
+
+    def rename(self, new_name: str) -> Database:
+        """Rename this database. Returns a handle with the new name."""
+        validate_database_name(new_name)
+
+        def op(view: Snapshot, batch: WriteBatch) -> None:
+            meta = _catalog.get_db(view, self._name)
+            if meta is None:
+                raise DatabaseNotFound(f"database {shown(self._name)} does not exist")
+            if _catalog.get_db(view, new_name) is not None:
+                raise AlreadyExistsError(f"database {shown(new_name)} already exists")
+            for coll in _catalog.list_colls(view, self._name):
+                _catalog.delete_coll(batch, self._name, coll["name"])
+                _catalog.put_coll(batch, new_name, coll["name"], coll)
+            for done in _catalog.list_migrations(view, self._name):
+                _catalog.delete_migration(batch, self._name, done["version"])
+                _catalog.put_migration(
+                    batch, new_name, done["version"], done["name"], done["applied"]
+                )
+            _catalog.delete_db(batch, self._name)
+            _catalog.put_db(batch, new_name, meta)
+
+        self._ctx._write(op)
+        return Database(self._cluster, new_name, self._ctx)
+
+    def _rename_collection(self, old: str, new: str) -> Collection:
+        validate_collection_name(new)
+
+        def op(view: Snapshot, batch: WriteBatch) -> None:
+            meta = _catalog.get_coll(view, self._name, old)
+            if meta is None:
+                raise CollectionNotFound(f"collection {self._name}.{old} does not exist")
+            if _catalog.get_coll(view, self._name, new) is not None:
+                raise AlreadyExistsError(f"collection {self._name}.{new} already exists")
+            _catalog.delete_coll(batch, self._name, old)
+            _catalog.put_coll(batch, self._name, new, meta)
+
+        self._ctx._write(op)
+        return Collection(self, new)
+
+    def migrate(self, migrations: Sequence[Migration]) -> list[AppliedMigration]:
+        """Apply the ``migrations`` that this database has not had yet, by version,
+        and return those (see :class:`~senorita.Migration`).
+
+        Pass the whole list at every start of the program. If one that was
+        applied is missing or has another name, this raises
+        ``InvalidOperation`` and changes nothing.
+        """
+        return _migrations.migrate(self, migrations)
+
+    def migrations(self) -> list[AppliedMigration]:
+        """The migrations that were applied, by version."""
+        return _migrations.applied(self)
+
+    def stats(self) -> dict[str, Any]:
+        with self._ctx._read() as view:
+            colls = _catalog.list_colls(view, self._name)
+            return {
+                "name": self._name,
+                "collections": len(colls),
+                "records": sum(view.count(m["tree"]) for m in colls),
+            }
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, Database)
+            and other._cluster is self._cluster
+            and other._name == self._name
+            and other._ctx is self._ctx
+        )
+
+    def __hash__(self) -> int:
+        return hash((id(self._cluster), self._name))
+
+    def __repr__(self) -> str:
+        where = " in a transaction" if self._ctx._in_transaction else ""
+        return f"<Database {self._name!r}{where}>"

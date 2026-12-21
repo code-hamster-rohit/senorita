@@ -11,13 +11,14 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from senorita import F, _core
-from senorita.codec import (
+from senorita._codec import (
     FORMAT_VERSION,
     decode_record,
     encode_record,
     python_decode_record,
     python_encode_record,
 )
+from senorita._query import compile_filter
 from senorita.errors import (
     CorruptionError,
     IncompatibleFormatError,
@@ -25,7 +26,6 @@ from senorita.errors import (
     SenoritaError,
     ValidationError,
 )
-from senorita.query import compile_filter
 
 field_names = st.text(min_size=1, max_size=12).filter(
     lambda s: not s.startswith("$") and "." not in s and "\x00" not in s

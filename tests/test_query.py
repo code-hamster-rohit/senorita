@@ -9,9 +9,9 @@ from typing import Any
 import pytest
 
 import senorita
-from senorita.config import Config
+from senorita._config import Config
+from senorita._query import compile_filter, literal, trusted
 from senorita.errors import ResourceLimitExceeded, ValidationError
-from senorita.query import compile_filter, literal, trusted
 
 from ._operators import mark
 

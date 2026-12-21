@@ -16,8 +16,8 @@ import pytest
 
 import senorita
 from senorita import F, ResourceLimitExceeded, ValidationError, trusted
-from senorita.query import compile_filter, compile_update
-from senorita.query.limits import size_of
+from senorita._query import compile_filter, compile_update
+from senorita._query.limits import size_of
 from senorita.storage import CHUNK_BYTES, Snapshot, btree
 
 from .conftest import DISK_CONFIG
@@ -296,7 +296,7 @@ def test_big_writes_stop_before_they_fill_the_memory(tmp_path: Path) -> None:
             real(doc, insert)
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr("senorita.client.collection.compile_update", lambda *_: watch)
+            patch.setattr("senorita._client.collection.compile_update", lambda *_: watch)
             with pytest.raises(ResourceLimitExceeded, match="cache_size"):
                 coll.update_many({}, {"$set": {"y": 1}})
         assert 300 < seen < 500  # twice the cache: 2 MiB of the 3 MiB
@@ -397,7 +397,7 @@ def test_unwind_keeps_everything_else(numbers: senorita.Collection) -> None:
 
 
 def test_size_of_is_close_to_the_stored_size() -> None:
-    from senorita.codec import encode_record
+    from senorita._codec import encode_record
 
     doc = {"_id": 1, "s": "x" * 50, "l": [1, 2.5, None, "ab"], "d": {"k": b"123", "e": {}}}
     assert 0.6 < size_of(doc) / len(encode_record(doc)) < 1.6

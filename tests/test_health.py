@@ -15,8 +15,8 @@ from typing import Any
 import pytest
 
 from senorita import DiskFullError, InvalidOperation, ReadOnlyError, StorageError
-from senorita.client import _maintenance
-from senorita.client._health import Health
+from senorita._client import _maintenance
+from senorita._client._health import Health
 
 from ._clusters import contents, contents_of, create, wait_for
 

@@ -16,15 +16,15 @@ from hypothesis import strategies as st
 
 import senorita
 from senorita import _core, trusted
-from senorita.client import _planner
-from senorita.codec import decode_record, encode_record
-from senorita.errors import SenoritaError, ValidationError
-from senorita.query import (
+from senorita._client import _planner
+from senorita._codec import decode_record, encode_record
+from senorita._query import (
     compile_projection,
     compile_query,
     compiled_projection,
     projection_fields,
 )
+from senorita.errors import SenoritaError, ValidationError
 
 NAMES = ["_id", "a", "b", "c", "d"]
 scalars = st.one_of(

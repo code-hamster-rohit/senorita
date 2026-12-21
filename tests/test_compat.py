@@ -34,8 +34,8 @@ from senorita import (
     restore,
     verify_backup,
 )
-from senorita.client import _catalog
-from senorita.codec import decode_record, encode_record
+from senorita._client import _catalog
+from senorita._codec import decode_record, encode_record
 from senorita.storage import Snapshot, WriteBatch
 
 COMPAT = Path(__file__).parent / "compat"
@@ -246,7 +246,7 @@ def set_layout_record(cluster: senorita.Cluster, record: dict[str, Any] | None) 
             raw = encode_record(record, check_names=False)
             batch.put(_catalog.CATALOG_TREE, _catalog._FORMAT_KEY, raw)
 
-    cluster._auto.write(op)
+    cluster._auto._write(op)
 
 
 def test_the_first_collection_says_how_the_cluster_is_laid_out() -> None:
@@ -275,7 +275,7 @@ def test_a_cluster_laid_out_by_a_newer_build_is_refused_before_anything_is_writt
             indexes = [{**index, "state": "building"} for index in meta["indexes"]]
             _catalog.put_coll(batch, "db", "c", {**meta, "indexes": indexes})
 
-        cluster._auto.write(unfinished)
+        cluster._auto._write(unfinished)
         set_layout_record(cluster, {"version": 2})
     with pytest.raises(
         IncompatibleFormatError,

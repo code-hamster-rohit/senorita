@@ -21,10 +21,10 @@ from hypothesis import strategies as st
 
 import senorita
 from senorita import F, ValidationError, literal, trusted
-from senorita.codec import encode_record
-from senorita.keys import encode_key
-from senorita.query import compile_filter, compile_update
-from senorita.query.expr import compile_expr
+from senorita._codec import encode_record
+from senorita._keys import encode_key
+from senorita._query import compile_filter, compile_update
+from senorita._query.expr import compile_expr
 
 CODE = "example-code"  # what the attacker does not know
 MODES = {strict: senorita.Config(strict_values=strict) for strict in (True, False)}

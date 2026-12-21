@@ -18,8 +18,8 @@ import pytest
 
 import senorita
 from senorita import InvalidOperation, ValidationError
-from senorita.client.aggregation import AggregationCursor
-from senorita.client.aio import (
+from senorita._client.aggregation import AggregationCursor
+from senorita._client.aio import (
     AsyncAggregationCursor,
     AsyncCluster,
     AsyncClusterEncryption,
@@ -29,8 +29,8 @@ from senorita.client.aio import (
     AsyncTransaction,
     _Opening,
 )
-from senorita.client.cursor import Cursor
-from senorita.client.encryption import ClusterEncryption
+from senorita._client.cursor import Cursor
+from senorita._client.encryption import ClusterEncryption
 
 from ._async_bridge import blocked, run_in_debug_loop
 from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
@@ -156,7 +156,7 @@ def test_what_counts_as_blocking() -> None:
 
 
 def test_the_package_exports_the_async_api() -> None:
-    assert senorita.open_async is senorita.client.open_async
+    assert senorita.open_async is senorita._client.open_async
     for cls in (AsyncCluster, AsyncDatabase, AsyncCollection, AsyncCursor, AsyncTransaction):
         assert getattr(senorita, cls.__name__) is cls
 

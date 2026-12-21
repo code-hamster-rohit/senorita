@@ -17,7 +17,7 @@ The same from ``asyncio``::
 """
 
 from . import ejson
-from .client import (
+from ._client import (
     AppliedMigration,
     AsyncCluster,
     AsyncCollection,
@@ -50,22 +50,22 @@ from .client import (
     generate_key,
     list_backups,
     open_async,
-    open_cluster,
     prune_backups,
     restore,
     salvage,
     verify_backup,
 )
-from .config import Config
+from ._client import (
+    open_cluster as open,  # one name: the function is open_cluster inside the package
+)
+from ._config import Config
+from ._ids import uuid7
+from ._logs import JsonFormatter, request_id
+from ._query import ASC, DESC, Condition, F, Literal, Trusted, literal, trusted
 from .errors import *  # noqa: F403
 from .errors import __all__ as _error_names
-from .ids import uuid7
-from .logs import JsonFormatter, request_id
-from .query import ASC, DESC, Condition, F, Literal, Trusted, literal, trusted
 
-__version__ = "0.0.1"
-
-open = open_cluster
+__version__ = "1.0.0"
 
 __all__ = [
     "ASC",
@@ -112,7 +112,6 @@ __all__ = [
     "literal",
     "open",
     "open_async",
-    "open_cluster",
     "prune_backups",
     "request_id",
     "restore",

@@ -13,8 +13,8 @@ import pytest
 
 import senorita
 from senorita import F, TransactionExpired
-from senorita.client._maintenance import Lease
-from senorita.config import Config
+from senorita._client._maintenance import Lease
+from senorita._config import Config
 
 from .conftest import DISK_CONFIG
 

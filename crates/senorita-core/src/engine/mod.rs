@@ -170,6 +170,13 @@ pub enum Op {
     DropTree {
         tree: TreeId,
     },
+    /// An empty tree, if there is none of that number: so that concurrent
+    /// first writes into it conflict only on their keys. Like the other ops,
+    /// it conflicts with a commit after `read_ts` that created or dropped the
+    /// tree.
+    CreateTree {
+        tree: TreeId,
+    },
     /// Not a write: a key the batch's writes depend on. With a `read_ts`, the
     /// commit fails if the key was written after it, exactly as if the batch
     /// wrote the key, but nothing is written.
@@ -186,6 +193,7 @@ impl Op {
             Self::Put { tree, .. }
             | Self::Delete { tree, .. }
             | Self::DropTree { tree }
+            | Self::CreateTree { tree }
             | Self::Check { tree, .. } => *tree,
         }
     }
@@ -1116,6 +1124,20 @@ impl Engine {
                             Change {
                                 root: None,
                                 created: false,
+                            },
+                        );
+                    }
+                }
+                Op::CreateTree { tree } => {
+                    if current(*tree, &changes)?.is_none() {
+                        let created =
+                            VersionedTree::create_owned(Arc::clone(pager), owner_of(*tree))?;
+                        directory.put(&dir_key(*tree), commit_ts, &root_value(created.root()))?;
+                        changes.insert(
+                            *tree,
+                            Change {
+                                root: Some(created.root()),
+                                created: true,
                             },
                         );
                     }

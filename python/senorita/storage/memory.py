@@ -25,7 +25,7 @@ from typing import Self
 
 from ..errors import InvalidOperation, TransactionExpired, ValidationError, WriteConflict
 from ._pmap import SortedMap
-from .base import Check, Delete, DropTree, Entry, Put, TreeId, WriteBatch
+from .base import Check, CreateTree, Delete, DropTree, Entry, Put, TreeId, WriteBatch
 
 __all__ = ["MemoryEngine"]
 
@@ -210,6 +210,8 @@ class MemoryEngine:
                     self._delete(op, ts, owner)
                 elif isinstance(op, DropTree):
                     self._drop(op, ts)
+                elif isinstance(op, CreateTree):
+                    self._create(op, ts)
                 # A Check is validated above and never written.
             self._ts = ts
             if len(self._dead) >= self._prune_at:
@@ -240,7 +242,7 @@ class MemoryEngine:
                     f"tree {op.tree} was created or dropped by a commit at timestamp {tree_ts}, "
                     f"after this batch's snapshot at {read_ts}; retry on a new snapshot"
                 )
-            if isinstance(op, DropTree):
+            if isinstance(op, (DropTree, CreateTree)):
                 continue
             key_ts = self._key_ts.get(op.tree, {}).get(op.key, 0)
             if key_ts > read_ts:
@@ -269,6 +271,13 @@ class MemoryEngine:
         self._trees[op.tree] = tree
         self._key_ts[op.tree][op.key] = ts
         self._dead.append((ts, op.tree, op.key))
+
+    def _create(self, op: CreateTree, ts: int) -> None:
+        if op.tree in self._trees:
+            return  # it exists: nothing written
+        self._trees[op.tree] = SortedMap[bytes]()
+        self._tree_ts[op.tree] = ts
+        self._key_ts[op.tree] = {}
 
     def _drop(self, op: DropTree, ts: int) -> None:
         if self._trees.pop(op.tree, None) is None:

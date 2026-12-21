@@ -10,8 +10,8 @@ import pytest
 
 import senorita
 from senorita import F, trusted
-from senorita.query import aggregate as agg_module
-from senorita.query.expr import MISSING, compile_expr
+from senorita._query import aggregate as agg_module
+from senorita._query.expr import MISSING, compile_expr
 
 
 @pytest.fixture

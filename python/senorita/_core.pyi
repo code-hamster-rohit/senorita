@@ -162,7 +162,7 @@ def restore(
     ``until``)."""
 
 def encode_record(doc: object, max_size: int, max_depth: int, check_names: bool) -> bytes | None:
-    """The record codec (``senorita.codec``) in Rust: the bytes of a usual
+    """The record codec (``senorita._codec``) in Rust: the bytes of a usual
     record, or ``None`` to leave it to the Python codec."""
 
 def decode_record(data: object) -> dict[str, Any] | None:
@@ -170,7 +170,7 @@ def decode_record(data: object) -> dict[str, Any] | None:
     also when it is malformed."""
 
 def encode_key(value: object) -> bytes | None:
-    """``senorita.keys.encode_key`` in Rust: the key of a usual value, or
+    """``senorita._keys.encode_key`` in Rust: the key of a usual value, or
     ``None`` to leave it to the Python code."""
 
 class Salvage:

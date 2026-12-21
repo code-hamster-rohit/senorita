@@ -38,7 +38,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from types import TracebackType
 from typing import Any, TypeVar
 
-from senorita.client.aio import (
+from senorita._client.aio import (
     AsyncAggregationCursor,
     AsyncCluster,
     AsyncCollection,
@@ -447,6 +447,9 @@ class SyncCursor(_Bridged):
 
     def after(self, *args: Any, **kwargs: Any) -> SyncCursor:
         return self._modify("after", *args, **kwargs)
+
+    def batch_size(self, *args: Any, **kwargs: Any) -> SyncCursor:
+        return self._modify("batch_size", *args, **kwargs)
 
     @property
     def last_token(self) -> str | None:

@@ -20,9 +20,9 @@ import pytest
 
 import senorita
 from senorita import F, Finding, InvalidOperation, JsonFormatter, request_id, trusted
-from senorita.client import _catalog, doctor
-from senorita.client._metrics import OPERATIONS
-from senorita.logs import shape
+from senorita._client import _catalog, doctor
+from senorita._client._metrics import OPERATIONS
+from senorita._logs import shape
 
 from ._clusters import contents_of, create
 from .conftest import DISK_CONFIG
@@ -370,7 +370,7 @@ def test_what_could_be_better(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         assert order == sorted(order, key=["problem", "warning", "advice", "ok"].index)
         # An old backup.
         long_ago = dt.datetime.now(dt.UTC) - dt.timedelta(days=30)
-        cluster._auto.write(
+        cluster._auto._write(
             lambda view, batch: _catalog.put_backup(view, batch, "x", long_ago, "h", 5)
         )
         assert "30 days old" in found(cluster)["backups"].message

@@ -45,8 +45,8 @@ from pathlib import Path
 from typing import Any
 
 import senorita
-from senorita.client import _maintenance
-from senorita.client.compaction import VACUUM_BUDGET
+from senorita._client import _maintenance
+from senorita._client.compaction import VACUUM_BUDGET
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bench import CITIES, make_record

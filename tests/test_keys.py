@@ -10,8 +10,8 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from senorita import _core
+from senorita._keys import encode_key, invert, python_encode_key, tuple_key
 from senorita.errors import SenoritaError, ValidationError
-from senorita.keys import encode_key, invert, python_encode_key, tuple_key
 
 
 def sign(x: int) -> int:

@@ -183,7 +183,7 @@ A reader refuses (`CorruptionError`):
 
 ### 2.7 The tree directory
 
-Root slot 0 names the root of the directory, a versioned tree like the others. Its key for tree `t` is `be64(t)`, its value `u64 root page`. A tree appears in the directory with its first write; dropping it writes a tombstone there, and its pages stay until vacuum frees them. Since the directory is versioned, a reader sees exactly the trees that existed at its timestamp. A directory entry whose key or value is not 8 bytes is refused (`CorruptionError`).
+Root slot 0 names the root of the directory, a versioned tree like the others. Its key for tree `t` is `be64(t)`, its value `u64 root page`. A tree appears in the directory when a commit creates it empty, which Senorita does for a collection and for each index in the commit that makes them, or else with its first write. Dropping it writes a tombstone there, and its pages stay until vacuum frees them. Since the directory is versioned, a reader sees exactly the trees that existed at its timestamp. A directory entry whose key or value is not 8 bytes is refused (`CorruptionError`).
 
 ## 3. Records, keys and the catalog
 

@@ -1,0 +1,45 @@
+# Changelog
+
+Every release of Senorita and what it changed. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow [semantic versioning](docs/versioning.md): what a version number promises, and what it does not, is there.
+
+## [Unreleased]
+
+## [1.0.0] - not released yet
+
+The first stable release: an embedded document database for Python on Windows, with a durable storage engine in Rust. From this release on, the Python API, the file formats, the configuration and the error classes change only as [docs/versioning.md](docs/versioning.md) allows.
+
+### What it has
+
+- **Collections of records** (dicts) in databases, with a MongoDB-style query language: filter and update operators, projections, sorting, keyset pagination, aggregation pipelines, and `F` to build filters in Python.
+- **A durable engine:** a B+tree of checksummed pages with a write-ahead log, group commit, checkpoints and crash recovery. Every commit is durable when it returns; the relaxed mode trades the last 100 ms for speed.
+- **Transactions** with snapshot isolation: every read sees one moment, and conflicting writes fail with `WriteConflict` and are retried by `run_transaction`.
+- **Indexes:** secondary, compound, unique and multikey, built while the collection is in use, and a planner that uses them; `explain()` shows how.
+- **An asyncio API**, the same method for method as the synchronous one.
+- **Security:** user input cannot become a query operator; encryption at rest of every page and log record (XAES-256-GCM or XChaCha20-Poly1305), with keys from the Windows account, a passphrase or an environment variable, a recovery key, and key rotation; limits on every resource a query can take; no stored or queried value in an error message or a log.
+- **Operations:** online full and incremental backups, verified; restore to the end of a backup or to a moment the log archive reaches; `check`, `repair` and `salvage`; compaction; expiring records; read-only operation when the disk is full or damage is found; background scrubbing; migrations; metrics, structured and slow-query logs; and `doctor()`.
+- **Speed:** records, keys and filters are handled in Rust on the stored bytes; reads by `_id` take a fast path; query plans are cached; the log holds the bytes that changed.
+- **Documented formats** ([docs/format.md](docs/format.md)) with compatibility fixtures that every later release must read, and an upgrade path ([docs/upgrading.md](docs/upgrading.md)).
+
+### Changed, for code written against development builds
+
+- The internal modules are private: `senorita.client`, `senorita.query`, `senorita.codec`, `senorita.keys`, `senorita.config`, `senorita.logs`, `senorita.names` and `senorita.ids` are now `senorita._client`, `senorita._query` and so on. Import from `senorita` instead; `senorita.ejson` and `senorita.errors` stay public, and `senorita.storage` is public and provisional.
+- `senorita.open_cluster` is no longer exported: use `senorita.open`, the same function.
+- `Transaction.read()`, `write()`, `now()` and `in_transaction` are private: they were how a transaction's collections reach it.
+- A collection's tree, and each index's tree, is created with the collection or the index, so the first writes of concurrent transactions into a new collection conflict only when they write the same key.
+- A cluster now records the layout version of its trees in its catalog, and a cluster that a newer release laid out is refused before anything is written. Clusters of development builds without that record open as before.
+- A backup manifest of another format raises `IncompatibleFormatError`, not `ConfigurationError`.
+
+### Added, since the development builds
+
+- `Collection.find_one_and_replace()`, with the options of `find_one_and_update()`.
+- `replace_one()` takes `sort`, as `update_one()` does.
+- `find_one()` takes `skip` and `hint`, as `find()` does.
+- `to_list(length)` on every cursor: at most `length` records, and the cursor stays open for the rest.
+- `batch_size()` on the synchronous cursors, as on the asynchronous ones; on both it sets how many records each read of the engine fetches.
+- `senorita.SenoritaDeprecationWarning`, for deprecations from now on.
+- `BackupInfo.page_size`.
+- The Apache License 2.0.
+
+### Fixed, in what readers accept
+
+- A leaf cell with an unknown flag, a commit record with bytes after its last page, and an incremental backup's pages file with pages out of order, an invalid page size or a page past the 64-bit offset are refused as damage.

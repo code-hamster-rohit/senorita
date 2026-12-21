@@ -93,7 +93,7 @@ fn model(history: &History, ts: Ts) -> Contents {
                     out.remove(&(*tree, key.clone()));
                 }
                 Op::DropTree { tree } => out.retain(|(t, _), _| t != tree),
-                Op::Check { .. } => {}
+                Op::CreateTree { .. } | Op::Check { .. } => {}
             }
         }
     }

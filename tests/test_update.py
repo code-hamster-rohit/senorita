@@ -9,9 +9,9 @@ from typing import Any
 
 import pytest
 
-from senorita.config import Config
+from senorita._config import Config
+from senorita._query import compile_update
 from senorita.errors import ValidationError
-from senorita.query import compile_update
 
 from ._operators import mark_update
 

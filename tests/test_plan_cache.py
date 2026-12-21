@@ -16,7 +16,7 @@ import pytest
 
 import senorita
 from senorita import F, InvalidOperation, ValidationError, literal, trusted
-from senorita.query import compile_filter, filter_key
+from senorita._query import compile_filter, filter_key
 
 UTC = dt.UTC
 NOW = dt.datetime.now(UTC)

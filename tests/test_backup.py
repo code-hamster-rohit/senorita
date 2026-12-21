@@ -38,7 +38,7 @@ from senorita import (
     restore,
     verify_backup,
 )
-from senorita.client import backup as backup_module
+from senorita._client import backup as backup_module
 
 from ._clusters import (
     KINDS,

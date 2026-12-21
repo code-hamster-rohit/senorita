@@ -15,7 +15,7 @@ import pytest
 
 import senorita
 from senorita import F, InvalidOperation, ReadOnlyError
-from senorita.client import _maintenance
+from senorita._client import _maintenance
 
 from ._clusters import KINDS, PAGE, contents, contents_of, create, wait_for
 from .conftest import DISK_CONFIG

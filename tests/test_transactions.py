@@ -203,6 +203,35 @@ def test_unique_values_conflict_across_transactions(cluster: senorita.Cluster) -
     assert users.count() == 1
 
 
+def test_first_writes_into_a_new_collection_conflict_only_on_their_keys(
+    cluster: senorita.Cluster,
+) -> None:
+    # A collection's tree and its indexes' trees are made with them (M7
+    # design, step 4), so the first records of two transactions go in together.
+    users = cluster["app"]["users"]
+    users.create_index("name")
+    one, two = cluster.transaction(), cluster.transaction()
+    one["app"]["users"].insert_one({"_id": 1, "name": "a"})
+    two["app"]["users"].insert_one({"_id": 2, "name": "b"})
+    one.commit()
+    two.commit()
+    assert sorted(d["_id"] for d in users.find({"name": senorita.trusted({"$gt": ""})})) == [1, 2]
+    cluster["app"].create_collection("plain")
+    one, two = cluster.transaction(), cluster.transaction()
+    one["app"]["plain"].insert_one({"_id": 1})
+    two["app"]["plain"].insert_one({"_id": 2})
+    one.commit()
+    two.commit()
+    assert cluster["app"]["plain"].count() == 2
+    # The same key still conflicts.
+    one, two = cluster.transaction(), cluster.transaction()
+    one["app"]["plain"].insert_one({"_id": 3, "by": "one"})
+    two["app"]["plain"].insert_one({"_id": 3, "by": "two"})
+    one.commit()
+    with pytest.raises(WriteConflict):
+        two.commit()
+
+
 def test_a_failed_operation_leaves_the_transaction_usable(cluster: senorita.Cluster) -> None:
     users = cluster["app"]["users"]
     users.insert_one({"_id": 1})
@@ -273,7 +302,7 @@ def test_run_transaction_gives_up_after_max_retries(accounts: senorita.Collectio
 
 
 def test_backoff_stays_capped_after_many_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
-    from senorita.client import transaction
+    from senorita._client import transaction
 
     slept: list[float] = []
     monkeypatch.setattr(transaction.time, "sleep", slept.append)

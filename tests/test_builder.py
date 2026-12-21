@@ -13,8 +13,8 @@ import pytest
 
 import senorita
 from senorita import ASC, DESC, F, literal, trusted
-from senorita.query import Condition, compile_filter, normalize_sort
-from senorita.query.builder import Field
+from senorita._query import Condition, compile_filter, normalize_sort
+from senorita._query.builder import Field
 
 DOCS: list[dict[str, Any]] = [
     {"_id": 1, "name": "ann", "price": 30, "tags": ["a", "b"], "addr": {"city": "Pune"}},

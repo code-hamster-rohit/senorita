@@ -817,6 +817,64 @@ fn checks_conflict_like_writes_but_write_nothing() {
 }
 
 #[test]
+fn a_tree_created_ahead_takes_first_writes_that_conflict_only_on_their_keys() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    commit(&engine, &[put(0, "meta", "v1")]);
+    let is_conflict = |r: Result<Ts>| matches!(r, Err(Error::WriteConflict(_)));
+    let create = |tree| Op::CreateTree { tree };
+
+    // Without it, two first writes into a new tree conflict, whatever their
+    // keys: the first one created the tree.
+    let s = engine.snapshot().ts;
+    engine.commit(&[put(1, "a", "1")], Some(s)).unwrap();
+    assert!(is_conflict(engine.commit(&[put(1, "b", "1")], Some(s))));
+
+    // Created ahead, the tree is there and empty...
+    let trees = engine.stats().trees;
+    commit(&engine, &[create(2)]);
+    assert_eq!(engine.stats().trees, trees + 1);
+    assert_eq!(engine.count(2, None).unwrap(), 0);
+    // ...and first writes from one snapshot conflict only on their keys.
+    let s = engine.snapshot().ts;
+    engine.commit(&[put(2, "a", "1")], Some(s)).unwrap();
+    engine.commit(&[put(2, "b", "1")], Some(s)).unwrap();
+    assert!(is_conflict(engine.commit(&[put(2, "a", "2")], Some(s))));
+    assert_eq!(keys(&engine, 2), ["a", "b"]);
+
+    // Creating a tree that is there changes nothing.
+    let s = engine.snapshot().ts;
+    engine
+        .commit(&[create(2), put(2, "c", "1")], Some(s))
+        .unwrap();
+    assert_eq!(keys(&engine, 2), ["a", "b", "c"]);
+    // Two batches that create one tree from one snapshot: the second conflicts.
+    let s = engine.snapshot().ts;
+    engine.commit(&[create(3)], Some(s)).unwrap();
+    assert!(is_conflict(engine.commit(&[create(3)], Some(s))));
+    // A tree created and dropped by one batch leaves nothing behind.
+    commit(
+        &engine,
+        &[create(4), put(4, "x", "1"), Op::DropTree { tree: 4 }],
+    );
+    assert_eq!(engine.count(4, None).unwrap(), 0);
+    vacuum_all(&engine);
+    engine.check().unwrap();
+
+    // Recovery replays it: an empty tree comes back empty.
+    commit(&engine, &[create(5)]);
+    drop(engine); // no checkpoint
+    vfs.crash(Crash::LoseUnsynced);
+    let engine = open(&vfs, false).unwrap();
+    assert_eq!(engine.count(5, None).unwrap(), 0);
+    assert_eq!(keys(&engine, 2), ["a", "b", "c"]);
+    let s = engine.snapshot().ts;
+    engine.commit(&[put(5, "a", "1")], Some(s)).unwrap();
+    engine.commit(&[put(5, "b", "1")], Some(s)).unwrap();
+    engine.check().unwrap();
+}
+
+#[test]
 fn timestamps_before_the_vacuum_horizon_are_refused() {
     let vfs = MemVfs::new();
     let engine = open(&vfs, true).unwrap();
@@ -1100,7 +1158,7 @@ impl Model {
                 Op::Put { key, .. } | Op::Delete { key, .. } | Op::Check { key, .. } => {
                     self.key_ts.get(&(tree, key.clone())).copied()
                 }
-                Op::DropTree { .. } => None,
+                Op::DropTree { .. } | Op::CreateTree { .. } => None,
             };
             self.dir_ts.get(&tree).copied().unwrap_or(0) > read_ts || key_ts.unwrap_or(0) > read_ts
         })
@@ -1131,6 +1189,12 @@ impl Model {
                     if trees.remove(tree).is_some() {
                         self.dir_ts.insert(*tree, ts);
                         self.key_ts.retain(|(t, _), _| t != tree);
+                    }
+                }
+                Op::CreateTree { tree } => {
+                    if !trees.contains_key(tree) {
+                        trees.insert(*tree, BTreeMap::new());
+                        self.dir_ts.insert(*tree, ts);
                     }
                 }
                 Op::Check { .. } => {}
@@ -1211,10 +1275,11 @@ fn random_batches_snapshots_vacuum_and_crashes_match_a_model() {
                     for _ in 0..rng.next() % 12 + 1 {
                         let tree = rng.next() % 4;
                         let key = format!("{:03}", rng.next() % 200).into_bytes();
-                        match rng.next() % 10 {
+                        match rng.next() % 11 {
                             0 => ops.push(Op::DropTree { tree }),
                             1..=2 => ops.push(Op::Delete { tree, key }),
                             3 => ops.push(Op::Check { tree, key }),
+                            4 => ops.push(Op::CreateTree { tree }),
                             _ => {
                                 let len = if rng.next().is_multiple_of(30) {
                                     9000

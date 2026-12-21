@@ -26,7 +26,7 @@ from senorita import (
     SenoritaError,
     salvage,
 )
-from senorita.client import _catalog, _indexes
+from senorita._client import _catalog, _indexes
 from senorita.storage import Snapshot, WriteBatch
 
 from ._clusters import (
@@ -80,7 +80,7 @@ def write(cluster: senorita.Cluster, change: Any) -> None:
     def op(view: Snapshot, batch: WriteBatch) -> None:
         change(view, batch)
 
-    cluster._auto.write(op)
+    cluster._auto._write(op)
 
 
 # --- checking and repairing indexes ---------------------------------------------------------

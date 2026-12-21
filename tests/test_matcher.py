@@ -15,9 +15,9 @@ from hypothesis import strategies as st
 
 import senorita
 from senorita import F, _core, trusted
-from senorita.codec import decode_record, encode_record
+from senorita._codec import decode_record, encode_record
+from senorita._query import compile_filter, compile_query
 from senorita.errors import SenoritaError
-from senorita.query import compile_filter, compile_query
 
 NAMES = ["a", "b", "c"]  # few names, so that filters meet the fields
 scalars = st.one_of(

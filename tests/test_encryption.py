@@ -585,7 +585,7 @@ async def test_the_async_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 async def test_a_cancelled_change_goes_on_in_the_background(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("senorita.client.aio.PAUSE", 3_600)  # so it never ends by itself
+    monkeypatch.setattr("senorita._client.aio.PAUSE", 3_600)  # so it never ends by itself
     opening = senorita.open_async(tmp_path / "c", create=True, config=CONFIG, encryption=ENV)
     async with opening as cluster:
         for start in range(0, 5_000, 1_000):

@@ -33,6 +33,7 @@ __all__ = [
     "PermissionDenied",
     "ReadOnlyError",
     "ResourceLimitExceeded",
+    "SenoritaDeprecationWarning",
     "SenoritaError",
     "StorageError",
     "TransactionError",
@@ -198,3 +199,13 @@ class IncompatibleFormatError(StorageError):
     """Data written by a newer, unknown format version."""
 
     code = 93
+
+
+class SenoritaDeprecationWarning(DeprecationWarning):
+    """A name or an argument of Senorita's API that a later release removes.
+
+    The message says since which release it is deprecated, in which release
+    it goes, and what to use instead (``docs/versioning.md``). Python shows
+    a ``DeprecationWarning`` when it comes from ``__main__``, and in test
+    runners; to see every one, run with ``-W default::DeprecationWarning``.
+    """

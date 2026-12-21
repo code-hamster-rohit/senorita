@@ -27,16 +27,26 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
 from .. import _core
-from ..config import Config
+from .._config import Config
 from ..errors import InvalidOperation, TransactionExpired
-from .base import CHUNK_BYTES, COUNT_SLICE, Delete, DropTree, Entry, Put, TreeId, WriteBatch
+from .base import (
+    CHUNK_BYTES,
+    COUNT_SLICE,
+    CreateTree,
+    Delete,
+    DropTree,
+    Entry,
+    Put,
+    TreeId,
+    WriteBatch,
+)
 
 if TYPE_CHECKING:
-    from ..client.encryption import Encryption
+    from .._client.encryption import Encryption
 
 __all__ = ["BTreeEngine"]
 
-_PUT, _DELETE, _DROP, _CHECK = 0, 1, 2, 3
+_PUT, _DELETE, _DROP, _CHECK, _CREATE = 0, 1, 2, 3, 4
 
 
 class _Snapshot:
@@ -182,6 +192,8 @@ class BTreeEngine:
                 ops.append((_DELETE, op.tree, op.key, None))
             elif isinstance(op, DropTree):
                 ops.append((_DROP, op.tree, None, None))
+            elif isinstance(op, CreateTree):
+                ops.append((_CREATE, op.tree, None, None))
             else:
                 ops.append((_CHECK, op.tree, op.key, None))
         durability = None if sync is None else "group" if sync else "relaxed"

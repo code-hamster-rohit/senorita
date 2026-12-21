@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 import senorita
-from senorita.config import Config, parse_duration, parse_size
+from senorita._config import Config, parse_duration, parse_size
 from senorita.errors import ConfigurationError
 
 

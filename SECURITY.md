@@ -8,15 +8,25 @@ Please report it privately, not in a public issue: use [Report a vulnerability](
 
 These help:
 
-- The commit you used, and your Windows and Python versions.
+- The version of Senorita (`senorita.__version__`) or the commit you used, and your Windows and Python versions.
 - What an attacker can do, and what they need for it.
 - A small program that shows the problem.
 
-There is no promised response time before the first release. Tell us if you would like to be named when the fix is published.
+## What happens then
+
+- **Within 7 days** you get an answer: whether we can reproduce the problem, and what we think of its severity.
+- **A fix is published within 30 days** for a problem of critical or high severity (CVSS 7.0 or more), and **within 90 days** for others. If that cannot be done, we say why, and agree on a date with you.
+- The fix comes in a patch release of every supported version, with a [GitHub security advisory](https://github.com/code-hamster-rohit/senorita/security/advisories) that describes the problem, the affected versions and the fixed ones. The advisory requests a **CVE**, through GitHub as the CVE numbering authority.
+- The details are published with the fix, unless we agree on another time with you. Tell us if you would like to be named in the advisory.
 
 ## Supported versions
 
-There is no release yet. Fixes go to the `main` branch only.
+| Version | Gets security fixes |
+|---|---|
+| 1.0.x | yes |
+| Development builds before 1.0 | no: upgrade to 1.0 ([docs/upgrading.md](docs/upgrading.md)) |
+
+Fixes go to the newest minor release of the current major version. When a new major version comes out, the last minor release of the one before gets security fixes for 12 more months. [docs/versioning.md](docs/versioning.md) has the whole policy.
 
 ## What counts as a vulnerability
 

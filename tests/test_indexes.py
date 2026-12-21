@@ -10,8 +10,8 @@ import pytest
 
 import senorita
 from senorita import ASC, DESC, F
-from senorita.client import _catalog, _indexes
-from senorita.codec import decode_record
+from senorita._client import _catalog, _indexes
+from senorita._codec import decode_record
 
 from .conftest import DISK_CONFIG
 

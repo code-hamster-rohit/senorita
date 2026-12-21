@@ -23,7 +23,7 @@ from senorita import (
     ReturnDocument,
     ValidationError,
 )
-from senorita.client import _maintenance, transaction
+from senorita._client import _maintenance, transaction
 
 from ._clusters import contents, create, wait_for
 

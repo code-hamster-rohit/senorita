@@ -3,6 +3,7 @@
 from .base import (
     CHUNK_BYTES,
     Check,
+    CreateTree,
     Delete,
     DropTree,
     Put,
@@ -17,6 +18,7 @@ from .memory import MemoryEngine
 __all__ = [
     "CHUNK_BYTES",
     "Check",
+    "CreateTree",
     "Delete",
     "DropTree",
     "MemoryEngine",

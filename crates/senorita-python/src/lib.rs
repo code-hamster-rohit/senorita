@@ -545,8 +545,9 @@ impl PyEngine {
 
     /// Commit a batch atomically; returns its commit timestamp. Each op is
     /// (0, tree, key, value) for put, (1, tree, key, None) for delete,
-    /// (2, tree, None, None) for drop or (3, tree, key, None) for a check
-    /// (validated, never written). With `read_ts` (the batch's snapshot),
+    /// (2, tree, None, None) for drop, (3, tree, key, None) for a check
+    /// (validated, never written) or (4, tree, None, None) to create an empty
+    /// tree if there is none. With `read_ts` (the batch's snapshot),
     /// raises WriteConflict if a later commit wrote one of its keys; None
     /// skips that check. `durability` ("group": return once durable, or
     /// "relaxed": once written) overrides the engine's mode for this commit.
@@ -567,6 +568,7 @@ impl PyEngine {
                 (1, Some(key), None) => Ok(Op::Delete { tree, key }),
                 (2, None, None) => Ok(Op::DropTree { tree }),
                 (3, Some(key), None) => Ok(Op::Check { tree, key }),
+                (4, None, None) => Ok(Op::CreateTree { tree }),
                 _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "malformed operation of kind {kind}"
                 ))),

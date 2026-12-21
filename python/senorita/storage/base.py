@@ -29,6 +29,7 @@ from ..errors import ResourceLimitExceeded
 __all__ = [
     "CHUNK_BYTES",
     "Check",
+    "CreateTree",
     "Delete",
     "DropTree",
     "Put",
@@ -64,6 +65,16 @@ class Delete:
 
 
 @dataclass(frozen=True, slots=True)
+class CreateTree:
+    """An empty tree, if there is none of that number: so that concurrent
+    first writes into it conflict only on their keys. With ``read_ts``, the
+    commit fails with ``WriteConflict`` if the tree was created or dropped
+    after it."""
+
+    tree: TreeId
+
+
+@dataclass(frozen=True, slots=True)
 class DropTree:
     tree: TreeId
 
@@ -78,7 +89,7 @@ class Check:
     key: bytes
 
 
-WriteOp = Put | Delete | DropTree | Check
+WriteOp = Put | Delete | CreateTree | DropTree | Check
 
 
 def _too_big_to_commit() -> Exception:
@@ -124,6 +135,10 @@ class WriteBatch:
     def delete(self, tree: TreeId, key: bytes) -> None:
         self._grow(len(key))
         self.ops.append(Delete(tree, key))
+        self.writes = True
+
+    def create_tree(self, tree: TreeId) -> None:
+        self.ops.append(CreateTree(tree))
         self.writes = True
 
     def drop_tree(self, tree: TreeId) -> None:
