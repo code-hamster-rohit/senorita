@@ -13,10 +13,10 @@ How to move a cluster to a new release, how to go back, and what a release that 
    ```
 
    `drill=True` restores the backup into a temporary folder and checks every tree and index there.
-3. **Stop the application.** Only one process may have a cluster open, so every worker that uses the cluster must stop.
+3. **Stop the application.** Only one process can have a cluster open, so the new one cannot start before.
 4. **Install the new release** and start the application. On its first open the new build replays the log and checks the files, as after any restart.
 
-A release of 1.x opens every file that 1.0 or a later release wrote (format.md, section 10). Within 1.x, an upgrade is always only these steps.
+A release of 1.x opens every file that 1.0 or a later release wrote ([format.md](format.md#10-versions-from-10-on)). Within 1.x, an upgrade is always only these steps.
 
 ## Going back
 
@@ -31,7 +31,11 @@ A cluster that the older release cannot read is never changed by it: it refuses 
 
 ## From a development build
 
-Builds before 1.0 wrote some formats that 1.0 does not read. A cluster opens with 1.0 if its data file has format version 3, its log version 2, its key file version 1, and its backups format 1. That covers every development build since M4, and `IncompatibleFormatError` says when one does not. For an older cluster: export every collection with the build that wrote it, then create a cluster with 1.0 and import them, as above.
+Builds before 1.0 wrote some formats that 1.0 does not read. A cluster opens with 1.0 if its data file has format version 3, its log version 2, its key file version 1, and its backups format 1. That covers every development build since M4, and `IncompatibleFormatError` says when one does not.
+
+**Take a new full backup** of an encrypted cluster once 1.0 has opened it. Development builds could leave a key out of a backup if keys were changed, or encryption was turned on, while the backup was made. Such a backup cannot be restored.
+
+For an older cluster: export every collection with the build that wrote it, then create a cluster with 1.0 and import them, as above.
 
 ## What a format change must bring
 

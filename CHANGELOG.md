@@ -19,6 +19,7 @@ The first stable release: an embedded document database for Python on Windows, w
 - **Operations:** online full and incremental backups, verified; restore to the end of a backup or to a moment the log archive reaches; `check`, `repair` and `salvage`; compaction; expiring records; read-only operation when the disk is full or damage is found; background scrubbing; migrations; metrics, structured and slow-query logs; and `doctor()`.
 - **Speed:** records, keys and filters are handled in Rust on the stored bytes; reads by `_id` take a fast path; query plans are cached; the log holds the bytes that changed.
 - **Documented formats** ([docs/format.md](docs/format.md)) with compatibility fixtures that every later release must read, and an upgrade path ([docs/upgrading.md](docs/upgrading.md)).
+- **Guides** to [queries](docs/queries.md), [FastAPI](docs/fastapi.md) (with an example application), [security](docs/security.md) and [operations](docs/operations.md), and a [reference](docs/api.md) of the whole API.
 - **Releases** for Windows on x86-64 and arm64, for CPython 3.15 with and without the GIL: wheels built with profile-guided optimisation on their own processor and tested there, a source distribution, SBOMs, and a Sigstore attestation of where each file was built ([docs/releases.md](docs/releases.md)).
 
 ### Changed, for code written against development builds
@@ -28,6 +29,7 @@ The first stable release: an embedded document database for Python on Windows, w
 - `Transaction.read()`, `write()`, `now()` and `in_transaction` are private: they were how a transaction's collections reach it.
 - A collection's tree, and each index's tree, is created with the collection or the index, so the first writes of concurrent transactions into a new collection conflict only when they write the same key.
 - A cluster now records the layout version of its trees in its catalog, and a cluster that a newer release laid out is refused before anything is written. Clusters of development builds without that record open as before.
+- `Cursor.last_size` is private.
 - A backup manifest of another format raises `IncompatibleFormatError`, not `ConfigurationError`.
 
 ### Added, since the development builds
@@ -39,8 +41,12 @@ The first stable release: an embedded document database for Python on Windows, w
 - `batch_size()` on the synchronous cursors, as on the asynchronous ones; on both it sets how many records each read of the engine fetches.
 - `senorita.SenoritaDeprecationWarning`, for deprecations from now on.
 - `BackupInfo.page_size`.
+- `Explain`, which `Cursor.explain()` returns, is part of the API that versions cover.
 - The Apache License 2.0.
 
-### Fixed, in what readers accept
+### Fixed, since the development builds
 
-- A leaf cell with an unknown flag, a commit record with bytes after its last page, and an incremental backup's pages file with pages out of order, an invalid page size or a page past the 64-bit offset are refused as damage.
+- **Backups of encrypted clusters** hold every data key that was in use while they were made. Before, one could not be restored if keys were changed, or encryption was turned on, while it was made. Make a new full backup of such a cluster.
+- **Files that are damaged, or were changed on purpose,** are refused as damage. Some of them raised another error, ended the process, or used up its memory or the disk. Fuzzing found most of these: a leaf cell with an unknown flag; page ids outside the file; a large value that is longer than the file can hold; a commit record with bytes after its last page, a page image of an unknown type, or more pages than a file can have; an incremental backup's pages file with pages out of order, an invalid page size, or a page beyond the end of the data; and a manifest that is nested too deeply.
+- **Settings:** a `senorita.toml` that is nested too deeply or not in UTF-8, an integer given as `inf`, and a size of thousands of digits raise `ConfigurationError`.
+- **Queries:** a projection that lists something other than names of fields, a hint that is not text, and a page token that Senorita did not make raise `ValidationError`.

@@ -112,7 +112,7 @@ The root slots:
 The page size is not known before a meta page is read, so a reader tries each page size from 4,096 to 65,536 at offsets 0 and `P`. It refuses the file:
 - with `IncompatibleFormatError` if an intact meta page has a version other than 3: a newer version is "written by a newer Senorita"; an older one comes with the advice to export the data with the build that wrote it and import it with this one;
 - with `EncryptionKeyError` if the meta pages are encrypted and the key file is missing;
-- with `CorruptionError` if it finds the magic but no valid meta page ("both meta pages are corrupt");
+- with `CorruptionError` if it finds the magic but no valid meta page ("both meta pages are corrupt"). One that counts more than 2^47 pages is not valid, because no file can have so many;
 - with `IncompatibleFormatError` if it finds neither: not a Senorita data file.
 
 ### 2.3 Free pages
@@ -154,7 +154,7 @@ A reader refuses a node (`CorruptionError`) if:
 A value too large for a leaf is stored in a chain of overflow pages (type 5, owned by the tree of the leaf), front to back. Each body is `u64 next page (0: the end) | u32 length | data`.
 
 A reader refuses a chain (`CorruptionError`) if:
-- it has more pages than the file;
+- it has more pages than the file, or the value length is more than all pages of the file hold;
 - a page in it is not an overflow page;
 - a length runs past its page;
 - the lengths do not add up to the value length in the leaf.
@@ -335,7 +335,7 @@ The pages are those of the commit as they are in memory: not encrypted, trailer 
 
 A reader refuses a commit record:
 - with `IncompatibleFormatError` if its format is not 1 or 2;
-- with `CorruptionError` if it ends early, goes on after its last page, names an unknown way of storing a page, has a packed page that does not give `P` bytes, or runs that are out of order, overlap or leave the page; or if the checksum of the page that runs would change is not their base checksum.
+- with `CorruptionError` if it ends early, goes on after its last page, names an unknown way of storing a page, has a packed page that does not give `P` bytes, or runs that are out of order, overlap or leave the page; if it counts more than 2^47 pages, which no file can have; or if the checksum of the page that runs would change is not their base checksum.
 
 ## 5. Encryption
 
@@ -409,7 +409,7 @@ A backup is a folder:
 | `data.sdb` | a full backup: the data file at a checkpoint, page for page as on the disk |
 | `pages.sdb` | an incremental backup: the pages changed since the checkpoint of the backup before |
 | `wal/<number>.wal` | the log from that checkpoint to the backup's end, segments copied byte for byte |
-| `KEYS`, `KEYS.bak` | an encrypted cluster's key file |
+| `KEYS`, `KEYS.bak` | an encrypted cluster's key file, with every data key that was in use while the backup was made |
 | `senorita.toml` | the cluster's settings, if it has a file |
 
 The pages are copied while commits go on, so they are not of one moment; the log from the checkpoint repairs that, as recovery does after a crash. An incremental backup holds the pages changed since the checkpoint of the backup it builds on, not since that backup's end: that one's copy of a page that changed in between may be half written.
@@ -441,7 +441,7 @@ It is written to `BACKUP.json.partial`, synced, and renamed. A manifest of anoth
 | (u64 page id | the page, P bytes as on the disk) for each page
 ```
 
-The pages are the two meta pages, 0 then 1, then the data pages in ascending order. A restore refuses a newer version with `IncompatibleFormatError`. It refuses with `CorruptionError` a file with another start, a page size that is not valid, pages out of that order or past the 64-bit offset, one cut short, or no meta pages.
+The pages are the two meta pages, 0 then 1, then the data pages in ascending order. A restore refuses a newer version with `IncompatibleFormatError`. It refuses with `CorruptionError` a file with another start, a page size that is not valid, pages out of that order, a page that would leave a gap after the end of the data so far, one cut short, or no meta pages.
 
 ## 7. The log archive
 

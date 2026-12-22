@@ -12,7 +12,7 @@ Senorita's versions are `MAJOR.MINOR.PATCH`, as [semantic versioning](https://se
 
 ### What it covers
 
-- **The Python API:** every name in `senorita.__all__`, and the modules `senorita.ejson` and `senorita.errors`; what their classes, functions and methods take, return and raise, as documented. `tests/api.txt` lists all of it, and a test fails when the code differs from that list.
+- **The Python API:** every name in `senorita.__all__`, and the modules `senorita.ejson` and `senorita.errors`; what their classes, functions and methods take, return and raise, as the [API reference](api.md) says. `tests/api.txt` lists all of it, and a test fails when the code differs from that list.
 - **The file formats:** everything in [format.md](format.md). A newer release reads every file that 1.0 or a later release wrote, and refuses a file that a newer release wrote in a form it does not know, with `IncompatibleFormatError`.
 - **Configuration:** the keys of `senorita.toml`, the matching environment variables (`SENORITA_<SECTION>__<KEY>`) and the fields of `senorita.Config`, with their meanings and defaults. A new default that changes behaviour is a change that this document covers.
 - **Errors:** the exception classes, their place in the hierarchy, and their numeric `code`.
@@ -57,6 +57,6 @@ Python shows a `DeprecationWarning` when it comes from `__main__` and in test ru
 | Python | CPython 3.15 and later, with the GIL or free-threaded |
 | Rust, to build from source | 1.100 and later |
 
-A minor release may stop supporting a Python version, an operating system or a Rust version; the changelog says so one minor release ahead. Senorita runs only on Windows (readme, "Supported platforms").
+A minor release may stop supporting a Python version, an operating system or a Rust version; the changelog says so one minor release ahead. Senorita runs only on Windows ([readme](../readme.md#supported-platforms)).
 
-Each release has wheels for both processors, for its Python version with and without the GIL ([releases.md](releases.md)). A newer Python version gets wheels in a new release; until then, pip builds Senorita from the source distribution, which needs Rust.
+Each release has wheels for both processors, for its Python version with and without the GIL ([releases.md](releases.md)). A newer Python version gets wheels in a new release; until then, pip can build one from the source distribution, which needs Rust.

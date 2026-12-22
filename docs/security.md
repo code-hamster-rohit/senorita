@@ -91,9 +91,13 @@ Reads from the cache cost nothing extra. Encrypting or decrypting a page of 16 K
 
 ## Copies and other machines
 
-Until Senorita has its own backups (milestone M5), close the cluster before you copy it, and copy the whole folder. `KEYS` and `KEYS.bak` belong to the data: without both, an encrypted cluster cannot be opened. On another machine, a `keyring` cluster needs the recovery key.
+**A backup of an encrypted cluster is encrypted,** with the same keys, and so is its log archive. What opens the cluster at that moment opens the backup, so a passphrase or a variable that was changed later does not. Keep what opens your oldest backup, or make the backup with `encryption=` for a key of its own. The [operations guide](operations.md#3-backups) says how to make backups and restore them.
 
-Try it once before you need it: copy the folder to another machine and open it there.
+**On another machine,** a `keyring` cluster and its backups open only with the recovery key.
+
+**To copy the folder itself,** close the cluster first, and copy all of it. `KEYS` and `KEYS.bak` belong to the data: without them, nobody can open it.
+
+Try it once before you need it: restore a backup on another machine, with the recovery key.
 
 ## The folder and the account
 
@@ -111,5 +115,5 @@ Error messages name collections, fields, operators and types, never a stored or 
 2. The recovery key exists, is stored elsewhere, and has been tried on a copy.
 3. The service runs with an account of its own, not as an administrator.
 4. The folder's permissions admit that account only.
-5. The disk also holds backups' worth of free space, and copies go to another machine.
+5. Backups are made on a schedule, copies of them go to another machine, and one has been restored there.
 6. `query_timeout` fits your slowest normal request.

@@ -241,6 +241,7 @@ Whatever helped: find out why it happened before you trust the disk again.
 | Error | Reason |
 |---|---|
 | `ClusterLockedError` | Another process has the cluster open: an old instance, a second worker, or a Python shell |
+| `ConfigurationError`: no Senorita cluster at this place | The folder is mistyped, its disk is missing, or the cluster was never created |
 | `EncryptionKeyError` | The key is missing or wrong. With the keyring provider: another Windows account, or another machine. Use the recovery key |
 | `CorruptionError` | The catalog or the log is damaged. Restore or salvage, as above |
 | `IncompatibleFormatError` | A newer version of Senorita wrote the files |
@@ -283,4 +284,4 @@ MIGRATIONS = [
 
 Never change or remove one that was applied. Add a new one instead.
 
-**Before a new version of Senorita,** take a backup and keep it until you are sure.
+**Before a new version of Senorita,** read [upgrading.md](upgrading.md): it begins with a backup, which you keep until you are sure.

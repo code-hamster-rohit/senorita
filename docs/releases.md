@@ -20,7 +20,7 @@ Releases are published on the repository's [releases page](https://github.com/co
 
 Every wheel is built with profile-guided optimisation on its own processor: an x86-64 runner builds the x86-64 wheels, and an arm64 runner the arm64 ones. Before anything is published, each wheel is installed on its processor and Python, and the whole test suite runs against it. A wheel is built from the source distribution as well, and tested too.
 
-The wheels are built for one Python version each. A stable-ABI (`abi3`) wheel would serve later versions too, but it made most operations 1–6% slower, and encoding records 23% slower, so it is not used ([the measurement](design/m7-v1.md), step 5). A new CPython version gets wheels in a new release. Until then, pip builds Senorita from the source distribution, which needs Rust and the Visual Studio Build Tools (readme, "Development setup").
+The wheels are built for one Python version each. A stable-ABI (`abi3`) wheel would serve later versions too, but it made most operations 1–6% slower, and encoding records 23% slower, so it is not used ([the measurement](design/m7-v1.md), step 5). A new CPython version gets wheels in a new release. Until then, pip can build one from the source distribution, which needs Rust and the Visual Studio Build Tools ([setup](../readme.md#development-setup)).
 
 ## Checking a release's files
 
@@ -102,7 +102,7 @@ Once the files are checked, install from the folder; pip picks the wheel that fi
 python -m pip install --no-index --find-links senorita-1.0.0 senorita==1.0.0
 ```
 
-To deploy on a server, copy the checked wheel there and `pip install` that file. The operations guide ([operations.md](operations.md), "Installing") has the rest.
+To deploy on a server, copy the checked wheel there and `pip install` that file. The [operations guide](operations.md#installing) has the rest.
 
 ## How a release is made
 
