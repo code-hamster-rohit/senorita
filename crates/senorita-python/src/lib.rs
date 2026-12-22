@@ -1,7 +1,7 @@
 //! `senorita._core`: the compiled extension module.
 //!
 //! Only thin bindings live here; the engine itself is in `senorita-core`.
-//! Rules (readme section 8.1): release the GIL during real work, and to wait
+//! Rules (plan section 8.1): release the GIL during real work, and to wait
 //! for a lock that another thread may hold through real work (and only then,
 //! see [`SMALL_READ`]), cross the boundary rarely, and never let a Rust panic
 //! reach Python.
@@ -159,7 +159,7 @@ fn senorita_error(class: &str, message: String) -> PyErr {
     })
 }
 
-/// Raise the matching `senorita.errors` exception (readme section 15).
+/// Raise the matching `senorita.errors` exception (readme, "Errors").
 fn to_py(e: Error) -> PyErr {
     let (class, message) = match &e {
         Error::Corruption(_) => ("CorruptionError", e.to_string()),

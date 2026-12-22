@@ -1,8 +1,8 @@
-"""Senorita exception hierarchy (readme section 15).
+"""Senorita exception hierarchy (readme, "Errors").
 
 Messages name databases, collections, indexes, fields, operators and types. They
 never show a value from a record, a filter, an update or an expression, because
-applications log them (readme 8.12). :func:`shown` writes the names.
+applications log them (plan 8.12). :func:`shown` writes the names.
 
 Every error carries a stable numeric ``code`` (it will be identical over the wire
 once server mode exists) and a ``retryable`` flag. Names avoid Python's built-in

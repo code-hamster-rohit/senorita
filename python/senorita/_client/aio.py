@@ -1,4 +1,4 @@
-"""The asyncio API (readme 8.8; M3 design 7.5).
+"""The asyncio API (plan 8.8; M3 design 7.5).
 
 ``senorita.open_async()`` opens a cluster for use from ``asyncio``. The async
 classes mirror the sync ones method for method. Every method that may touch

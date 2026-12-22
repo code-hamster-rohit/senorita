@@ -69,7 +69,7 @@ class CloudSyncWarning(UserWarning):
 
 
 def _cloud_sync_root(path: Path) -> Path | None:
-    """The cloud-synced folder that contains ``path``, if any (readme 10.4)."""
+    """The cloud-synced folder that contains ``path``, if any (plan 10.4)."""
     candidates = [
         os.environ.get(var) for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")
     ]

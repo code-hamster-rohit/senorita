@@ -2,7 +2,7 @@
 
 **Status:** built and tested (2026-12-20). Written as a design on 2026-12-18 from the code at the end of M5 (1a356a7); each step says what it measured, and step 7 what the soak test found.
 
-Read this with readme sections 8.8, 9 and 10.1.
+Read this with plan sections 8.8, 9 and 10.1.
 
 ## 1. Where the time goes
 
@@ -15,7 +15,7 @@ A `find_one({"_id": ...})` on the btree engine takes 108 µs on the benchmark ma
 | ~40% | Making a plan and a cursor for this one call |
 | ~10% | Compiling the filter |
 
-The in-memory engine is just as slow, so the M2 finding still holds: the Python layer is the cost, not storage. Reads and queries run at 0.09–0.3× SQLite, durable writes from many threads already well above it (readme 9.4).
+The in-memory engine is just as slow, so the M2 finding still holds: the Python layer is the cost, not storage. Reads and queries run at 0.09–0.3× SQLite, durable writes from many threads already well above it (plan 9.4).
 
 ### The machine that matters
 
@@ -29,7 +29,7 @@ The timings in this document come from the development machine, an 8th generatio
 2. **Simple operations skip the machinery:** reads, updates, replacements and deletes of one record by `_id` go straight to the record.
 3. **Plans are cached** by the shape of the query, and dropped when indexes change.
 4. **Filters and projections** run on the encoded records in Rust for scans, where they can.
-5. **Each step is measured before and after** on the operations it targets: a few seconds on this machine, and the numbers go into this document. The full benchmark run, the comparison with SQLite and MongoDB and the readme 9.4 targets come after v1.0, as decided on 2026-12-15.
+5. **Each step is measured before and after** on the operations it targets: a few seconds on this machine, and the numbers go into this document. The full benchmark run, the comparison with SQLite and MongoDB and the plan 9.4 targets come after v1.0, as decided on 2026-12-15.
 
 **Out of scope:** new features, the server mode, and anything that changes results. M6 must not change what any operation returns or raises.
 
@@ -44,7 +44,7 @@ The timings in this document come from the development machine, an 8th generatio
 | Plan cache | Per cluster, by the filter's exact key (structure, values and their types); plans kept with the collection layout they were made for, one per sort and hint, so a change to the indexes makes them again (step 4) |
 | Filters in Rust | On the stored bytes, with three answers: matches, does not, cannot tell. Comparisons, `$in`, `$exists`, `$not` and the logical operators, on fields and paths through dicts; anything else, and every record it cannot vouch for, goes to the Python predicate (step 5) |
 | Projections | Records are decoded with only the top-level fields that the query needs: those its projection looks at, and those its filter, sort and record expiry read. The projection then runs on that part, as before, so it gives what it gives on the whole record (step 8) |
-| Async | Short operations complete their future directly, without `wrap_future` and `shield` layers (readme 8.8) |
+| Async | Short operations complete their future directly, without `wrap_future` and `shield` layers (plan 8.8) |
 | Log records | The first change of a page after a checkpoint logs the page; later ones log the bytes that changed. Commit records get format 2; the log segments keep version 2, and records of format 1 are still read (step 7) |
 | Allocator and build | mimalloc in the extension. Profile-guided optimisation for the wheel that is deployed (`benchmarks/pgo.py`); development builds and CI stay plain. x86-64-v3 was measured twice, the second time on PGO builds in M7, and is not used (step 3) |
 
@@ -115,5 +115,5 @@ Not done in M6, for later:
 
 - **Vacuum holds writers up.** While a vacuum round runs, every read and commit waits for the engine's latch: 20–60 ms twice a second, as long as something was written since the last pass, because a pass looks at every version, live ones too. Steps of 2,000 versions instead of 10,000 hold the latch at most 5 ms instead of 21 in a step alone, but did not remove the waits inside a workload (2026-12-19): something else in a round holds the latch that long, and it needs a profile first.
 - **A count through an index** that makes no Python rows.
-- **Cost-based plans,** which the readme's roadmap lists for M6: plans are still chosen by rules.
+- **Cost-based plans,** which the plan's roadmap lists for M6: plans are still chosen by rules.
 - **The async API's thread hop**, about 0.1 ms a call (step 6).

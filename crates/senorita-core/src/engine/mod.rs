@@ -1,5 +1,5 @@
 //! The `btree` storage engine: numbered trees of multi-version keys on a
-//! durable store (readme 8.2 and 8.6; design in `docs/design/m3-transactions.md`).
+//! durable store (plan 8.2 and 8.6; design in `docs/design/m3-transactions.md`).
 //!
 //! * A **directory tree** (root slot 0) maps each tree number to the root page
 //!   of its B+tree. Trees appear on their first write. The directory is

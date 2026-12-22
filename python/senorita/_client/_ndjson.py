@@ -1,4 +1,4 @@
-"""NDJSON export and import (readme section 8.14).
+"""NDJSON export and import (plan section 8.14).
 
 * Export reads the primary tree in ``_id`` order, in chunks: constant memory
   and linear time for any collection size. Each chunk is one consistent read,

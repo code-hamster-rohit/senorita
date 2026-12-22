@@ -1,4 +1,4 @@
-"""Transactions: snapshot isolation with optimistic concurrency (readme 8.6).
+"""Transactions: snapshot isolation with optimistic concurrency (plan 8.6).
 
 Every operation runs in a *context*:
 

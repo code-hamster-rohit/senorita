@@ -1,4 +1,4 @@
-"""Order-preserving ("memcomparable") key encoding (readme section 8.2).
+"""Order-preserving ("memcomparable") key encoding (plan section 8.2).
 
 ``encode_key(a) < encode_key(b)`` (plain byte comparison) exactly when ``a`` sorts
 before ``b`` in Senorita's value order, and the encodings are equal exactly when

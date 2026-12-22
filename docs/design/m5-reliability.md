@@ -2,7 +2,7 @@
 
 **Status:** built and tested (2026-12-18). Written as a design on 2026-12-15 from the code at the end of M4 (7e5aadc); section 13 says what turned out differently.
 
-Read this with readme sections 6.8, 8.5, 8.14 and 8.16.
+Read this with plan sections 6.8, 8.5, 8.14 and 8.16.
 
 ## 1. Goals and exit criteria
 

@@ -1,7 +1,7 @@
 """The system catalog: databases and collections, stored in tree 0 of the engine.
 
 Because the catalog is an ordinary tree, catalog changes travel in the same
-atomic write batch as the data they describe (readme section 7.2).
+atomic write batch as the data they describe (plan section 7.2).
 
 Keys (tuple encodings, so they sort like tuples)::
 

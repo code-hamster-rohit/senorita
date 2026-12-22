@@ -1,4 +1,4 @@
-"""Operator injection: outside input must never become an operator (readme 8.12).
+"""Operator injection: outside input must never become an operator (plan 8.12).
 
 The attack: an application puts a client's JSON value into a filter or an
 update, and the client sends ``{"$ne": ""}`` where a string was expected. Here

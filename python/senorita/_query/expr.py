@@ -1,4 +1,4 @@
-"""Aggregation expressions (readme section 8.11).
+"""Aggregation expressions (plan section 8.11).
 
 An expression is compiled once into a function of a record:
 

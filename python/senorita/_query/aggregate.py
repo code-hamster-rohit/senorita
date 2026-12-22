@@ -1,4 +1,4 @@
-"""Aggregation pipeline stages (readme section 8.11).
+"""Aggregation pipeline stages (plan section 8.11).
 
 A pipeline is validated and compiled once. Its leading ``$match`` / ``$sort``
 / ``$skip`` / ``$limit`` run as one ``find()`` (through the planner, so they

@@ -1,4 +1,4 @@
-"""Storage engine interface, version 2 (readme section 8.2; M3 design section 7.1).
+"""Storage engine interface, version 2 (plan section 8.2; M3 design section 7.1).
 
 Everything above the engine (records, indexes, the catalog) is expressed as
 ordered byte keys in numbered trees. An engine offers two things:

@@ -1,4 +1,4 @@
-"""Record codec, format version 1 (readme section 8.3).
+"""Record codec, format version 1 (plan section 8.3).
 
 A compact, tagged binary format. It never uses pickle or eval, so decoding
 untrusted bytes cannot run code. Version 1 is the record format of 1.0: the

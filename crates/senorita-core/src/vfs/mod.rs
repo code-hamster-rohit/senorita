@@ -1,4 +1,4 @@
-//! Virtual file system (readme section 7.1).
+//! Virtual file system (plan section 7.1).
 //!
 //! Every disk operation of the engine goes through [`Vfs`]. That gives one
 //! place to get durability right on each OS ([`OsVfs`]) and lets tests swap
@@ -11,7 +11,7 @@
 //! * Creating, renaming or removing a file is durable only after
 //!   [`Vfs::sync_dir`] on its directory returns `Ok`.
 //! * A failed sync means the data may be lost. Callers must treat it as fatal
-//!   and recover from the WAL instead of retrying (readme section 8.5).
+//!   and recover from the WAL instead of retrying (plan section 8.5).
 
 use std::fmt::Debug;
 use std::io;

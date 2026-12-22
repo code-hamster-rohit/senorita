@@ -1,4 +1,4 @@
-"""Error messages never show stored or queried values (readme 8.12; M4 design 5.2).
+"""Error messages never show stored or queried values (plan 8.12; M4 design 5.2).
 
 Applications log exceptions, so a value in a message ends up in a log file.
 Names may be shown: databases, collections, indexes, fields, operators, types.

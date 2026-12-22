@@ -35,7 +35,7 @@ for finding in cluster.doctor():
 
 On the server, install the wheel of a release. A release's wheels are built with profile-guided optimisation, so reads, inserts and scans run 6–9% faster than with a plain build, and each was tested on its processor and Python before it was published. [releases.md](releases.md) says how to download a release, check its files and pick the wheel. Copy the checked wheel to the server, and `pip install` that file there.
 
-To build such a wheel yourself, from a commit between releases for instance, build it on a development machine (see the readme's development setup), with the Python version that the server runs:
+To build such a wheel yourself, from a commit between releases for instance, build it on a development machine (see its [setup](../readme.md#development-setup)), with the Python version that the server runs:
 
 ```
 rustup component add llvm-tools     # once

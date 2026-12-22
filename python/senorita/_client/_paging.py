@@ -1,4 +1,4 @@
-"""Keyset pagination tokens (readme section 6.3).
+"""Keyset pagination tokens (plan section 6.3).
 
 A token marks a position in a sorted result: the sort key of the last record
 returned plus its primary key (the tie-breaker). The next page holds the

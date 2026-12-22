@@ -1,5 +1,5 @@
 //! Engine errors. The Python bindings map each kind to the matching
-//! `senorita` exception (readme section 15).
+//! `senorita` exception (readme, "Errors").
 
 use std::fmt;
 use std::io;

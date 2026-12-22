@@ -1,5 +1,5 @@
 """Limits: no single request may take the server's time or memory for itself
-(readme 8.10; M4 design 5.1)."""
+(plan 8.10; M4 design 5.1)."""
 
 from __future__ import annotations
 

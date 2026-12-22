@@ -465,7 +465,7 @@ No field name starts with `$`, so this cannot be ambiguous. There is no header, 
 
 ## 9. `senorita.toml`
 
-Settings, in TOML: tables of keys, `[storage]`, `[durability]`, `[transactions]`, `[limits]`, `[data]`, `[security]`, `[backup]` and `[observability]`. The keys and their values are in the readme's configuration reference. Sizes may be written as `"16MiB"`, durations as `"60s"`. The file has no version. A key that the build does not know is ignored with a warning, so that a newer file still loads. Invalid TOML, a top-level key that is not a table, or a value of the wrong kind is refused with `ConfigurationError`.
+Settings, in TOML: tables of keys, `[storage]`, `[durability]`, `[transactions]`, `[limits]`, `[data]`, `[security]`, `[backup]` and `[observability]`. The [readme](../readme.md#configuration) lists the keys and their defaults. Sizes may be written as `"16MiB"`, durations as `"60s"`. The file has no version. A key that the build does not know is ignored with a warning, so that a newer file still loads. Invalid TOML, a top-level key that is not a table, or a value of the wrong kind is refused with `ConfigurationError`.
 
 ## 10. Versions, from 1.0 on
 

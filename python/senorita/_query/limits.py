@@ -1,5 +1,5 @@
 """What one operation may take: time, and memory for what it has to hold
-(readme 8.10; M4 design 5.1)."""
+(plan 8.10; M4 design 5.1)."""
 
 from __future__ import annotations
 

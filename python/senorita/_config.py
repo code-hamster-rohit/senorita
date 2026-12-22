@@ -1,4 +1,4 @@
-"""Configuration (readme section 14).
+"""Configuration (readme, "Configuration").
 
 Precedence, highest first: arguments in code, environment variables
 (``SENORITA_<SECTION>__<KEY>``), ``senorita.toml``, defaults.

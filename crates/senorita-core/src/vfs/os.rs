@@ -111,7 +111,7 @@ impl Vfs for OsVfs {
             }
         }
         // On Windows, std opens with FILE_SHARE_READ | WRITE | DELETE, so files
-        // can still be renamed or deleted while open (readme section 10.4).
+        // can still be renamed or deleted while open (plan section 10.4).
         Ok(Box::new(OsFile {
             file: options.open(path)?,
         }))

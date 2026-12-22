@@ -1,4 +1,4 @@
-//! B+tree of byte-string keys and values (readme section 8.4).
+//! B+tree of byte-string keys and values (plan section 8.4).
 //!
 //! * Keys sort by plain byte comparison; Senorita's key encoding
 //!   (`senorita.keys`) makes that order match value order.

@@ -1,4 +1,4 @@
-"""Update operators (readme section 6.3).
+"""Update operators (plan section 6.3).
 
 Supported: ``$set $unset $inc $mul $min $max $rename $currentDate $setOnInsert``
 and the array operators ``$push`` (with ``$each``, ``$position``, ``$slice``),

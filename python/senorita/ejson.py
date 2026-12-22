@@ -1,4 +1,4 @@
-"""Extended JSON: Senorita records as plain JSON, losslessly (readme 8.14).
+"""Extended JSON: Senorita records as plain JSON, losslessly (plan 8.14).
 
 Types plain JSON lacks become one-key objects:
 

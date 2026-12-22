@@ -174,7 +174,7 @@ def test_disjoint_transactions_both_commit(accounts: senorita.Collection) -> Non
 
 
 def test_write_skew_is_possible_under_snapshot_isolation(cluster: senorita.Cluster) -> None:
-    """The anomaly snapshot isolation allows (readme 8.6): two transactions
+    """The anomaly snapshot isolation allows (plan 8.6): two transactions
     each check that someone else stays on call, then both go off call."""
     doctors = cluster["hospital"]["doctors"]
     doctors.insert_many([{"_id": "a", "on_call": True}, {"_id": "b", "on_call": True}])

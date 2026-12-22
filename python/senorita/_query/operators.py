@@ -1,4 +1,4 @@
-"""Which values are operators, and who may write them (readme section 8.12).
+"""Which values are operators, and who may write them (plan section 8.12).
 
 A filter holds two kinds of dict: data, compared as it is, and operators such
 as ``{"$gt": 18}``. Nothing in the dict itself says whether the application

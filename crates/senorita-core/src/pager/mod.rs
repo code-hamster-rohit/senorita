@@ -1,5 +1,5 @@
 //! The pager: a database file as an array of fixed-size, checksummed pages,
-//! cached in a buffer pool (readme section 8.4).
+//! cached in a buffer pool (plan section 8.4).
 //!
 //! Pages 0 and 1 are the two **meta pages**. Each save of the meta state
 //! goes to the slot that does not hold the newest copy, with a higher
@@ -1104,7 +1104,7 @@ impl Pager {
     }
 }
 
-/// Batches: the unit of atomic change that the WAL commits (readme 8.5).
+/// Batches: the unit of atomic change that the WAL commits (plan 8.5).
 ///
 /// Between [`Pager::begin_batch`] and [`Pager::end_batch`], every page the
 /// caller changes stays pinned, so an uncommitted change can never reach the

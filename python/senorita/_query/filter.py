@@ -1,4 +1,4 @@
-"""Filter compilation (readme section 8.10).
+"""Filter compilation (plan section 8.10).
 
 A filter dict is validated and compiled once into a predicate, then run on each
 record. Supported:

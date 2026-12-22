@@ -1,4 +1,4 @@
-"""Senorita benchmark harness (readme section 9.3).
+"""Senorita benchmark harness (plan section 9.3).
 
 Runs the same workloads on:
 

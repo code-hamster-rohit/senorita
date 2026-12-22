@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 import senorita
+from senorita import errors
 from senorita._query import aggregate, filter
 
 ROOT = Path(__file__).parent.parent
@@ -44,6 +45,59 @@ def blocks(path: Path, language: str) -> Iterator[tuple[int, str]]:
 def prose(path: Path) -> str:
     """The document without its code blocks."""
     return re.sub(r"^( *)```.*?^\1```$", "", text_of(path), flags=re.M | re.S)
+
+
+# -- readme.md
+
+README = ROOT / "readme.md"
+
+
+def test_the_quick_start_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    names: dict[str, object] = {}
+    code = [block for _, block in blocks(README, "python")]
+    assert len(code) == 4
+    for block in code:
+        exec(compile(block, "readme.md", "exec"), names)
+    # Each print says in a comment what it writes.
+    expected = re.findall(r"^ *print\(.*\)  # (.+)$", "\n".join(code), re.M)
+    assert capsys.readouterr().out.splitlines() == expected
+    assert len(expected) == 6
+
+
+def test_the_configuration_in_the_readme_is_complete(tmp_path: Path) -> None:
+    [(_, code)] = blocks(README, "toml")
+    file = tmp_path / "senorita.toml"
+    file.write_text(code, encoding="utf-8")
+    assert senorita.Config.load(file) == senorita.Config(), "these are the defaults"
+
+    listed, section = set(), ""
+    for line in code.splitlines():
+        if found := re.match(r"\[(\w+)\]", line):
+            section = found[1]
+        elif found := re.match(r"(?:# )?(\w+) = ", line):
+            listed.add((section, found[1]))
+    known, section = set(), ""
+    settings = text_of(ROOT / "docs" / "api.md").partition("## Settings")[2]
+    for line in settings.partition("\n### Config\n")[0].splitlines():
+        if found := re.match(r"### .*`\[(\w+)\]`", line):
+            section = found[1]
+        elif found := re.match(r"\| `(\w+)` \|", line):
+            known.add((section, found[1]))
+    assert listed == known
+
+
+def test_the_tree_of_errors_in_the_readme_is_the_class_hierarchy() -> None:
+    tree = text_of(README).partition("## Errors")[2]
+    path, listed = ["SenoritaError"], {"SenoritaError"}
+    for line in re.findall(r"^[ |`]+-- \w+", tree, re.M):
+        depth, name = line.index("--") // 4 + 1, line.split()[-1]
+        path[depth:] = [name]
+        assert getattr(errors, name).__base__.__name__ == path[depth - 1], name
+        listed.add(name)
+    assert listed == set(errors.__all__) - {"SenoritaDeprecationWarning"}
 
 
 # -- docs/api.md

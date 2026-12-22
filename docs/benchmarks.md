@@ -76,7 +76,7 @@ Median ops/s over 5 runs; the first column is the M2 baseline, the others are th
 
 ### What the M3 numbers say
 
-1. **Group commit scales durable writes with threads; SQLite's fall.** From 1 to 16 writers, Senorita goes from 2,044 to 5,368 inserts/s, while SQLite drops from 3,204 to 546: it lets one writer in at a time, each commit waits for its own `fsync`, and the others sleep on the lock (its p99 reaches 439 ms). At 16 writers Senorita is 9.8× faster, which meets the readme's target for this workload (section 9.4).
+1. **Group commit scales durable writes with threads; SQLite's fall.** From 1 to 16 writers, Senorita goes from 2,044 to 5,368 inserts/s, while SQLite drops from 3,204 to 546: it lets one writer in at a time, each commit waits for its own `fsync`, and the others sleep on the lock (its p99 reaches 439 ms). At 16 writers Senorita is 9.8× faster, which meets the plan's target for this workload (section 9.4).
 2. **Relaxed mode triples a single thread's writes:** 6,056 inserts/s and 1,682 updates/s, against 2,044 and 944 when every commit waits for its sync. SQLite with `synchronous=NORMAL` is still 3.9× faster single-threaded, so the gap there is per-insert work, not the disk. From 8 writers on, both Senorita modes are ahead of `sqlite-normal`, whose writers queue on its lock.
 3. **The ceiling is above the disk now.** From 8 writers on, both modes run at about the same 5,000–5,400 inserts/s, so syncs no longer limit them. Without the disk, the memory engine tops out near 11,000 inserts/s at any thread count: that is the Python layer's ceiling under the GIL. The engine alone, measured in Rust, commits 7,100 times a second from 16 threads. What limits it is the work done under the engine's latch, about 55 µs per commit with 16 KiB pages, most of it writing whole page images to the log.
 4. **A Windows detail cost half of that.** The first run of this benchmark showed no grouping at all, and 16 writers managed only 2,764 inserts/s: Windows serializes I/O on one file handle, so each commit's log sync held up the next commit's append. Syncing through a second handle fixed it.
@@ -109,7 +109,7 @@ About 500 single-record inserts per row (496 with 16 writers, 448 with 64), each
 1. **Each operation pays for a thread hop:** about 0.17 ms at the median on this machine. A point read takes 111 µs through the sync API and 278 µs through the async one, nearly the same on all three systems, so the difference is the hop, not the engine. Cheap operations feel it most: point reads run at 40% of the sync rate, durable inserts at 68%.
 2. **Group commit works through the async API.** Durable inserts rise from 1,416/s for one caller to 3,775/s with 64 tasks. With 16 writers, the async API does 3,200/s, 5.9× SQLite's 546 with 16 threads.
 3. **The event loop sets a ceiling.** Without a disk, the memory engine tops out near 5,900 inserts/s through the async API, against about 11,000 from threads. Each operation adds work for the event loop's thread and for the GIL (scheduling, futures, wake-ups), and that work is serial. Durable inserts from 64 tasks reach 70% of what 16 threads do.
-4. **What comes next:** the faster path in readme section 8.8, where the engine's work is awaited directly as Rust futures with no Python thread hop, moves into M6, the speed milestone. The free-threaded build was not measured.
+4. **What comes next:** the faster path in plan section 8.8, where the engine's work is awaited directly as Rust futures with no Python thread hop, moves into M6, the speed milestone. The free-threaded build was not measured.
 
 ## M2 baseline (2026-12-12)
 
@@ -132,23 +132,23 @@ Read the last column as "Senorita does this many times as much work per second a
 
 ### What the M2 numbers said
 
-1. **Durable writes are closest:** 0.4–0.6× SQLite. Both systems wait for `fsync`, which dominates. Senorita's commit record also logs **whole page images**, at least one 16 KiB page (compressed) per commit, more when indexes change. SQLite logs 4 KiB frames, so Senorita writes more bytes per commit. Logging only the changed bytes of each page is the known fix (readme section 8.5).
+1. **Durable writes are closest:** 0.4–0.6× SQLite. Both systems wait for `fsync`, which dominates. Senorita's commit record also logs **whole page images**, at least one 16 KiB page (compressed) per commit, more when indexes change. SQLite logs 4 KiB frames, so Senorita writes more bytes per commit. Logging only the changed bytes of each page is the known fix (plan section 8.5).
 2. **Reads and queries are 3–11× slower, and the cause is the Python query layer, not the storage engine.** The in-memory engine, which has no disk I/O at all, is nearly as slow as the on-disk one: scans and `$group` run at the same speed on both, and point reads reach 69% of the memory engine's rate. The cost is per-call overhead (about 90 µs per `find_one`, against SQLite's 19 µs) and per-record work: decoding every record into Python objects and running the filter in Python.
 3. **Bulk inserts are 10× slower.** Encoding each record and computing its keys happen in Python, record by record.
 4. **The limit and sort path works.** A sorted range query with `limit 50` reads only what it returns, on both engines. An earlier version of this step read every match on the btree engine; fixing that took this workload from 22 to 409 ops/s.
 
 ## What to speed up next, in order
 
-Taken from the numbers above, following readme section 9.2:
+Taken from the numbers above, following plan section 9.2:
 
 1. **Move per-record work into Rust:** decode records there, evaluate filters on the encoded bytes so non-matching records never become Python objects, and decode only the fields a projection needs. This targets the scan, equality, `$group` and bulk-insert rows.
 2. **Cut per-call overhead for simple operations:** a fast path for `find_one({"_id": ...})`, cached query plans, and less Python work per single-operation transaction. This targets point reads, single writes and the Python layer's ceiling for concurrent writers.
 3. **Shrink commit records:** log the changed byte ranges of each page instead of whole images. Commits then spend less time under the latch, so group commit batches more of them, and durable inserts and updates get faster.
-4. **Take the thread hop out of the async API** (readme section 8.8's faster path): about 0.17 ms per operation today, and a ceiling near 5,900 operations/s from one event loop.
+4. **Take the thread hop out of the async API** (plan section 8.8's faster path): about 0.17 ms per operation today, and a ceiling near 5,900 operations/s from one event loop.
 
 M6 did most of this, and measured each step ([M6 design](design/m6-speed.md)): records, keys, filters and projections in Rust, the `_id` fast paths, the plan cache, smaller commit records, and an async path without executor layers. One thing is left: the thread hop itself, which the async API still makes for every call, at a lower cost. The numbers on this page are from before M6; they are measured again after v1.0.
 
-Of the readme's v1.0 targets (section 9.4), only the one for concurrent durable inserts is met (M3). Measuring the gap was the purpose of the M2 baseline.
+Of the plan's v1.0 targets (section 9.4), only the one for concurrent durable inserts is met (M3). Measuring the gap was the purpose of the M2 baseline.
 
 ## Caveats
 
@@ -156,4 +156,4 @@ Of the readme's v1.0 targets (section 9.4), only the one for concurrent durable 
 - SQLite is mature C code. This comparison measures Senorita's current Python query layer against it on purpose, because that layer is what M3 onwards will replace.
 - Concurrent workloads cover inserts only, from threads or tasks of one process.
 - In the 2026-12-15 run, a durable bulk-insert commit in three of the five `senorita-btree` runs waited about 0.45 s for its `fsync` (the p99), which halved those runs' throughput. Relaxed mode, which doesn't wait for syncs, showed no such stall, and the code path is the one measured on 2026-12-14. Use the 2026-12-14 figures for bulk inserts.
-- No comparison yet against LMDB, RocksDB, TinyDB or MongoDB (readme section 9.3).
+- No comparison yet against LMDB, RocksDB, TinyDB or MongoDB (plan section 9.3).

@@ -1,4 +1,4 @@
-//! Write-ahead log (readme section 8.5).
+//! Write-ahead log (plan section 8.5).
 //!
 //! The log is a sequence of records in preallocated segment files
 //! (`wal/<segment number in hex>.wal`). An LSN is a record's byte position in

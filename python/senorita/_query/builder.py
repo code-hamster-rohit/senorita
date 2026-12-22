@@ -1,4 +1,4 @@
-"""``F``: filters and sort keys as Python expressions (readme section 5).
+"""``F``: filters and sort keys as Python expressions (plan section 5).
 
 ::
 

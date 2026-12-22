@@ -1,5 +1,5 @@
 """Encryption at rest: what opens a cluster, and managing its keys
-(readme 8.12; M4 design, section 6).
+(plan 8.12; M4 design, section 6).
 
 ::
 

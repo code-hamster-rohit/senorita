@@ -1,4 +1,4 @@
-"""Secondary indexes: definitions, index keys and maintenance (readme 8.2, 8.9).
+"""Secondary indexes: definitions, index keys and maintenance (plan 8.2, 8.9).
 
 An index is an ordered tree next to the collection's primary tree:
 

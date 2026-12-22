@@ -1,4 +1,4 @@
-//! Senorita storage engine core (readme section 8).
+//! Senorita storage engine core (plan section 8).
 //!
 //! Pure Rust with no Python dependency, so `cargo test` runs anywhere. The
 //! Python bindings live in the `senorita-python` crate.

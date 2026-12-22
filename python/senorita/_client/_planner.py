@@ -1,4 +1,4 @@
-"""Query planning and execution (readme section 8.10; rule-based in M2).
+"""Query planning and execution (plan section 8.10; rule-based in M2).
 
 The planner only decides *where to look*. Every record it fetches is checked
 against the whole filter again, so a plan may look in more places than
