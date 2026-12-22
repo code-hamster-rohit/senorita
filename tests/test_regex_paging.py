@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import re
 import time
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 
 import senorita
 from senorita import DESC, F, _core, trusted
+from senorita._codec import encode_record
 
 from ._operators import mark
 
@@ -183,7 +185,11 @@ def test_token_errors(items: senorita.Collection) -> None:
     token = cursor.last_token
     with pytest.raises(senorita.ValidationError, match="different sort"):
         items.find({}, sort="s", after=token).to_list()
-    for bad in ["", "not-a-token", "!!!", token[:-3]]:  # type: ignore[index]
+    assert token is not None
+    # Somebody who knows the format made this one: its signature is missing.
+    unsigned = encode_record({"v": 1, "k": [], "p": b""})
+    crafted = base64.urlsafe_b64encode(unsigned).rstrip(b"=").decode()
+    for bad in ["", "not-a-token", "!!!", token[:-3], token + "+", "/" + token, crafted]:
         with pytest.raises(senorita.ValidationError, match="token"):
             items.find({}, sort="g", after=bad).to_list()
     with pytest.raises(senorita.ValidationError, match="str"):

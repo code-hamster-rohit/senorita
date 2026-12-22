@@ -143,6 +143,8 @@ def _parse_projection(
     if spec is None or spec == {}:
         return None
     if isinstance(spec, (list, tuple)):
+        if not all(isinstance(name, str) for name in spec):
+            raise ValidationError("a projection given as a list must hold field names")
         spec = dict.fromkeys(spec, 1)
     if not isinstance(spec, Mapping):
         raise ValidationError("projection must be a dict such as {'name': 1} or a list of names")

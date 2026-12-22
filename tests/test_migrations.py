@@ -198,10 +198,12 @@ async def test_async_at_the_same_time() -> None:
     async with senorita.open_async() as cluster:
         names = [f"db{n}" for n in range(60)]  # more than there are threads
         steps = [Migration(1, "x", async_user), Migration(2, "y", async_user, transaction=True)]
-        results = await asyncio.gather(
-            *(cluster[name].migrate(steps) for name in names for _ in range(2))
-        )
-        assert sorted(map(len, results)) == [0] * 60 + [2] * 60
+        tasks = []
+        async with asyncio.TaskGroup() as group:
+            for name in names:
+                tasks += [group.create_task(cluster[name].migrate(steps)) for _ in range(2)]
+                await asyncio.sleep(0)  # making them all in one step blocks the loop
+        assert sorted(len(task.result()) for task in tasks) == [0] * 60 + [2] * 60
         for name in names:
             assert await cluster[name]["users"].count() == 2
 

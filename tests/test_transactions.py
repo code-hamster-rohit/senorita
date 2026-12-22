@@ -371,7 +371,7 @@ def test_a_transaction_belongs_to_one_thread(cluster: senorita.Cluster) -> None:
         inside.set()
         release.wait(10)
 
-    worker = threading.Thread(target=txn.write, args=(slow,))
+    worker = threading.Thread(target=txn._write, args=(slow,))
     worker.start()
     try:
         inside.wait(10)

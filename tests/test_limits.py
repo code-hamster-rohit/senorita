@@ -34,6 +34,7 @@ TIMED: dict[str, Call] = {
     "update_one": lambda c, t: c.update_one(F.n >= 0, {"$set": {"x": 1}}, timeout=t),
     "update_many": lambda c, t: c.update_many(F.n >= 0, {"$set": {"x": 1}}, timeout=t),
     "replace_one": lambda c, t: c.replace_one(F.n >= 0, {"x": 1}, timeout=t),
+    "find_one_and_replace": lambda c, t: c.find_one_and_replace(F.n >= 0, {"x": 1}, timeout=t),
     "find_one_and_update": lambda c, t: c.find_one_and_update(
         F.n >= 0, {"$set": {"x": 1}}, timeout=t
     ),
@@ -275,7 +276,7 @@ def test_chunks_join_up_to_the_whole_scan(cluster: senorita.Cluster) -> None:
     mine = txn["db"]["c"]
     mine.delete_many((F._id > 100) & (F._id < 260))  # whole chunks of nothing
     mine.insert_many([{"_id": i} for i in range(1, 400, 4)])
-    with getattr(txn, "_target", txn).read() as view:
+    with getattr(txn, "_target", txn)._read() as view:
         check(view)
     txn.rollback()
 

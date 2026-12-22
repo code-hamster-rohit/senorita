@@ -1,6 +1,6 @@
 """Fuzz properties of what Senorita reads from outside (M7 design, step 6,
-targets 16 to 21): extended JSON and NDJSON, queries, names, the settings
-file, ``$regex`` and backup manifests.
+targets 16 to 22): extended JSON and NDJSON, queries, names, the settings
+file, ``$regex``, backup manifests and page tokens.
 
 Each property hands a parser wild input and checks one thing: the parser
 works, or it refuses the input with one of Senorita's documented errors
@@ -14,11 +14,16 @@ gives them many more examples (``HYPOTHESIS_PROFILE=fuzz``).
 
 from __future__ import annotations
 
+import base64
+import datetime as dt
 import io
 import json
+import math
 import tempfile
+import uuid
 import warnings
 from collections.abc import Callable
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +33,7 @@ from hypothesis import strategies as st
 import senorita
 from senorita import ejson, trusted
 from senorita._client import backup as backup_module
-from senorita._codec import encode_record
+from senorita._codec import decode_record, encode_record
 from senorita._config import Config, parse_duration, parse_size
 from senorita._names import validate_collection_name, validate_database_name
 from senorita.errors import SenoritaError
@@ -135,19 +140,22 @@ scalars = st.one_of(
 )
 
 
-def values(marked: bool) -> st.SearchStrategy[Any]:
-    """Values of any depth; with ``marked``, every dict is marked as written by
-    the application (``trusted``), so the operators in it are read as such."""
+def operators(among: list[str], operands: st.SearchStrategy[Any]) -> st.SearchStrategy[Any]:
+    """Dicts of operators, marked as written by the application."""
+    return st.dictionaries(st.sampled_from(among), operands, min_size=1, max_size=3).map(trusted)
 
-    def dicts(children: st.SearchStrategy[Any]) -> st.SearchStrategy[Any]:
-        made = st.dictionaries(names, children, max_size=4)
-        return made.map(trusted) if marked else made
 
-    return st.recursive(
-        scalars,
-        lambda children: st.one_of(st.lists(children, max_size=4), dicts(children)),
-        max_leaves=16,
-    )
+#: Values of any depth. Some of the dicts in them are marked (``trusted``), so
+#: that the operators in those are read as such.
+values = st.recursive(
+    scalars,
+    lambda children: st.one_of(
+        st.lists(children, max_size=4),
+        st.dictionaries(names, children, max_size=4),
+        operators(OPERATORS, children),
+    ),
+    max_leaves=16,
+)
 
 
 #: JSON-like values, as a request brings them.
@@ -159,11 +167,153 @@ json_values = st.recursive(
     max_leaves=16,
 )
 
+# Wild values rarely look like a query, and the first check refuses the others.
+# These have the shape of one, with wild values in some of the places.
+
+paths = st.one_of(
+    st.sampled_from(["_id", "a", "b", "c", "b.0", "c.d", "c.2.d", "c.5", "e.f.g", "new", "new.x"]),
+    names,
+)
+conditions: st.SearchStrategy[Any] = st.deferred(
+    lambda: operators(
+        [
+            *["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$type"],
+            *["$regex", "$options", "$not", "$all", "$elemMatch", "$size"],
+        ],
+        st.one_of(values, st.lists(scalars, max_size=3), conditions, filters),
+    )
+)
+filters: st.SearchStrategy[Any] = st.deferred(
+    lambda: st.one_of(
+        st.dictionaries(paths, st.one_of(values, conditions), max_size=3),
+        st.dictionaries(
+            st.sampled_from(["$and", "$or", "$nor"]), st.lists(filters, max_size=3), max_size=2
+        ),
+    )
+)
+updates = st.dictionaries(
+    st.sampled_from(
+        [
+            *["$set", "$unset", "$inc", "$mul", "$min", "$max", "$rename", "$currentDate"],
+            *["$setOnInsert", "$push", "$addToSet", "$pull", "$pop"],
+        ]
+    ),
+    st.dictionaries(
+        paths,
+        st.one_of(
+            values,
+            st.sampled_from([True, 1, -1, 0, 2.5, "b", "new.y"]),
+            conditions,
+            filters,
+            operators(
+                ["$each", "$position", "$slice"],
+                st.one_of(st.lists(scalars, max_size=3), st.integers(-3, 3)),
+            ),
+        ),
+        max_size=3,
+    ),
+    max_size=3,
+)
+projections = st.one_of(
+    st.dictionaries(paths, st.sampled_from([0, 1, True, False]), max_size=3),
+    st.lists(paths, max_size=3),
+)
+sorts = st.one_of(
+    paths,
+    st.dictionaries(paths, st.sampled_from([1, -1]), max_size=3),
+    st.lists(st.one_of(paths, st.tuples(paths, st.sampled_from([1, -1, 0]))), max_size=3),
+)
+expressions = st.recursive(
+    st.one_of(
+        scalars,
+        st.sampled_from(["$_id", "$a", "$b", "$c", "$c.d", "$e.f", "$missing", "$$ROOT", "$$X"]),
+    ),
+    lambda inner: st.one_of(
+        st.lists(inner, max_size=3),
+        st.dictionaries(names, inner, max_size=3),
+        st.dictionaries(
+            st.sampled_from(
+                [
+                    *["$add", "$subtract", "$multiply", "$divide", "$mod", "$abs", "$concat"],
+                    *["$toLower", "$toUpper", "$cond", "$ifNull", "$eq", "$ne", "$gt"],
+                    *["$gte", "$lt", "$lte", "$and", "$or", "$not", "$size", "$arrayElemAt"],
+                    *["$in", "$literal"],
+                ]
+            ),
+            st.one_of(inner, st.lists(inner, max_size=3)),
+            min_size=1,
+            max_size=1,
+        ),
+    ),
+    max_leaves=8,
+)
+
+
+def stage(name: str, spec: st.SearchStrategy[Any]) -> st.SearchStrategy[Any]:
+    return st.builds(lambda value: {name: value}, spec)
+
+
+accumulators = st.dictionaries(
+    st.sampled_from(
+        ["$sum", "$avg", "$min", "$max", "$push", "$addToSet", "$first", "$last", "$count"]
+    ),
+    st.one_of(expressions, st.just({})),
+    min_size=1,
+    max_size=1,
+)
+field_paths = paths.map(lambda path: f"${path}")
+stages = st.one_of(
+    stage("$match", filters),
+    stage("$project", st.dictionaries(paths, st.one_of(st.integers(0, 1), expressions))),
+    stage("$addFields", st.dictionaries(paths, expressions, max_size=3)),
+    stage("$set", st.dictionaries(paths, expressions, max_size=3)),
+    stage("$unset", st.one_of(paths, st.lists(paths, max_size=3))),
+    stage("$unwind", field_paths),
+    stage(
+        "$unwind",
+        st.fixed_dictionaries(
+            {"path": field_paths},
+            optional={"includeArrayIndex": names, "preserveNullAndEmptyArrays": st.booleans()},
+        ),
+    ),
+    stage(
+        "$group",
+        st.builds(
+            lambda key, fields: {"_id": key, **fields},
+            expressions,
+            st.dictionaries(names, accumulators, max_size=3),
+        ),
+    ),
+    stage("$sort", st.dictionaries(paths, st.sampled_from([1, -1]), max_size=3)),
+    stage("$skip", st.integers(-1, 5)),
+    stage("$limit", st.integers(-1, 5)),
+    stage("$count", names),
+    stage(
+        "$lookup",
+        st.fixed_dictionaries(
+            {
+                "from": st.sampled_from(["items", "none", "", "a.b"]),
+                "localField": paths,
+                "foreignField": paths,
+                "as": paths,
+            }
+        ),
+    ),
+    values,
+)
+
 RECORDS = [
     {"_id": 1, "a": 1, "b": "x", "c": [1, 2, {"d": None}]},
-    {"_id": 2, "a": 2.5, "b": ["x", "y"], "c": {"d": True}},
-    {"_id": 3, "a": "text", "b": None},
+    {"_id": 2, "a": 2.5, "b": ["x", "y"], "c": {"d": True}, "e": [{"f": [{"g": 1}, {}]}, 3]},
+    {"_id": 3, "a": "text", "b": None, "c": [[1, 2], []], "e": {"f": math.nan}},
     {"_id": 4},
+    {"_id": 5, "a": Decimal("1E+6000"), "b": 2**70, "c": b"x", "e": {"f": -math.inf}},
+    {
+        "_id": 6,
+        "a": dt.datetime(2026, 1, 1, tzinfo=dt.UTC),
+        "b": dt.date.max,
+        "c": uuid.UUID(int=0),
+    },
 ]
 
 
@@ -225,7 +375,7 @@ def test_ndjson_import_of_any_lines(lines: list[str]) -> None:
 # --- 17. Filters, updates, projections and pipelines ------------------------------------------
 
 
-@given(st.one_of(values(marked=True), values(marked=False)))
+@given(st.one_of(filters, values))
 def test_any_filter(spec: Any) -> None:
     items = collection()
     works_or_refuses(lambda: items.find(spec).to_list())
@@ -233,23 +383,59 @@ def test_any_filter(spec: Any) -> None:
     works_or_refuses(lambda: items.find_one(spec))
 
 
-@given(st.one_of(values(marked=True), values(marked=False)), values(marked=True))
+@given(st.one_of(filters, values), st.one_of(updates, values))
 def test_any_update(spec: Any, change: Any) -> None:
     items = collection()
     works_or_refuses(lambda: items.update_many(spec, change))
-    works_or_refuses(lambda: items.update_one({"_id": 1}, change))
+    for record in RECORDS:
+        works_or_refuses(lambda key=record["_id"]: items.update_one({"_id": key}, change))
+    works_or_refuses(lambda: items.update_one(spec, change, upsert=True))
     # What an update left must still be records that read back.
     for record in items.find().to_list():
         assert isinstance(record, dict)
 
 
-@given(st.one_of(values(marked=True), values(marked=False)))
+@given(st.one_of(projections, values))
+@example([[]])  # finding 9
 def test_any_projection(projection: Any) -> None:
     items = collection()
     works_or_refuses(lambda: items.find({}, projection).to_list())
 
 
-@given(st.lists(values(marked=True), max_size=4))
+@given(st.one_of(sorts, values), st.one_of(st.none(), values))
+@example("_id", [])  # finding 10
+def test_any_sort_hint_and_index(sort: Any, hint: Any) -> None:
+    items = collection()
+    in_memory = works_or_refuses(lambda: items.find({}, sort=sort).to_list())
+    works_or_refuses(lambda: items.find({}, sort=sort, hint=hint).to_list())
+    if works_or_refuses(lambda: items.create_index(sort)) is not None and in_memory is not None:
+        # The index gives the order that sorting gives.
+        assert repr(items.find({}, sort=sort).to_list()) == repr(in_memory)
+
+
+@given(st.one_of(st.dictionaries(names, values, max_size=4), values), paths)
+def test_any_record(record: Any, path: Any) -> None:
+    items = collection()
+    if works_or_refuses(lambda: items.insert_one(record)) is not None:
+        assert items.count() == len(RECORDS) + 1
+    works_or_refuses(lambda: items.insert_many([record, record]))
+    works_or_refuses(lambda: items.replace_one({"_id": 1}, record))
+    works_or_refuses(lambda: items.find_one_and_replace({"_id": 2}, record, upsert=True))
+    works_or_refuses(lambda: items.distinct(path))
+    for stored in items.find().to_list():
+        assert isinstance(stored, dict)
+
+
+@given(st.fixed_dictionaries({}, optional=dict.fromkeys(["skip", "limit", "timeout"], values)))
+def test_any_number_of_records(options: dict[str, Any]) -> None:
+    items = collection()
+    works_or_refuses(lambda: items.find({}, **options).to_list())
+    for value in options.values():
+        works_or_refuses(lambda value=value: items.find().batch_size(value).to_list())
+        works_or_refuses(lambda value=value: items.find().to_list(value))
+
+
+@given(st.lists(stages, max_size=4))
 def test_any_pipeline(pipeline: list[Any]) -> None:
     items = collection()
     works_or_refuses(lambda: items.aggregate(pipeline).to_list())
@@ -349,3 +535,35 @@ def test_any_backup_manifest(manifest: str | bytes) -> None:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             works_or_refuses(lambda: senorita.list_backups(folder))
+
+
+# --- 22. Page tokens --------------------------------------------------------------------------
+
+
+@given(st.data())
+def test_any_page_token(data: st.DataObject) -> None:
+    """A client sends it back with its next request, so it can hold anything."""
+    items = collection()
+    sort = data.draw(st.sampled_from(["_id", ("_id", -1), "a", [("a", -1), ("b", 1)], "c.d"]))
+    cursor = items.find({}, sort=sort, limit=2)
+    assert len(cursor.to_list()) == 2
+    token = cursor.last_token
+    # Changed as text,
+    at = data.draw(st.integers(0, len(token)))
+    end = data.draw(st.integers(at, len(token)))
+    changed = token[:at] + data.draw(st.text(max_size=8)) + token[end:]
+    # or by somebody who knows what is in it.
+    record = decode_record(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+    for name in data.draw(st.sets(st.sampled_from(sorted(record)))):
+        if data.draw(st.booleans()):
+            del record[name]
+        else:
+            record[name] = data.draw(
+                st.one_of(json_values, st.binary(), st.lists(st.binary(), max_size=3))
+            )
+    crafted = works_or_refuses(lambda: encode_record(record, check_names=False))
+    tokens = [changed, data.draw(st.one_of(st.text(), values))]
+    if crafted is not None:
+        tokens.append(base64.urlsafe_b64encode(crafted).rstrip(b"=").decode("ascii"))
+    for wild in tokens:
+        works_or_refuses(lambda wild=wild: items.find({}, sort=sort, after=wild).to_list())

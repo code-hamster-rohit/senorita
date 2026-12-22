@@ -20,6 +20,7 @@ from typing import Any, Literal
 from .._config import Config
 from .._core import Matcher
 from .._query import Node, Predicate, compile_query, filter_key, knows_something
+from ..errors import ValidationError, types_of
 from ._catalog import Layout
 from ._planner import Bounds, Plan, SortFields, extract_bounds, plan_query
 
@@ -71,6 +72,8 @@ class Compiled:
 
     def plan(self, layout: Layout, order: SortFields | None, hint: str | None = None) -> Plan:
         """The plan for this filter on ``layout``, with ``order`` and ``hint``."""
+        if hint is not None and not isinstance(hint, str):
+            raise ValidationError(f"hint must be the name of an index, got {types_of(hint)}")
         key = (None if order is None else tuple(order), hint)
         kept = self._plans.get(key)
         if kept is not None and kept[0] is layout:

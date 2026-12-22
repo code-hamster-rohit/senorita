@@ -86,18 +86,14 @@ DUNDERS = {
 }
 #: Methods that stay synchronous: handles and cursor modifiers touch no storage.
 SYNCHRONOUS = {"database", "collection", "__getitem__", "find", "aggregate", "transaction"}
-SYNCHRONOUS |= {"sort", "skip", "limit", "hint", "after", "__iter__"}
-#: The sync transaction's context protocol, for the library's own use.
-INTERNAL = {"read", "write", "in_transaction", "now"}
+SYNCHRONOUS |= {"sort", "skip", "limit", "hint", "after", "batch_size", "__iter__"}
 
 
 def public_members(cls: type) -> dict[str, Any]:
     members = {}
     for name, member in inspect.getmembers(cls):
-        hidden = name.startswith("_") and name not in DUNDERS and name != "__getitem__"
-        if hidden or name in INTERNAL:
-            continue
-        members[name] = member
+        if not name.startswith("_") or name in DUNDERS or name == "__getitem__":
+            members[name] = member
     return members
 
 
