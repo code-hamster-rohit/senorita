@@ -37,6 +37,10 @@ dev = [
     "hypothesis>=6.173.2",
     "ruff>=0.17.7",
     "mypy>=2.4.1",
+    # For examples/fastapi. Its test client needs httpx2.
+    "fastapi>=0.168",
+    "httpx2>=2.18",
+    "uvicorn>=0.58",
 ]
 
 [tool.maturin]
@@ -46,7 +50,7 @@ module-name = "senorita._core"
 features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "examples"]
 addopts = "-ra --strict-markers"
 # A test that runs this long has hung: dump every thread's stack, so CI shows where.
 faulthandler_timeout = 300
@@ -54,7 +58,7 @@ faulthandler_timeout = 300
 [tool.ruff]
 line-length = 100
 target-version = "py315"
-src = ["python", "tests"]
+src = ["python", "tests", "examples/fastapi"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PT"]
@@ -62,6 +66,7 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PT"]
 [tool.ruff.lint.per-file-ignores]
 # Compound asserts and try/except/pass read clearly in tests.
 "tests/**" = ["PT018", "SIM105"]
+"examples/**/test_*.py" = ["PT018"]
 
 [tool.mypy]
 strict = true

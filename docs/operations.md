@@ -66,76 +66,9 @@ wal_archive = "E:/archive"    # a copy of the log, about half a second behind
 slow_query_threshold = "100ms"
 ```
 
-### In a FastAPI application
+### In a web application
 
-```python
-import asyncio
-import contextlib
-import datetime as dt
-import logging
-from pathlib import Path
-
-import senorita
-from fastapi import FastAPI, Request, Response
-
-BACKUPS = Path("E:/backups/shop")
-
-
-async def back_up_every_hour(cluster: senorita.AsyncCluster) -> None:
-    while True:
-        await asyncio.sleep(3600)
-        name = f"{dt.datetime.now():%Y-%m-%d-%H%M}"
-        try:
-            # Full once a week, otherwise only what changed.
-            await cluster.backup(BACKUPS / name, incremental=True)
-            await asyncio.to_thread(senorita.prune_backups, BACKUPS, archive="E:/archive")
-        except Exception:
-            logging.exception("the backup failed")
-
-
-@contextlib.asynccontextmanager
-async def lifespan(app: FastAPI):
-    async with senorita.open_async("D:/data/shop", create=True) as cluster:
-        app.state.cluster = cluster
-        await cluster["shop"].migrate(MIGRATIONS)
-        backups = asyncio.create_task(back_up_every_hour(cluster))
-        yield
-        backups.cancel()
-
-
-app = FastAPI(lifespan=lifespan)
-
-
-@app.middleware("http")
-async def mark(request: Request, call_next):
-    senorita.request_id.set(request.headers.get("x-request-id"))  # shows in every log line
-    return await call_next(request)
-
-
-@app.get("/health")
-async def health(request: Request, response: Response):
-    health = await request.app.state.cluster.health()
-    if health["read_only"]:
-        response.status_code = 503
-    return {"status": health["status"]}
-
-
-@app.get("/metrics")
-async def metrics(request: Request):
-    text = await request.app.state.cluster.metrics_text()
-    return Response(text, media_type="text/plain; version=0.0.4")
-```
-
-Do not let the outside world reach `/metrics`. Show the details of `health()` only to administrators: they name folders.
-
-Every call of the async API runs in one of the cluster's threads, so that the event loop never waits for the disk. Handing the call over and back costs about 0.13 ms on the benchmark machine when calls come one at a time, and about 0.03 ms each when 64 run at once, as under load. A read by `_id` itself takes about 0.012 ms. So an endpoint that makes several calls in a row can run faster as a plain `def` endpoint with the sync API: FastAPI runs it in a thread of its own, one hand-over for the whole request, and every call inside costs only what it does:
-
-```python
-@app.get("/orders/{order_id}")
-def order(order_id: int, request: Request):
-    orders = request.app.state.cluster.sync["shop"]["orders"]  # the AsyncCluster's Cluster
-    return orders.find_one({"_id": order_id})
-```
+The [FastAPI guide](fastapi.md) explains a complete one: how it opens and closes the cluster, puts the id of each request into the log, answers questions about its health, makes its own backups, and runs as a Windows service.
 
 ## 3. Backups
 
