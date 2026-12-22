@@ -34,8 +34,11 @@ _MIB = 2**20
 class Finding:
     """One thing that ``Cluster.doctor()`` looked at."""
 
-    level: str  # "problem", "warning", "advice" or "ok"
+    #: ``"problem"``, ``"warning"``, ``"advice"`` or ``"ok"``.
+    level: str
+    #: What it is about, such as ``"backups"`` or ``"disk space"``.
     topic: str
+    #: What was found, and what to do about it.
     message: str
 
     def __str__(self) -> str:

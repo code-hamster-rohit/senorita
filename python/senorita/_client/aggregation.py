@@ -19,13 +19,13 @@ __all__ = ["AggregationCursor"]
 
 
 class AggregationCursor(Results):
-    """Iterates over a pipeline's output.
+    """What a pipeline returns, one record after another.
 
-    The pipeline is validated when the cursor is created. Its leading
-    ``$match``/``$sort``/``$skip``/``$limit`` stages run as one ``find()``
-    through the planner, so they use indexes; ``explain()`` shows that part.
-    Without a ``$sort``, output order is unspecified. The whole pipeline,
-    its lookups included, shares one time limit.
+    The pipeline is checked when the cursor is created. ``$match``, ``$sort``,
+    ``$skip`` and ``$limit`` at its start run as one ``find()``, so they use
+    indexes; ``explain()`` shows that part. Without a ``$sort`` the order is
+    unspecified. The whole pipeline, its lookups included, shares one time
+    limit.
     """
 
     def __init__(
@@ -48,7 +48,7 @@ class AggregationCursor(Results):
         )
 
     def batch_size(self, count: int) -> Self:
-        """Records the pushed-down ``find()`` reads from the engine at a time."""
+        """How many records the ``find()`` at the start reads at a time."""
         super().batch_size(count)
         self._find.batch_size(count)
         return self
@@ -59,7 +59,7 @@ class AggregationCursor(Results):
         found = Cursor(other, filter, budget=self._budget, running=True)
         docs, held = [], 0
         for doc in found._resume():
-            held += found.last_size
+            held += found._last_size
             if held > self._budget.memory:
                 raise self._budget.out_of_memory("one $lookup result")
             docs.append(doc)
@@ -98,12 +98,13 @@ class AggregationCursor(Results):
             yield doc
 
     def close(self) -> None:
-        """Stop iterating and release the snapshot the pushed-down find() reads, at once."""
+        """Stop iterating and release the cursor's snapshot, at once."""
         super().close()
         self._find.close()
 
     def explain(self) -> dict[str, Any]:
-        """The plan of the pushed-down find() and the stages that follow it."""
+        """``find``: what the stages at the start did, with the keys of
+        :class:`Explain`. ``stages``: the names of those after them."""
         return {
             "find": self._find.explain().to_dict(),
             "stages": [name for name, _ in self._stages],

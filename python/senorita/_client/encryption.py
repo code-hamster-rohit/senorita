@@ -74,19 +74,28 @@ def generate_key() -> str:
 
 @dataclass(frozen=True, slots=True)
 class Encryption:
-    """How a cluster is encrypted, and what opens it.
+    """How a cluster is encrypted, and what opens it: its key provider.
 
-    ``key_provider`` is ``"keyring"``, ``"passphrase"`` or ``"env"`` (see the
-    module). ``passphrase`` may be a function that returns it, so that it need
-    not stay in memory. ``recovery_key`` opens the cluster in place of its
-    provider, for example on a new machine; from then on the provider given
-    here opens it.
+    * ``"keyring"``: the Windows account that runs the program, on this machine.
+    * ``"passphrase"``: a text. Guessing it is made slow, but a short one can
+      still be guessed.
+    * ``"env"``: a key in an environment variable. :func:`generate_key` makes one.
+
+    ``recovery_key`` opens the cluster in place of its provider, for example on
+    a new machine. From then on, the provider given here opens it.
     """
 
+    #: ``"keyring"``, ``"passphrase"`` or ``"env"``.
     key_provider: str
+    #: The passphrase, or a function that returns it, so that it need not stay in
+    #: memory.
     passphrase: Passphrase | Callable[[], Passphrase] | None = field(default=None, repr=False)
+    #: The environment variable that holds the key of ``env``.
     variable: str = KEY_VARIABLE
+    #: What :meth:`ClusterEncryption.create_recovery_key` returned.
     recovery_key: str | None = field(default=None, repr=False)
+    #: The cipher of a new cluster. ``"auto"``: AES-256-GCM if the processor has
+    #: instructions for it, else XChaCha20-Poly1305.
     cipher: Cipher = "auto"
 
     def __post_init__(self) -> None:

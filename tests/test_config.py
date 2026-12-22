@@ -78,8 +78,8 @@ def test_settings_for_operations(tmp_path: Path) -> None:
             Config().with_overrides(**bad)
 
 
-def test_planned_engine_gives_a_clear_error() -> None:
-    with pytest.raises(ConfigurationError, match="M8"):
+def test_an_unknown_engine_gives_a_clear_error() -> None:
+    with pytest.raises(ConfigurationError, match=r"unknown engine 'lsm'.*btree"):
         Config(engine="lsm")
 
 

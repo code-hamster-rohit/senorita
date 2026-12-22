@@ -66,7 +66,12 @@ def log(
 
 class JsonFormatter(logging.Formatter):
     """One JSON object per line, for any logger: ``time`` (UTC), ``level``,
-    ``logger``, ``message``, and Senorita's own facts."""
+    ``logger``, ``message``, and Senorita's own facts::
+
+        handler = logging.StreamHandler()
+        handler.setFormatter(senorita.JsonFormatter())
+        logging.getLogger("senorita").addHandler(handler)
+    """
 
     def format(self, record: logging.LogRecord) -> str:
         time = _dt.datetime.fromtimestamp(record.created, _dt.UTC)

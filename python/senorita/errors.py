@@ -71,6 +71,9 @@ class SenoritaError(Exception):
 
 
 class ConfigurationError(SenoritaError):
+    """A setting or an argument cannot be used, or a folder is not what it should
+    be."""
+
     code = 10
 
 
@@ -82,62 +85,81 @@ class EncryptionKeyError(ConfigurationError):
 
 
 class InvalidOperation(SenoritaError):
-    """The call is not allowed in the current state (closed cluster, started cursor...)."""
+    """The call is not possible now: the cluster is closed, the cursor has started,
+    the transaction is over..."""
 
     code = 11
 
 
 class NetworkError(SenoritaError):
+    """Reserved for a server mode, with the two below it. Nothing raises it yet."""
+
     code = 20
 
 
 class OperationTimeout(NetworkError):
+    """Reserved for a server mode. An operation that takes too long raises
+    ``ResourceLimitExceeded``."""
+
     code = 21
     retryable = True
 
 
 class CommitOutcomeUnknown(NetworkError):
-    """The connection was lost during commit; retry only with an idempotency key."""
+    """Reserved for a server mode: the connection was lost during a commit, so
+    nobody knows whether it happened."""
 
     code = 22
 
 
 class AuthenticationError(SenoritaError):
+    """Reserved for a server mode."""
+
     code = 30
 
 
 class PermissionDenied(SenoritaError):
-    """Denied by RBAC or by the IP access list."""
+    """Reserved for a server mode."""
 
     code = 31
 
 
 class NotFound(SenoritaError):
+    """Something that the call names does not exist, such as an index. Reading
+    from a collection that does not exist is no error: there is nothing in
+    it."""
+
     code = 40
 
 
 class DatabaseNotFound(NotFound):
+    """The database to rename does not exist."""
+
     code = 41
 
 
 class CollectionNotFound(NotFound):
+    """The collection to rename does not exist, or it was dropped while an index
+    was being created."""
+
     code = 42
 
 
 class AlreadyExistsError(SenoritaError):
-    """An explicit create or rename targets a name that is already taken."""
+    """What the call would create, or the name it would give, exists already."""
 
     code = 44
 
 
 class ValidationError(SenoritaError):
-    """Bad query, bad update, bad record or validator failure."""
+    """The filter, the update, the record or another argument is not valid."""
 
     code = 50
 
 
 class DuplicateKeyError(SenoritaError):
-    """A unique key (``_id`` or a unique index) is already taken."""
+    """Another record has this ``_id``, or this value of a unique index. ``key``
+    holds it."""
 
     code = 51
 
@@ -147,56 +169,76 @@ class DuplicateKeyError(SenoritaError):
 
 
 class TransactionError(SenoritaError):
+    """Base class of what stops a transaction."""
+
     code = 60
 
 
 class WriteConflict(TransactionError):
+    """Another commit was first to write something that the transaction wrote.
+    Nothing of the transaction was written. Run it again, on the records as they
+    are now: ``run_transaction()`` does that, and single operations do it by
+    themselves."""
+
     code = 61
     retryable = True
 
 
 class TransactionTooLarge(TransactionError):
+    """The transaction would write more than ``max_write_set``. The operation that
+    raised it wrote nothing."""
+
     code = 62
 
 
 class TransactionExpired(TransactionError):
+    """The transaction was open for longer than ``max_txn_duration`` and was rolled
+    back, or nobody read the cursor for ``cursor_idle_timeout``."""
+
     code = 63
 
 
 class ResourceLimitExceeded(SenoritaError):
-    """Quota, record size, nesting depth, query time or overload limit hit."""
+    """The operation reached a limit, such as its time, its memory, the size of a
+    record, or what one commit can hold. The message says which."""
 
     code = 70
 
 
 class ClusterLockedError(SenoritaError):
-    """Another process owns the cluster."""
+    """The cluster is open already. One process can have it open, once."""
 
     code = 80
 
 
 class ReadOnlyError(SenoritaError):
-    """Read-only open, disk full or degraded mode."""
+    """Nothing can be written now, because the disk is full, something stored is
+    damaged, or a sync failed. ``cluster.health()`` says which."""
 
     code = 81
 
 
 class StorageError(SenoritaError):
+    """The files could not be read or written."""
+
     code = 90
 
 
 class DiskFullError(StorageError):
+    """The disk is full."""
+
     code = 91
 
 
 class CorruptionError(StorageError):
-    """Stored bytes failed validation. Never silently ignored."""
+    """Something stored is damaged. It is never returned as if it were good."""
 
     code = 92
 
 
 class IncompatibleFormatError(StorageError):
-    """Data written by a newer, unknown format version."""
+    """The files are of a format that this version does not read: a newer one
+    wrote them, or a build from before 1.0."""
 
     code = 93
 

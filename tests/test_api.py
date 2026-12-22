@@ -24,6 +24,7 @@ from typing import Any
 
 import senorita
 import senorita.storage
+from senorita._client._planner import Explain
 from senorita._client.aggregation import AggregationCursor
 from senorita._client.aio import AsyncAggregationCursor, AsyncClusterEncryption
 from senorita._client.encryption import ClusterEncryption
@@ -36,6 +37,7 @@ RETURNED = {
     "AsyncAggregationCursor": AsyncAggregationCursor,
     "AsyncClusterEncryption": AsyncClusterEncryption,
     "ClusterEncryption": ClusterEncryption,
+    "Explain": Explain,
     "Field": Field,
 }
 #: Users get these from open(), indexing and methods: their constructors

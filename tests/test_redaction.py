@@ -259,7 +259,7 @@ def test_no_message_is_built_from_a_raw_value() -> None:
     package = Path(senorita.__file__).parent
     found = []
     for path in sorted(package.rglob("*.py")):
-        if path.name == "config.py":
+        if path.name == "_config.py":
             continue  # settings, not data
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Call) and "Error" in ast.unparse(node.func):

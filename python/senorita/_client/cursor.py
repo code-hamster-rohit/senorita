@@ -179,15 +179,15 @@ class Results:
 
 
 class Cursor(Results):
-    """Iterates over matching records.
+    """The records that match, one after another: ``for record in cursor``.
 
-    The query is validated when the cursor is created and runs on first
-    iteration. ``sort``, ``skip``, ``limit``, ``hint`` and ``after`` can be
-    chained before iteration starts. The time it spends looking for records
-    is limited (``budget``); the time between them is not counted.
+    The query is checked when the cursor is created, and runs when the first
+    record is asked for. Until then, ``sort``, ``skip``, ``limit``, ``hint`` and
+    ``after`` can be chained. ``query_timeout`` limits the time that it spends
+    looking for records; the time between them does not count.
 
-    Pagination: after reading a page, ``last_token`` marks its end; pass it to
-    ``find(..., after=token)`` (same filter and sort) for the next page.
+    To go through pages, pass the ``last_token`` of one to
+    ``find(..., after=token)`` for the next, with the same filter and sort.
     """
 
     def __init__(
@@ -215,7 +215,7 @@ class Cursor(Results):
         self._after = after
         self._last: _paging.Position | None = None
         #: Size of the last record returned, as it is stored.
-        self.last_size = 0
+        self._last_size = 0
         self._sort: SortFields | None = None
         self._skip = _count_arg("skip", skip)
         self._limit = _count_arg("limit", limit)
@@ -227,11 +227,15 @@ class Cursor(Results):
             raise InvalidOperation("cannot change a cursor after iteration has started")
 
     def sort(self, key_or_list: Any, direction: int | None = None) -> Self:
+        """Set the order: ``"price"``, ``("price", DESC)``, a list of such pairs, or
+        ``-F.price``. Records with equal values come in the order of ``_id``."""
         self._check_not_started()
         self._sort = normalize_sort(key_or_list, direction)
         return self
 
     def skip(self, count: int) -> Self:
+        """Leave out the first ``count`` records. They are read all the same, so
+        for paging :meth:`after` is faster."""
         self._check_not_started()
         self._skip = _count_arg("skip", count)
         return self
@@ -290,11 +294,9 @@ class Cursor(Results):
         return _paging.read_token(self._after, self._order())
 
     def explain(self) -> Explain:
-        """Run the query and report the plan and the work it did.
-
-        Does not consume this cursor, nor its time limit. The report is the
-        caller's own: plans are shared (the plan cache), the report is a copy.
-        """
+        """Run the query, and report the plan and the work it did. The cursor
+        itself stays as it is, and so does its time limit."""
+        # The report is the caller's own: plans are shared (the plan cache).
         budget = Budget(self._budget.timeout, self._budget.memory)
         budget.start()
         with self._collection._ctx._read() as snapshot:
@@ -408,7 +410,7 @@ class Cursor(Results):
             ):
                 if position_key is not None:
                     self._last = (position_key(doc), pk)
-                self.last_size = len(raw)
+                self._last_size = len(raw)
                 yield project(doc) if project is not None else doc
                 if lease is not None:
                     # Read again. An expired cursor fails at once, even when

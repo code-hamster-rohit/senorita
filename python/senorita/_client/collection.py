@@ -93,10 +93,12 @@ class _Outcome(NamedTuple):
 
 
 class Collection:
-    """A handle to a collection. Thread-safe and cheap to create.
+    """A collection: ``cluster["shop"]["products"]``. It is only a handle, and all
+    threads can share it.
 
-    Every single-record operation is atomic. ``insert_many`` and the ``*_many``
-    writes are atomic too: they apply all of their changes or none.
+    Every write is atomic. ``insert_many()`` and the ``*_many()`` writes are, too:
+    they apply all of their changes or none. Only ``import_ndjson()`` works in
+    batches.
 
     ``timeout`` limits the time of one call, in seconds or as ``"5s"``
     (``float("inf")``: no limit). Without it, ``query_timeout`` applies. An
@@ -116,14 +118,17 @@ class Collection:
 
     @property
     def name(self) -> str:
+        """The collection's name."""
         return self._name
 
     @property
     def database(self) -> Database:
+        """The database that it belongs to."""
         return self._db
 
     @property
     def full_name(self) -> str:
+        """``database.collection``."""
         return f"{self._db.name}.{self._name}"
 
     def __eq__(self, other: object) -> bool:
@@ -346,9 +351,10 @@ class Collection:
         hint: str | None = None,
         timeout: Timeout = None,
     ) -> AggregationCursor:
-        """Run an aggregation pipeline; see ``senorita._query.aggregate``.
+        """Run an aggregation pipeline: a list of stages, such as
+        ``{"$match": {"status": "paid"}}``.
 
-        Leading ``$match``/``$sort``/``$skip``/``$limit`` stages use indexes.
+        ``$match``, ``$sort``, ``$skip`` and ``$limit`` at its start use indexes.
         """
         return AggregationCursor(self, pipeline, hint, self._budget(timeout))
 
@@ -370,15 +376,18 @@ class Collection:
     ) -> ImportResult:
         """Insert records from NDJSON (extended JSON), in atomic batches.
 
-        ``mode="replace"`` overwrites existing records by ``_id``. On failure
-        the error notes how many records were imported and the
-        ``start_line`` that resumes after them.
+        ``source`` is a file path or a text file. ``mode="replace"`` replaces the
+        records whose ``_id`` exists already. If a batch fails, a note of the
+        error says how many records were imported before it, and with which
+        ``start_line`` to go on.
         """
         return _ndjson.import_ndjson(
             self, source, batch_size=batch_size, mode=mode, start_line=start_line
         )
 
     def count(self, filter: Filter = None, *, timeout: Timeout = None) -> int:
+        """How many records match ``filter``; without one, how many there are.
+        It uses indexes as :meth:`find` does."""
         budget = self._budget(timeout)
         with Timer(self, "count", budget, filter=filter):
             budget.start()
@@ -427,6 +436,12 @@ class Collection:
         sort: Any = None,
         timeout: Timeout = None,
     ) -> UpdateResult:
+        """Change the first record that matches, with update operators such as
+        ``{"$set": {"status": "paid"}}``. ``sort`` says which one is the first.
+
+        With ``upsert=True``, a record is inserted if none matches: the values
+        that ``filter`` compares with for equality, changed by ``update``.
+        """
         out = self._update(
             filter, update, many=False, upsert=upsert, sort=sort, timeout=timeout, returning=False
         )
@@ -440,6 +455,8 @@ class Collection:
         upsert: bool = False,
         timeout: Timeout = None,
     ) -> UpdateResult:
+        """Change every record that matches, all of them in one commit (see
+        :meth:`update_one`)."""
         out = self._update(
             filter, update, many=True, upsert=upsert, sort=None, timeout=timeout, returning=False
         )
@@ -472,8 +489,8 @@ class Collection:
         return_document: ReturnDocument = ReturnDocument.BEFORE,
         timeout: Timeout = None,
     ) -> dict[str, Any] | None:
-        """Atomically replace one record and return it (before or after the
-        replacement), keeping its ``_id``."""
+        """Atomically replace one record, keeping its ``_id``, and return it as
+        :meth:`find_one_and_update` does."""
         project = compiled_projection(projection)[0]
         out = self._replace(
             filter, replacement, upsert=upsert, sort=sort, timeout=timeout, returning=True
@@ -534,7 +551,12 @@ class Collection:
         return_document: ReturnDocument = ReturnDocument.BEFORE,
         timeout: Timeout = None,
     ) -> dict[str, Any] | None:
-        """Atomically update one record and return it (before or after the update)."""
+        """Atomically update one record and return it: as it was before, or, with
+        ``return_document=ReturnDocument.AFTER``, as it is now.
+
+        Returns ``None`` if there is no such record: none matched, or an upsert
+        inserted one, which did not exist before.
+        """
         project = compiled_projection(projection)[0]
         out = self._update(
             filter, update, many=False, upsert=upsert, sort=sort, timeout=timeout, returning=True
@@ -582,6 +604,8 @@ class Collection:
     def delete_one(
         self, filter: Filter, *, sort: Any = None, timeout: Timeout = None
     ) -> DeleteResult:
+        """Delete the first record that matches. ``sort`` says which one is the
+        first."""
         return DeleteResult(self._delete(filter, many=False, sort=sort, timeout=timeout)[0])
 
     def delete_many(self, filter: Filter, *, timeout: Timeout = None) -> DeleteResult:
@@ -597,6 +621,8 @@ class Collection:
         sort: Any = None,
         timeout: Timeout = None,
     ) -> dict[str, Any] | None:
+        """Atomically delete one record and return it, or ``None`` if none
+        matches."""
         project = compiled_projection(projection)[0]
         _, deleted = self._delete(filter, many=False, sort=sort, timeout=timeout)
         if deleted is None:
@@ -667,10 +693,17 @@ class Collection:
     ) -> str:
         """Create an index and return its name.
 
-        ``keys`` is ``"field"``, ``[("a", ASC), ("b", DESC)]`` or ``{"a": 1}``.
-        The index is built online: existing records are indexed in chunks
-        while writes go on, and queries use it once it is complete. Creating
-        an identical index again is a no-op. Not allowed inside a transaction.
+        ``keys`` is ``"field"``, ``[("a", ASC), ("b", DESC)]`` or ``{"a": 1}``. A
+        field that holds an array is indexed by each of its elements.
+
+        With ``unique=True``, no two records can have the same values. A write
+        that would change that raises ``DuplicateKeyError``, and so does this
+        call if there are such records already. A record without the field
+        counts as one with ``None``.
+
+        Reads and writes go on while the index is built, and queries use it once
+        it is complete. Creating an identical index again does nothing. Not
+        allowed inside a transaction.
 
         With ``expire_after`` (seconds, or text such as ``"30m"`` or ``"7d"``),
         records expire that long after the date and time in the field, which
@@ -859,7 +892,10 @@ class Collection:
             self._remove_index(spec.name)
 
     def list_indexes(self) -> list[dict[str, Any]]:
-        """Every index, starting with the built-in unique index on ``_id``."""
+        """Every index that is complete, the built-in one on ``_id`` first. Each has
+        a ``name``, its ``key`` (pairs of a field and a direction), ``unique``,
+        ``multikey`` (whether a field held an array) and, if it was given,
+        ``expire_after`` in seconds."""
         specs = self._specs()
         return [
             {"name": _indexes.ID_INDEX, "key": [("_id", 1)], "unique": True, "multikey": False},
@@ -869,6 +905,8 @@ class Collection:
     # --- collection-level operations --------------------------------------------------
 
     def drop(self) -> bool:
+        """Drop the collection with its records and indexes. Returns False if it
+        did not exist."""
         return self._db.drop_collection(self._name)
 
     def truncate(self) -> int:
@@ -890,10 +928,13 @@ class Collection:
         return self._db._rename_collection(self._name, new_name)
 
     def exists(self) -> bool:
+        """Whether the collection exists. Making a handle does not create it."""
         with self._ctx._read() as view:
             return self._tree(view) is not None
 
     def stats(self) -> dict[str, Any]:
+        """``records``: how many there are, and ``size_bytes``: how many bytes they
+        take as they are stored. This reads every record."""
         with self._ctx._read() as view:
             tree = self._tree(view)
             if tree is None:

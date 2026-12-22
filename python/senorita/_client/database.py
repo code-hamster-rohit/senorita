@@ -21,10 +21,12 @@ __all__ = ["Database"]
 
 
 class Database:
-    """A handle to a database. Cheap to create; it holds no state besides its name.
+    """A database: ``cluster["shop"]``. Its collection ``products`` is
+    ``database["products"]``.
 
-    It belongs to a context: the cluster (each operation commits on its own)
-    or a transaction (operations are part of it).
+    It is only a handle, which holds nothing but the name. One that comes from
+    a transaction works in that transaction. One from the cluster commits every
+    operation on its own.
     """
 
     def __init__(self, cluster: Cluster, name: str, context: Context | None = None) -> None:
@@ -34,10 +36,12 @@ class Database:
 
     @property
     def name(self) -> str:
+        """The database's name."""
         return self._name
 
     @property
     def cluster(self) -> Cluster:
+        """The cluster that it belongs to."""
         return self._cluster
 
     def collection(self, name: str) -> Collection:
@@ -48,14 +52,21 @@ class Database:
         return self.collection(name)
 
     def exists(self) -> bool:
+        """Whether the database exists. Making a handle does not create it."""
         with self._ctx._read() as view:
             return _catalog.get_db(view, self._name) is not None
 
     def list_collections(self) -> list[str]:
+        """The names of its collections, in order."""
         with self._ctx._read() as view:
             return [m["name"] for m in _catalog.list_colls(view, self._name)]
 
     def create_collection(self, name: str, *, exist_ok: bool = False) -> Collection:
+        """Create an empty collection. The first write to it would do so, too.
+
+        Raises ``AlreadyExistsError`` if the collection exists, unless
+        ``exist_ok``.
+        """
         coll = self.collection(name)
 
         def op(view: Snapshot, batch: WriteBatch) -> None:
@@ -142,6 +153,8 @@ class Database:
         return _migrations.applied(self)
 
     def stats(self) -> dict[str, Any]:
+        """How many ``collections`` and ``records`` it has. This counts every
+        record."""
         with self._ctx._read() as view:
             colls = _catalog.list_colls(view, self._name)
             return {

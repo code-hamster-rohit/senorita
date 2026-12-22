@@ -389,7 +389,8 @@ class _TxnView:
 
 
 class Transaction:
-    """A multi-record transaction with snapshot isolation (readme 8.6).
+    """Operations that are applied together or not at all, with snapshot isolation:
+    ``txn["shop"]["orders"].insert_one(...)``.
 
     Reads see the database as it was when the transaction began, plus the
     transaction's own writes. Writes are buffered privately and applied
@@ -424,6 +425,7 @@ class Transaction:
 
     @property
     def cluster(self) -> Cluster:
+        """The cluster that it belongs to."""
         return self._cluster
 
     @property
@@ -441,6 +443,7 @@ class Transaction:
         return self.database(name)
 
     def list_databases(self) -> list[str]:
+        """The names of the databases, as the transaction sees them."""
         with self._read() as view:
             return _catalog.list_dbs(view)
 

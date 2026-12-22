@@ -205,7 +205,7 @@ def check_layout(view: Snapshot) -> None:
         return  # version 1, from before the record existed
     version = decode_record(raw).get("version")
     if type(version) is not int or version < 1:
-        raise CorruptionError(f"the catalog's format record is damaged: version {version!r}")
+        raise CorruptionError("the catalog's format record is damaged: it has no valid version")
     if version > LAYOUT_VERSION:
         raise IncompatibleFormatError(
             f"written by a newer Senorita (layout version {version}; this build reads up to "

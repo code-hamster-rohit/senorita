@@ -46,8 +46,12 @@ _PAGES = 512
 class Problem:
     """Something that :meth:`Cluster.check` found."""
 
-    kind: str  # "catalog", "tree", "index", "record", "page" or "free space"
+    #: ``"catalog"``, ``"tree"``, ``"index"``, ``"record"``, ``"page"`` or
+    #: ``"free space"``.
+    kind: str
+    #: The collection, index or page.
     where: str
+    #: What is wrong with it.
     what: str
     #: Whether ``repair()`` can fix it without losing anything.
     repairable: bool
@@ -62,12 +66,14 @@ class Problem:
 class RepairReport:
     """What ``Cluster.repair()`` did."""
 
+    #: What it repaired.
     fixed: list[Problem]
     #: What is left. If there is anything, restore a backup or salvage.
     left: list[Problem]
 
     @property
     def ok(self) -> bool:
+        """Whether nothing is left to repair."""
         return not self.left
 
 
@@ -75,6 +81,7 @@ class RepairReport:
 class SalvageReport:
     """What :func:`salvage` brought back."""
 
+    #: The new cluster.
     path: Path
     #: Records per collection, as ``database.collection``.
     records: dict[str, int] = field(default_factory=dict)

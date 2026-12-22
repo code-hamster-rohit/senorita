@@ -386,14 +386,18 @@ class AsyncCluster:
 
     @property
     def sync(self) -> Cluster:
+        """The :class:`Cluster` underneath, for code that runs in threads, such as
+        a web framework's plain functions."""
         return self._sync
 
     @property
     def config(self) -> Config:
+        """The settings that the cluster was opened with."""
         return self._sync.config
 
     @property
     def closed(self) -> bool:
+        """Whether the cluster is closed."""
         return self._sync.closed
 
     @property
@@ -409,9 +413,11 @@ class AsyncCluster:
         return self.database(name)
 
     async def list_databases(self) -> list[str]:
+        """The names of the databases, in order."""
         return await self._run(self._sync.list_databases)
 
     async def create_database(self, name: str, *, exist_ok: bool = False) -> AsyncDatabase:
+        """Create an empty database (see :meth:`Cluster.create_database`)."""
         database = await self._run(self._sync.create_database, name, exist_ok=exist_ok)
         return AsyncDatabase(self, database)
 
@@ -420,7 +426,7 @@ class AsyncCluster:
         return await self._run(self._sync.drop_database, name)
 
     def transaction(self) -> AsyncTransaction:
-        """A transaction, with snapshot isolation (readme 8.6).
+        """A transaction, with snapshot isolation (see :meth:`Cluster.transaction`).
 
         ``async with cluster.transaction() as txn:`` commits when the block
         ends and rolls back if it raises. ``txn = await cluster.transaction()``
@@ -452,6 +458,8 @@ class AsyncCluster:
             await asyncio.sleep(_backoff_delay(attempt))
 
     async def stats(self) -> dict[str, Any]:
+        """The numbers of databases, collections and records (see
+        :meth:`Cluster.stats`)."""
         return await self._run(self._sync.stats)
 
     async def backup(
@@ -543,25 +551,39 @@ class AsyncClusterEncryption:
 
     @property
     def enabled(self) -> bool:
+        """Whether the cluster is encrypted."""
         return self._sync.enabled
 
     async def status(self) -> dict[str, Any]:
+        """Whether it is encrypted, and how (see :meth:`ClusterEncryption.status`)."""
         return await self._cluster._run(self._sync.status)
 
     async def create_recovery_key(self) -> str:
+        """Make a recovery key and return it, this once (see
+        :meth:`ClusterEncryption.create_recovery_key`)."""
         return await self._cluster._run(self._sync.create_recovery_key)
 
     async def change_provider(self, encryption: Encryption) -> None:
+        """Open the cluster with another provider, passphrase or key from now on
+        (see :meth:`ClusterEncryption.change_provider`)."""
         await self._cluster._run(self._sync.change_provider, encryption)
 
     async def rotate_master_key(self, encryption: Encryption | None = None) -> str | None:
+        """Replace the key that protects the data keys (see
+        :meth:`ClusterEncryption.rotate_master_key`)."""
         return await self._cluster._run(self._sync.rotate_master_key, encryption)
 
     async def rotate_data_key(self) -> None:
+        """Encrypt everything again with a new key (see
+        :meth:`ClusterEncryption.rotate_data_key`). If the caller is cancelled,
+        the cluster goes on with it in the background."""
         await self._cluster._run(self._sync._start_rotation)
         await self._finish()
 
     async def enable(self, encryption: Encryption) -> None:
+        """Encrypt a cluster that is not encrypted yet (see
+        :meth:`ClusterEncryption.enable`). If the caller is cancelled, the cluster
+        goes on with it in the background."""
         await self._cluster._run(self._sync._start_enabling, encryption)
         await self._finish()
 
@@ -584,10 +606,12 @@ class AsyncDatabase:
 
     @property
     def name(self) -> str:
+        """The database's name."""
         return self._sync.name
 
     @property
     def cluster(self) -> AsyncCluster:
+        """The cluster that it belongs to."""
         return self._cluster
 
     def collection(self, name: str) -> AsyncCollection:
@@ -598,22 +622,28 @@ class AsyncDatabase:
         return self.collection(name)
 
     async def list_collections(self) -> list[str]:
+        """The names of its collections, in order."""
         return await self._run(self._sync.list_collections)
 
     async def create_collection(self, name: str, *, exist_ok: bool = False) -> AsyncCollection:
+        """Create an empty collection (see :meth:`Database.create_collection`)."""
         collection = await self._run(self._sync.create_collection, name, exist_ok=exist_ok)
         return AsyncCollection(self, collection)
 
     async def drop_collection(self, name: str) -> bool:
+        """Drop a collection and its records. Returns False if it did not exist."""
         return await self._run(self._sync.drop_collection, name)
 
     async def drop(self) -> bool:
+        """Drop this database and all its collections. False if it did not exist."""
         return await self._run(self._sync.drop)
 
     async def exists(self) -> bool:
+        """Whether the database exists."""
         return await self._run(self._sync.exists)
 
     async def rename(self, new_name: str) -> AsyncDatabase:
+        """Rename this database. Returns a handle with the new name."""
         return AsyncDatabase(self._cluster, await self._run(self._sync.rename, new_name))
 
     async def migrate(self, migrations: Sequence[Migration]) -> list[AppliedMigration]:
@@ -642,6 +672,7 @@ class AsyncDatabase:
         return await self._run(self._sync.migrations)
 
     async def stats(self) -> dict[str, Any]:
+        """The numbers of its collections and records (see :meth:`Database.stats`)."""
         return await self._run(self._sync.stats)
 
     def __eq__(self, other: object) -> bool:
@@ -666,14 +697,17 @@ class AsyncCollection:
 
     @property
     def name(self) -> str:
+        """The collection's name."""
         return self._sync.name
 
     @property
     def database(self) -> AsyncDatabase:
+        """The database that it belongs to."""
         return self._db
 
     @property
     def full_name(self) -> str:
+        """``database.collection``."""
         return self._sync.full_name
 
     # --- reads ------------------------------------------------------------------------
@@ -713,6 +747,8 @@ class AsyncCollection:
         hint: str | None = None,
         timeout: Timeout = None,
     ) -> dict[str, Any] | None:
+        """The first record that ``find()`` would return, or ``None`` (see
+        :meth:`Collection.find_one`)."""
         return await self._run(
             self._sync.find_one,
             filter,
@@ -730,23 +766,29 @@ class AsyncCollection:
         hint: str | None = None,
         timeout: Timeout = None,
     ) -> AsyncAggregationCursor:
+        """Run an aggregation pipeline (see :meth:`Collection.aggregate`):
+        ``async for record in coll.aggregate([...])``."""
         cursor = self._sync.aggregate(pipeline, hint=hint, timeout=timeout)
         return AsyncAggregationCursor(self._runner, cursor)
 
     async def count(self, filter: Filter = None, *, timeout: Timeout = None) -> int:
+        """How many records match (see :meth:`Collection.count`)."""
         return await self._run(self._sync.count, filter, timeout=timeout)
 
     async def distinct(
         self, field: str, filter: Filter = None, *, timeout: Timeout = None
     ) -> list[Any]:
+        """The distinct values of a field (see :meth:`Collection.distinct`)."""
         return await self._run(self._sync.distinct, field, filter, timeout=timeout)
 
     # --- writes -----------------------------------------------------------------------
 
     async def insert_one(self, record: Mapping[str, Any]) -> InsertOneResult:
+        """Insert one record (see :meth:`Collection.insert_one`)."""
         return await self._run(self._sync.insert_one, record)
 
     async def insert_many(self, records: Iterable[Mapping[str, Any]]) -> InsertManyResult:
+        """Insert records, all or none (see :meth:`Collection.insert_many`)."""
         return await self._run(self._sync.insert_many, records)
 
     async def update_one(
@@ -758,6 +800,7 @@ class AsyncCollection:
         sort: Any = None,
         timeout: Timeout = None,
     ) -> UpdateResult:
+        """Change the first record that matches (see :meth:`Collection.update_one`)."""
         return await self._run(
             self._sync.update_one, filter, update, upsert=upsert, sort=sort, timeout=timeout
         )
@@ -770,6 +813,8 @@ class AsyncCollection:
         upsert: bool = False,
         timeout: Timeout = None,
     ) -> UpdateResult:
+        """Change every record that matches, in one commit (see
+        :meth:`Collection.update_many`)."""
         return await self._run(
             self._sync.update_many, filter, update, upsert=upsert, timeout=timeout
         )
@@ -783,6 +828,8 @@ class AsyncCollection:
         sort: Any = None,
         timeout: Timeout = None,
     ) -> UpdateResult:
+        """Replace a whole record, keeping its ``_id`` (see
+        :meth:`Collection.replace_one`)."""
         return await self._run(
             self._sync.replace_one, filter, replacement, upsert=upsert, sort=sort, timeout=timeout
         )
@@ -790,9 +837,11 @@ class AsyncCollection:
     async def delete_one(
         self, filter: Filter, *, sort: Any = None, timeout: Timeout = None
     ) -> DeleteResult:
+        """Delete the first record that matches (see :meth:`Collection.delete_one`)."""
         return await self._run(self._sync.delete_one, filter, sort=sort, timeout=timeout)
 
     async def delete_many(self, filter: Filter, *, timeout: Timeout = None) -> DeleteResult:
+        """Delete every record that matches (see :meth:`Collection.delete_many`)."""
         return await self._run(self._sync.delete_many, filter, timeout=timeout)
 
     async def find_one_and_update(
@@ -806,6 +855,8 @@ class AsyncCollection:
         return_document: ReturnDocument = ReturnDocument.BEFORE,
         timeout: Timeout = None,
     ) -> dict[str, Any] | None:
+        """Atomically change one record and return it (see
+        :meth:`Collection.find_one_and_update`)."""
         return await self._run(
             self._sync.find_one_and_update,
             filter,
@@ -828,6 +879,8 @@ class AsyncCollection:
         return_document: ReturnDocument = ReturnDocument.BEFORE,
         timeout: Timeout = None,
     ) -> dict[str, Any] | None:
+        """Atomically replace one record and return it (see
+        :meth:`Collection.find_one_and_replace`)."""
         return await self._run(
             self._sync.find_one_and_replace,
             filter,
@@ -847,6 +900,8 @@ class AsyncCollection:
         sort: Any = None,
         timeout: Timeout = None,
     ) -> dict[str, Any] | None:
+        """Atomically delete one record and return it (see
+        :meth:`Collection.find_one_and_delete`)."""
         return await self._run(
             self._sync.find_one_and_delete,
             filter,
@@ -865,35 +920,47 @@ class AsyncCollection:
         name: str | None = None,
         expire_after: float | str | None = None,
     ) -> str:
+        """Create an index and return its name (see :meth:`Collection.create_index`)."""
         return await self._run(
             self._sync.create_index, keys, unique=unique, name=name, expire_after=expire_after
         )
 
     async def set_expire_after(self, name: str, expire_after: float | str | None) -> None:
+        """Change when records expire (see :meth:`Collection.set_expire_after`)."""
         await self._run(self._sync.set_expire_after, name, expire_after)
 
     async def drop_index(self, name: str) -> None:
+        """Drop the index called ``name``."""
         await self._run(self._sync.drop_index, name)
 
     async def drop_indexes(self) -> None:
+        """Drop every index except the one on ``_id``."""
         await self._run(self._sync.drop_indexes)
 
     async def list_indexes(self) -> list[dict[str, Any]]:
+        """Every index (see :meth:`Collection.list_indexes`)."""
         return await self._run(self._sync.list_indexes)
 
     async def drop(self) -> bool:
+        """Drop the collection with its records and indexes. Returns False if it
+        did not exist."""
         return await self._run(self._sync.drop)
 
     async def truncate(self) -> int:
+        """Delete every record but keep the collection. Returns how many were removed."""
         return await self._run(self._sync.truncate)
 
     async def exists(self) -> bool:
+        """Whether the collection exists."""
         return await self._run(self._sync.exists)
 
     async def rename(self, new_name: str) -> AsyncCollection:
+        """Rename within the same database. Returns a handle with the new name."""
         return AsyncCollection(self._db, await self._run(self._sync.rename, new_name))
 
     async def stats(self) -> dict[str, Any]:
+        """The number of records and the bytes they take (see
+        :meth:`Collection.stats`)."""
         return await self._run(self._sync.stats)
 
     # --- NDJSON -----------------------------------------------------------------------
@@ -901,6 +968,7 @@ class AsyncCollection:
     async def import_ndjson(
         self, source: Any, *, batch_size: int = 1000, mode: str = "insert", start_line: int = 1
     ) -> ImportResult:
+        """Insert records from NDJSON (see :meth:`Collection.import_ndjson`)."""
         return await self._run(
             self._sync.import_ndjson,
             source,
@@ -910,6 +978,7 @@ class AsyncCollection:
         )
 
     async def export_ndjson(self, target: Any, filter: Filter = None) -> int:
+        """Write matching records as NDJSON (see :meth:`Collection.export_ndjson`)."""
         return await self._run(self._sync.export_ndjson, target, filter)
 
     def __eq__(self, other: object) -> bool:
@@ -1050,10 +1119,12 @@ class AsyncCursor(_Fetching):
         self._sync = cursor
 
     def sort(self, key_or_list: Any, direction: int | None = None) -> Self:
+        """Set the order (see :meth:`Cursor.sort`)."""
         self._sync.sort(key_or_list, direction)
         return self
 
     def skip(self, count: int) -> Self:
+        """Leave out the first ``count`` records. For paging, :meth:`after` is faster."""
         self._sync.skip(count)
         return self
 
@@ -1063,6 +1134,7 @@ class AsyncCursor(_Fetching):
         return self
 
     def hint(self, index: str) -> Self:
+        """Force a plan: an index name, ``"_id_"`` or ``"$natural"`` (full scan)."""
         self._sync.hint(index)
         return self
 
@@ -1107,7 +1179,7 @@ class AsyncCursor(_Fetching):
         size = 0
         for doc in cursor._resume():
             rows.append((doc, cursor._last))
-            size += cursor.last_size
+            size += cursor._last_size
             if len(rows) >= n or size >= CHUNK_BYTES:
                 cursor._pause()
                 return rows, False
@@ -1179,6 +1251,7 @@ class AsyncTransaction:
 
     @property
     def cluster(self) -> AsyncCluster:
+        """The cluster that it belongs to."""
         return self._cluster
 
     @property
@@ -1194,6 +1267,7 @@ class AsyncTransaction:
         return self.database(name)
 
     async def list_databases(self) -> list[str]:
+        """The names of the databases, as the transaction sees them."""
         return await self._cluster._run(self._started().list_databases)
 
     async def commit(self) -> None:

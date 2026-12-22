@@ -429,6 +429,14 @@ def test_a_damaged_manifest_does_not_get_in_the_way_of_others(
         restore(folder / "2", tmp_path / "r")
 
 
+@pytest.mark.parametrize("format", ['"MARKER"', "null", "1.0", "true", "[1]"])
+def test_a_manifest_without_a_format_number_is_damaged(tmp_path: Path, format: str) -> None:
+    (tmp_path / "BACKUP.json").write_text(f'{{"format": {format}}}', encoding="utf-8")
+    with pytest.raises(CorruptionError, match="is damaged") as caught:
+        restore(tmp_path, tmp_path / "r")
+    assert "MARKER" not in str(caught.value)
+
+
 def test_targets_that_are_refused(tmp_path: Path) -> None:
     with create(tmp_path / "c") as cluster:
         fill(cluster)
@@ -621,6 +629,7 @@ def fake(folder: Path, n: int, created: dt.datetime, base: int | None, history: 
         "history": history,
         "from": n * 100,
         "to": n * 100 + 50,
+        "page_size": 4096,
     }
     (path / "BACKUP.json").write_text(json.dumps(facts), encoding="utf-8")
 

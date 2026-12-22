@@ -35,9 +35,14 @@ Target = str | os.PathLike[str] | IO[str]
 
 @dataclass(frozen=True, slots=True)
 class ImportResult:
+    """What ``import_ndjson()`` did."""
+
+    #: How many records were inserted.
     inserted: int
+    #: How many replaced one with the same ``_id`` (``mode="replace"``).
     replaced: int
-    lines: int  # last line number read
+    #: The number of the last line that was read.
+    lines: int
 
 
 @contextmanager

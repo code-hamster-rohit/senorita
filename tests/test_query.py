@@ -125,7 +125,7 @@ def test_array_and_type_semantics_follow_mongodb(spec: Any, doc: Any, matches: b
         ({"a": {"$gt": 1, "b": 2}}, "cannot mix"),
         ({"a": {"$bogus": 1}}, "unknown operator"),
         ({"$where": "this.a > 1"}, "never runs code"),
-        ({"a": {"$text": "x"}}, "full-text"),
+        ({"a": {"$text": "x"}}, "not supported yet"),
         ({"$or": []}, "non-empty list"),
         ({"a": {"$in": 5}}, "needs a list"),
         ({"a": {"$size": -1}}, "non-negative"),

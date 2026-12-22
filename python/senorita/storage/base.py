@@ -53,6 +53,8 @@ COUNT_SLICE = 4_096
 
 @dataclass(frozen=True, slots=True)
 class Put:
+    """Write ``value`` under ``key``."""
+
     tree: TreeId
     key: bytes
     value: bytes
@@ -60,6 +62,8 @@ class Put:
 
 @dataclass(frozen=True, slots=True)
 class Delete:
+    """Delete ``key``, if it is there."""
+
     tree: TreeId
     key: bytes
 
@@ -76,6 +80,8 @@ class CreateTree:
 
 @dataclass(frozen=True, slots=True)
 class DropTree:
+    """Delete a tree with all its keys, if it is there."""
+
     tree: TreeId
 
 
@@ -128,24 +134,29 @@ class WriteBatch:
             raise self._too_big()
 
     def put(self, tree: TreeId, key: bytes, value: bytes) -> None:
+        """Write ``value`` under ``key``."""
         self._grow(len(key) + len(value))
         self.ops.append(Put(tree, key, value))
         self.writes = True
 
     def delete(self, tree: TreeId, key: bytes) -> None:
+        """Delete ``key``, if it is there."""
         self._grow(len(key))
         self.ops.append(Delete(tree, key))
         self.writes = True
 
     def create_tree(self, tree: TreeId) -> None:
+        """Create an empty tree, if there is none (see :class:`CreateTree`)."""
         self.ops.append(CreateTree(tree))
         self.writes = True
 
     def drop_tree(self, tree: TreeId) -> None:
+        """Delete a tree with all its keys, if it is there."""
         self.ops.append(DropTree(tree))
         self.writes = True
 
     def check(self, tree: TreeId, key: bytes) -> None:
+        """Depend on ``key`` without writing it (see :class:`Check`)."""
         self.ops.append(Check(tree, key))
 
     def __len__(self) -> int:
@@ -165,9 +176,13 @@ class Snapshot(Protocol):
     """
 
     @property
-    def ts(self) -> int: ...
+    def ts(self) -> int:
+        """The timestamp of the last commit that it sees."""
+        ...
 
-    def get(self, tree: TreeId, key: bytes) -> bytes | None: ...
+    def get(self, tree: TreeId, key: bytes) -> bytes | None:
+        """The value of ``key``, or ``None``."""
+        ...
 
     def get_many(self, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
         """The values of the first ``keys``: all of them, or fewer once those
@@ -208,7 +223,9 @@ class Snapshot(Protocol):
         ...
 
     @property
-    def released(self) -> bool: ...
+    def released(self) -> bool:
+        """Whether it was released, or has expired."""
+        ...
 
     def release(self) -> None:
         """Let the engine forget this snapshot. Idempotent."""
@@ -226,6 +243,9 @@ class Snapshot(Protocol):
 
 @runtime_checkable
 class StorageEngine(Protocol):
+    """Where a cluster keeps its trees. See the module for what one must promise."""
+
+    #: Its name, which ``stats()`` shows.
     name: str
     #: A batch with more bytes than this cannot be committed (``None``: no
     #: such limit). A smaller one may still be too big.
@@ -265,9 +285,15 @@ class StorageEngine(Protocol):
         the last step stopped. Returns whether a whole pass is complete."""
         ...
 
-    def checkpoint(self) -> None: ...
+    def checkpoint(self) -> None:
+        """Write what is only in memory and in the log to where it stays."""
+        ...
 
-    def close(self) -> None: ...
+    def close(self) -> None:
+        """Close the engine. Idempotent."""
+        ...
 
     @property
-    def closed(self) -> bool: ...
+    def closed(self) -> bool:
+        """Whether it is closed."""
+        ...

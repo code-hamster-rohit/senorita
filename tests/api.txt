@@ -469,6 +469,17 @@ class ClusterEncryption()
     def rotate_data_key(self) -> 'None'
     def rotate_master_key(self, encryption: 'Encryption | None' = None) -> 'str | None'
     def status(self) -> 'dict[str, Any]'
+class Explain()
+    field plan: str
+    field winning_index: str | None
+    field bounds: dict[str, Any]
+    field reverse: bool
+    field sort_in_memory: bool
+    field keys_examined: int
+    field records_examined: int
+    field returned: int
+    field candidates: list[dict[str, Any]]
+    def to_dict(self) -> 'dict[str, Any]'
 class Field()
     def __getitem__(self, key: 'str | int') -> 'Field'
     def contains(self, value: 'Any') -> 'Condition'

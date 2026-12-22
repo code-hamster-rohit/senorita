@@ -22,7 +22,6 @@ __all__ = ["Config", "parse_duration", "parse_size"]
 
 #: "auto" picks "memory" without a path and "btree" with one.
 ENGINES = ("auto", "memory", "btree")
-_PLANNED_ENGINES = {"lsm": "M8"}
 _SIZE_FIELDS = (
     "max_record_size",
     "page_size",
@@ -171,24 +170,30 @@ _SCHEMA: dict[tuple[str, str], tuple[str, Callable[[Any], Any]]] = {
 
 @dataclass(frozen=True, slots=True)
 class Config:
-    """Validated, immutable configuration of one cluster."""
+    """The settings of a cluster, checked. ``Cluster.config`` has those of an open
+    one, and ``senorita.open(config=...)`` takes them ready-made."""
 
+    #: ``"btree"`` keeps the data on disk, ``"memory"`` in memory. ``"auto"``: on disk
+    #: if the cluster is opened with a path.
     engine: str = "auto"
-    #: Page size for a new on-disk cluster (fixed once created).
+    #: The page size of a new cluster on disk: a power of two from 4 to 64 KiB. It
+    #: cannot be changed later.
     page_size: int = 16 * 2**10
-    #: Buffer pool size. One transaction can touch at most this much data.
+    #: How much of the data file is kept in memory. One transaction can touch at
+    #: most this much.
     cache_size: int = 64 * 2**20
+    #: The size of one file of the log.
     wal_segment_size: int = 64 * 2**20
-    #: Checkpoint automatically once the WAL holds this much.
+    #: A checkpoint starts once this much was written to the log since the last one.
     checkpoint_wal_size: int = 2**30
-    #: ...or this many seconds after the last one, if something was written. The
-    #: less log there is, the faster a cluster opens after a crash. Reads and
-    #: commits go on while a checkpoint writes what changed.
+    #: A checkpoint also starts this many seconds after the last one, if something
+    #: was written. The less log there is, the faster a cluster opens after a
+    #: crash. Reads and commits go on during a checkpoint.
     checkpoint_interval: float = 300.0
     #: With less than this much left on the disk, the cluster is read-only until
-    #: there is room again, so that a checkpoint still fits. 0: never mind.
+    #: there is room again, so that a checkpoint still fits. 0 switches that off.
     min_free_space: int = 256 * 2**20
-    #: Seconds in which every page is read from the disk once, to find damage
+    #: Every page is read from the disk once in this many seconds, to find damage
     #: before the last good backup is gone. ``inf``: never.
     scrub_interval: float = 7 * 86400.0
     #: When a commit returns: ``"group"`` once it is durable (concurrent
@@ -199,12 +204,14 @@ class Config:
     durability: Literal["group", "relaxed"] = "group"
     #: Seconds between background syncs of relaxed commits.
     sync_interval: float = 0.1
-    #: Bytes of writes one transaction may stage before ``TransactionTooLarge``.
+    #: How many bytes one transaction may write. More raise ``TransactionTooLarge``.
     max_write_set: int = 64 * 2**20
     #: Seconds a transaction may stay open: then it expires (``TransactionExpired``)
     #: and is rolled back, so it cannot pin old versions for long.
     max_txn_duration: float = 60.0
+    #: The size of the biggest record, as it is stored.
     max_record_size: int = 16 * 2**20
+    #: How deeply dicts and lists may be nested in a record.
     max_nesting_depth: int = 100
     #: Seconds a cursor may go unread: then it expires (``TransactionExpired``)
     #: and stops pinning old versions. A cursor that keeps being read stays open.
@@ -224,6 +231,8 @@ class Config:
     max_in_values: int = 100_000
     #: Longest regular expression, in bytes.
     max_regex_length: int = 4096
+    #: What to do with a ``datetime`` without a timezone: ``"reject"`` raises
+    #: ``ValidationError``, ``"utc"`` takes it for UTC.
     naive_datetime: Literal["reject", "utc"] = "reject"
     #: Refuse operators such as ``{"$gt": 1}`` in plain dicts where a value could
     #: stand, so outside input cannot become an operator. Code that means them
@@ -243,16 +252,13 @@ class Config:
     #: Operations that take at least this many seconds are logged
     #: (``senorita.slow``). ``inf``: none.
     slow_query_threshold: float = 0.1
-    #: Show fields and operators there, but no values. ``False`` shows those too.
+    #: The log of slow operations shows fields and operators, but no values.
+    #: ``False`` shows those, too.
     redact_literals: bool = True
 
     def __post_init__(self) -> None:
         if self.engine not in ENGINES:
-            planned = _PLANNED_ENGINES.get(self.engine)
-            hint = f" (planned for milestone {planned})" if planned else ""
-            raise ConfigurationError(
-                f"unknown or unavailable engine {self.engine!r}{hint}; available: {ENGINES}"
-            )
+            raise ConfigurationError(f"unknown engine {self.engine!r}; available: {ENGINES}")
         ps = self.page_size
         if ps & (ps - 1) or not 4096 <= ps <= 65536:
             raise ConfigurationError(
@@ -313,7 +319,9 @@ class Config:
         env: Mapping[str, str] | None = None,
         **overrides: Any,
     ) -> Config:
-        """Build a config from defaults, a TOML file, environment variables and overrides."""
+        """The settings of the file ``path`` (a ``senorita.toml``), of ``env`` (such as
+        ``os.environ``) and of ``overrides``. The later ones win, and what none of
+        them has gets its default."""
         values: dict[str, Any] = {}
         if path is not None:
             values.update(_from_toml(Path(path)))
@@ -327,6 +335,8 @@ class Config:
         return cls(**_sizes(values))
 
     def with_overrides(self, **overrides: Any) -> Config:
+        """A copy with other values for some of the settings. Sizes and durations
+        may be text, such as ``"1GiB"`` or ``"30s"``."""
         return replace(self, **_sizes(overrides)) if overrides else self
 
 
@@ -358,8 +368,8 @@ def _from_toml(path: Path) -> dict[str, Any]:
         for key, raw in table.items():
             entry = _SCHEMA.get((section, key))
             if entry is None:
-                # Options from later milestones (durability, server...) are accepted but
-                # ignored, so a full senorita.toml from the readme still loads.
+                # A file for a newer version still loads: what this one does not
+                # know is ignored, with a warning.
                 warnings.warn(
                     f"{path}: option [{section}].{key} is not supported in this version; ignored",
                     stacklevel=3,

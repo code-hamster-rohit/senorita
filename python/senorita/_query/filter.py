@@ -52,12 +52,7 @@ Predicate = Callable[[Mapping[str, Any]], bool]
 _MAX_FILTER_DEPTH = 100
 _DEFAULTS = Config()
 _LOGICAL = ("$and", "$or", "$nor")
-_LATER = {
-    "$text": "a later milestone (full-text search)",
-    "$near": "a later milestone (geospatial)",
-    "$expr": "M2",
-    "$mod": "M2",
-}
+_LATER = {"$text", "$near", "$expr", "$mod"}
 _NEVER = {"$where", "$function", "$accumulator"}
 
 _TYPE_CHECKS: dict[str, Callable[[Any], bool]] = {
@@ -375,7 +370,7 @@ class _Compiler:
         if op in _NEVER:
             return ValidationError(f"{op} is not supported: Senorita never runs code in queries")
         if op in _LATER:
-            return ValidationError(f"{op} is not available yet; planned for {_LATER[op]}")
+            return ValidationError(f"operator {op} is not supported yet")
         return ValidationError(f"unknown operator {shown(op)}")
 
     def field(self, parts: tuple[str, ...], cond: Any, depth: int) -> tuple[Predicate, Node]:

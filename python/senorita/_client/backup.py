@@ -78,21 +78,32 @@ Until = _dt.datetime | str | int | None
 class BackupInfo:
     """One backup, as its manifest describes it."""
 
+    #: Its folder.
     path: Path
+    #: Its id, by which others name it.
     id: str
-    kind: str  # "full" or "incremental"
+    #: ``"full"`` or ``"incremental"``.
+    kind: str
+    #: When it was finished.
     created: _dt.datetime
     #: The id of the backup that an incremental one builds on.
     base: str | None
-    #: The state it holds: the last commit, and when that happened.
+    #: The time of the last commit in it: the state that it holds.
     last_commit: _dt.datetime | None
+    #: The number of that commit.
     last_ts: int
+    #: Whether it is encrypted, as its cluster was.
     encrypted: bool
-    size: int  # bytes
+    #: The size of its files, in bytes.
+    size: int
     #: Which cluster it is from. A restored cluster starts a history of its own.
     history: str
+    #: It holds a part of the log. Where that starts, as a position in the whole
+    #: log, in bytes.
     log_from: int
+    #: Where that part ends. An archive goes on from there.
     log_to: int
+    #: Its files: for each, the size and the SHA-256 checksum.
     files: dict[str, dict[str, Any]]
     #: The cluster's page size, in bytes.
     page_size: int
@@ -102,10 +113,13 @@ class BackupInfo:
 class RestoreResult:
     """What :func:`restore` made."""
 
+    #: The new cluster.
     path: Path
     #: The backups it was made from, the full one first.
     backups: list[Path]
+    #: The time of the last commit in it: the state that it holds.
     last_commit: _dt.datetime | None
+    #: The number of that commit.
     last_ts: int
     #: ``False``: the log ended before ``until``. If something was committed
     #: between ``last_commit`` and then, it is missing.
@@ -124,10 +138,12 @@ def _read(path: Path) -> BackupInfo:
     try:
         data = json.loads((path / MANIFEST).read_text(encoding="utf-8"))
         version = data["format"]
+        if type(version) is not int:
+            raise ValueError("the format is not a number")
         if version != _FORMAT:
-            age = "a newer" if type(version) is int and version > _FORMAT else "another"
+            age = "a newer" if version > _FORMAT else "another"
             raise IncompatibleFormatError(
-                f"the backup in {path} was made by {age} Senorita (backup format {version!r}; "
+                f"the backup in {path} was made by {age} Senorita (backup format {version}; "
                 f"this build reads format {_FORMAT})"
             )
         files = data["files"]

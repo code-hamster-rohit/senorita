@@ -64,7 +64,8 @@ T = TypeVar("T")
 
 
 class CloudSyncWarning(UserWarning):
-    """The cluster directory is inside a folder that a cloud service syncs."""
+    """The cluster is in a folder that a cloud service syncs. Syncing a live database
+    can corrupt it."""
 
 
 def _cloud_sync_root(path: Path) -> Path | None:
@@ -232,12 +233,12 @@ def open_cluster(
 
 
 class Cluster:
-    """A Senorita instance: owns the storage engine and the catalog.
+    """An open cluster: ``cluster["shop"]`` is its database ``shop``.
 
-    Thread-safe: share one ``Cluster`` between threads. Reads run on engine
-    snapshots and never wait. Every write is a transaction: a single
-    operation commits on its own, and ``transaction()`` groups several into
-    one atomic unit with snapshot isolation.
+    Use it in a ``with`` block, or call ``close()`` at the end. All threads can
+    share one. A read works on a snapshot, so it never waits for a transaction.
+    Every write is a transaction: a single operation commits on its own, and
+    ``transaction()`` makes several of them one.
     """
 
     def __init__(
@@ -280,10 +281,12 @@ class Cluster:
 
     @property
     def config(self) -> Config:
+        """The settings that the cluster was opened with."""
         return self._config
 
     @property
     def closed(self) -> bool:
+        """Whether the cluster is closed."""
         return self._engine.closed
 
     @property
@@ -299,10 +302,16 @@ class Cluster:
         return self.database(name)
 
     def list_databases(self) -> list[str]:
+        """The names of the databases, in order."""
         with self._snapshot() as snapshot:
             return _catalog.list_dbs(snapshot)
 
     def create_database(self, name: str, *, exist_ok: bool = False) -> Database:
+        """Create an empty database. Writing does not need this: the first write
+        creates the database and the collection that it goes to.
+
+        Raises ``AlreadyExistsError`` if the database exists, unless ``exist_ok``.
+        """
         db = self.database(name)
 
         def op(view: Snapshot, batch: WriteBatch) -> None:
@@ -321,7 +330,7 @@ class Cluster:
         return self._auto._write(lambda view, batch: _catalog.drop_db(view, batch, name))
 
     def transaction(self) -> Transaction:
-        """Begin a transaction, with snapshot isolation (readme 8.6).
+        """Begin a transaction, with snapshot isolation.
 
         ``with cluster.transaction() as txn:`` commits when the block ends and
         rolls back if it raises. Its reads see the database as it was when it
@@ -356,6 +365,15 @@ class Cluster:
             _backoff(attempt)
 
     def stats(self) -> dict[str, Any]:
+        """How much there is: ``databases``, ``collections`` and ``records``. Also
+        the ``engine``, how many snapshots are open (``open_snapshots``: those of
+        transactions and cursors), the age of the oldest in seconds
+        (``oldest_snapshot_age``), and the last error of the background work
+        (``maintenance_error``).
+
+        This counts every record, so it takes a while on a big cluster;
+        :meth:`metrics` does not.
+        """
         with self._snapshot() as snapshot:
             databases = _catalog.list_dbs(snapshot)
             collections = records = 0
@@ -380,7 +398,8 @@ class Cluster:
         }
 
     def close(self) -> None:
-        """Close the cluster. Idempotent. Later calls raise ``InvalidOperation``."""
+        """Close the cluster. From then on its operations raise
+        ``InvalidOperation``, and closing it again does nothing."""
         self._maintenance.stop()
         if self._engine.closed:
             return

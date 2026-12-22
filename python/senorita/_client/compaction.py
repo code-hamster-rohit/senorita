@@ -22,9 +22,12 @@ COMPACT_PAGES = 64
 class CompactReport:
     """What ``Cluster.compact()`` did."""
 
-    before: int  # size of the data file, in bytes
+    #: The size of the data file before, in bytes.
+    before: int
+    #: Its size after.
     after: int
-    moved: int  # pages
+    #: How many pages were moved.
+    moved: int
 
 
 class Compacting:

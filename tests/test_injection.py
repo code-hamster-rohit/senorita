@@ -78,6 +78,7 @@ BY_FILTER: dict[str, Call] = {
     "update_many": lambda c, f: c.update_many(f, {"$set": {"hit": 1}}).matched_count,
     "replace_one": lambda c, f: c.replace_one(f, {"hit": 1}).matched_count,
     "find_one_and_update": lambda c, f: c.find_one_and_update(f, {"$set": {"hit": 1}}),
+    "find_one_and_replace": lambda c, f: c.find_one_and_replace(f, {"hit": 1}),
     "find_one_and_delete": lambda c, f: c.find_one_and_delete(f),
     "delete_one": lambda c, f: c.delete_one(f).deleted_count,
     "delete_many": lambda c, f: c.delete_many(f).deleted_count,

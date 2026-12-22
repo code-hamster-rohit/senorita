@@ -129,6 +129,8 @@ class _Snapshot:
 
 
 class MemoryEngine:
+    """The trees in memory, as sorted maps. They are gone once it is closed."""
+
     name = "memory"
 
     def __init__(self) -> None:

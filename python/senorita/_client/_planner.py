@@ -77,17 +77,30 @@ SortFields = list[tuple[tuple[str, ...], int]]
 class Explain:
     """What a query did: returned by ``Cursor.explain()``."""
 
+    #: ``"IDHACK"`` (records by their ``_id``), ``"IXSCAN"`` (a part of an
+    #: index), ``"COLLSCAN"`` (every record, or a range of ``_id``) or ``"EOF"``
+    #: (nothing to read).
     plan: str
+    #: The index that was used.
     winning_index: str | None
+    #: What part of it, by field.
     bounds: dict[str, Any]
+    #: Whether it was read backwards.
     reverse: bool
+    #: Whether the records had to be sorted. An index in the right order saves
+    #: that.
     sort_in_memory: bool
+    #: How many entries of the index, or how many ``_id``, were looked at.
     keys_examined: int = 0
+    #: How many records were read. Many more than ``returned`` ask for an index.
     records_examined: int = 0
+    #: How many records matched.
     returned: int = 0
+    #: The indexes that could serve it, with the scores by which one was chosen.
     candidates: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
+        """The same as a dict, for a log or as JSON."""
         return {
             "plan": self.plan,
             "winning_index": self.winning_index,

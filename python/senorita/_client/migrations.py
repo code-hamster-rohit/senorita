@@ -50,9 +50,14 @@ class Migration:
     With ``senorita.open_async()``, ``up`` may be an ``async def``.
     """
 
+    #: Its place in the order: 1 or more, and higher than all that were
+    #: applied before it.
     version: int
+    #: What it does, in a few words. The database remembers it.
     name: str
+    #: Gets the :class:`Database` and changes it.
     up: Callable[[Any], Any]
+    #: Whether all of it happens in one transaction.
     transaction: bool = False
 
     def __post_init__(self) -> None:
@@ -68,8 +73,11 @@ class Migration:
 class AppliedMigration:
     """A migration that a database remembers."""
 
+    #: Its version.
     version: int
+    #: Its name.
     name: str
+    #: When it was applied.
     applied: _dt.datetime
 
 

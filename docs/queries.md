@@ -1,0 +1,463 @@
+# Queries
+
+What a filter, an update, a projection, a sort and an aggregation pipeline can hold. The [API reference](api.md) has the methods that take them, and the [security guide](security.md#input-from-users) says which input from users may go into them.
+
+The language is MongoDB's, as far as it goes. [What is not there](#what-is-not-there) lists what is missing.
+
+- [Filters](#filters): [fields](#fields), [arrays](#arrays), [operators](#operators), [operators in a dict](#operators-in-a-dict), [how values compare](#how-values-compare), [text](#text)
+- [Updates](#updates)
+- [Projections](#projections)
+- [Sorting and paging](#sorting-and-paging)
+- [Aggregation](#aggregation): [stages](#stages), [groups](#groups), [expressions](#expressions)
+- [What an index can serve](#what-an-index-can-serve)
+- [What is not there](#what-is-not-there)
+
+The examples are one Python session, which the tests run. It begins with four products, in a cluster in memory:
+
+```python
+>>> import re
+>>> from datetime import UTC, date, datetime
+>>> from decimal import Decimal
+>>> import senorita
+>>> from senorita import DESC, F, literal, trusted
+
+>>> cluster = senorita.open()
+>>> products = cluster["shop"]["products"]
+>>> inserted = products.insert_many([
+...     {
+...         "_id": "chair", "name": "Office chair", "price": 120, "stock": 3,
+...         "tags": ["office", "steel"], "size": {"w": 60, "h": 110},
+...         "reviews": [{"by": "Ana", "stars": 5}, {"by": "Ben", "stars": 2}],
+...     },
+...     {
+...         "_id": "lamp", "name": "Desk lamp", "price": 35, "stock": 12,
+...         "tags": ["office", "light"], "size": {"w": 15, "h": 40},
+...         "reviews": [{"by": "Ana", "stars": 4}],
+...     },
+...     {"_id": "mug", "name": "Mug", "price": Decimal("7.50"), "stock": 0, "tags": []},
+...     {"_id": "pen", "name": "Pen", "price": Decimal("1.20"), "stock": None, "tags": ["office"]},
+... ])
+
+>>> def ids(filter, **options):
+...     return [product["_id"] for product in products.find(filter, **options)]
+
+```
+
+## Filters
+
+A filter says which records are meant. It is a condition built with `F`, or a dict:
+
+```python
+>>> ids(F.price < 40)
+['lamp', 'mug', 'pen']
+>>> ids({"tags": "office", "stock": 12})
+['lamp']
+
+```
+
+In a dict, every field must match. `None` and `{}` match every record.
+
+Conditions are combined with `&` (and), `|` (or) and `~` (not). Each side needs parentheses:
+
+```python
+>>> ids((F.price < 40) & (F.stock > 0))
+['lamp']
+>>> ids((F.price > 100) | ~(F.tags == "office"))
+['chair', 'mug']
+
+```
+
+Python has no way to give `and`, `or`, `not`, `in` and `1 < F.price < 5` this meaning, so they raise `TypeError` instead of quietly leaving out a condition.
+
+### Fields
+
+| With `F` | As text | Means |
+|---|---|---|
+| `F.price` | `"price"` | A field |
+| `F.size.h` | `"size.h"` | A field of a dict in it |
+| `F.reviews.stars` | `"reviews.stars"` | The field in each dict of an array |
+| `F.tags[0]` | `"tags.0"` | An element of an array, counted from 0 |
+| `F["exists"]` | `"exists"` | A field with a name that Python or `F` uses for something else |
+
+```python
+>>> ids(F.size.h > 100)
+['chair']
+>>> ids(F.reviews.stars == 4)
+['lamp']
+>>> ids({"tags.1": "steel"})
+['chair']
+
+```
+
+The name of a field is any text that is not empty, does not begin with `$`, and has no `.` and no NUL character in it.
+
+### Arrays
+
+A field that holds an array matches if the array itself does, or one of its elements:
+
+```python
+>>> ids(F.tags == "office")
+['chair', 'lamp', 'pen']
+>>> ids(F.tags == ["office"])
+['pen']
+
+```
+
+So two conditions can be met by two different elements. `elem_match` asks for one that meets them all:
+
+```python
+>>> ids((F.reviews.by == "Ana") & (F.reviews.stars < 3))    # Ben gave the 2 stars
+['chair']
+>>> ids(F.reviews.elem_match((F.by == "Ana") & (F.stars < 3)))
+[]
+
+```
+
+### Operators
+
+| In a dict | With `F` | Matches |
+|---|---|---|
+| `$eq`, or the value itself | `F.a == 1` | Equal. `None` also matches a record without the field |
+| `$ne` | `F.a != 1` | Everything that `$eq` does not |
+| `$gt` `$gte` `$lt` `$lte` | `F.a > 1`, `>=`, `<`, `<=` | Greater or less, among values of the same type |
+| `$in` | `F.a.in_([1, 2])` | Equal to one of them |
+| `$nin` | `F.a.not_in([1, 2])` | Everything that `$in` does not |
+| `$exists` | `F.a.exists()`, `F.a.exists(False)` | The record has the field, whatever is in it; or it has not |
+| `$type` | | Values of a type, or of one in a list |
+| `$regex`, with `$options` | `F.a.matches("^x", "i")` | Text that a [regular expression](#text) matches. In a dict, an `re.Pattern` in place of the value does the same |
+| `$elemMatch` | `F.a.elem_match(...)` | An array with an element that meets a whole filter |
+| `$all` | `F.a.contains(1) & F.a.contains(2)` | An array with each of these elements. `contains` alone: with this one |
+| `$size` | | An array with this many elements |
+| `$not` | `~(F.a > 1)` | Everything that the operators in it do not |
+| `$and` `$or` `$nor` | `&`, <code>&#124;</code>, `~` | All, one, or none of a list of filters |
+
+`$type` takes `"null"`, `"bool"`, `"int"`, `"float"`, `"decimal"`, `"number"` (any of the three), `"string"`, `"bytes"`, `"list"`, `"dict"`, `"datetime"`, `"date"` and `"uuid"`. MongoDB's `"array"`, `"object"`, `"double"`, `"long"` and `"binData"` work, too.
+
+What says "everything that ... does not" includes the records without the field:
+
+```python
+>>> ids(F.size.h != 40)
+['chair', 'mug', 'pen']
+>>> ids(F.size.exists() & (F.size.h != 40))
+['chair']
+
+```
+
+### Operators in a dict
+
+An operator in a plain dict is refused:
+
+```python
+>>> ids({"price": {"$gt": 40}})
+Traceback (most recent call last):
+    ...
+senorita.errors.ValidationError: field 'price': the operator '$gt' is refused in a plain dict, ...
+
+```
+
+Nothing in the dict says who wrote it. If a request's `password` went into a filter as it came, `{"$ne": ""}` in its place would match any password. So write the condition with `F`, or mark the dict that your code wrote:
+
+```python
+>>> ids({"price": trusted({"$gt": 40})})
+['chair']
+>>> ids({"reviews": trusted({"$elemMatch": {"by": "Ana", "stars": trusted({"$gt": 4})}})})
+['chair']
+
+```
+
+The mark is for the operators of that one dict. The values in it can still come from outside, and so can the other side of a comparison with `F`: they are only compared.
+
+`$and`, `$or` and `$nor` need no mark, because they stand where a field's name does. The operators of an [update](#updates) and the [stages](#stages) of a pipeline need none either.
+
+### How values compare
+
+**`<` and `>` stay within a type.** `F.price > 5` finds no text and no record without a price. Sorting needs an order for everything, and this is it:
+
+`None` < numbers < text < dicts < lists < bytes < UUIDs < booleans < datetimes < dates
+
+- **Numbers** compare by value, whatever their type: `1`, `1.0` and `Decimal("1.00")` are equal. `True` is not 1. NaN equals NaN and is less than every other number.
+- **Text** compares character by character, by code point. So `"Z"` comes before `"a"`, and case matters.
+- **Dicts** are equal if they have the same fields and values, in any order. Lists must have the same order.
+- **Datetimes** compare by the moment they mean, whatever their time zone, to the microsecond. One without a time zone is refused, unless the setting `naive_datetime` says what it means. A date is not a datetime, and never equals one.
+- **A field that is missing** counts as `None` for `==` and for sorting. Only `exists` tells the two apart.
+
+```python
+>>> ids(F.price == Decimal("35.0"))
+['lamp']
+>>> ids({"size": {"h": 40, "w": 15}})
+['lamp']
+>>> ids({"stock": None})
+['pen']
+>>> ids({"size": None})
+['mug', 'pen']
+
+```
+
+### Text
+
+`matches` and `$regex` look for a regular expression anywhere in a text. `^` and `$` stand for its beginning and end. The flags are `i` (ignore case), `m` (`^` and `$` also match at line breaks), `s` (`.` also matches a line break) and `x` (blanks in the pattern do not count).
+
+```python
+>>> ids(F.name.matches("^desk|chair$", "i"))
+['chair', 'lamp']
+>>> typed = "(c"                                 # what a user typed
+>>> ids(F.name.matches(re.escape(typed), "i"))
+[]
+
+```
+
+Matching takes time linear in the length of the text, so no pattern can freeze a query. The price is that look-around and backreferences are not supported.
+
+## Updates
+
+An update is a dict of operators, each with a dict of fields:
+
+```python
+>>> products.update_one({"_id": "lamp"}, {"$set": {"price": 30, "size.h": 42}, "$inc": {"stock": -1}})
+UpdateResult(matched_count=1, modified_count=1, upserted_id=None)
+>>> products.find_one({"_id": "lamp"}, ["price", "stock", "size"])
+{'_id': 'lamp', 'price': 30, 'stock': 11, 'size': {'w': 15, 'h': 42}}
+
+```
+
+| Operator | What it does |
+|---|---|
+| `$set` | Sets fields. Dicts that are missing on the way to one are made |
+| `$setOnInsert` | The same, but only if the update inserts a record (see below) |
+| `$unset` | Removes fields: `{"$unset": {"size": True}}`. An element of an array becomes `None` instead, so that the others keep their places |
+| `$rename` | Moves the value to another field: `{"$rename": {"stock": "in_stock"}}` |
+| `$inc` `$mul` | Adds to a number, or multiplies it. A missing one counts as 0 |
+| `$min` `$max` | Sets the field if the new value is less, or greater, or if the field is missing |
+| `$currentDate` | Sets the field to the current date and time: `{"$currentDate": {"changed": True}}` |
+| `$push` | Appends to an array. With `$each`, several elements; with `$position`, at that place; with `$slice`, only so many are kept, from the front, or from the back if it is negative |
+| `$addToSet` | Appends to an array what is not in it yet: one element, or several with `$each` |
+| `$pull` | Removes from an array every element that is equal to a value or meets a condition |
+| `$pop` | Removes the last element of an array (`1`), or the first (`-1`) |
+
+`$push`, `$addToSet` and `$pull` take a value, which could come from outside. So operators in its place need the mark, as in a filter:
+
+```python
+>>> last_two = trusted({"$each": [{"by": "Cleo", "stars": 1}, {"by": "Dan", "stars": 5}], "$slice": -2})
+>>> done = products.update_one({"_id": "lamp"}, {"$push": {"reviews": last_two}})
+>>> done = products.update_one({"_id": "lamp"}, {"$pull": {"reviews": F.stars < 3}})
+>>> products.find_one({"_id": "lamp"})["reviews"]
+[{'by': 'Dan', 'stars': 5}]
+
+```
+
+- `_id` never changes, and an update names each field once: not `a` and `a.b` together.
+- A number in a path is a position in an array: `"reviews.0.stars"`. One past the end fills the gap with `None`, at most 1,000 times.
+- An update that cannot be applied to a record, such as `$inc` on text, raises `ValidationError`, and nothing is changed, in any record.
+- Whatever these operators cannot say, a [transaction](api.md#transactions) can: read the record, change it in Python and replace it.
+
+**With `upsert=True`** a record is inserted if none matches. It gets the values that the filter compares with for equality, and then the update:
+
+```python
+>>> visit = {"$inc": {"visits": 1}, "$setOnInsert": {"first": date(2026, 1, 31)}}
+>>> pages = cluster["shop"]["pages"]
+>>> for _ in range(2):
+...     done = pages.update_one({"_id": "home"}, visit, upsert=True)
+>>> pages.find_one({"_id": "home"})
+{'_id': 'home', 'visits': 2, 'first': datetime.date(2026, 1, 31)}
+
+```
+
+## Projections
+
+A projection says which fields of a record are returned: a list of the ones to keep, or a dict with `1` for each one to keep or `0` for each one to leave out. The two are not mixed, except that `_id` can be left out of any.
+
+```python
+>>> products.find_one({"_id": "pen"}, ["name", "price"])
+{'_id': 'pen', 'name': 'Pen', 'price': Decimal('1.20')}
+>>> products.find_one({"_id": "pen"}, {"name": 1, "_id": 0})
+{'name': 'Pen'}
+>>> products.find_one({"_id": "chair"}, {"reviews.by": 1, "size.h": 1})
+{'_id': 'chair', 'size': {'h': 110}, 'reviews': [{'by': 'Ana'}, {'by': 'Ben'}]}
+>>> products.find_one({"_id": "chair"}, {"reviews": 0, "tags": 0, "size": 0})
+{'_id': 'chair', 'name': 'Office chair', 'price': 120, 'stock': 3}
+
+```
+
+Only the fields that a query needs are decoded, so a projection also makes reading large records faster.
+
+## Sorting and paging
+
+A sort is a field, or several, each ascending unless it says otherwise. With `F`, `-F.price` is descending. As text, a pair with `1` (`ASC`) or `-1` (`DESC`) says the direction:
+
+```python
+>>> ids({}, sort=-F.price)
+['chair', 'lamp', 'mug', 'pen']
+>>> ids({}, sort=[("tags", 1), ("price", DESC)])
+['lamp', 'chair', 'pen', 'mug']
+
+```
+
+- Everything has a place: see [how values compare](#how-values-compare). A missing field sorts as `None`, first.
+- An array sorts by its smallest element, or by its largest if the order is descending. An empty one has none, and sorts as a list: after all text, like the mug's tags above.
+- Records that are equal in every field of the sort come in the order of their `_id`. So a sort always gives the same order.
+- Without a sort, the order is not defined.
+
+**Pages.** `skip` reads and discards what it skips, so the later pages of a long list get slower and slower. A token does not have that cost: it says where the last page ended, and the next one begins there.
+
+```python
+>>> page = products.find({}, ["price"], sort=-F.price, limit=2)
+>>> page.to_list()
+[{'_id': 'chair', 'price': 120}, {'_id': 'lamp', 'price': 30}]
+>>> token = page.last_token
+>>> products.find({}, ["price"], sort=-F.price, limit=2, after=token).to_list()
+[{'_id': 'mug', 'price': Decimal('7.50')}, {'_id': 'pen', 'price': Decimal('1.20')}]
+
+```
+
+The next page needs the same filter and the same sort. A record that was inserted or deleted in between makes no other record appear twice or not at all.
+
+A token is text that can go into a URL. It is not secret: it holds the values that the last record is sorted by. A client can change it, and gets `ValidationError` or another place in the same list, never a record that the filter does not match.
+
+## Aggregation
+
+A pipeline is a list of stages. Each takes the records that the one before gives:
+
+```python
+>>> pipeline = [
+...     {"$match": F.price < 100},
+...     {"$unwind": "$tags"},
+...     {"$group": {"_id": "$tags", "products": {"$sum": 1}, "cheapest": {"$min": "$price"}}},
+...     {"$sort": {"_id": 1}},
+... ]
+>>> for row in products.aggregate(pipeline):
+...     print(row)
+{'_id': 'light', 'products': 1, 'cheapest': 30}
+{'_id': 'office', 'products': 2, 'cheapest': Decimal('1.20')}
+
+```
+
+### Stages
+
+| Stage | Takes | What it does |
+|---|---|---|
+| `$match` | A [filter](#filters) | Keeps the records that match |
+| `$sort` | `{"price": -1, "name": 1}` | [Sorts](#sorting-and-paging) them |
+| `$skip` `$limit` | A number | Leaves out the first ones, or keeps only so many |
+| `$project` | `{"name": 1, "total": expression}` | Keeps these fields, and adds computed ones. With `0`, leaves fields out |
+| `$addFields` `$set` | `{"total": expression}` | Adds computed fields and keeps the rest. Two names for the same stage |
+| `$unset` | `"a"` or `["a", "b"]` | Leaves out fields |
+| `$unwind` | `"$tags"` | One record for each element of an array, with the element in its place |
+| `$group` | `{"_id": expression, "n": accumulator}` | One record for each [group](#groups) |
+| `$count` | `"n"` | One record with the number of records in this field; none if there are none |
+| `$lookup` | See below | Adds to each record those of another collection that belong to it |
+
+**`$unwind`** leaves out records whose array is empty or missing. As a dict it can keep them, and say the position of each element: `{"path": "$tags", "includeArrayIndex": "at", "preserveNullAndEmptyArrays": True}`.
+
+**`$lookup`** compares a field of the records (`localField`) with one of the other collection (`foreignField`, which should have an index), and puts a list of those that are equal into the field `as`:
+
+```python
+>>> orders = cluster["shop"]["orders"]
+>>> inserted = orders.insert_one({"_id": 1, "items": [{"product": "mug", "n": 2}, {"product": "pen", "n": 9}]})
+>>> for order in orders.aggregate([
+...     {"$lookup": {"from": "products", "localField": "items.product", "foreignField": "_id", "as": "products"}},
+...     {"$project": {"names": "$products.name"}},
+... ]):
+...     print(order)
+{'_id': 1, 'names': ['Mug', 'Pen']}
+
+```
+
+`$match`, `$sort`, `$skip` and `$limit` at the beginning, in this order, run like `find()` and can use an index. So put them first. `$group` and `$sort` keep what they collect in memory, up to the setting `sort_memory_limit`; beyond it they raise `ResourceLimitExceeded`.
+
+### Groups
+
+The `_id` of `$group` is an expression, and the records with the same value of it are a group. `None` makes one group of them all. Every other field is an accumulator:
+
+| Accumulator | Gives |
+|---|---|
+| `$sum` | The sum. `{"$sum": 1}` counts the records. What is not a number is passed over |
+| `$avg` | The average of the numbers; `None` without any |
+| `$min` `$max` | The smallest or the largest value |
+| `$first` `$last` | The value of the first or the last record |
+| `$push` | A list of all values |
+| `$addToSet` | A list of the different values |
+| `$count` | The number of records: `{"$count": {}}` |
+
+### Expressions
+
+An expression computes a value from a record:
+
+| Expression | Is |
+|---|---|
+| `"$price"`, `"$size.h"` | The value of a field. Through an array of dicts, the list of the values in them |
+| `"$$ROOT"` | The whole record (`"$$CURRENT"` is the same) |
+| `5`, `"text"`, `None`, ... | The value itself. Text that begins with `$` is a field |
+| `{"$literal": value}` or `literal(value)` | The value itself, whatever it is |
+| `{"a": expression}`, `[expression, ...]` | A dict or a list of the results |
+
+| Operators | |
+|---|---|
+| `$add` `$multiply` | Of any number of numbers: `{"$multiply": ["$price", "$stock"]}` |
+| `$subtract` `$divide` `$mod` | Of two numbers |
+| `$abs` | Of one number |
+| `$concat` | Joins texts |
+| `$toLower` `$toUpper` | Changes the case of a text |
+| `$eq` `$ne` `$gt` `$gte` `$lt` `$lte` | Compares two values, in the order of all types |
+| `$and` `$or` `$not` | `False`, `None`, `0` and a missing field are false, everything else is true |
+| `$cond` | `{"if": ..., "then": ..., "else": ...}`, or a list of the three |
+| `$ifNull` | The first of two values, or the second if the first is `None` or missing |
+| `$size` | The length of a list |
+| `$arrayElemAt` | An element of a list by its position: `["$tags", 0]`, or `-1` for the last |
+| `$in` | Whether a value is in a list: `["office", "$tags"]` |
+
+Arithmetic with `None` or a missing field gives `None`.
+
+```python
+>>> worth = {"$multiply": ["$price", {"$ifNull": ["$stock", 0]}]}
+>>> for row in products.aggregate([
+...     {"$project": {"worth": worth, "sold_out": {"$eq": ["$stock", 0]}}},
+...     {"$match": F.worth > 0},
+... ]):
+...     print(row)
+{'_id': 'chair', 'worth': 360, 'sold_out': False}
+{'_id': 'lamp', 'worth': 330, 'sold_out': False}
+
+```
+
+**Text from outside always needs `literal()` in an expression.** Here `$` is part of the language, so nobody can tell a price in dollars from a field:
+
+```python
+>>> note = "$price"                              # what a user typed
+>>> for row in products.aggregate([
+...     {"$match": {"_id": "pen"}},
+...     {"$project": {"wrong": note, "right": literal(note)}},
+... ]):
+...     print(row)
+{'_id': 'pen', 'wrong': Decimal('1.20'), 'right': '$price'}
+
+```
+
+## What an index can serve
+
+A query uses an index for the conditions on the index's first fields: equality and `$in` on any number of them, then `<`, `<=`, `>` or `>=` on the next one. An index can also give the order of a sort, unless one of its fields holds arrays. The rest of the filter is then checked on the records found.
+
+So for `find((F.city == "Pune") & (F.age > 30), sort="age")`, the index `[("city", 1), ("age", 1)]` does everything.
+
+No index helps with `$ne`, `$nin`, `$not`, `$nor`, `$or`, `$exists`, `$type`, `$size`, `$all`, `$regex` and `$elemMatch`, and none with an array compared as a whole. If one of these is all there is, every record is read. (`F.tags.contains("office")` does use an index, because it is also a condition on the elements.)
+
+[`explain()`](api.md#cursorexplain) shows what a query did:
+
+```python
+>>> name = products.create_index([("tags", 1), ("price", 1)])
+>>> done = products.find((F.tags == "office") & (F.price < 50)).explain()
+>>> done.plan, done.winning_index, done.records_examined, done.returned
+('IXSCAN', 'tags_1_price_1', 2, 2)
+
+```
+
+`COLLSCAN` instead of `IXSCAN`, or many more records examined than returned, asks for an index. `hint=` makes a query use the index with this name, or none with `"$natural"`.
+
+## What is not there
+
+- **Filters:** `$expr`, `$mod`, `$text` and `$near`. To compare two fields with each other, compute the result in an aggregation (`$project` with `$gt`, say) and match on that. `$where`, `$function` and `$accumulator` will never be there, because Senorita does not run code from a query.
+- **Updates:** the positional operators (`$`, `$[]` and `$[name]` with `array_filters`), `$bit`, `$pullAll`, `$sort` in a `$push`, and a pipeline as an update.
+- **Projections:** `$slice`, `$elemMatch` and `$`.
+- **Aggregation:** the stages `$facet`, `$bucket`, `$bucketAuto`, `$graphLookup`, `$sample`, `$out`, `$merge`, `$replaceRoot`, `$replaceWith`, `$sortByCount`, `$unionWith`, `$densify`, `$fill` and `$setWindowFields`, a `$lookup` with a pipeline, and every operator that is not listed above.
+- **Collations:** text sorts by code point, not by the rules of a language.
+
+Each of them raises `ValidationError`; nothing is passed over silently.
