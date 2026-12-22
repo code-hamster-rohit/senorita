@@ -44,7 +44,19 @@ pub(crate) struct Frame {
     page: AtomicU64,
     pins: AtomicU32,
     pub(crate) dirty: AtomicBool,
+    /// The disk may have no whole version of the page: it is new, or writing
+    /// it failed.
+    unwritten: AtomicBool,
     freq: AtomicU8,
+}
+
+impl Frame {
+    /// Writing the page failed, which may have left half of it on the disk.
+    /// The one here is the only good copy, until it is written.
+    pub(crate) fn write_failed(&self) {
+        self.dirty.store(true, Ordering::Release);
+        self.unwritten.store(true, Ordering::Release);
+    }
 }
 
 /// How [`Pool::pin`] fills a frame on a miss.
@@ -103,6 +115,7 @@ impl Pool {
                 page: AtomicU64::new(NO_PAGE),
                 pins: AtomicU32::new(0),
                 dirty: AtomicBool::new(false),
+                unwritten: AtomicBool::new(false),
                 freq: AtomicU8::new(0),
             })
             .collect();
@@ -149,6 +162,12 @@ impl Pool {
             frame
                 .freq
                 .store((freq + 1).min(MAX_FREQ), Ordering::Relaxed);
+            if load == Load::Fresh {
+                // Added again, after a rolled-back batch had added it or a
+                // compaction had cut it off. What the disk may have in its
+                // place is not a version of this page.
+                frame.unwritten.store(true, Ordering::Release);
+            }
             self.counters.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(index);
         }
@@ -174,6 +193,9 @@ impl Pool {
         frame.pins.store(1, Ordering::Release);
         frame.freq.store(0, Ordering::Relaxed);
         frame.dirty.store(load == Load::Fresh, Ordering::Release);
+        frame
+            .unwritten
+            .store(load == Load::Fresh, Ordering::Release);
         drop(data);
 
         st.map.insert(id, index);
@@ -220,9 +242,7 @@ impl Pool {
         }
         let mut data = frame.data.write().unwrap_or_else(PoisonError::into_inner);
         if frame.dirty.load(Ordering::Acquire) {
-            disk.write_page(old, &mut data)?;
-            frame.dirty.store(false, Ordering::Release);
-            self.counters.writes.fetch_add(1, Ordering::Relaxed);
+            self.write(disk, frame, old, &mut data)?;
         }
         frame.page.store(NO_PAGE, Ordering::Release);
         st.map.remove(&old);
@@ -351,6 +371,7 @@ impl Pool {
             // Its place in the queues stays: an empty frame is a fine victim.
             frame.page.store(NO_PAGE, Ordering::Release);
             frame.dirty.store(false, Ordering::Release);
+            frame.unwritten.store(false, Ordering::Release);
             false
         });
     }
@@ -374,6 +395,10 @@ impl Pool {
     /// A checkpoint's copy of frame `index`'s page, if it is dirty and was
     /// last changed before `redo`: its id and bytes. One changed since is
     /// passed over: the log has it whole from its first change after `redo`.
+    /// But not one that the disk may not have, such as a new one: a saved
+    /// checkpoint promises some whole version of every page to those who read
+    /// the disk, such as backups.
+    ///
     /// The frame stays pinned, so that eviction cannot write a newer version
     /// that the copy would then overwrite: give it back with
     /// [`Pool::checkpoint_written`] (M7 design, step 1b).
@@ -388,11 +413,14 @@ impl Pool {
         }
         let data = frame.data.read().unwrap_or_else(PoisonError::into_inner);
         let id = frame.page.load(Ordering::Acquire);
-        if id == NO_PAGE || !frame.dirty.load(Ordering::Acquire) || page::lsn(&data) >= redo {
+        let passed_over = page::lsn(&data) >= redo && !frame.unwritten.load(Ordering::Acquire);
+        if id == NO_PAGE || !frame.dirty.load(Ordering::Acquire) || passed_over {
             drop(data);
             self.unpin(index);
             return None;
         }
+        // Now, not after the write: the page may be added anew meanwhile.
+        frame.unwritten.store(false, Ordering::Release);
         Some((id, data.clone()))
     }
 
@@ -407,6 +435,8 @@ impl Pool {
                 frame.dirty.store(false, Ordering::Release);
                 self.counters.writes.fetch_add(1, Ordering::Relaxed);
             }
+        } else {
+            frame.write_failed();
         }
         self.unpin(index);
     }
@@ -419,8 +449,17 @@ impl Pool {
         if id == NO_PAGE || !frame.dirty.load(Ordering::Acquire) {
             return Ok(());
         }
-        disk.write_page(id, &mut data)?;
+        self.write(disk, frame, id, &mut data)
+    }
+
+    /// Write page `id` from its frame, whose lock the caller holds.
+    fn write(&self, disk: &Disk, frame: &Frame, id: PageId, data: &mut [u8]) -> Result<()> {
+        if let Err(e) = disk.write_page(id, data) {
+            frame.write_failed();
+            return Err(e);
+        }
         frame.dirty.store(false, Ordering::Release);
+        frame.unwritten.store(false, Ordering::Release);
         self.counters.writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

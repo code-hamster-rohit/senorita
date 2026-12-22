@@ -127,6 +127,14 @@ fn files_of(vfs: &MemVfs) -> Files {
     files
 }
 
+/// Without the log. A closed cluster does not need it, but it is still there,
+/// with copies of most pages (M7 design, step 1), so damage to the data file
+/// would cost nothing.
+fn without_log((mut files, model): (Files, Contents)) -> (Files, Contents) {
+    files.retain(|(path, _)| path.extension().is_none_or(|e| e != "wal"));
+    (files, model)
+}
+
 fn disk(files: &Files) -> MemVfs {
     let vfs = MemVfs::new();
     vfs.create_dir_all(&dir().join(WAL_DIR)).unwrap();
@@ -186,12 +194,18 @@ fn rescue(files: &Files, key: Option<&KeyOptions>) -> (Contents, u64, Found) {
 fn a_healthy_cluster_is_rescued_completely() {
     for key in [None, Some(key())] {
         for closed in [true, false] {
-            let (files, model) = cluster(key.as_ref(), closed);
-            let (rescued, lost, found, unsure) = rescue_all(&files, key.as_ref());
-            assert!(rescued == model && unsure.is_empty(), "closed: {closed}");
-            assert_eq!((lost, found.damaged_pages), (0, 0));
-            assert_eq!((found.unknown_leaves, found.log_gaps), (0, 0));
-            assert_eq!(found.log_tail, 0);
+            let all = cluster(key.as_ref(), closed);
+            let mut variants = vec![all.clone()];
+            if closed {
+                variants.push(without_log(all));
+            }
+            for (files, model) in variants {
+                let (rescued, lost, found, unsure) = rescue_all(&files, key.as_ref());
+                assert!(rescued == model && unsure.is_empty(), "closed: {closed}");
+                assert_eq!((lost, found.damaged_pages), (0, 0));
+                assert_eq!((found.unknown_leaves, found.log_gaps), (0, 0));
+                assert_eq!(found.log_tail, 0);
+            }
         }
     }
 }
@@ -199,7 +213,7 @@ fn a_healthy_cluster_is_rescued_completely() {
 #[test]
 fn a_damaged_page_costs_only_what_it_held() {
     for key in [None, Some(key())] {
-        let (files, model) = cluster(key.as_ref(), true);
+        let (files, model) = without_log(cluster(key.as_ref(), true));
         let pages = data(&mut files.clone()).len() / PS;
         let intact = Salvage::open(&disk(&files), dir(), "test", key.as_ref()).unwrap();
         let gone = Contents::from([((9, b"gone".to_vec()), b"gone".to_vec())]);
@@ -256,7 +270,7 @@ fn a_damaged_page_costs_only_what_it_held() {
 
 #[test]
 fn inner_pages_are_not_needed() {
-    let (files, model) = cluster(None, true);
+    let (files, model) = without_log(cluster(None, true));
     let intact = Salvage::open(&disk(&files), dir(), "test", None).unwrap();
     let mut files = files;
     for id in 0..intact.pages.count {
@@ -391,21 +405,15 @@ fn the_page_size_comes_from_the_log_if_need_be() {
     let (mut files, model) = cluster(None, false);
     data(&mut files).fill(0xFF);
     let (rescued, _, found) = rescue(&files, None);
-    assert!(found.damaged_pages > 0 && found.log_records > 0);
+    assert!(found.log_records > 0);
     assert_eq!((found.log_gaps, found.log_tail), (0, 0));
-    // What changed after the last checkpoint is in the log.
-    not_mixed_up(&rescued);
-    assert!(
-        rescued.keys().any(|(tree, _)| *tree == 3),
-        "{}",
-        rescued.len()
-    );
-    assert!(rescued.len() < model.len());
+    // This log goes back to the start, so it has everything.
+    assert!(rescued == model);
 }
 
 #[test]
 fn leaves_that_do_not_name_their_tree_are_found_from_the_roots() {
-    let (mut files, model) = cluster(None, true);
+    let (mut files, model) = without_log(cluster(None, true));
     // As M4 wrote them.
     let bytes = data(&mut files);
     for page in bytes.chunks_mut(PS).skip(2) {

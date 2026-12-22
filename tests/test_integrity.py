@@ -380,7 +380,8 @@ def test_salvaging_a_healthy_cluster_brings_back_everything(
 def test_what_is_only_in_the_log(tmp_path: Path) -> None:
     """As after a crash: the last changes did not reach the data file."""
     path = tmp_path / "c"
-    with create(path) as cluster:
+    # Small segments, so that the checkpoint deletes most of the log before it.
+    with create(path, wal_segment_size="64KiB") as cluster:
         fill(cluster)
         cluster._engine.checkpoint()  # type: ignore[attr-defined]
         cluster["app"]["people"].update_many({}, {"$set": {"late": True}})

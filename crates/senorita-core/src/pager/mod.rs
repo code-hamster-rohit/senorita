@@ -766,7 +766,7 @@ impl CheckpointStart {
         self.meta.checkpoint_lsn
     }
 
-    /// The pages to write: [`Pager::checkpoint_page`] takes `0..pages()`.
+    /// The pages to write: [`Pager::checkpoint_copy`] takes `0..pages()`.
     #[must_use]
     pub fn pages(&self) -> usize {
         self.frames.len()
@@ -799,10 +799,11 @@ impl Pager {
     }
 
     /// Copy page `i` of the checkpoint, unless it changed since the
-    /// checkpoint began: then the log has it from there, whole. The caller
-    /// holds the engine's latch, shared at least, so no batch is open; it
-    /// writes the copy with [`Pager::checkpoint_write`] after letting the latch
-    /// go, so that a slow write holds up nobody (M7 design, step 1b).
+    /// checkpoint began: then the log has it from there, whole. A new page
+    /// that the disk does not have yet is copied all the same, as it is now.
+    /// The caller holds the engine's latch, shared at least, so no batch is
+    /// open; it writes the copy with [`Pager::checkpoint_write`] after letting
+    /// the latch go, so that a slow write holds up nobody (M7 design, step 1b).
     #[must_use]
     pub fn checkpoint_copy(&self, start: &CheckpointStart, i: usize) -> Option<PageCopy> {
         let index = start.frames[i];
@@ -811,7 +812,8 @@ impl Pager {
     }
 
     /// Write a copy from [`Pager::checkpoint_copy`]. The caller has made the
-    /// log durable up to the redo point, so the write waits for no sync.
+    /// log durable up to the redo point, so the write waits for no sync, unless
+    /// it is of a new page that changed after that point.
     pub fn checkpoint_write(&self, mut copy: PageCopy) -> Result<()> {
         let result = match self.failure() {
             Some(why) => Err(Error::Io(io::Error::other(why))),
@@ -825,6 +827,11 @@ impl Pager {
     /// Finish a checkpoint whose pages were written: sync them, then write and
     /// sync the meta page that names the redo point. If a checkpoint that
     /// began later was saved meanwhile, this one writes nothing.
+    ///
+    /// Once it is saved, the disk has a whole version of every page that the
+    /// meta page counts. Recovery does not need that, because the log has every
+    /// page that changed since. But a backup and the scrubber read them all, and
+    /// take one that they cannot read for damage.
     pub fn save_checkpoint(&self, start: &CheckpointStart) -> Result<()> {
         let _flushing = lock(&self.flush_lock);
         if let Some(why) = self.failure() {
@@ -898,7 +905,11 @@ impl Pager {
         let frame = self.pool.frame(index);
         let result = {
             let mut data = frame.data.write().unwrap_or_else(PoisonError::into_inner);
-            self.disk.write_page(id, &mut data)
+            let result = self.disk.write_page(id, &mut data);
+            if result.is_err() {
+                frame.write_failed(); // eviction must not drop it now
+            }
+            result
         };
         self.pool.unpin(index);
         result.map(|()| true)
@@ -1154,7 +1165,15 @@ impl Pager {
             {
                 let mut data = frame.data.write().unwrap_or_else(PoisonError::into_inner);
                 match commit_lsn {
-                    Some(lsn) => page::set_lsn(&mut data, lsn),
+                    Some(lsn) => {
+                        page::set_lsn(&mut data, lsn);
+                        // Again: if the batch had not changed the page yet, a
+                        // checkpoint may have written it meanwhile, and marked
+                        // it clean. The next change is logged as a difference
+                        // to the version with this LSN, so the cache must not
+                        // go back to the one on the disk.
+                        frame.dirty.store(true, Ordering::Release);
+                    }
                     None => {
                         data.copy_from_slice(&touched.pre_image);
                         frame.dirty.store(touched.was_dirty, Ordering::Release);

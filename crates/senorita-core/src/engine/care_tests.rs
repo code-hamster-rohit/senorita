@@ -8,7 +8,7 @@ use super::*;
 use crate::crypto::{Cipher, KeySource, Secret};
 use crate::pager::{FIRST_DATA_PAGE, PagerOptions};
 use crate::restore::{Plan, Restored, Until, restore};
-use crate::vfs::{Crash, Faults, MemVfs, OpenMode, read_file};
+use crate::vfs::{Crash, Faults, MemVfs, OpenMode, VfsFile, read_file};
 use crate::wal::WalOptions;
 
 const PS: usize = 4096;
@@ -577,8 +577,9 @@ fn a_restored_cluster_goes_its_own_way() {
     let copy = open_dir(&vfs, Path::new("copy"), None).unwrap();
     assert_eq!(copy.history(), before);
 
-    // A backup is not a cluster, nor a place for one.
-    for name in ["backup", "backup/wal"] {
+    // A backup is not a cluster, nor a place for one. Nor is a log alone: it
+    // may be all that is left of a cluster.
+    for name in ["backup", "cluster/wal"] {
         let err = open_dir(&vfs, Path::new(name), None).unwrap_err();
         assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
     }
@@ -617,6 +618,129 @@ fn a_backup_can_have_a_key_of_its_own_and_outlives_key_changes() {
     let engine = open(&plain, None);
     let err = engine.backup(Path::new("b"), None, Some(&other.source));
     assert!(err.unwrap_err().to_string().contains("enable()"));
+}
+
+/// A disk that stops when `path` is created, until the test has done
+/// something: it waits for the barrier twice.
+#[derive(Debug)]
+struct Stops {
+    vfs: MemVfs,
+    path: PathBuf,
+    barrier: std::sync::Barrier,
+}
+
+impl Vfs for Stops {
+    fn open(&self, path: &Path, mode: OpenMode) -> std::io::Result<Box<dyn VfsFile>> {
+        if path == self.path && mode == OpenMode::CreateNew {
+            self.barrier.wait();
+            self.barrier.wait();
+        }
+        self.vfs.open(path, mode)
+    }
+
+    fn exists(&self, path: &Path) -> std::io::Result<bool> {
+        self.vfs.exists(path)
+    }
+
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        self.vfs.remove_file(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.vfs.rename(from, to)
+    }
+
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        self.vfs.create_dir_all(path)
+    }
+
+    fn list_dir(&self, path: &Path) -> std::io::Result<Vec<String>> {
+        self.vfs.list_dir(path)
+    }
+
+    fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+        self.vfs.sync_dir(path)
+    }
+
+    fn try_lock(&self, path: &Path, owner: &str) -> std::io::Result<Box<dyn VfsLock>> {
+        self.vfs.try_lock(path, owner)
+    }
+}
+
+/// `meanwhile` runs for turns 1 to 3, each after a commit, when a backup has
+/// begun but not copied a page yet.
+fn backup_while(
+    vfs: &MemVfs,
+    key: Option<&KeyOptions>,
+    meanwhile: impl Fn(&Engine, u32),
+) -> (Engine, History, Result<BackupReport>) {
+    let stops = Arc::new(Stops {
+        vfs: vfs.clone(),
+        path: Path::new("backup").join(DATA_FILE),
+        barrier: std::sync::Barrier::new(2),
+    });
+    let disk: Arc<dyn Vfs> = Arc::clone(&stops) as Arc<dyn Vfs>;
+    let engine = Engine::open(disk, dir(), options(), true, "test", key).unwrap();
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(12);
+    for _ in 0..50 {
+        churn(&engine, &mut rng, &history);
+    }
+    let result = std::thread::scope(|s| {
+        let backup = s.spawn(|| engine.backup(Path::new("backup"), None, None));
+        stops.barrier.wait();
+        for turn in 1..=3 {
+            churn(&engine, &mut rng, &history);
+            meanwhile(&engine, turn);
+        }
+        stops.barrier.wait();
+        backup.join().unwrap()
+    });
+    (engine, history.into_inner().unwrap(), result)
+}
+
+/// Enable encryption, or change the data key, and wait until it is done.
+fn change_key(engine: &Engine, key: &KeyOptions) {
+    if engine.encryption().is_none() {
+        engine.enable_encryption(key).unwrap();
+    } else {
+        engine.rotate_data_key().unwrap();
+    }
+    while !engine.reencrypt_step(64).unwrap().finished {}
+}
+
+#[test]
+fn a_backup_has_the_keys_that_came_and_went_while_it_was_made() {
+    let key = some_key(1);
+    for start in both() {
+        let vfs = MemVfs::new();
+        let (engine, history, result) =
+            backup_while(&vfs, start.as_ref(), |engine, _| change_key(engine, &key));
+        let report = result.unwrap();
+        assert!(report.encrypted);
+        let chain = [("backup", &report)];
+        let (_, now) = restored(&vfs, "restored", &chain, None, None, Some(&key)).unwrap();
+        assert!(now == model(&history, report.last_ts));
+        // The cluster itself needs only the last one.
+        assert!(!engine.encryption().unwrap().rotating);
+        assert!(lock(&engine.keys_for_copies).is_none());
+    }
+}
+
+#[test]
+fn a_backup_that_was_given_up_needs_no_keys() {
+    let vfs = MemVfs::new();
+    let key = some_key(1);
+    let (engine, _, result) = backup_while(&vfs, Some(&key), |engine, turn| {
+        change_key(engine, &key);
+        assert!(lock(&engine.keys_for_copies).is_some());
+        vfs.set_faults(Faults {
+            fail_writes: u32::from(turn == 3), // the next one is the backup's
+            ..Faults::default()
+        });
+    });
+    assert!(matches!(result, Err(Error::Io(_))));
+    assert!(lock(&engine.keys_for_copies).is_none());
 }
 
 fn flip(vfs: &MemVfs, page: PageId, at: u64) {
@@ -1106,4 +1230,238 @@ fn a_damaged_dropped_tree_does_not_stop_vacuum() {
     while !engine.compact_step(32).unwrap().finished {}
     verify(&engine);
     assert!(contents(&engine) == kept);
+}
+
+// --- everything at once ---------------------------------------------------------------------
+
+/// A disk that takes its time for a write or a sync now and then, so that
+/// what runs at the same time meets in many orders.
+#[derive(Debug)]
+struct Slow(MemVfs);
+
+#[derive(Debug)]
+struct SlowFile(Box<dyn VfsFile>);
+
+/// Wait a little, one time in four.
+fn dawdle() {
+    static TURNS: AtomicU64 = AtomicU64::new(0);
+    let mut rng = Rng(TURNS.fetch_add(1, Ordering::Relaxed));
+    if rng.below(4) == 0 {
+        let time = Duration::from_micros(rng.below(400));
+        let start = Instant::now();
+        while start.elapsed() < time {
+            std::thread::yield_now(); // a sleep takes a millisecond at least
+        }
+    }
+}
+
+impl Vfs for Slow {
+    fn open(&self, path: &Path, mode: OpenMode) -> std::io::Result<Box<dyn VfsFile>> {
+        Ok(Box::new(SlowFile(self.0.open(path, mode)?)))
+    }
+
+    fn exists(&self, path: &Path) -> std::io::Result<bool> {
+        self.0.exists(path)
+    }
+
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        self.0.remove_file(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.0.rename(from, to)
+    }
+
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        self.0.create_dir_all(path)
+    }
+
+    fn list_dir(&self, path: &Path) -> std::io::Result<Vec<String>> {
+        self.0.list_dir(path)
+    }
+
+    fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+        self.0.sync_dir(path)
+    }
+
+    fn try_lock(&self, path: &Path, owner: &str) -> std::io::Result<Box<dyn VfsLock>> {
+        self.0.try_lock(path, owner)
+    }
+}
+
+impl VfsFile for SlowFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        self.0.read_at(buf, offset)
+    }
+
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+        dawdle();
+        self.0.write_all_at(buf, offset)
+    }
+
+    fn size(&self) -> std::io::Result<u64> {
+        self.0.size()
+    }
+
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.0.set_len(len)
+    }
+
+    fn sync_data(&self) -> std::io::Result<()> {
+        dawdle();
+        self.0.sync_data()
+    }
+
+    fn sync_all(&self) -> std::io::Result<()> {
+        dawdle();
+        self.0.sync_all()
+    }
+}
+
+/// Records that were not there before, so that the file grows, and now and
+/// then the end of most of them, so that a compaction has something to do.
+fn grow(engine: &Engine, n: u64, history: &Mutex<History>) {
+    let key = |n: u64| format!("new-{n:06}").into_bytes();
+    let ops: Vec<Op> = if n % 100 == 99 {
+        (n - 99..n)
+            .filter(|n| n % 8 > 0)
+            .map(|n| Op::Delete {
+                tree: 4,
+                key: key(n),
+            })
+            .collect()
+    } else {
+        vec![Op::Put {
+            tree: 4,
+            key: key(n),
+            value: vec![b'n'; 1500],
+        }]
+    };
+    let ts = engine.commit(&ops, None).unwrap();
+    lock(history).insert(ts, ops);
+}
+
+/// Everything that may run at the same time does: two writers, a reader,
+/// checkpoints, compactions, vacuum, the scrubber, backups and changes of the
+/// key. Nobody may see a page that is not there or not right, and no commit
+/// may be lost: not while it runs, not in a backup, and not after a crash.
+///
+/// In half of the rounds the cache is much smaller than the data, and pages
+/// are written all the time. The other half is calm: everything is cached, and
+/// only the backups checkpoint, so what a checkpoint leaves out stays out.
+#[test]
+fn everything_at_once_loses_nothing() {
+    let seeds = std::env::var("SENORITA_TEST_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4);
+    for seed in 0..seeds {
+        let key = both().into_iter().nth(seed as usize % 2).unwrap();
+        let vfs = MemVfs::new();
+        let slow = Arc::new(Slow(vfs.clone()));
+        let calm = seed % 4 >= 2;
+        let mut options = options();
+        if calm {
+            options.store.pager.cache_pages = 2048;
+            options.checkpoint_wal_size = 1 << 30;
+        }
+        let engine = Engine::open(slow, dir(), options, true, "test", key.as_ref()).unwrap();
+        let history = Mutex::new(History::new());
+        let mut rng = Rng(seed);
+        for _ in 0..100 {
+            churn(&engine, &mut rng, &history);
+        }
+        let writing = AtomicU64::new(2);
+        let mut backups: Vec<(String, BackupReport)> = Vec::new();
+        std::thread::scope(|s| {
+            let (engine, history, writing) = (&engine, &history, &writing);
+            let until_written = move |what: &dyn Fn()| {
+                while writing.load(Ordering::Acquire) > 0 {
+                    what();
+                }
+            };
+            for n in 1..3 {
+                s.spawn(move || {
+                    let mut rng = Rng(seed * 1000 + n);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        for i in 0..400 {
+                            if n == 1 {
+                                churn(engine, &mut rng, history);
+                            } else {
+                                grow(engine, i, history);
+                            }
+                        }
+                    }));
+                    writing.fetch_sub(1, Ordering::Release); // or the others go on for ever
+                    result.unwrap();
+                });
+            }
+            if !calm {
+                s.spawn(move || until_written(&|| engine.checkpoint().unwrap()));
+                s.spawn(move || {
+                    until_written(&|| {
+                        engine.start_compaction();
+                        while !engine.compact_step(16).unwrap().finished {}
+                        engine.vacuum(500).unwrap();
+                    });
+                });
+            }
+            s.spawn(move || {
+                until_written(&|| {
+                    let step = engine.scrub_step(3).unwrap();
+                    assert_eq!((step.healed, step.damaged), (vec![], vec![]));
+                });
+            });
+            s.spawn(move || {
+                until_written(&|| {
+                    let snapshot = engine.snapshot();
+                    let before = contents_at(engine, Some(snapshot.ts));
+                    std::thread::yield_now();
+                    assert!(contents_at(engine, Some(snapshot.ts)) == before);
+                    engine.release(snapshot.id);
+                });
+            });
+            if key.is_some() {
+                s.spawn(move || {
+                    until_written(&|| {
+                        engine.rotate_data_key().unwrap();
+                        while !engine.reencrypt_step(8).unwrap().finished {}
+                    });
+                });
+            }
+            while writing.load(Ordering::Acquire) > 0 {
+                let since = backups.last().map(|(_, report)| report.from);
+                let name = format!("backup-{}", backups.len());
+                let report = engine.backup(Path::new(&name), since, None).unwrap();
+                backups.push((name, report));
+            }
+        });
+        assert_eq!(engine.trouble(), None);
+        while !engine.compact_step(64).unwrap().finished {}
+        verify(&engine);
+        let history = history.into_inner().unwrap();
+        let last = engine.last_ts();
+        assert_eq!(history.keys().next_back(), Some(&last));
+        assert!(contents(&engine) == model(&history, last), "seed {seed}");
+        let chain: Vec<_> = backups.iter().map(|(n, r)| (n.as_str(), r)).collect();
+        for n in 1..=chain.len() {
+            let (name, report) = chain[n - 1];
+            let target = format!("restored-{name}");
+            let (_, now) = restored(&vfs, &target, &chain[..n], None, None, key.as_ref()).unwrap();
+            assert!(
+                now == model(&history, report.last_ts),
+                "seed {seed}: {name}"
+            );
+        }
+        drop(engine);
+        vfs.crash(match seed % 4 {
+            0 | 1 => Crash::KeepUnsynced,
+            2 => Crash::LoseUnsynced,
+            _ => Crash::Random(seed),
+        });
+        let engine = open(&vfs, key.as_ref());
+        assert_eq!(engine.last_ts(), last, "seed {seed}");
+        assert!(contents(&engine) == model(&history, last), "seed {seed}");
+        verify(&engine);
+    }
 }

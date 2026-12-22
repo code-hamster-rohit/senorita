@@ -578,11 +578,14 @@ def test_the_archive_must_not_be_in_the_cluster(tmp_path: Path) -> None:
 
 
 def test_notes_about_the_archive(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    path, settings = tmp_path / "c", {"wal_archive": str(tmp_path / "archive")}
+    path, small = tmp_path / "c", {"wal_segment_size": "128KiB"}
+    settings = {"wal_archive": str(tmp_path / "archive"), **small}
     with create(path, **settings) as cluster:
         fill(cluster)
     shutil.copytree(path, tmp_path / "copy")
-    with create(path) as cluster:  # without it, for more than a segment
+    # Without it, for a few segments: a checkpoint deletes those before the
+    # one that it starts from.
+    with create(path, **small) as cluster:
         for n in range(10):
             fill(cluster, 1000 * (n + 1), 300)
             cluster._engine.checkpoint()  # type: ignore[attr-defined]

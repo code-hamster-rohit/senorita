@@ -24,7 +24,7 @@ use crate::crypto::KeySource;
 use crate::crypto::{KEY_BACKUP, KEY_FILE};
 use crate::error::{Error, Result};
 use crate::pager::{FIRST_DATA_PAGE, History, Lsn, PageId};
-use crate::store::{DATA_FILE, WAL_DIR};
+use crate::store::{Copying, DATA_FILE, WAL_DIR};
 use crate::vfs::{OpenMode, Vfs, VfsFile, write_file_atomic};
 use crate::wal::copy_log;
 
@@ -147,6 +147,26 @@ fn describe(vfs: &dyn Vfs, dir: &Path, name: String) -> Result<BackupFile> {
     })
 }
 
+/// A copy being made, and with it the old data keys that it may need.
+struct Copy<'a> {
+    engine: &'a Engine,
+    copying: Option<Copying>,
+}
+
+impl<'a> Copy<'a> {
+    fn start(engine: &'a Engine) -> Result<Self> {
+        let copying = Some(engine.store.start_copy()?);
+        Ok(Self { engine, copying })
+    }
+}
+
+impl Drop for Copy<'_> {
+    fn drop(&mut self) {
+        self.copying = None;
+        self.engine.forget_keys_of_copies();
+    }
+}
+
 impl Engine {
     /// Says which copies of the cluster belong together.
     #[must_use]
@@ -191,7 +211,8 @@ impl Engine {
         // So that there is little log to copy. If the disk is full or worse,
         // the last checkpoint will do.
         let _ = self.checkpoint();
-        let copying = self.store.start_copy()?;
+        let copy = Copy::start(self)?;
+        let copying = copy.copying.as_ref().expect("until it is dropped");
         let saved = copying.saved;
         let pager = self.store.pager();
         let mut reader = pager.raw_reader(vfs, &self.dir.join(DATA_FILE))?;
@@ -255,16 +276,13 @@ impl Engine {
             let file = path.file_name().unwrap_or_default().to_string_lossy();
             files.push(describe(vfs, dir, format!("{WAL_DIR}/{file}"))?);
         }
-        drop(copying);
+        // A data key may have been replaced since the first page was read, more
+        // than once even, or encryption was turned on.
+        let keys = self.keys_of_copy(keys_before.as_ref())?;
+        drop(copy);
 
-        let encrypted = keys_before.is_some();
-        if let Some(before) = keys_before {
-            let mut keys = lock(&self.keys)
-                .as_ref()
-                .map(crate::crypto::Keys::duplicate)
-                .expect("an encrypted cluster stays encrypted");
-            // A data key may have been replaced since the first page was read.
-            keys.adopt(&before)?;
+        let encrypted = keys.is_some();
+        if let Some(mut keys) = keys {
             if let Some(key) = key {
                 keys.set_source(key)?;
             }

@@ -281,6 +281,8 @@ impl Engine {
                 Ok(false)
             }
             Phase::Cut { pass } => {
+                // For the checkpoint at the end, before the latch.
+                let mut turn = lock(&self.checkpointing);
                 let _w = self.exclusive(Holder::Compaction);
                 let used = pager.used_pages();
                 let gaps = pager.page_count().saturating_sub(used);
@@ -299,7 +301,7 @@ impl Engine {
                 }
                 txn.append()?;
                 pager.forget_space();
-                let _ = self.run_checkpoint(); // shortens the file
+                let _ = self.run_checkpoint(&mut turn); // shortens the file
                 Ok(true)
             }
         }

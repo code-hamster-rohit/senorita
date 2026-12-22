@@ -394,12 +394,12 @@ fn a_crash_before_the_new_segment_is_synced_loses_only_what_was_not_synced() {
     while wal.segment_count() == 1 {
         wal.append(KIND_COMMIT, &payload(7)).unwrap();
     }
-    wal.append(KIND_COMMIT, &payload(8)).unwrap();
+    wal.append(KIND_COMMIT, b"lost").unwrap();
     drop(wal);
     vfs.crash(Crash::LoseUnsynced);
     let (wal, _, records) = recover_all(&vfs, 0);
     assert!(records.len() >= durable, "{} < {durable}", records.len());
-    assert!(records.iter().all(|r| r.payload != payload(8)));
+    assert!(records.iter().all(|r| r.payload != b"lost"));
     assert_eq!(wal.segment_count(), 1);
     assert!(!vfs.exists(&segment_path(dir(), 1)).unwrap());
 }
@@ -408,11 +408,12 @@ fn a_crash_before_the_new_segment_is_synced_loses_only_what_was_not_synced() {
 fn a_checkpoint_that_starts_no_segment_deletes_the_ones_before_it() {
     let vfs = MemVfs::new();
     let wal = Wal::create(Arc::new(vfs.clone()), dir(), small(), 0, ring()).unwrap();
-    for i in 0..60 {
+    for i in 0.. {
         wal.commit(KIND_COMMIT, &payload(i)).unwrap();
+        if wal.segment_count() > 3 {
+            break;
+        }
     }
-    let segments = wal.segment_count();
-    assert!(segments > 3);
     let checkpoint = wal.next_lsn();
     wal.commit(KIND_COMMIT, b"after checkpoint").unwrap();
     wal.remove_segments_ending_before(checkpoint).unwrap();

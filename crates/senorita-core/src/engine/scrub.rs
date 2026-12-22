@@ -75,6 +75,8 @@ impl Engine {
     /// Page `id` is damaged on the disk. Look again while nobody writes, then
     /// write it again if there is a good copy.
     fn heal(&self, reader: &mut RawReader, id: PageId, out: &mut Scrubbed) -> Result<()> {
+        // Nobody: a checkpoint writes without the latch.
+        let mut turn = lock(&self.checkpointing);
         let _w = self.exclusive(Holder::Other);
         let pager = self.store.pager();
         let mut stored = Vec::new();
@@ -83,8 +85,8 @@ impl Engine {
         }
         if id < FIRST_DATA_PAGE {
             // Each checkpoint writes one of the two meta pages.
-            self.run_checkpoint()?;
-            self.run_checkpoint()?;
+            self.run_checkpoint(&mut turn)?;
+            self.run_checkpoint(&mut turn)?;
         } else if pager.rewrite(id)? {
             pager.sync_file()?;
         }

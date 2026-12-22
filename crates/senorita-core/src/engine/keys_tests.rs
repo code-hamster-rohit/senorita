@@ -296,6 +296,22 @@ fn a_change_of_the_data_key_waits_for_a_running_step() {
 }
 
 #[test]
+fn pages_that_a_compaction_cut_off_need_no_new_key() {
+    // Re-encryption finds pages without the latch, and changes them under it.
+    // A compaction may shorten the file in between; that is no damage.
+    let key = key_number(1);
+    let (vfs, all) = filled(Some(&key));
+    let engine = open(&vfs, Some(&key)).unwrap();
+    engine.rotate_data_key().unwrap();
+    let end = engine.store.pager().page_count();
+    engine.change_pages(&[end - 1, end, end + 7]).unwrap();
+    while !engine.reencrypt_step(64).unwrap().finished {}
+    assert_eq!(engine.trouble(), None);
+    assert_eq!(contents(&engine), all);
+    engine.check().unwrap();
+}
+
+#[test]
 fn changes_of_the_data_key_may_overlap() {
     let key = key_number(1);
     let (vfs, all) = filled(Some(&key));

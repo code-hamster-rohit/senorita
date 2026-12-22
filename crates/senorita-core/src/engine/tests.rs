@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::crypto::{Cipher, KeySource, Secret};
-use crate::pager::PagerOptions;
+use crate::pager::{FIRST_DATA_PAGE, PageType, PagerOptions};
 use crate::vfs::{Crash, Faults, MemVfs, OpenMode, Vfs};
 use crate::wal::WalOptions;
 
@@ -1773,7 +1773,12 @@ fn a_checkpoint_passes_over_pages_changed_after_it_began() {
     let vfs = MemVfs::new();
     let engine = open(&vfs, true).unwrap();
     for i in 0..200 {
-        commit(&engine, &[put(1, &format!("k{i:03}"), "before")]);
+        commit(&engine, &[put(1, &format!("k{i:03}"), "first")]);
+    }
+    engine.checkpoint().unwrap(); // the disk has a version of each page
+    let change = |i: usize, value: &str| commit(&engine, &[put(1, &format!("k{i:03}"), value)]);
+    for i in [50, 100, 150] {
+        change(i, "before");
     }
     let begun = {
         let _w = engine.exclusive(Holder::Checkpoint);
@@ -1799,10 +1804,130 @@ fn a_checkpoint_passes_over_pages_changed_after_it_began() {
     drop(engine);
     vfs.crash(Crash::LoseUnsynced);
     let engine = open(&vfs, false).unwrap();
-    assert_eq!(get(&engine, 1, "k100", None).as_deref(), Some("after"));
-    assert_eq!(get(&engine, 1, "k101", None).as_deref(), Some("before"));
+    for (key, value) in [("k050", "before"), ("k100", "after"), ("k101", "first")] {
+        assert_eq!(get(&engine, 1, key, None).as_deref(), Some(value));
+    }
     assert_eq!(keys(&engine, 1).len(), 200);
     engine.check().unwrap();
+}
+
+/// Read every page that the last checkpoint counts from the disk, as a backup
+/// does.
+fn read_the_disk(engine: &Engine, vfs: &MemVfs) -> Vec<Lsn> {
+    let pager = engine.store.pager();
+    let count = pager.saved().unwrap().0.page_count;
+    let mut reader = pager.raw_reader(vfs, &dir().join(DATA_FILE)).unwrap();
+    let mut stored = Vec::new();
+    (0..count)
+        .map(|id| match reader.read(id, &mut stored) {
+            Ok(lsn) => lsn,
+            Err(e) => panic!("page {id} of {count}: {e}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_checkpoint_writes_every_new_page_also_if_it_changed_since() {
+    // Found by a backup during writes (M7 design, step 7): pages added since
+    // the last checkpoint that changed after this one began were left to the
+    // log, like others, but the disk had nothing in their place. The backup
+    // took that for damage, and the cluster went read-only.
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    let write_all = |value: &str| {
+        let ops: Vec<Op> = (0..400)
+            .map(|i| put(1, &format!("k{i:03}"), value))
+            .collect();
+        commit(&engine, &ops);
+    };
+    write_all("before");
+    let checkpoint_with = |meanwhile: &dyn Fn()| {
+        let begun = {
+            let _w = engine.exclusive(Holder::Checkpoint);
+            engine.store.begin_checkpoint().unwrap()
+        };
+        engine.store.wal().sync(begun.redo_lsn()).unwrap();
+        meanwhile();
+        let mut written = 0;
+        for i in 0..begun.pages() {
+            if let Some(copy) = engine.store.pager().checkpoint_copy(&begun, i) {
+                engine.store.pager().checkpoint_write(copy).unwrap();
+                written += 1;
+            }
+        }
+        engine.store.finish_checkpoint(&begun).unwrap();
+        (written, begun.pages())
+    };
+    let (written, pages) = checkpoint_with(&|| write_all("during"));
+    assert_eq!(written, pages, "all of them were new");
+    let count = read_the_disk(&engine, &vfs).len();
+    assert!(count > 8, "only {count} pages");
+    let scrubbed = engine.scrub_step(u64::MAX).unwrap();
+    assert!(scrubbed.finished && scrubbed.healed.is_empty() && scrubbed.damaged.is_empty());
+    // Now the disk has a version of each, so the log is enough again.
+    write_all("before the next");
+    let (written, pages) = checkpoint_with(&|| write_all("during the next"));
+    assert!(written < pages, "{written} of {pages}");
+    read_the_disk(&engine, &vfs);
+    drop(engine);
+    vfs.crash(Crash::LoseUnsynced);
+    let engine = open(&vfs, false).unwrap();
+    assert_eq!(keys(&engine, 1).len(), 400);
+    assert_eq!(
+        get(&engine, 1, "k123", None).as_deref(),
+        Some("during the next")
+    );
+    engine.check().unwrap();
+}
+
+#[test]
+fn a_page_added_again_after_a_rollback_is_new() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    commit(&engine, &[put(1, "k", "v")]);
+    engine.checkpoint().unwrap();
+    let store = &engine.store;
+    let add = |keep: bool| {
+        let _w = engine.exclusive(Holder::Other);
+        let txn = store.begin().unwrap();
+        let id = txn.pager().allocate(PageType::Overflow).unwrap().id();
+        if keep {
+            txn.append().unwrap();
+        } else {
+            txn.rollback();
+        }
+        id
+    };
+    let steps = |meanwhile: &dyn Fn()| {
+        let begun = {
+            let _w = engine.exclusive(Holder::Checkpoint);
+            store.begin_checkpoint().unwrap()
+        };
+        store.wal().sync(begun.redo_lsn()).unwrap();
+        meanwhile();
+        for i in 0..begun.pages() {
+            if let Some(copy) = store.pager().checkpoint_copy(&begun, i) {
+                store.pager().checkpoint_write(copy).unwrap();
+            }
+        }
+        store.finish_checkpoint(&begun).unwrap();
+    };
+    // The checkpoint finds the page that was given up, and may write it.
+    let given_up = add(false);
+    steps(&|| {});
+    let id = add(true);
+    assert_eq!(id, given_up);
+    let added = store.wal().next_lsn();
+    steps(&|| {
+        let _w = engine.exclusive(Holder::Other);
+        let txn = store.begin().unwrap();
+        txn.pager().write(id).unwrap().body_mut()[0] = 1;
+        txn.append().unwrap();
+    });
+    // What the disk has there now is the page that was added, not the other.
+    let on_disk = read_the_disk(&engine, &vfs);
+    let lsn = on_disk[usize::try_from(id).unwrap()];
+    assert!(lsn > 0 && lsn <= added, "LSN {lsn}, added before {added}");
 }
 
 #[test]
@@ -1810,36 +1935,153 @@ fn a_checkpoint_makes_the_log_of_the_pages_it_passed_over_durable() {
     // A page that was dirty when the checkpoint began and changed after it is
     // not written: only the log has it. A relaxed commit leaves that log
     // unsynced; were it lost after the meta page names the new redo point,
-    // the page as that point left it would be lost too.
-    let vfs = MemVfs::new();
-    let options = EngineOptions {
-        sync_interval: std::time::Duration::from_secs(3600),
-        ..relaxed()
-    };
-    let engine = open_with(&vfs, options);
-    for i in 0..200 {
-        commit(&engine, &[put(1, &format!("k{i:03}"), "before")]);
-    }
-    let begun = {
-        let _w = engine.exclusive(Holder::Checkpoint);
-        engine.store.begin_checkpoint().unwrap()
-    };
-    commit(&engine, &[put(1, "k100", "after")]);
-    engine.store.wal().sync(begun.redo_lsn()).unwrap();
-    for i in 0..begun.pages() {
-        if let Some(copy) = engine.store.pager().checkpoint_copy(&begun, i) {
-            engine.store.pager().checkpoint_write(copy).unwrap();
+    // the page as that point left it would be lost too. So the power goes out
+    // after every single step with which the checkpoint finishes.
+    for steps in 0.. {
+        let vfs = MemVfs::new();
+        let options = EngineOptions {
+            sync_interval: std::time::Duration::from_secs(3600),
+            ..relaxed()
+        };
+        let engine = open_with(&vfs, options);
+        for i in 0..200 {
+            commit(&engine, &[put(1, &format!("k{i:03}"), "first")]);
+        }
+        engine.checkpoint().unwrap(); // a new page would be written all the same
+        commit(&engine, &[put(1, "k099", "before")]);
+        commit(&engine, &[put(1, "k100", "before")]);
+        let begun = {
+            let _w = engine.exclusive(Holder::Checkpoint);
+            engine.store.begin_checkpoint().unwrap()
+        };
+        let wal = engine.store.wal();
+        wal.sync(begun.redo_lsn()).unwrap(); // before the commit, or it syncs that, too
+        commit(&engine, &[put(1, "k100", "after")]);
+        let mut written = 0;
+        for i in 0..begun.pages() {
+            if let Some(copy) = engine.store.pager().checkpoint_copy(&begun, i) {
+                engine.store.pager().checkpoint_write(copy).unwrap();
+                written += 1;
+            }
+        }
+        assert!(written < begun.pages(), "{written} of {}", begun.pages());
+        assert!(wal.durable_lsn() < wal.next_lsn(), "nothing else synced it");
+        vfs.set_faults(Faults {
+            stop_after: Some(steps),
+            ..Faults::default()
+        });
+        let finished = engine.store.finish_checkpoint(&begun).is_ok();
+        drop(engine);
+        vfs.crash(Crash::LoseUnsynced);
+        vfs.set_faults(Faults::default());
+        let engine = open(&vfs, false).unwrap();
+        engine.check().unwrap();
+        for (key, value) in [("k099", "before"), ("k101", "first")] {
+            let found = get(&engine, 1, key, None);
+            assert_eq!(found.as_deref(), Some(value), "after {steps} steps");
+        }
+        // The relaxed commit itself may be lost, but not by a checkpoint.
+        let found = get(&engine, 1, "k100", None);
+        let allowed = ["after", if finished { "after" } else { "before" }];
+        assert!(allowed.contains(&found.as_deref().unwrap()), "{found:?}");
+        assert_eq!(keys(&engine, 1).len(), 200);
+        if finished {
+            assert!(steps > 3, "only {steps} steps");
+            break;
         }
     }
-    engine.store.finish_checkpoint(&begun).unwrap();
+}
+
+/// `wants_another` needs a checkpoint that holds the latch from start to end.
+/// It runs in a thread of its own at the worst moment of one that does not:
+/// that one has copied its pages, a commit changed one of them since, and the
+/// copies are not written yet. If it did not wait, it would write the changed
+/// page and delete its log, and the older copy would then replace the page.
+/// `patience`: when it would be done, if it did not wait.
+fn another_checkpoint_waits(
+    vfs: MemVfs,
+    engine: Engine,
+    patience: std::time::Duration,
+    wants_another: impl Fn(&Engine) + Sync,
+) {
+    commit(&engine, &[put(1, "changing", "before")]);
+    let waits = std::thread::scope(|s| {
+        // As `Engine::checkpoint` does it.
+        let running = lock(&engine.checkpointing);
+        let begun = {
+            let _w = engine.exclusive(Holder::Checkpoint);
+            engine.store.begin_checkpoint().unwrap()
+        };
+        engine.store.wal().sync(begun.redo_lsn()).unwrap();
+        let pager = engine.store.pager();
+        let copies: Vec<_> = (0..begun.pages())
+            .filter_map(|i| pager.checkpoint_copy(&begun, i))
+            .collect();
+        commit(&engine, &[put(1, "changing", "after")]);
+        let other = s.spawn(|| wants_another(&engine));
+        std::thread::sleep(patience);
+        let waits = !other.is_finished(); // and commits go on meanwhile
+        if waits {
+            commit(&engine, &[put(1, "meanwhile", "v")]);
+        }
+        for copy in copies {
+            pager.checkpoint_write(copy).unwrap();
+        }
+        engine.store.finish_checkpoint(&begun).unwrap();
+        drop(running);
+        other.join().unwrap();
+        waits
+    });
     drop(engine);
-    vfs.crash(Crash::LoseUnsynced);
+    vfs.crash(Crash::KeepUnsynced); // the late copies, too
     let engine = open(&vfs, false).unwrap();
+    let found = get(&engine, 1, "changing", None);
+    assert_eq!(found.as_deref(), Some("after"), "a commit was lost");
+    assert!(waits, "two checkpoints ran at once");
     engine.check().unwrap();
-    assert_eq!(get(&engine, 1, "k099", None).as_deref(), Some("before"));
-    assert_eq!(get(&engine, 1, "k101", None).as_deref(), Some("before"));
-    assert_eq!(get(&engine, 1, "k100", None).as_deref(), Some("after"));
-    assert_eq!(keys(&engine, 1).len(), 200);
+}
+
+#[test]
+fn a_compaction_waits_for_a_running_checkpoint_to_cut_the_file() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    for tree in 1..3 {
+        let ops: Vec<Op> = (0..400)
+            .map(|i| put(tree, &format!("k{i:03}"), &"v".repeat(100)))
+            .collect();
+        commit(&engine, &ops);
+    }
+    commit(&engine, &[Op::DropTree { tree: 2 }]);
+    while !engine.vacuum(10_000).unwrap().finished {}
+    engine.start_compaction();
+    let at_the_cut = || format!("{:?}", lock(&engine.compaction)).contains("Cut");
+    while !at_the_cut() {
+        assert!(!engine.compact_step(64).unwrap().finished);
+    }
+    let patience = std::time::Duration::from_millis(50);
+    another_checkpoint_waits(vfs, engine, patience, |engine| {
+        while !engine.compact_step(64).unwrap().finished {}
+    });
+}
+
+#[test]
+fn the_scrubber_waits_for_a_running_checkpoint_to_repair_a_meta_page() {
+    for id in 0..FIRST_DATA_PAGE {
+        let vfs = MemVfs::new();
+        let engine = open(&vfs, true).unwrap();
+        commit(&engine, &[put(1, "k", "v")]);
+        engine.checkpoint().unwrap();
+        let file = vfs.open(&dir().join(DATA_FILE), OpenMode::Open).unwrap();
+        file.write_all_at(&[0xFF; 64], id * 4096 + 512).unwrap();
+        // It reads a damaged page several times, with pauses.
+        let patience = std::time::Duration::from_millis(500);
+        another_checkpoint_waits(vfs, engine, patience, |engine| {
+            engine.scrub_from(id).unwrap();
+            // Unless the running checkpoint wrote that very page meanwhile.
+            let done = engine.scrub_step(1).unwrap();
+            assert!(done.damaged.is_empty(), "{done:?}");
+        });
+    }
 }
 
 #[test]

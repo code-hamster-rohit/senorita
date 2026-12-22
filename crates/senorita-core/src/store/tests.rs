@@ -5,8 +5,8 @@ use std::sync::{Arc, OnceLock};
 use super::*;
 use crate::btree::BTree;
 use crate::crypto::{Cipher, KeySource, Keys, Secret};
-use crate::pager::{FIRST_DATA_PAGE, PageType};
-use crate::vfs::{Crash, Faults, MemVfs, Vfs};
+use crate::pager::{FIRST_DATA_PAGE, PageCopy, PageType};
+use crate::vfs::{Crash, Faults, MemVfs, OpenMode, Vfs};
 
 fn dir() -> &'static Path {
     Path::new("db")
@@ -481,6 +481,131 @@ fn a_new_page_written_out_between_two_changes_is_replayed() {
     let page = store.pager().read(id).unwrap();
     assert_eq!(page::read_u64(page.bytes(), 8), id, "the id in the page");
     assert_eq!(&page.body()[..3], &[1, 2, 7]);
+}
+
+/// A store whose cache [`push_out`] can empty.
+fn with_small_cache(vfs: &MemVfs) -> Store {
+    let mut options = options();
+    options.pager.cache_pages = 8;
+    let store = Store::create(vfs_arc(vfs), dir(), options, ring()).unwrap();
+    add_page(&store); // a page of LSN 0 is always logged whole
+    store.checkpoint().unwrap();
+    store
+}
+
+fn add_page(store: &Store) -> PageId {
+    let txn = store.begin().unwrap();
+    let id = {
+        let mut page = txn.pager().allocate(PageType::Raw).unwrap();
+        page.body_mut().fill(7);
+        page.id()
+    };
+    txn.commit().unwrap();
+    id
+}
+
+fn change_page(store: &Store, id: PageId, at: usize) {
+    let txn = store.begin().unwrap();
+    txn.pager().write(id).unwrap().body_mut()[at] = 1;
+    txn.commit().unwrap();
+}
+
+/// Use other pages, each more than once, until page `id` is not cached.
+fn push_out(store: &Store, id: PageId) {
+    for _ in 0..100 {
+        let other = add_page(store);
+        change_page(store, other, 0);
+        change_page(store, other, 1);
+    }
+    assert!(!store.pager().rewrite(id).unwrap(), "it is still cached");
+}
+
+/// Every page that a checkpoint would write now.
+fn copies(store: &Store, begun: &CheckpointStart) -> Vec<PageCopy> {
+    (0..begun.pages())
+        .filter_map(|i| store.pager().checkpoint_copy(begun, i))
+        .collect()
+}
+
+#[test]
+fn a_page_written_between_a_touch_and_its_commit_is_replayed() {
+    // A commit may touch a page and change nothing, as re-encryption does,
+    // and the page gets the commit's LSN all the same. If a checkpoint writes
+    // the page in between, the disk has the version before. Had the cache let
+    // go of the newer one, the next change would be logged as a difference to
+    // the older one, and recovery, which has both commits, would refuse it.
+    let vfs = MemVfs::new();
+    let store = with_small_cache(&vfs);
+    let id = add_page(&store);
+    let begun = store.begin_checkpoint().unwrap();
+    change_page(&store, id, 1);
+    let copies = copies(&store, &begun);
+    assert_eq!(copies.len(), 1, "it is new, so it is written as it is now");
+    let txn = store.begin().unwrap();
+    drop(txn.pager().write(id).unwrap());
+    for copy in copies {
+        store.pager().checkpoint_write(copy).unwrap();
+    }
+    txn.commit().unwrap();
+    store.finish_checkpoint(&begun).unwrap();
+    push_out(&store, id);
+    change_page(&store, id, 2); // read from the disk again
+    drop(store);
+    vfs.crash(Crash::LoseUnsynced);
+    let (store, _) = reopen(&vfs);
+    let page = store.pager().read(id).unwrap();
+    assert_eq!(&page.body()[..4], &[7, 1, 1, 7]);
+}
+
+#[test]
+fn a_checkpoint_writes_a_page_whose_last_write_failed() {
+    let vfs = MemVfs::new();
+    let store = with_small_cache(&vfs);
+    let id = add_page(&store);
+    store.checkpoint().unwrap();
+    // A page of which the disk has a version is left to the log if it changes
+    // after the checkpoint began.
+    let copied = |failed: bool| {
+        let begun = store.begin_checkpoint().unwrap();
+        change_page(&store, id, 1);
+        let copies = copies(&store, &begun);
+        assert_eq!(copies.len(), usize::from(failed));
+        for copy in copies {
+            store.pager().checkpoint_write(copy).unwrap();
+        }
+        store.finish_checkpoint(&begun).unwrap();
+    };
+    change_page(&store, id, 2);
+    copied(false);
+    // But a failed write may have left half of it there.
+    let begun = store.begin_checkpoint().unwrap();
+    let copy = copies(&store, &begun).pop().unwrap();
+    vfs.set_faults(Faults {
+        fail_writes: 1,
+        ..Faults::default()
+    });
+    store.pager().checkpoint_write(copy).unwrap_err();
+    copied(true);
+    change_page(&store, id, 3);
+    copied(false);
+}
+
+#[test]
+fn a_page_that_cannot_be_repaired_stays_in_the_cache() {
+    let vfs = MemVfs::new();
+    let store = with_small_cache(&vfs);
+    let id = add_page(&store);
+    store.checkpoint().unwrap();
+    let file = vfs.open(&dir().join(DATA_FILE), OpenMode::Open).unwrap();
+    file.write_all_at(&[0xFF; 64], id * 4096 + 512).unwrap();
+    vfs.set_faults(Faults {
+        fail_writes: 1,
+        ..Faults::default()
+    });
+    store.pager().rewrite(id).unwrap_err();
+    // It did not change, but only the cache has a good copy.
+    push_out(&store, id);
+    assert_eq!(store.pager().read(id).unwrap().body()[0], 7);
 }
 
 #[test]

@@ -1,9 +1,10 @@
 //! `senorita._core`: the compiled extension module.
 //!
 //! Only thin bindings live here; the engine itself is in `senorita-core`.
-//! Rules (readme section 8.1): release the GIL during real work (and only
-//! then, see [`SMALL_READ`]), cross the boundary rarely, and never let a Rust
-//! panic reach Python.
+//! Rules (readme section 8.1): release the GIL during real work, and to wait
+//! for a lock that another thread may hold through real work (and only then,
+//! see [`SMALL_READ`]), cross the boundary rarely, and never let a Rust panic
+//! reach Python.
 
 use std::borrow::Cow;
 use std::io::ErrorKind;
@@ -605,7 +606,8 @@ impl PyEngine {
 
     /// How the cluster is encrypted, or None if it is not.
     fn encryption<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let Some(info) = self.engine()?.encryption() else {
+        let engine = self.engine()?;
+        let Some(info) = py.detach(|| engine.encryption()) else {
             return Ok(None);
         };
         let out = PyDict::new(py);
@@ -763,14 +765,16 @@ impl PyEngine {
     }
 
     /// Bytes of log that the archive does not have yet, or None without one.
-    fn archive_behind(&self) -> PyResult<Option<u64>> {
-        Ok(self.engine()?.archive_behind())
+    fn archive_behind(&self, py: Python<'_>) -> PyResult<Option<u64>> {
+        let engine = self.engine()?;
+        Ok(py.detach(|| engine.archive_behind()))
     }
 
     /// Where the log that the archive does not have yet begins (everything
     /// before is archived, the rest is kept until it is), or None without one.
-    fn archive_upto(&self) -> PyResult<Option<u64>> {
-        Ok(self.engine()?.archive_upto())
+    fn archive_upto(&self, py: Python<'_>) -> PyResult<Option<u64>> {
+        let engine = self.engine()?;
+        Ok(py.detach(|| engine.archive_upto()))
     }
 
     fn start_compaction(&self, py: Python<'_>) -> PyResult<()> {
@@ -779,8 +783,9 @@ impl PyEngine {
         Ok(())
     }
 
-    fn is_compacting(&self) -> PyResult<bool> {
-        Ok(self.engine()?.is_compacting())
+    fn is_compacting(&self, py: Python<'_>) -> PyResult<bool> {
+        let engine = self.engine()?;
+        Ok(py.detach(|| engine.is_compacting()))
     }
 
     /// Move about `budget` pages. Returns (finished, pages moved so far,
@@ -825,9 +830,9 @@ impl PyEngine {
         Ok((space.used, space.free, space.lost))
     }
 
-    fn scrub_from(&self, page: u64) -> PyResult<()> {
+    fn scrub_from(&self, py: Python<'_>, page: u64) -> PyResult<()> {
         let engine = self.engine()?;
-        engine.scrub_from(page).map_err(to_py)
+        py.detach(|| engine.scrub_from(page)).map_err(to_py)
     }
 
     /// Check up to `pages` pages on the disk. Returns (pages checked, pages
@@ -934,8 +939,9 @@ impl PyEngine {
     }
 
     /// Pages of the data file.
-    fn page_count(&self) -> PyResult<u64> {
-        Ok(self.engine()?.page_count())
+    fn page_count(&self, py: Python<'_>) -> PyResult<u64> {
+        let engine = self.engine()?;
+        Ok(py.detach(|| engine.page_count()))
     }
 
     /// Make everything durable, checkpoint and release the cluster lock.

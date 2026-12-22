@@ -338,7 +338,15 @@ struct DirEntry {
 /// How long one of several reads in a row lets waiting commits go first.
 const PATIENCE: Duration = Duration::from_millis(2);
 
-/// The most pages one slice of a checkpoint writes, holding the latch shared
+/// The turn to checkpoint, behind [`Engine::checkpointing`]. What runs a
+/// checkpoint asks for it, so none can start while another one runs. A
+/// checkpoint writes copies of pages after it let the latch go; they would
+/// replace newer versions that a second one wrote meanwhile, and whose log it
+/// deleted.
+#[derive(Debug)]
+struct Turn;
+
+/// The most pages one slice of a checkpoint copies, holding the latch shared
 /// (M7 design, step 1): commits wait for a slice at most.
 const CHECKPOINT_SLICE_PAGES: usize = 32;
 /// A slice stops before its next page once it has worked this long.
@@ -379,15 +387,18 @@ pub struct Engine {
     /// The keys of an encrypted cluster, and what the store uses of them.
     keys: Mutex<Option<Keys>>,
     ring: Arc<KeyRing>,
+    /// Data keys that were forgotten while a backup ran: it may have copied
+    /// what they protect.
+    keys_for_copies: Mutex<Option<Keys>>,
     /// Where re-encrypting after a change of the data key goes on.
     reencrypt_at: Mutex<keys::Phase>,
     compaction: Mutex<Option<compact::Compaction>>,
     scrubber: Mutex<Option<scrub::Scrubber>>,
     archive: Mutex<Option<Archive>>,
     checkpoints: Mutex<Checkpoints>,
-    /// Held through a checkpoint, so that one runs at a time. Never waited
+    /// Held through every checkpoint, so that one runs at a time. Never waited
     /// for while the latch is held: a checkpoint takes the latch inside it.
-    checkpointing: Mutex<()>,
+    checkpointing: Mutex<Turn>,
     damage: Mutex<Option<String>>,
     _lock: Box<dyn VfsLock>,
 }
@@ -607,6 +618,7 @@ impl Engine {
             dir: dir.to_path_buf(),
             keys: Mutex::new(keys),
             ring,
+            keys_for_copies: Mutex::new(None),
             reencrypt_at: Mutex::new(keys::Phase::START),
             compaction: Mutex::new(compaction),
             scrubber: Mutex::new(None),
@@ -619,7 +631,7 @@ impl Engine {
                 took: Duration::ZERO,
                 retry_at: 0,
             }),
-            checkpointing: Mutex::new(()),
+            checkpointing: Mutex::new(Turn),
             damage: Mutex::new(None),
             _lock: lock,
         })
@@ -1169,10 +1181,10 @@ impl Engine {
         if !self.checkpoint_due(1) {
             return Ok(false);
         }
-        let Some(_one) = try_lock(&self.checkpointing) else {
+        let Some(mut turn) = try_lock(&self.checkpointing) else {
             return Ok(false); // one is running
         };
-        self.checkpoint_unlatched().map(|()| true)
+        self.checkpoint_unlatched(&mut turn).map(|()| true)
     }
 
     /// After a commit or a slice of vacuum: checkpoint if nobody did, and the
@@ -1183,17 +1195,18 @@ impl Engine {
     /// not change that, so it only shows in [`Engine::checkpoints`].
     fn checkpoint_backstop(&self) {
         if self.checkpoint_due(2)
-            && let Some(_one) = try_lock(&self.checkpointing)
+            && let Some(mut turn) = try_lock(&self.checkpointing)
         {
-            let _ = self.checkpoint_unlatched();
+            let _ = self.checkpoint_unlatched(&mut turn);
         }
     }
 
     /// Checkpoint, for a caller that holds the latch: the whole checkpoint
     /// happens under it. For those that must shorten the file, write both
     /// meta pages or start a new log; every other checkpoint is
-    /// [`Engine::checkpoint_unlatched`].
-    fn run_checkpoint(&self) -> Result<()> {
+    /// [`Engine::checkpoint_unlatched`]. The caller took its turn before the
+    /// latch.
+    fn run_checkpoint(&self, _turn: &mut Turn) -> Result<()> {
         let start = Instant::now();
         let result = self.store.checkpoint();
         self.count_checkpoint(start, &result);
@@ -1222,10 +1235,10 @@ impl Engine {
     }
 
     /// A checkpoint that holds the latch alone only to begin (M7 design, step
-    /// 1). It writes its pages in slices under the shared latch, so reads go
-    /// on and commits wait for a slice at most, and syncs without the latch.
-    /// The caller holds `checkpointing`.
-    fn checkpoint_unlatched(&self) -> Result<()> {
+    /// 1). It copies its pages in slices under the shared latch, so reads go
+    /// on and commits wait for a slice at most, and writes and syncs without
+    /// the latch.
+    fn checkpoint_unlatched(&self, _turn: &mut Turn) -> Result<()> {
         let start = Instant::now();
         let result = self.checkpoint_steps();
         self.count_checkpoint(start, &result);
@@ -1237,7 +1250,8 @@ impl Engine {
             let _w = self.exclusive(Holder::Checkpoint);
             self.store.begin_checkpoint()?
         };
-        // Then no page write waits for a sync of the log.
+        // Then no page write waits for a sync of the log, except that of a new
+        // page that changes from now on.
         self.store.wal().sync(begun.redo_lsn())?;
         let pager = self.store.pager();
         let mut next = 0;
@@ -1272,16 +1286,16 @@ impl Engine {
     /// file, and the log before it goes. Reads and commits go on meanwhile
     /// ([`Engine::checkpoint_unlatched`]).
     pub fn checkpoint(&self) -> Result<()> {
-        let _one = lock(&self.checkpointing);
-        self.checkpoint_unlatched()
+        let mut turn = lock(&self.checkpointing);
+        self.checkpoint_unlatched(&mut turn)
     }
 
     /// A checkpoint under the latch, start to end, which also starts a new
     /// log segment: re-encryption needs that.
     fn checkpoint_latched(&self) -> Result<()> {
-        let _one = lock(&self.checkpointing);
+        let mut turn = lock(&self.checkpointing);
         let _w = self.exclusive(Holder::Checkpoint);
-        self.run_checkpoint()
+        self.run_checkpoint(&mut turn)
     }
 
     /// Checkpoint if the last one is at least `age` ago and something was

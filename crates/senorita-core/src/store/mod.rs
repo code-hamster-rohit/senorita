@@ -235,7 +235,7 @@ impl Store {
         let lsn = self.wal.next_lsn();
         self.pager.set_checkpoint_lsn(lsn);
         self.pager.flush()?;
-        if self.copies.load(Ordering::Acquire) == 0 {
+        if !self.is_copied() {
             self.pager.trim()?;
         }
         self.wal.remove_segments_before(lsn)
@@ -244,9 +244,11 @@ impl Store {
     /// Begin a checkpoint at the end of the log ([`Pager::begin_checkpoint`]).
     /// The caller holds the engine's latch alone. Then: make the log durable
     /// up to [`CheckpointStart::redo_lsn`], write the pages
-    /// ([`Pager::checkpoint_page`]), and [`Store::finish_checkpoint`]. Unlike
-    /// [`Store::checkpoint`], none of it needs the writer mutex, so commits go
-    /// on meanwhile (M7 design, step 1).
+    /// ([`Pager::checkpoint_copy`], [`Pager::checkpoint_write`]), and
+    /// [`Store::finish_checkpoint`]. Unlike [`Store::checkpoint`], none of it
+    /// needs the writer mutex, so commits go on meanwhile (M7 design, step 1).
+    /// But no other checkpoint may run from here to the end: it would write
+    /// newer versions of the pages, and the copies would then replace them.
     pub fn begin_checkpoint(&self) -> Result<CheckpointStart> {
         self.pager.begin_checkpoint(self.wal.next_lsn())
     }
@@ -255,15 +257,21 @@ impl Store {
     /// recovery no longer needs.
     ///
     /// A page that was dirty when the checkpoint began and changed after it
-    /// was not written: only the log has it, whole from its first change
-    /// after the redo point on. So the log is made durable to its end before
-    /// the meta page names that point. Otherwise a crash could lose that
-    /// change, and with it the page as the redo point left it.
+    /// was not written, unless it is new: only the log has it, whole from its
+    /// first change after the redo point on. So the log is made durable to its
+    /// end before the meta page names that point. Otherwise a crash could lose
+    /// that change, and with it the page as the redo point left it.
     pub fn finish_checkpoint(&self, start: &CheckpointStart) -> Result<()> {
         self.wal.sync(self.wal.next_lsn())?;
         let _saving = lock_unpoisoned(&self.saving);
         self.pager.save_checkpoint(start)?;
         self.wal.remove_segments_ending_before(start.redo_lsn())
+    }
+
+    /// Whether a copy is being made ([`Store::start_copy`]).
+    #[must_use]
+    pub fn is_copied(&self) -> bool {
+        self.copies.load(Ordering::Acquire) > 0
     }
 
     /// Start to copy the store while it is in use. The pages that the last
