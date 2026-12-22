@@ -3,4 +3,4 @@
 
 use libfuzzer_sys::fuzz_target;
 
-fuzz_target!(|data: &[u8]| senorita_fuzz::extension::fields(data));
+fuzz_target!(init: senorita_fuzz::init(), |data: &[u8]| senorita_fuzz::extension::fields(data));

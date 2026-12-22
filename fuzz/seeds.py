@@ -113,6 +113,8 @@ def seeds() -> dict[str, list[bytes]]:
         ],
         "backup": [
             bytes([1]) + u32(100) + bytes([0xFF]),
+            # The id of the third page, far past the end of the data (finding 7).
+            bytes([1]) + u32(16 + 2 * (8 + PAGE) + 5) + bytes([1]),
             bytes([0]) + (FIXTURES / "backups" / "plain-incremental" / "pages.sdb").read_bytes(),
         ],
         "archive": [bytes([0, 1]) + u32(40) + bytes([7]), bytes([1, 0]) + archived[0].read_bytes()],
@@ -126,7 +128,11 @@ def seeds() -> dict[str, list[bytes]]:
         "matcher": [
             # ("eq", ["name"], key, False, None) on each record.
             bytes([3, 0]) + piece(b"name") + piece(_keys.encode_key("x")) + bytes([0, 0]) + record
-            for record in encoded[:8]
+            # The last one says that its dict has four billion entries.
+            for record in [
+                *encoded[:8],
+                b"\x01\x09" + u32(1) + u32(4) + b"name" + b"\x09" + u32(2**32 - 1),
+            ]
         ],
         "keys": encoded,
     }

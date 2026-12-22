@@ -17,7 +17,7 @@ import senorita
 from senorita import F, _core, trusted
 from senorita._codec import decode_record, encode_record
 from senorita._query import compile_filter, compile_query
-from senorita.errors import SenoritaError
+from senorita.errors import CorruptionError, SenoritaError
 
 NAMES = ["a", "b", "c"]  # few names, so that filters meet the fields
 scalars = st.one_of(
@@ -174,6 +174,17 @@ def test_a_name_given_twice_counts_as_the_decoder_keeps_it() -> None:
     assert decode_record(nested) == {"d": {"a": 2}}
     assert verdict({"d.a": 2}, nested) is True
     assert verdict({"d": {"a": 2}}, nested) is True  # its key too
+
+
+def test_a_false_number_of_entries_gets_no_answer() -> None:
+    """A value is checked before its key is made, with room for as many
+    entries as it says: there is no room for four billion, and an allocation
+    that fails ends the process."""
+    entry = struct.pack("<I", 1) + b"d" + b"\x09" + struct.pack("<I", 2**32 - 1)
+    raw = b"\x01\x09" + struct.pack("<I", 1) + entry
+    with pytest.raises(CorruptionError):
+        decode_record(raw)
+    assert verdict({"d": {"a": 2}}, raw) is None
 
 
 @given(st.lists(records, max_size=30), st.lists(filters(), min_size=1, max_size=4))

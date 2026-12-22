@@ -312,6 +312,12 @@ fn a_damaged_or_newer_pages_file_is_refused() {
         ("a page twice", with_id(entries - 1, id_of(entries - 2))),
         // Its offset does not fit in 64 bits.
         ("far away", with_id(entries - 1, u64::MAX / 2)),
+        // It does, but no disk is that large (M7 design, step 6).
+        ("past every disk", with_id(entries - 1, 1 << 40)),
+        (
+            "a page left out",
+            with_id(entries - 1, full.page_count.max(next.page_count) + 1),
+        ),
         ("cut short", good[..id_at(1) + 100].to_vec()),
         ("no meta pages", good[..PAGES_HEADER].to_vec()),
     ];

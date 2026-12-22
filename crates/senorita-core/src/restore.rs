@@ -96,7 +96,11 @@ fn apply_pages(vfs: &dyn Vfs, from: &Path, data: &dyn VfsFile) -> Result<()> {
     let mut entry = vec![0; 8 + page_size];
     let mut at = PAGES_HEADER as u64;
     // The two meta pages come first, then the data pages in ascending order.
+    // Those past the end of the data so far follow one another: a page left
+    // out there would be in no backup, and an id must not make the file as
+    // long as it says (M7 design, step 6).
     let mut previous: Option<PageId> = None;
+    let mut pages = data.size()? / page_size as u64;
     while at < size {
         file.read_exact_at(&mut entry, at)
             .map_err(|_| damaged("its last page is cut short"))?;
@@ -106,11 +110,11 @@ fn apply_pages(vfs: &dyn Vfs, from: &Path, data: &dyn VfsFile) -> Result<()> {
             None => id == 0,
             Some(last) => id == last + 1 || (last >= 1 && id > last),
         };
-        let offset = id
-            .checked_mul(page_size as u64)
-            .filter(|_| in_order)
-            .ok_or_else(|| damaged(&format!("page {id} is out of place")))?;
-        data.write_all_at(page, offset)?;
+        if !in_order || id > pages {
+            return Err(damaged(&format!("page {id} is out of place")));
+        }
+        data.write_all_at(page, id * page_size as u64)?;
+        pages = pages.max(id + 1);
         previous = Some(id);
         at += entry.len() as u64;
     }

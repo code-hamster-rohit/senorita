@@ -366,6 +366,8 @@ impl Fields {
     /// `decode_record` would leave the record to the Python codec. The fields
     /// left out are checked as the decoder checks them, without making them,
     /// so a damaged record is still left to Python, which raises the error.
+    /// So is a record with a decimal there that `str(Decimal)` writes in
+    /// another way: Python reads more spellings than the check vouches for.
     fn decode<'py>(&self, py: Python<'py>, data: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
         let data = data.cast_exact::<PyBytes>().ok()?.as_bytes();
         if data.first() != Some(&FORMAT_VERSION) {

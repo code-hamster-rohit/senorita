@@ -144,6 +144,28 @@ fn large_values_use_overflow_chains_and_are_freed() {
     assert_eq!(tree.check().unwrap().overflow_pages, 0);
 }
 
+/// Found by fuzzing (M7 design, step 6): 4 GiB were allocated because a leaf
+/// said so, and an allocation that fails ends the process.
+#[test]
+fn a_wrong_length_of_a_chain_is_damage() {
+    let (_vfs, tree) = new_tree(16);
+    let big = vec![7; 50_000];
+    let first = overflow::write_chain(&tree.pager, tree.root(), &big).unwrap();
+    let read = |len: u32| overflow::read_chain(&tree.pager, first, len);
+    assert_eq!(read(50_000).unwrap(), big);
+    for (len, why) in [
+        (u32::MAX, "its chain holds 4294967295 bytes"),
+        (50_001, "holds 50000 bytes"),
+        (49_999, "more than the 49999 bytes"),
+        (0, "more than the 0 bytes"),
+    ] {
+        match read(len) {
+            Err(Error::Corruption(said)) => assert!(said.contains(why), "{len}: {said}"),
+            other => panic!("{len}: {:?}", other.map(|data| data.len())),
+        }
+    }
+}
+
 #[test]
 fn key_size_limit() {
     let (_vfs, tree) = new_tree(16);

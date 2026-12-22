@@ -331,8 +331,11 @@ pub fn delta(data: &[u8]) {
         named
     };
     if check("patch", pager.patch_page(id, base, &runs, 2)).is_some() {
-        let read = pager.read(id).expect("a page that replay accepted");
-        assert_eq!(read.page_type(), PageType::Raw, "a delta changed the type");
+        // Of any type that there is: a page that was free can become a node.
+        let _ = pager
+            .read(id)
+            .expect("a page that replay accepted")
+            .page_type();
     }
 }
 
@@ -434,13 +437,13 @@ fn backups() -> &'static Backups {
     })
 }
 
-/// `data` changes the file `path` of a copy of the backups' files: replaces
-/// it (first byte even), or changes some of its bytes, each given by its
-/// offset and its new value (odd).
-fn changed(path: &Path, data: &[u8]) -> MemVfs {
+/// `data` changes the file `path` of a copy of the backups' folders `dirs`:
+/// replaces it (first byte even), or changes some of its bytes, each given by
+/// its offset and its new value (odd).
+fn changed(dirs: [&str; 2], path: &Path, data: &[u8]) -> MemVfs {
     let template = backups();
     let vfs = MemVfs::new();
-    for dir in ["full", "incremental", "archive"] {
+    for dir in dirs {
         copy_tree(&template.files, &vfs, Path::new(dir));
     }
     let mut input = Input::new(data);
@@ -461,7 +464,11 @@ fn changed(path: &Path, data: &[u8]) -> MemVfs {
 /// its full backup.
 pub fn backup(data: &[u8]) {
     let template = backups();
-    let vfs = changed(Path::new("incremental/pages.sdb"), data);
+    let vfs = changed(
+        ["full", "incremental"],
+        Path::new("incremental/pages.sdb"),
+        data,
+    );
     let chain = [PathBuf::from("full"), PathBuf::from("incremental")];
     let plan = Plan {
         backups: &chain,
@@ -496,6 +503,7 @@ pub fn archive(data: &[u8]) {
         return;
     };
     let vfs = changed(
+        ["full", "archive"],
         &template.archive.join(name),
         data.get(1..).unwrap_or_default(),
     );

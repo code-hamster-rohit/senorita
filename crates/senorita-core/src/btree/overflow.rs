@@ -65,15 +65,34 @@ fn walk(
 
 /// Read a whole value; `len` is the length recorded in the leaf.
 pub(crate) fn read_chain(pager: &Pager, first: PageId, len: u32) -> Result<Vec<u8>> {
-    let mut data = Vec::with_capacity(len as usize);
+    let len = len as usize;
+    // The leaf may be damaged, and an allocation that fails ends the whole
+    // process: ask for no more than the file can hold, and be told if there
+    // is not that much (M7 design, step 6).
+    let most = pager
+        .page_count()
+        .saturating_mul((pager.body_size() - OVERFLOW_HEADER) as u64);
+    let mut data = Vec::new();
+    if len as u64 > most || data.try_reserve_exact(len).is_err() {
+        return Err(corrupt(
+            first,
+            &format!("the leaf says that its chain holds {len} bytes"),
+        ));
+    }
     walk(pager, first, |_, chunk| {
+        if chunk.len() > len - data.len() {
+            return Err(corrupt(
+                first,
+                &format!("the chain holds more than the {len} bytes that the leaf says"),
+            ));
+        }
         data.extend_from_slice(chunk);
         Ok(())
     })?;
-    if data.len() != len as usize {
+    if data.len() != len {
         return Err(corrupt(
             first,
-            &format!("chain holds {} bytes, the leaf says {len}", data.len()),
+            &format!("the chain holds {} bytes, the leaf says {len}", data.len()),
         ));
     }
     Ok(data)

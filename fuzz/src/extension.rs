@@ -24,6 +24,9 @@ const MAX_SIZE: usize = 16 * 1024 * 1024;
 const MAX_DEPTH: usize = 100;
 /// The package, as the checkout has it.
 const PYTHON_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../python");
+/// Names a copy of it to use instead: a long run (`run.py`) must not change
+/// with the checkout.
+const PYTHON_DIR_VARIABLE: &str = "SENORITA_FUZZ_PYTHON";
 
 /// Two values are the same record: of the same types, dicts with the same
 /// fields in the same order, floats with the same bits (NaN included), and
@@ -58,13 +61,14 @@ struct Python3 {
 fn python(py: Python<'_>) -> &'static Python3 {
     static PYTHON: OnceLock<Python3> = OnceLock::new();
     PYTHON.get_or_init(|| {
+        let dir = std::env::var(PYTHON_DIR_VARIABLE).unwrap_or_else(|_| PYTHON_DIR.to_owned());
         let sys = py.import("sys").expect("sys");
         sys.getattr("path")
-            .and_then(|path| path.call_method1("insert", (0, PYTHON_DIR)))
+            .and_then(|path| path.call_method1("insert", (0, &dir)))
             .expect("sys.path");
         let codec = py.import("senorita._codec").unwrap_or_else(|e| {
             panic!(
-                "the targets need senorita and its built extension in {PYTHON_DIR}: \
+                "the targets need senorita and its built extension in {dir}: \
                  run `pip install -e .` in the checkout ({e})"
             )
         });
@@ -143,9 +147,9 @@ pub fn record(data: &[u8]) {
 }
 
 /// Target 13: the field decoder. What it keeps of a record is what the
-/// decoder makes of those fields, and it leaves a record to Python exactly
-/// when the decoder does. The input: whether the names are those to keep or
-/// to leave out, the names, then the record.
+/// decoder makes of those fields; it leaves a record to Python when the
+/// decoder does, and no other that the encoder writes. The input: whether the
+/// names are those to keep or to leave out, the names, then the record.
 pub fn fields(data: &[u8]) {
     let mut input = Input::new(data);
     let keep = input.flag();
@@ -179,8 +183,14 @@ pub fn fields(data: &[u8]) {
                     "the field decoder and the decoder disagree"
                 );
             }
-            (true, Some(_)) => {
-                panic!("the field decoder leaves to Python a record that the decoder decodes")
+            (true, Some(whole)) => {
+                // In a field that is left out, a decimal is taken only as
+                // `str` writes it, and the encoder writes no other.
+                let again = encode_record(py, &whole, MAX_SIZE, MAX_DEPTH, false);
+                assert!(
+                    again.is_none_or(|again| again.as_bytes() != record),
+                    "the field decoder leaves to Python a record that the encoder writes"
+                );
             }
             (false, None) => {
                 panic!("the field decoder decodes a record that the decoder leaves to Python")

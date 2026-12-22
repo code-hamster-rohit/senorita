@@ -11,11 +11,14 @@
 //! reaches through its public entry points, with files on the in-memory file
 //! system. [`extension`] holds those of the extension's byte-level code: its
 //! three files are compiled into this crate as they are, below, and run in an
-//! interpreter that the targets start.
+//! interpreter that the targets start. [`init`] runs once before all of them.
 
 pub mod engine;
 pub mod extension;
 mod input;
+mod windows;
+
+pub use windows::init;
 
 // The extension's record codec, keys and matcher (`crates/senorita-python`),
 // as its build compiles them: they name each other as `crate::codec` and so
