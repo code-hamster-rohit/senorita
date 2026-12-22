@@ -697,6 +697,26 @@ fn recovery_refuses_a_page_image_of_an_unknown_type() {
     );
 }
 
+/// Finding 12 of the fuzzing (M7, step 6). The size in bytes overflowed, and in
+/// a build without checks the file would have been cut short.
+#[test]
+fn recovery_refuses_a_commit_that_counts_more_pages_than_a_file_can_have() {
+    let vfs = MemVfs::new();
+    let store = with_tree(&vfs);
+    let mut payload = vec![COMMIT_FORMAT];
+    for value in [MAX_PAGES + 1, 0, 0].into_iter().chain([0; ROOT_SLOTS]) {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    store.wal().commit(KIND_COMMIT, &payload).unwrap();
+    drop(store);
+    let err = Store::open(vfs_arc(&vfs), dir(), options(), ring()).unwrap_err();
+    assert!(
+        matches!(&err, Error::Corruption(m) if m.contains("more than a file can have")),
+        "{err:?}"
+    );
+}
+
 #[test]
 fn records_of_the_first_format_are_still_read() {
     let image: Vec<u8> = (0..4096u32).map(|i| (i % 7) as u8).collect();

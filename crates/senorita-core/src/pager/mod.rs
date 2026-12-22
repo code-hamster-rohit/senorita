@@ -54,6 +54,9 @@ const MAGIC: &[u8; 8] = b"SENORITA";
 pub const ROOT_SLOTS: usize = 8;
 /// The first page id that holds data; 0 and 1 are the meta pages.
 pub const FIRST_DATA_PAGE: PageId = 2;
+/// More pages than a file can have, because a position in one is below 2^63.
+/// A larger count is false, however good its checksum.
+pub const MAX_PAGES: u64 = (1 << 63) / MAX_PAGE_SIZE as u64;
 /// Root slot that says (1) that free pages exist which the free list does not
 /// have: a compaction took the list apart ([`Pager::unlist_free_pages`]).
 pub const SPACE_SLOT: usize = 3;
@@ -235,13 +238,17 @@ impl Meta {
         {
             return None;
         }
+        let page_count = page::read_u64(body, M_PAGE_COUNT);
+        if page_count > MAX_PAGES {
+            return None;
+        }
         let mut roots = [0; ROOT_SLOTS];
         for (i, root) in roots.iter_mut().enumerate() {
             *root = page::read_u64(body, M_ROOTS + i * 8);
         }
         Some(Self {
             counter: page::read_u64(body, M_COUNTER),
-            page_count: page::read_u64(body, M_PAGE_COUNT),
+            page_count,
             free_head: page::read_u64(body, M_FREE_HEAD),
             free_count: page::read_u64(body, M_FREE_COUNT),
             checkpoint_lsn: page::read_u64(body, M_CHECKPOINT),

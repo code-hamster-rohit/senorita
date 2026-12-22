@@ -293,6 +293,22 @@ fn newest_meta_page_wins_and_a_corrupt_one_falls_back() {
     );
 }
 
+/// Finding 12 of the fuzzing (M7, step 6). The size in bytes overflowed.
+#[test]
+fn a_meta_page_that_counts_more_pages_than_a_file_can_have_is_not_used() {
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(8)).unwrap();
+    fill(&pager, 1);
+    pager.flush().unwrap(); // slot 0
+    fill(&pager, 1);
+    lock(&pager.meta).page_count = MAX_PAGES + 1;
+    pager.flush().unwrap(); // slot 1
+    drop(pager);
+    let pager = Pager::open(&vfs, db(), opts(8)).unwrap();
+    assert_eq!(pager.page_count(), 3, "fell back to the previous meta page");
+    pager.trim().unwrap();
+}
+
 #[test]
 fn flushed_state_survives_crashes_and_unflushed_state_never_half_appears() {
     for seed in 0..50 {

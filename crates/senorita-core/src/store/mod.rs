@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::crypto::KeyRing;
 use crate::error::{Error, Result};
 use crate::pager::{
-    CheckpointStart, Lsn, MetaState, PageId, Pager, PagerOptions, ROOT_SLOTS, Saved, delta, page,
+    CheckpointStart, Lsn, MAX_PAGES, MetaState, PageId, Pager, PagerOptions, ROOT_SLOTS, Saved,
+    delta, page,
 };
 use crate::vfs::Vfs;
 use crate::wal::{
@@ -549,6 +550,12 @@ fn split_commit(record: &Record) -> Result<(MetaState, Vec<(PageId, PageChange)>
         )));
     }
     let page_count = r.u64()?;
+    if page_count > MAX_PAGES {
+        return Err(Error::Corruption(format!(
+            "the WAL commit record at LSN {} counts {page_count} pages, more than a file can have",
+            record.lsn
+        )));
+    }
     let free_head = r.u64()?;
     let free_count = r.u64()?;
     let mut roots = [0; ROOT_SLOTS];
