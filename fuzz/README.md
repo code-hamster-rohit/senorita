@@ -2,7 +2,7 @@
 
 The fuzz targets of every parser of bytes that Senorita did not just write itself: files from the disk, files given to restore and salvage, and the extension's record codec and matcher. What each one checks, and why, is in the [M7 design](../docs/design/m7-v1.md), step 6. The Python side (extended JSON, NDJSON, queries, names, settings, `$regex`, backup manifests) is fuzzed with Hypothesis in `tests/test_fuzz.py`.
 
-This folder is a Cargo workspace of its own, built with stable Rust and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer). It runs on Windows, like the engine: cargo-fuzz links libFuzzer for MSVC targets, and without a sanitizer it needs no nightly compiler.
+This folder is a Cargo workspace of its own, built with stable Rust and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer). It runs on Windows, like the engine: cargo-fuzz links libFuzzer for MSVC targets, and without a sanitizer (`-s none`) it needs no nightly compiler. `src/windows.rs` supplies what a sanitizer's runtime would: the ends of the coverage sections, and failures that libFuzzer can see. Every target must call `senorita_fuzz::init()`, because without it a panic does not leave its input.
 
 ## Setting up
 
@@ -38,17 +38,32 @@ Each harness in `src/engine.rs` and `src/extension.rs` says what it reads and wh
 
 ## Running
 
+### Every target, for a long time
+
+```powershell
+python fuzz/run.py                      # Ctrl+C stops it, and the same command goes on
+python fuzz/run.py --status             # how far it is, from another terminal
+python fuzz/run.py --again store node   # after a fix: build, and these start over
+python fuzz/run.py --collect            # at the end: new inputs into fuzz/corpus
+```
+
+It builds the targets, replays the corpora, and runs the targets in turns, four at a time, until each has had 8 hours of processor time and then an hour of it without new coverage (`--hours`, `--quiet`, `--jobs`). It keeps everything in `%LOCALAPPDATA%\senorita-fuzz`, outside the checkout: the corpora as they grow, the logs, and the inputs of the findings in `artifacts\<target>\`. The targets run as copies, so work in the checkout does not disturb them.
+
+### One target
+
 From the checkout's root:
 
 ```powershell
 cargo fuzz build -s none --fuzz-dir fuzz
-cargo fuzz run -s none --fuzz-dir fuzz record fuzz/corpus/record -- -max_len=65536 -timeout=10 -rss_limit_mb=2048
+cargo fuzz run -s none --fuzz-dir fuzz record fuzz/corpus/record -- -timeout=10 -rss_limit_mb=1024
 ```
 
-To replay a corpus without fuzzing, as CI does on every push: `cargo fuzz run -s none --fuzz-dir fuzz <target> fuzz/corpus/<target> -- -runs=0`.
+This adds what it finds to `fuzz/corpus/record`, and leaves the inputs of findings in `fuzz/artifacts/record/`. To replay a corpus without fuzzing, as CI does on every push: `cargo fuzz run -s none --fuzz-dir fuzz <target> fuzz/corpus/<target> -- -runs=0`.
 
-A finding leaves its input in `fuzz/artifacts/<target>/`. It gets a fix and a regression test in the code it found, and its input joins the target's corpus, so that CI keeps replaying it.
+### A finding
+
+It gets a fix and a regression test in the code it found, and its input joins the target's corpus, so that CI keeps replaying it. Then the target runs again (`--again`).
 
 ## The corpora
 
-`fuzz/corpus/<target>/` holds each target's inputs, named by the SHA-1 of their contents. `python fuzz/seeds.py` writes the seeds, made from the 1.0.0 compatibility fixtures and from records that `senorita` encodes. After a run, `cargo fuzz cmin -s none --fuzz-dir fuzz <target> fuzz/corpus/<target>` keeps only the inputs that cover something the others do not, and what is left is committed.
+`fuzz/corpus/<target>/` holds each target's inputs, named by the SHA-1 of their contents. `python fuzz/seeds.py` writes the seeds, made from the 1.0.0 compatibility fixtures and from records that `senorita` encodes. After a run, `python fuzz/run.py --collect` adds the inputs that cover something that the committed ones do not. It never removes any: the seeds and the inputs of old findings stay.
