@@ -222,7 +222,7 @@ impl PyEngine {
 /// over can starve other threads: each release wakes a thread waiting for the
 /// GIL, which restarts that thread's switch-interval timer, and if the
 /// releasing thread takes the GIL back before the woken one runs, the waiter
-/// never asks for a switch. (That stalled M3 step 3's CI on Linux for over an
+/// never asks for a switch. (That stalled a CI run of M3 step 3 for over an
 /// hour.) Holding the GIL leaves the switching to the interpreter, as for any
 /// Python code. Bigger reads, and every read that would wait for a commit,
 /// vacuum or checkpoint, still release it.

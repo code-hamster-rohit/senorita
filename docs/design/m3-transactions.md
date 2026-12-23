@@ -261,7 +261,7 @@ cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jitt
 - **Confinement**: a transaction records the thread inside an operation; a second thread entering at the same time gets `InvalidOperation`. Sequential use from different threads is allowed, which is what the async API's thread pool needs.
 - **`max_write_set`** counts every staged write, rewrites of a key included: a bound on memory, not the exact set size.
 - **`max_txn_duration`** moves to step 4, with snapshot lifetimes.
-- **Small reads keep the GIL** (fixed during step 4). The bindings released the GIL for every read, even a point read of a few microseconds. Each release wakes a thread waiting for the GIL, restarting its switch-interval timer, and the releasing thread took the GIL back before the woken one ran, so a thread looping over small reads could keep the GIL indefinitely. That hung step 3's CI on Linux in `test_concurrent_transfers_keep_every_snapshot_consistent`. Now reads of at most 256 entries run with the GIL held when the structure latch is free (`Engine::try_reader`); bigger reads, and reads that would wait, still release it. Small reads also got about twice as fast.
+- **Small reads keep the GIL** (fixed during step 4). The bindings released the GIL for every read, even a point read of a few microseconds. Each release wakes a thread waiting for the GIL, restarting its switch-interval timer, and the releasing thread took the GIL back before the woken one ran, so a thread looping over small reads could keep the GIL indefinitely. That hung step 3's CI in `test_concurrent_transfers_keep_every_snapshot_consistent`. Now reads of at most 256 entries run with the GIL held when the structure latch is free (`Engine::try_reader`); bigger reads, and reads that would wait, still release it. Small reads also got about twice as fast.
 
 ### 7.3 Cursors and snapshot lifetime
 
@@ -347,7 +347,7 @@ cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jitt
 
 ## 9. Step plan
 
-Each step ends green (tests, lint, clippy, Python 3.15 on Windows), with a check-in before the next. Linux and macOS were dropped during step 4 (readme, Supported platforms).
+Each step ends green (tests, lint, clippy, Python 3.15 on Windows), with a check-in before the next.
 
 1. **Rust MVCC:** versioned keys, snapshot registry, reads at `ts`, `commit(ops, read_ts)` with validation, `last_ts` in root slot 1, format version 2, vacuum. The engine stays single-writer and `fsync`s inside the lock for now.
 2. **Storage interface v2 and the memory engine,** with both engines passing a shared engine-level test suite. Python callers move off `writer_view` and `apply`.

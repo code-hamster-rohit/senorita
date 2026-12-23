@@ -1,7 +1,7 @@
 """Validation of database and collection names.
 
 Database names become file names in M1 (``db/<name>.sdb``), so they are kept
-portable: ASCII letters, digits, ``_`` and ``-``, and never a reserved Windows
+simple: ASCII letters, digits, ``_`` and ``-``, and never a reserved Windows
 device name such as ``CON`` or ``LPT1``.
 """
 

@@ -12,4 +12,3 @@ dist/
 htmlcov/
 target/
 *.pyd
-*.so

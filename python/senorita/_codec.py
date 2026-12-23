@@ -61,7 +61,7 @@ _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
 
 
 def to_utc_micros(value: _dt.datetime, naive: NaivePolicy) -> int:
-    """Microseconds since the Unix epoch, in UTC."""
+    """Microseconds since 1970-01-01, in UTC."""
     if value.tzinfo is None or value.utcoffset() is None:
         if naive == "reject":
             raise ValidationError(

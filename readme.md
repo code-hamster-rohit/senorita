@@ -33,7 +33,7 @@ It needs Windows and Python 3.15 or later. Those who know pymongo will find [mos
 ## What it is not for
 
 - **Several processes or machines.** One process has a cluster open, and a second one gets an error. A web application runs with one worker process, whose threads and tasks share the cluster.
-- **Other systems than Windows,** and folders on a network drive or in OneDrive, Dropbox and the like.
+- **Shared or synced folders:** a network drive, OneDrive, Dropbox and the like. The data belongs on a disk of the computer.
 - **Large analyses.** It is made for many small reads and writes. Export the data for reports over all of it.
 - **SQL.**
 

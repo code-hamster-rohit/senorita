@@ -1,7 +1,7 @@
 //! Checksums for pages and WAL records.
 //!
-//! CRC32C (Castagnoli), the checksum used by iSCSI, ext4, Btrfs and many
-//! databases. It detects torn writes and bit rot (plan section 8.4).
+//! CRC32C (Castagnoli), the checksum used by iSCSI, LevelDB, WiredTiger
+//! and many other databases. It detects torn writes and bit rot (plan section 8.4).
 //!
 //! x86-64 processors have an instruction for it (SSE4.2), about six times as
 //! fast as the portable table-driven implementation ("slicing-by-8"), and so

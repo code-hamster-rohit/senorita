@@ -82,7 +82,7 @@ Server mode (M8+) has a list of its own:
 These are the main recommendations behind the rest of this document. Each is explained in [Implementation guide](#8-implementation-guide).
 
 1. **Python on top, Rust underneath.** Pure Python cannot be the fastest database: byte-level work, page management and encryption are 10 to 100 times slower in the interpreter, and the GIL serialises CPU work. The public API, query parsing and orchestration live in Python. Everything that runs once per byte, per page or per record (codec, B+tree, WAL, crypto, compression, filter evaluation) lives in a Rust core built with **PyO3** and **maturin**, and it releases the GIL while it works. This is the same model that `orjson`, `pydantic-core` and Polars use.
-2. **Keep a pure-Python reference engine.** It implements the same interface slowly but obviously correctly. It serves as a test oracle (differential testing against the Rust engine) and as a fallback on platforms without wheels.
+2. **Keep a pure-Python reference engine.** It implements the same interface slowly but obviously correctly. It serves as a test oracle (differential testing against the Rust engine) and as a fallback where there is no wheel.
 3. **Embedded first, server optional, one API.** `senorita.open("./data")` runs the engine inside your process. `senorita serve` runs it as a server. `senorita.connect("senorita://...")` returns objects with the same interface. Network features (IP access list, TLS, network authentication) apply to server mode.
 4. **A pluggable storage engine behind an ordered key–value interface.** Records, indexes and the catalog are all stored as ordered byte keys. Any engine that offers ordered get, put, delete and scan, plus atomic write batches, can plug in: `memory`, `btree` (default) and `lsm` (later). Optional fast track: implement the interface on a proven engine such as LMDB first, build every layer above it, then swap in the native engine. Users never see the change.
 5. **MVCC with optimistic concurrency control.** Readers never block writers and writers never block readers. Transactions buffer their writes privately and validate at commit. There are no long-held locks, so there are no deadlocks. Single-record operations retry internally, and multi-record transactions get a retry helper.
@@ -583,7 +583,7 @@ Each layer talks only to the layer directly below it, through an interface. This
                       (swappable: fault-injecting VFS for tests, encrypted VFS, in-memory VFS)
 ```
 
-The **VFS (virtual file system) layer** is small but essential. Every disk operation goes through it, so tests can inject crashes, torn writes, `fsync` failures and disk-full errors exactly where they want. It also hides the differences between Windows, Linux and macOS.
+The **VFS (virtual file system) layer** is small but essential. Every disk operation goes through it, so tests can inject crashes, torn writes, `fsync` failures and disk-full errors exactly where they want.
 
 ### 7.2 On-disk layout
 
@@ -735,7 +735,7 @@ Never use `pickle` (loading a pickle can run arbitrary code), and never use `eva
 - Has a fixed memory budget (`cache_size = "512MiB"`) and a page table (page id → frame), with pin counts and dirty flags.
 - Use **scan-resistant eviction** such as CLOCK-Pro or S3-FIFO. Plain LRU gets flushed by a single full collection scan, which then hurts every other query.
 - **WAL rule:** a dirty page may be written to the data file only after the WAL is durable up to that page's LSN.
-- **Prefer explicit I/O (`pread`/`pwrite`) to `mmap`.** `mmap` hides I/O errors (they become `SIGBUS` crashes), gives no control over eviction, and on Windows needs a remap whenever the file grows. See *Are You Sure You Want to Use MMAP in Your Database Management System?* (Crotty, Leis and Pavlo, CIDR 2022). An optional `mmap` read path for read-only clusters is fine.
+- **Prefer explicit I/O (reads and writes at an offset) to `mmap`.** `mmap` hides I/O errors (they become crashes), gives no control over eviction, and needs a remap whenever the file grows. See *Are You Sure You Want to Use MMAP in Your Database Management System?* (Crotty, Leis and Pavlo, CIDR 2022). An optional `mmap` read path for read-only clusters is fine.
 
 **B+tree**
 - **Slotted pages:** a slot array at the front and cells at the back, plus prefix compression for keys.
@@ -1235,7 +1235,7 @@ The problems this project will hit, and how to solve each one.
 | Windows file semantics | Open files cannot be renamed or deleted by default; mmap cannot grow a mapped file | Open with `FILE_SHARE_DELETE`; explicit I/O instead of mmap; remap only for read-only views |
 | Antivirus slowdowns and locks | Real-time scanners lock database files on Windows | Document exclusions; retry sharing violations with backoff; `senorita doctor` detects the problem |
 | Cloud-sync folders corrupt live databases | OneDrive, Dropbox and iCloud sync half-written files and take locks | Detect known sync folders and warn (or refuse with `strict_paths=True`); use `backup()` to copy into synced folders |
-| Network file systems | NFS and SMB locks and `fsync` behave unreliably | Refuse or warn on network paths; use server mode instead |
+| Network file systems | SMB locks and `fsync` behave unreliably | Refuse or warn on network paths; use server mode instead |
 | Long paths on Windows | The 260-character `MAX_PATH` limit | Use `\\?\` long-path prefixes internally |
 | Shipping a native extension | Two CPUs (x86-64, arm64), regular and free-threaded CPython | `maturin`, PGO builds on each processor, version-specific wheels with and without the GIL, and the pure-Python fallback engine |
 | Python versions keep moving | New CPython every year | Support only the latest CPython and newer (3.15+ at the time of writing; see [Supported platforms](../../readme.md#supported-platforms)); raise the minimum when a new version ships; test pre-releases in CI |
@@ -1267,7 +1267,7 @@ A database earns trust through its tests. This is where the "resilient" goal is 
 | Unit tests | Every module, both languages | `pytest`, `cargo test` |
 | Model-based tests | Random sequences of CRUD and transaction operations run against Senorita **and** a plain in-memory dict model; results must match exactly | Hypothesis `RuleBasedStateMachine` |
 | Differential tests | The Rust engine against the pure-Python reference engine, operation by operation. Optionally, query semantics against MongoDB for the compatible operator subset | Hypothesis, CI service containers |
-| Crash tests | Run a workload in a subprocess and kill it (`SIGKILL` or `TerminateProcess`) at random moments and at named failpoints (before or after a WAL append, during `fsync`, mid-checkpoint). Reopen and check the invariants below | Custom harness, `fail` crate for failpoints |
+| Crash tests | Run a workload in a subprocess and kill it (`TerminateProcess`) at random moments and at named failpoints (before or after a WAL append, during `fsync`, mid-checkpoint). Reopen and check the invariants below | Custom harness, `fail` crate for failpoints |
 | Power-loss simulation | A test VFS keeps unsynced writes in memory and drops or tears them when a "power cut" is simulated. Also run on LazyFS, a FUSE file system that loses unsynced data | Fault-injecting VFS, LazyFS |
 | Fault injection | `ENOSPC`, `EIO` on read, write and `fsync`, slow disks, random bit flips. Senorita must detect each one and degrade gracefully | Fault-injecting VFS |
 | Deterministic simulation | Concurrency and, later, replication run under a seeded scheduler with a simulated clock, disk and network. Any failure replays from its seed | Simulation harness (the FoundationDB and TigerBeetle approach) |

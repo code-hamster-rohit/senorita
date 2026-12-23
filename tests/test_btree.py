@@ -227,7 +227,7 @@ def test_killed_processes_never_lose_acknowledged_writes(tmp_path: Path, mode: s
             if not line:
                 break
             acked = int(line)
-        proc.kill()  # SIGKILL / TerminateProcess: no cleanup runs
+        proc.kill()  # TerminateProcess: no cleanup runs
         rest, err = proc.communicate(timeout=30)
         for line in rest.split():
             acked = int(line)  # printed before the kill: also acknowledged

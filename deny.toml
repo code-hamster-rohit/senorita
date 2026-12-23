@@ -3,8 +3,8 @@
 # https://embarkstudios.github.io/cargo-deny/
 
 [graph]
-# Senorita builds for Windows only (readme, "Supported platforms"), so a crate
-# that only another platform uses is not checked.
+# The two targets that Senorita builds for (readme, "Supported platforms"): only
+# the crates that they use are checked.
 targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
 
 [advisories]

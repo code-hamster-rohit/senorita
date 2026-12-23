@@ -261,7 +261,7 @@ def test_passphrases(tmp_path: Path) -> None:
         fill(cluster)
     same: list[Any] = [
         ask,
-        unicodedata.normalize("NFD", phrase),  # as a Mac or some keyboards write it
+        unicodedata.normalize("NFD", phrase),  # as some keyboards write it
         phrase.encode("utf-8"),
         bytearray(phrase.encode("utf-8")),
     ]

@@ -419,7 +419,7 @@ fn scan_does_not_evict_the_hot_set() {
 
 #[test]
 fn a_pinned_page_in_the_small_queue_does_not_exhaust_the_pool() {
-    // Regression: CI on Linux hit PoolExhausted in concurrent_readers_and_writers
+    // Regression: a CI run hit PoolExhausted in concurrent_readers_and_writers
     // when every frame in S3-FIFO's small queue was pinned, although the main
     // queue had frames to evict. This builds that state without threads.
     let vfs = MemVfs::new();

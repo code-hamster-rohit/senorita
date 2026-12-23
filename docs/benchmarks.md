@@ -152,7 +152,7 @@ Of the plan's v1.0 targets (section 9.4), only the one for concurrent durable in
 
 ## Caveats
 
-- One machine, one operating system. `fsync` costs differ a lot between operating systems, file systems and disks.
+- One machine. `fsync` costs differ a lot between disks.
 - SQLite is mature C code. This comparison measures Senorita's current Python query layer against it on purpose, because that layer is what M3 onwards will replace.
 - Concurrent workloads cover inserts only, from threads or tasks of one process.
 - In the 2026-12-15 run, a durable bulk-insert commit in three of the five `senorita-btree` runs waited about 0.45 s for its `fsync` (the p99), which halved those runs' throughput. Relaxed mode, which doesn't wait for syncs, showed no such stall, and the code path is the one measured on 2026-12-14. Use the 2026-12-14 figures for bulk inserts.
