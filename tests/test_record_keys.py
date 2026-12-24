@@ -236,6 +236,11 @@ def test_projections_keep_the_key(cluster: senorita.Cluster) -> None:
             ({"x": 0}, {"name": "a", "y": 2, "_id": 3}),
             ({"x": 0, "name": 0}, {"y": 2, "_id": 3}),
             ({"_id": 0}, {"name": "a", "x": 1, "y": 2}),
+            # A habit of those who know MongoDB, where only _id can be left out.
+            ({"_id": 0, "x": 1}, {"name": "a", "x": 1}),
+            ({"_id": 0, "name": 1}, {"name": "a"}),
+            ({"_id": 0, "name": 0, "x": 1}, {"x": 1}),
+            ({"_id": 0, "x": 0}, {"name": "a", "y": 2}),
         ]:
             handle._key = "_id"
             assert handle.find_one({"name": "a"}, projection) == want
@@ -246,8 +251,9 @@ def test_projections_keep_the_key(cluster: senorita.Cluster) -> None:
             handle._key = "_id"
             found = handle.find_one_and_update({"x": 1}, {"$set": {"y": 2}}, projection=projection)
             assert found == want
-        with pytest.raises(ValidationError, match=r"except for 'name', the key"):
-            handle.find({}, {"_id": 0, "x": 1})
+        for projection in ({"_id": 1, "x": 0}, {"y": 0, "x": 1}, {"_id": 0, "y": 0, "x": 1}):
+            with pytest.raises(ValidationError, match=r"except for 'name', the key"):
+                handle.find({}, projection)
 
 
 def test_records_expire_with_any_key(cluster: senorita.Cluster) -> None:

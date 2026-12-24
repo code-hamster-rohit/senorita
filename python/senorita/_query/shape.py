@@ -169,6 +169,10 @@ def _parse_projection(
             keep_key = bool(flag)
             continue
         flags[split_path(path)] = bool(flag)
+    if flags.get(("_id",)) is False and (any(flags.values()) or spec.get(key)):
+        # In a collection with another key, too, {"_id": 0, "name": 1} is a habit of
+        # those who know MongoDB. What is not named is left out anyway.
+        del flags[("_id",)]
     if len(set(flags.values())) > 1:
         raise ValidationError(
             f"projection cannot mix inclusion and exclusion (except for {shown(key)}, the key)"

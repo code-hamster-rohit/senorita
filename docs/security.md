@@ -45,7 +45,9 @@ Pass the same `encryption=` every time you open the cluster. Everything the engi
 | `Encryption("env")` | The environment variable `SENORITA_MASTER_KEY`, made with `senorita.generate_key()` | Servers that get their secrets from a secret store | Whoever can read the variable can read the data |
 | `Encryption("passphrase", passphrase=...)` | A text. It can also be a function that returns it, so your program need not keep it | A program that asks its user | A short passphrase can be guessed by someone who has the files. Each open takes about 0.13 s, to slow such guessing down |
 
-Set the provider in code or in the environment (`SENORITA_SECURITY__KEY_PROVIDER`), not only in `senorita.toml`. That file is in the folder itself, so whoever can exchange your data can edit it too. With a provider set in code, Senorita refuses a cluster that is not encrypted.
+With `from senorita import db`, write `key_provider = "keyring"` or `"env"` under `[security]` in `senorita.toml`, and the database is encrypted when it is made. `db.cluster.encryption` is what these examples call `cluster.encryption`.
+
+If somebody else could exchange your files, set the provider in the environment (`SENORITA_SECURITY__KEY_PROVIDER`) or in the code instead. Whoever can write into the folder of the database, or of the program, can edit `senorita.toml`, too. With a provider set, Senorita refuses a cluster that is not encrypted.
 
 ### The recovery key
 

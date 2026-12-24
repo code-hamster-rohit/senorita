@@ -115,7 +115,8 @@ def operators_in(
     if strict:
         raise ValidationError(
             f"{where}: the operator {shown(names[0])} is refused in a plain dict, which may be "
-            "outside input. If your code wrote it, use F or trusted({...}). If it is input, check "
-            "its type or wrap it in literal(). (strict_values = false accepts plain operators.)"
+            "outside input. If your code wrote it, use a t-string, F or trusted({...}). If it is "
+            "input, check its type or wrap it in literal(). (strict_values = false accepts plain "
+            "operators.)"
         )
     return value

@@ -181,5 +181,5 @@ async def tags_for_all(shop):
 
 
 MIGRATIONS = [
-    senorita.Migration(1, "every product has tags", tags_for_all),
+    senorita.Migration(1, "every product has tags", tags_for_all, transaction=True),
 ]

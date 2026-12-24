@@ -11,7 +11,7 @@ for product in db.products.where(t"price < 100 and 'office' in tags"):
     print(product.name)  # Desk lamp
 ```
 
-It needs Windows and Python 3.15 or later. New to databases? The [first steps](docs/first-steps.md) begin at the very beginning. Coming from pymongo? You will find [most names unchanged](docs/api.md#coming-from-pymongo).
+It needs Windows and Python 3.15 or later. New to databases? The [first steps](docs/first-steps.md) begin at the very beginning. Coming from pymongo? You will find most names unchanged, and [a page](docs/from-pymongo.md) with both side by side.
 
 - [What it has](#what-it-has) · [What it is not for](#what-it-is-not-for) · [Installing](#installing) · [Quick start](#quick-start) · [Limits](#limits)
 - [Guides](#guides) · [Configuration](#configuration) · [Errors](#errors) · [Supported platforms](#supported-platforms)
@@ -160,7 +160,8 @@ What goes beyond a limit raises an error that names it. The [queries guide](docs
 |---|---|
 | [First steps](docs/first-steps.md) | A class for beginners: from the first record to a small shop, with a look at what happens inside |
 | [Queries](docs/queries.md) | What filters, updates, sorts and pipelines can hold, and what an index can serve |
-| [API reference](docs/api.md) | Every class, method, setting and error, and what is called differently in pymongo |
+| [Coming from pymongo](docs/from-pymongo.md) | Both side by side, what is different and why, and how to bring your data and your program |
+| [API reference](docs/api.md) | Every class, method, setting and error |
 | [FastAPI](docs/fastapi.md) | How to connect Senorita to a FastAPI application and use it there, step by step, up to the Windows service, with an [example](examples/fastapi/readme.md) |
 | [Security](docs/security.md) | Input from users, encryption, keys, and what Senorita does not protect from |
 | [Operations](docs/operations.md) | Backups, restoring, monitoring, and what to do when something is wrong |

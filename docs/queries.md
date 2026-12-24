@@ -2,8 +2,9 @@
 
 What a filter, an update, a projection, a sort and an aggregation pipeline can hold. The [API reference](api.md) has the methods that take them, and the [security guide](security.md#input-from-users) says which input from users may go into them.
 
-The language is MongoDB's, as far as it goes. [What is not there](#what-is-not-there) lists what is missing.
+There are two notations, which can say the same: Python in a t-string, and MongoDB's language of operators, as far as it goes. [What is not there](#what-is-not-there) lists what is missing. If you are new to databases, begin with the [first steps](first-steps.md).
 
+- [Two ways to ask](#two-ways-to-ask)
 - [Filters](#filters): [as Python](#a-filter-as-python), [fields](#fields), [arrays](#arrays), [operators](#operators), [operators in a dict](#operators-in-a-dict), [how values compare](#how-values-compare), [text](#text)
 - [Updates](#updates): [as Python](#an-update-as-python), [operators](#operators-of-an-update)
 - [Projections](#projections)
@@ -42,6 +43,50 @@ The examples are one Python session, which the tests run. It begins with four pr
 ...     return [product["_id"] for product in products.find(filter, **options)]
 
 ```
+
+## Two ways to ask
+
+A collection has two sets of methods. The short words are for everyday work. The others are named as in pymongo, and have more options. Both take the filters and updates that this page describes, and they can be mixed:
+
+```python
+>>> [product.name for product in products.where(t"price < 40").sort("-price").limit(2)]
+['Desk lamp', 'Mug']
+>>> [product["name"] for product in products.find(t"price < 40", sort=-F.price, limit=2)]
+['Desk lamp', 'Mug']
+
+```
+
+| In short | As in pymongo |
+|---|---|
+| `get("lamp")` | `find_one({"_id": "lamp"})` |
+| `get(t"price > 100")`, `where(t"price > 100").first()` | `find_one(t"price > 100")` |
+| `where(t"price < 40")` | `find(t"price < 40")` |
+| `where(name="Mug", stock=0)` | `find({"name": "Mug", "stock": 0})` |
+| `.sort("-price")`, `.sort("tags", "-price")` | `sort=-F.price`, `sort=[("tags", ASC), ("price", DESC)]` |
+| `.skip(20).limit(10)` | `skip=20, limit=10` |
+| `.only("name", "price")` | `find(filter, {"name": 1, "price": 1, "_id": 0})` |
+| `.count()`, `.distinct("tags")` | `count(filter)`, `distinct("tags", filter)` |
+| `.sum("stock")`, `.group("tags").count()` | [`aggregate()`](#aggregation) with a `$group` |
+| `add(name="Cup")`, `add([...])` | `insert_one({"name": "Cup"})`, `insert_many([...])` |
+| `where(_id="lamp").update(price=30)` | `update_one({"_id": "lamp"}, {"$set": {"price": 30}})` |
+| `where(...).update(t"stock -= 1")` | `update_many(filter, t"stock -= 1")` |
+| `where(...).delete()` | `delete_many(filter)` |
+
+```python
+>>> cup = products.add(_id="cup", name="Cup", price=6, stock=1, tags=["office"])
+>>> products.where(name="Cup").update(t"stock += 5; price *= 2")
+1
+>>> cup = products.get("cup")
+>>> cup.stock, cup.price
+(6, 12)
+>>> products.group("tags").count()
+{None: 1, 'light': 1, 'office': 4, 'steel': 1}
+>>> products.where(_id="cup").delete()
+1
+
+```
+
+The words give [records whose fields are attributes](api.md#record), and plain numbers. Only the others have `upsert`, [`explain()`](#what-an-index-can-serve), `hint`, [tokens for pages](#sorting-and-paging), [projections](#projections) that reach into a field, and [pipelines](#aggregation).
 
 ## Filters
 
@@ -102,6 +147,16 @@ That is why a plain string is refused: it could be an f-string, whose values are
 | `size.exists()` | The record has the field, whatever is in it |
 | `any(x > 5 for x in scores)`, `all(...)` | An element that meets the condition, or no element that does not. An `if` after the loop leaves out elements |
 | `{cheap} and stock > 0` | Another condition in braces: a t-string, or one built with `F` |
+
+**Several conditions** go into one text, with `and` between them, or are several arguments of `where()`. But not Python's own `and` between two t-strings: it hands over only the second one, and the library cannot see that there was another.
+
+```python
+>>> products.where(t"price < 40", t"stock > 0").count()
+1
+>>> products.where(t"price < 40" and t"stock > 0").count()      # wrong: every price
+2
+
+```
 
 A condition may take several lines, and have comments. A backslash in it needs no second one if the string starts with `rt"`.
 
@@ -265,7 +320,7 @@ Matching takes time linear in the length of the text, so no pattern can freeze a
 
 ## Updates
 
-An update is Python in a t-string, or a dict of operators.
+An update is Python in a t-string, or a dict of operators. New values for fields need neither: `where(...).update(price=30, stock=5)`.
 
 ### An update as Python
 
@@ -338,7 +393,7 @@ UpdateResult(matched_count=1, modified_count=1, upserted_id=None)
 - `_id` never changes, and an update names each field once: not `a` and `a.b` together.
 - A number in a path is a position in an array: `"reviews.0.stars"`. One past the end fills the gap with `None`, at most 1,000 times.
 - An update that cannot be applied to a record, such as `$inc` on text, raises `ValidationError`, and nothing is changed, in any record.
-- Whatever these operators cannot say, a [transaction](api.md#transactions) can: read the record, change it in Python and replace it.
+- Whatever neither of the two can say, a function can. Below [`@db.products.update`](api.md#collectionupdate), it gets the record, and changes it with all that Python has.
 
 **With `upsert=True`** a record is inserted if none matches. It gets the values that the filter compares with for equality, and then the update:
 
@@ -368,7 +423,13 @@ A projection says which fields of a record are returned: a list of the ones to k
 
 ```
 
-Only the fields that a query needs are decoded, so a projection also makes reading large records faster.
+Only the fields that a query needs are decoded, so a projection also makes reading large records faster. The short word is `only()`. It gives these fields and nothing else, not even the key:
+
+```python
+>>> products.where(t"price < 5").only("name", "price").first()
+{'name': 'Pen', 'price': Decimal('1.20')}
+
+```
 
 ## Sorting and paging
 
@@ -379,8 +440,12 @@ A sort is a field, or several, each ascending unless it says otherwise. With `F`
 ['chair', 'lamp', 'mug', 'pen']
 >>> ids({}, sort=[("tags", 1), ("price", DESC)])
 ['lamp', 'chair', 'pen', 'mug']
+>>> [product._id for product in products.all().sort("tags", "-price")]
+['lamp', 'chair', 'pen', 'mug']
 
 ```
+
+In the short word `sort()`, a minus sign before the name is for the highest first. `find()` takes the text as it is: `sort="-price"` would be about a field with that name.
 
 - Everything has a place: see [how values compare](#how-values-compare). A missing field sorts as `None`, first.
 - An array sorts by its smallest element, or by its largest if the order is descending. An empty one has none, and sorts as a list: after all text, like the mug's tags above.
@@ -405,7 +470,17 @@ A token is text that can go into a URL. It is not secret: it holds the values th
 
 ## Aggregation
 
-A pipeline is a list of stages. Each takes the records that the one before gives:
+For one number, or one for each group, there are short words: `sum()`, `average()`, `min()`, `max()`, `count()`, `distinct()` and `group()`.
+
+```python
+>>> products.sum("stock"), products.where(t"'office' in tags").max("price")
+(14, 120)
+>>> products.group("tags").min("price")
+{None: Decimal('7.50'), 'light': 30, 'office': Decimal('1.20'), 'steel': 120}
+
+```
+
+A pipeline can do more. It is a list of stages, and each takes the records that the one before gives:
 
 ```python
 >>> pipeline = [
@@ -524,7 +599,7 @@ Arithmetic with `None` or a missing field gives `None`.
 
 ## What an index can serve
 
-A query uses an index for the conditions on the index's first fields: equality and `$in` on any number of them, then `<`, `<=`, `>` or `>=` on the next one. An index can also give the order of a sort, unless one of its fields holds arrays. The rest of the filter is then checked on the records found.
+An index comes from the [setup file](api.md#the-setup-file), as in `index = ["price"]`, or from [`create_index()`](api.md#collectioncreate_index). A query uses it for the conditions on the index's first fields: equality and `$in` on any number of them, then `<`, `<=`, `>` or `>=` on the next one. An index can also give the order of a sort, unless one of its fields holds arrays. The rest of the filter is then checked on the records found.
 
 Two conditions on text and arrays use one, too:
 
@@ -535,7 +610,7 @@ So for `find((F.city == "Pune") & (F.age > 30), sort="age")`, the index `[("city
 
 No index helps with `$ne`, `$nin`, `$not`, `$nor`, `$or`, `$exists`, `$truthy`, `$type`, `$length`, `$size`, `$all`, `$elemMatch` and other regular expressions, and none with an array compared as a whole. If one of these is all there is, every record is read. (`F.tags.contains("office")` does use an index, because it is also a condition on the elements.)
 
-[`explain()`](api.md#cursorexplain) shows what a query did:
+[`explain()`](api.md#cursorexplain) shows what a query did. It belongs to `find()`, which takes the same conditions as `where()`:
 
 ```python
 >>> name = products.create_index([("tags", 1), ("price", 1)])

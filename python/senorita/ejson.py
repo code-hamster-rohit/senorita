@@ -14,6 +14,11 @@ NaN, ±Infinity         ``{"$float": "NaN"}``
 
 This cannot be ambiguous: record field names never start with ``$``, so a
 one-key object whose key starts with ``$`` is always one of these types.
+
+What ``mongoexport`` writes can be read as well, in both of its forms:
+``$oid`` becomes a text, ``$numberInt`` and ``$numberLong`` an int,
+``$numberDouble`` a float, ``$numberDecimal`` a ``Decimal``, and a ``$binary``
+with a ``subType`` is bytes or, for subtype 4, a ``UUID``.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ import binascii
 import datetime as _dt
 import json
 import math
+import re
 import uuid
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
@@ -34,6 +40,10 @@ __all__ = ["dumps", "from_json", "loads", "to_json"]
 
 _SAFE_INT = 2**53 - 1
 _UTC = _dt.UTC
+_EPOCH = _dt.datetime(1970, 1, 1, tzinfo=_UTC)
+_OBJECT_ID = re.compile("[0-9a-fA-F]{24}")
+_OURS = {"$date", "$dateOnly", "$decimal", "$binary", "$uuid", "$bigint", "$float"}
+_MONGODB = {"$oid", "$numberInt", "$numberLong", "$numberDouble", "$numberDecimal"}
 
 
 def to_json(value: Any) -> Any:
@@ -75,14 +85,22 @@ def _bad(kind: str) -> ValidationError:
 
 
 def _special(key: str, raw: Any) -> Any:
-    if not isinstance(raw, str):
-        raise _bad(key)
+    if key not in _OURS | _MONGODB:
+        raise ValidationError(f"unknown extended JSON type {shown(key)}")
     try:
+        match key, raw:
+            case "$date", {"$numberLong": str(since)} if len(raw) == 1:
+                return _EPOCH + _dt.timedelta(milliseconds=int(since))
+            case "$binary", {"base64": str(text), "subType": str(kind)} if len(raw) == 2:
+                data = base64.b64decode(text, validate=True)
+                return uuid.UUID(bytes=data) if int(kind, 16) == 4 else data
+        if not isinstance(raw, str):
+            raise _bad(key)
         if key == "$date":
-            if not raw.endswith("Z"):
-                raise ValueError("needs a Z (UTC) suffix")
-            parsed = _dt.datetime.fromisoformat(raw[:-1])
-            return parsed.replace(tzinfo=_UTC)
+            parsed = _dt.datetime.fromisoformat(raw)
+            if parsed.tzinfo is None:
+                raise ValueError("needs a time zone, such as Z for UTC")
+            return parsed.astimezone(_UTC)
         if key == "$dateOnly":
             return _dt.date.fromisoformat(raw)
         if key == "$decimal":
@@ -96,10 +114,18 @@ def _special(key: str, raw: Any) -> Any:
         if key == "$float":
             if raw not in ("NaN", "Infinity", "-Infinity"):
                 raise ValueError("expected NaN, Infinity or -Infinity")
-            return float(raw.lower().replace("infinity", "inf"))
-    except ValueError, InvalidOperation, binascii.Error:
+            return float(raw)
+        if key == "$oid":
+            if not _OBJECT_ID.fullmatch(raw):
+                raise ValueError("expected 24 hexadecimal digits")
+            return raw.lower()
+        if key == "$numberDouble":
+            return float(raw)
+        if key == "$numberDecimal":
+            return Decimal(raw)
+        return int(raw)  # $numberInt or $numberLong
+    except ValueError, OverflowError, InvalidOperation, binascii.Error:
         raise _bad(key) from None  # the original error quotes the value
-    raise ValidationError(f"unknown extended JSON type {shown(key)}")
 
 
 def from_json(value: Any) -> Any:

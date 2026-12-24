@@ -67,6 +67,15 @@ def test_special_types() -> None:
         ('{"a": {"$float": "inf"}}', "\\$float"),
         ('{"a": {"$bogus": "x"}}', "unknown extended JSON type"),
         ('{"a": {"$date": 5}}', "\\$date"),
+        ('{"a": {"$date": {"$numberLong": "x"}}}', "\\$date"),
+        ('{"a": {"$date": {"$numberLong": "99999999999999999999"}}}', "\\$date"),
+        ('{"a": {"$date": "0001-01-01T00:00:00+05:00"}}', "\\$date"),
+        ('{"a": {"$oid": "xyz"}}', "\\$oid"),
+        ('{"a": {"$numberLong": 5}}', "\\$numberLong"),
+        ('{"a": {"$numberDecimal": "many"}}', "\\$numberDecimal"),
+        ('{"a": {"$binary": {"base64": "AP8="}}}', "\\$binary"),
+        ('{"a": {"$binary": {"base64": "AP8=", "subType": "04"}}}', "\\$binary"),
+        ('{"a": {"$timestamp": {"t": 1, "i": 1}}}', "unknown extended JSON type '\\$timestamp'"),
     ],
 )
 def test_invalid_lines(line: str, message: str) -> None:
@@ -185,3 +194,46 @@ def test_blank_lines_records_without_id_and_options(cluster: senorita.Cluster) -
     for bad in ({"mode": "merge"}, {"batch_size": 0}, {"start_line": 0}):
         with pytest.raises(senorita.ValidationError):
             coll.import_ndjson(io.StringIO(text), **bad)
+
+
+#: One record in both forms of MongoDB's Extended JSON 2.
+CANONICAL = """{"_id": {"$oid": "65A1F0C2E4B0A1B2C3D4E5F6"}, "pieces": {"$numberInt": "5"},
+"seen": {"$numberLong": "9007199254740993"}, "weight": {"$numberDouble": "1.5"},
+"far": {"$numberDouble": "-Infinity"}, "price": {"$numberDecimal": "35.50"},
+"added": {"$date": {"$numberLong": "1705132800123"}},
+"before": {"$date": {"$numberLong": "-1000"}}, "tags": [{"$numberInt": "1"}, "x"],
+"photo": {"$binary": {"base64": "AP8=", "subType": "00"}},
+"key": {"$binary": {"base64": "AAAAAAAAAAAAAAAAAAAABQ==", "subType": "04"}}}"""
+RELAXED = """{"_id": {"$oid": "65a1f0c2e4b0a1b2c3d4e5f6"}, "pieces": 5,
+"seen": 9007199254740993, "weight": 1.5,
+"far": {"$numberDouble": "-Infinity"}, "price": {"$numberDecimal": "35.50"},
+"added": {"$date": "2024-01-13T09:00:00.123+0100"},
+"before": {"$date": "1969-12-31T23:59:59Z"}, "tags": [1, "x"],
+"photo": {"$binary": {"base64": "AP8=", "subType": "00"}},
+"key": {"$uuid": "00000000-0000-0000-0000-000000000005"}}"""
+
+
+@pytest.mark.parametrize("text", [CANONICAL, RELAXED])
+def test_what_mongoexport_writes(cluster: senorita.Cluster, text: str) -> None:
+    products = cluster["shop"]["products"]
+    products.import_ndjson(io.StringIO(text.replace("\n", " ")))
+    record = {
+        "_id": "65a1f0c2e4b0a1b2c3d4e5f6",
+        "pieces": 5,
+        "seen": 9007199254740993,
+        "weight": 1.5,
+        "far": -math.inf,
+        "price": Decimal("35.50"),
+        "added": dt.datetime(2024, 1, 13, 8, 0, 0, 123_000, tzinfo=dt.UTC),
+        "before": dt.datetime(1969, 12, 31, 23, 59, 59, tzinfo=dt.UTC),
+        "tags": [1, "x"],
+        "photo": b"\x00\xff",
+        "key": uuid.UUID(int=5),
+    }
+    [found] = products.find()
+    assert found == record
+    assert [type(value) for value in found.values()] == [type(value) for value in record.values()]
+    assert products.get("65a1f0c2e4b0a1b2c3d4e5f6") == record
+    written = io.StringIO()
+    products.export_ndjson(written)
+    assert ejson.loads(written.getvalue()) == record, "it leaves in Senorita's own form"

@@ -2,7 +2,8 @@
 
 Every public name of `senorita` 1.0. What a filter, an update, a projection, a sort and a
 pipeline can hold is in [queries.md](queries.md), how to run a cluster in
-[operations.md](operations.md), and what may change in later releases in
+[operations.md](operations.md), what has another name than in pymongo in
+[from-pymongo.md](from-pymongo.md), and what may change in later releases in
 [versioning.md](versioning.md).
 
 This file is written by [build_api.py](build_api.py) from the signatures and docstrings of the
@@ -28,7 +29,6 @@ package: change those, then run `python docs/build_api.py`.
 - [Errors](#errors)
 - [senorita.ejson](#senoritaejson)
 - [senorita.storage](#senoritastorage)
-- [Coming from pymongo](#coming-from-pymongo)
 
 Signatures use these short names:
 
@@ -2445,8 +2445,10 @@ runners; to see every one, run with `-W default::DeprecationWarning`.
 
 ## senorita.ejson
 
-NDJSON files, and whatever else needs records as JSON, use MongoDB's Extended JSON for the
-types that JSON does not have.
+NDJSON files, and whatever else needs records as JSON, write the types that JSON does not have
+as MongoDB does in its Extended JSON: as a dict with one name that begins with `$`, such as
+`{"$date": "2026-12-10T10:00:00.000000Z"}`. [format.md](format.md#8-ndjson) lists them. Files of
+`mongoexport` can be read as well.
 
 ### ejson.dumps
 
@@ -2497,28 +2499,3 @@ The interface between the client and a storage engine, for engines of one's own.
 - `TreeId`: The number of a tree: an `int`.
 - `WriteBatch`: An ordered list of writes that an engine applies atomically: all or nothing.
 - `WriteOp`: What a batch can hold: `Put`, `Delete`, `CreateTree`, `DropTree` or `Check`.
-
-## Coming from pymongo
-
-Filters, updates and pipelines look like MongoDB's, and [queries.md](queries.md) lists what
-there is of them. One thing is different: a filter in a plain dict holds values, not operators,
-so that nothing from outside can become one. Write `F.price < 1000`, or `{"price":
-trusted({"$lt": 1000})}`, in place of `{"price": {"$lt": 1000}}`. The setting `strict_values =
-false` accepts that, too.
-
-| pymongo | Senorita |
-|---|---|
-| `MongoClient(uri)`, `AsyncMongoClient(uri)` | `senorita.open_cluster(path)`, `senorita.open_async(path)` |
-| `client["shop"]["products"]`, `insert_one`, `insert_many`, `find`, `find_one`, `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many`, `find_one_and_update`, `find_one_and_replace`, `find_one_and_delete`, `distinct`, `aggregate`, `create_index`, `drop_index`, `drop_indexes` | the same |
-| `count_documents(filter)`, `estimated_document_count()` | `count(filter)`, `count()` |
-| `list_database_names()`, `list_collection_names()` | `list_databases()`, `list_collections()` |
-| `index_information()` | `list_indexes()` |
-| `bulk_write([...])` | the operations one after another in a [transaction](#transactions) |
-| `with client.start_session() as s: s.with_transaction(work)` | `cluster.run_transaction(work)` |
-| `create_index(..., expireAfterSeconds=60)` | `create_index(..., expire_after=60)` |
-| `find(...).max_time_ms(500)` | `find(..., timeout="500ms")` |
-| `pymongo.ASCENDING`, `pymongo.DESCENDING` | `senorita.ASC`, `senorita.DESC` |
-| `bson.ObjectId` | a UUID (version 7), made by [`senorita.uuid7()`](#senoritauuid7) |
-| `bson.Decimal128` | `decimal.Decimal` |
-| `mongodump`, `mongorestore` | [`Cluster.backup()`](#clusterbackup), [`senorita.restore()`](#senoritarestore) |
-| `mongoexport`, `mongoimport` | `export_ndjson()`, `import_ndjson()` |

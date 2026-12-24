@@ -468,6 +468,8 @@ An export is UTF-8 text with one record per line, ended by `\n`, in `_id` order.
 | `int` beyond ±(2^53 − 1) | `{"$bigint": "123…"}` (JavaScript would round it) |
 | NaN, ±∞ | `{"$float": "NaN"}`, `"Infinity"`, `"-Infinity"` |
 
+An import also reads what `mongoexport` writes, in both of its forms: `$oid` becomes a text, `$numberInt` and `$numberLong` an `int`, `$numberDouble` a `float`, `$numberDecimal` a `Decimal`, a `$date` may have another time zone or be a dict with `$numberLong` (milliseconds since 1970), and a `$binary` may be a dict with `base64` and `subType`: bytes, or for subtype `04` a `UUID`.
+
 No field name starts with `$`, so this cannot be ambiguous. There is no header, so that every NDJSON tool reads the file; the types are its version. An import refuses (`ValidationError`, with the line and how to resume after it) a line that is not a JSON object, a bare `NaN` or `Infinity`, an unknown `$` type, or a `$` value that does not parse. Empty lines are skipped.
 
 ## 9. `senorita.toml`

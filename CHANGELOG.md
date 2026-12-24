@@ -19,7 +19,7 @@ The first stable release: an embedded document database for Python on Windows, w
 - **Operations:** online full and incremental backups, verified; restore to the end of a backup or to a moment the log archive reaches; `check`, `repair` and `salvage`; compaction; expiring records; read-only operation when the disk is full or damage is found; background scrubbing; migrations; metrics, structured and slow-query logs; and `doctor()`.
 - **Speed:** records, keys and filters are handled in Rust on the stored bytes; reads by `_id` take a fast path; query plans are cached; the log holds the bytes that changed.
 - **Documented formats** ([docs/format.md](docs/format.md)) with compatibility fixtures that every later release must read, and an upgrade path ([docs/upgrading.md](docs/upgrading.md)).
-- **Guides:** a class for [beginners](docs/first-steps.md), and guides to [queries](docs/queries.md), [FastAPI](docs/fastapi.md) (with an example application), [security](docs/security.md) and [operations](docs/operations.md), and a [reference](docs/api.md) of the whole API.
+- **Guides:** a class for [beginners](docs/first-steps.md), a page for those who come [from pymongo](docs/from-pymongo.md), and guides to [queries](docs/queries.md), [FastAPI](docs/fastapi.md) (with an example application), [security](docs/security.md) and [operations](docs/operations.md), and a [reference](docs/api.md) of the whole API.
 - **Releases** for Windows on x86-64 and arm64, for CPython 3.15 with and without the GIL: wheels built with profile-guided optimisation on their own processor and tested there, a source distribution, SBOMs, and a Sigstore attestation of where each file was built ([docs/releases.md](docs/releases.md)).
 
 ### Changed, for code written against development builds
@@ -50,6 +50,7 @@ The first stable release: an embedded document database for Python on Windows, w
 - The filter operators `$contains`, `$length` and `$truthy`: `in`, `len()` and truth as in Python.
 - **A collection can have a key of its own:** `create_collection("products", key="name")`. Records are then found and kept by their name, as they are by `_id` otherwise. With `key="id"`, a record without one gets a short text such as `CotS5hxPSXeng4EH`, which `senorita.new_id()` makes, too.
 - An index serves `'office' in tags`, `name.startswith('Desk')` and every regular expression with a fixed beginning.
+- `import_ndjson()` and `senorita.ejson` read the files of `mongoexport`, too: an `ObjectId` becomes its text, and a `Decimal128` a `Decimal`.
 - `Collection.find_one_and_replace()`, with the options of `find_one_and_update()`.
 - `replace_one()` takes `sort`, as `update_one()` does.
 - `find_one()` takes `skip` and `hint`, as `find()` does.

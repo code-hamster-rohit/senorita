@@ -4,6 +4,9 @@ their links lead somewhere (M7, step 7)."""
 import ast
 import doctest
 import importlib.util
+import io
+import json
+import logging
 import os
 import re
 import subprocess
@@ -12,6 +15,7 @@ import textwrap
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -168,6 +172,127 @@ def test_the_query_guide_names_every_operator_and_no_others() -> None:
     assert set(re.findall(operator, cells)) - {"$price", "$size", "$ROOT"} <= supported
 
 
+# -- docs/from-pymongo.md
+
+PYMONGO = ROOT / "docs" / "from-pymongo.md"
+
+
+def plain(answer: Any) -> Any:
+    """What both ways answer, in one form."""
+    match answer:
+        case int() | None:
+            return answer
+        case senorita.UpdateResult():
+            return answer.matched_count
+        case senorita.DeleteResult():
+            return answer.deleted_count
+        case dict():  # one record, or a number for each group
+            return {name: value for name, value in answer.items() if name != "_id"}
+    rows = [dict(row) for row in answer]
+    if rows and all(len(row) == 2 and "_id" in row for row in rows):  # groups
+        return {row.pop("_id"): next(iter(row.values())) for row in rows}
+    return [plain(row) for row in rows]
+
+
+def test_both_ways_do_the_same() -> None:
+    compared, answered = 0, []
+    for line, code in blocks(PYMONGO, "python"):
+        ways = re.split(
+            r"^# (pymongo|Senorita, the same way|Senorita, in short).*\n", code, flags=re.M
+        )
+        if len(ways) != 7 or "open_cluster" in code:
+            continue
+        stored: list[Any] = []
+        answers: list[Any] = []
+        for program in ways[4], ways[6]:
+            cluster = senorita.open_cluster()
+            shop = cluster["shop"]
+            shop.create_collection("products", key="name")
+            shop.products.add(
+                [
+                    {"name": "Desk lamp", "price": 35, "stock": 12, "tags": ["office", "light"]},
+                    {"name": "Mug", "price": 8, "stock": 0, "tags": ["kitchen"]},
+                    {"name": "Office chair", "price": 120, "stock": 3, "tags": ["office"]},
+                    {"name": "Pen", "price": 2, "stock": 50, "tags": ["office"]},
+                ]
+            )
+            pieces = [("Mug", 4, True), ("Desk lamp", 3, True), ("Mug", 8, True), ("Mug", 1, False)]
+            shop.orders.insert_many(
+                [{"product": name, "pieces": n, "paid": paid} for name, n, paid in pieces]
+            )
+            if "sell(" in program:
+                shop.products.where(name="Mug").update(stock=5)
+            body = ast.parse(program).body
+            last = body.pop()
+            assert isinstance(last, ast.Expr)
+            names = {"cluster": cluster, "shop": shop, "db": shop, "F": senorita.F}
+            exec(compile(ast.Module(body, []), "from-pymongo.md", "exec"), names)
+            answer = eval(compile(ast.Expression(last.value), "from-pymongo.md", "eval"), names)
+            if "insert_one" not in code:  # which says what the new record is called
+                answers.append(plain(answer))
+            stored.append([plain(shop[name].find()) for name in ("products", "orders")])
+        assert stored[0] == stored[1], f"line {line}"
+        if answers:
+            assert answers[0] == answers[1], f"line {line}"
+            answered.append(answers[0])
+        compared += 1
+    assert compared == 8
+    assert answered == [
+        [
+            {"name": "Desk lamp", "price": 35, "stock": 12, "tags": ["office", "light"]},
+            {"name": "Pen", "price": 2, "stock": 50, "tags": ["office"]},
+        ],
+        [{"name": "Mug", "price": 8}],
+        3,
+        3,
+        1,
+        {"Desk lamp": 3, "Mug": 12},
+    ]
+
+
+def test_the_session_for_people_from_pymongo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    [(_, exported)] = blocks(PYMONGO, "json")
+    (tmp_path / "products.json").write_text(exported, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    code = "\n".join(block for _, block in blocks(PYMONGO, "python") if ">>>" in block)
+    test = doctest.DocTestParser().get_doctest(code, {}, PYMONGO.name, PYMONGO.name, 0)
+    assert len(test.examples) >= 14
+    output: list[str] = []
+    result = doctest.DocTestRunner(optionflags=doctest.ELLIPSIS).run(test, out=output.append)
+    assert result.failed == 0, "".join(output)
+
+
+def test_the_names_that_people_from_pymongo_look_for() -> None:
+    text = text_of(PYMONGO).partition("## What has another name")[2].partition("\n## ")[0]
+    same, _, table = text.partition("| pymongo | Senorita |")
+    named = re.findall(r"`(\w+)`", same)
+    assert len(named) > 15
+    for name in named:
+        assert any(
+            hasattr(place, name) for place in (senorita.Collection, senorita.UpdateResult, senorita)
+        ), name
+    rows = re.findall(r"^\| (.+) \| (.+) \|$", table, re.M)
+    assert len(rows) > 12
+    places = {
+        "senorita": senorita,
+        "cluster": senorita.Cluster,
+        "Cluster": senorita.Cluster,
+        "shop": senorita.Database,
+    }
+    for _, ours in rows[1:]:
+        for code in re.findall(r"`([^`]+)`", ours):
+            if code.startswith('"'):
+                continue
+            place, dot, name = re.match(r"(?:(\w+)(\.))?(\w+)", code).groups()  # type: ignore[union-attr]
+            if not dot:
+                all_places = (senorita, senorita.Cluster, senorita.Database, senorita.Collection)
+                assert name in places or any(hasattr(place, name) for place in all_places), code
+            elif name != "products":
+                assert hasattr(places[place], name), code
+
+
 # -- docs/fastapi.md
 
 
@@ -179,6 +304,74 @@ def test_the_service_in_the_fastapi_guide_is_that_of_the_example() -> None:
 
 # -- docs/operations.md
 
+OPERATIONS = ROOT / "docs" / "operations.md"
+
+
+def test_the_setup_the_migrations_and_the_doctor_of_the_operations_guide(tmp_path: Path) -> None:
+    server, daily, expiring = [block for _, block in blocks(OPERATIONS, "toml")]
+    assert daily.strip() in server.replace("     # another disk", "")
+    setup = f"{server}\n{expiring}".replace("create = false", "create = true")
+    for folder in ("D:/data/shop", "E:/backups/shop", "E:/archive"):
+        assert folder in setup
+        setup = setup.replace(folder, (tmp_path / folder[3:]).as_posix())
+    # Without the line that encrypts: it would leave a key in the account of the tests.
+    setup, encrypted = re.subn('key_provider = "keyring".*', 'encryption = "none"', setup)
+    assert encrypted == 1
+    (tmp_path / "senorita.toml").write_text(setup, encoding="utf-8")
+    [migrations] = [code for _, code in blocks(OPERATIONS, "python") if "MIGRATIONS = [" in code]
+    program = f"""
+from senorita import db
+
+db.orders.add([{{"n": 1}}, {{"n": 2, "status": "paid"}}])
+db.customers.add([{{"first": "Ana", "last": "Diaz"}}, {{"name": "Ben Okoro"}}])
+{migrations}
+print([order.status for order in db.orders.all().sort("n")])
+print([(customer.name, len(customer)) for customer in db.customers.all().sort("name")])
+print([done.name for done in db.migrations()], db.migrate(MIGRATIONS))
+print(db.sessions.list_indexes()[-1]["expire_after"])
+"""
+    assert printed_by(program, tmp_path) == [
+        "['new', 'paid']",
+        "[('Ana Diaz', 2), ('Ben Okoro', 2)]",
+        "['a status for old orders', 'first and last name in one field'] []",
+        "1800.0",
+    ]
+    assert len(senorita.list_backups(tmp_path / "backups/shop")) == 1
+
+    shown = re.search(r"^```\n(\[warning\] .*?)^```", text_of(OPERATIONS), re.M | re.S)
+    assert shown is not None
+    with senorita.open_cluster(tmp_path / "new", encryption="none", create=True) as cluster:
+        found = [re.sub(r"\d+", "0", str(finding)) for finding in cluster.doctor()]
+    assert [line for line in re.sub(r"\d+", "0", shown[1]).splitlines() if line not in found] == []
+
+
+def test_the_log_in_the_operations_guide(tmp_path: Path) -> None:
+    slow, missing = [json.loads(block) for _, block in blocks(OPERATIONS, "json")]
+    written = io.StringIO()
+    handler = logging.StreamHandler(written)
+    handler.setFormatter(senorita.JsonFormatter())
+    logger = logging.getLogger("senorita")
+    logger.addHandler(handler)
+    token = senorita.request_id.set("7f3a")
+    try:
+        (tmp_path / "senorita.toml").write_text('[collections.orders]\nkey = "n"')
+        with senorita.open(tmp_path, slow_query_threshold=1e-9, encryption="none") as db:
+            db.orders.add([{"n": n, "customer": n % 900} for n in range(1800)])
+            for n in range(10):
+                list(db.orders.where(t"customer == {n}"))
+            senorita.request_id.reset(token)
+            db.cluster._metrics.hints.tell(db.cluster)
+    finally:
+        logger.removeHandler(handler)
+    lines = [json.loads(line) for line in written.getvalue().splitlines()]
+    [query] = [line for line in lines if line.get("operation") == "find"][-1:]
+    [hint] = [line for line in lines if line.get("event") == "missing index"]
+    assert list(slow) == list(query)
+    assert list(missing) == list(hint)
+    file = str(tmp_path / "senorita.toml")
+    told = hint["message"].replace(file, "D:\\shop\\senorita.toml").replace("1,800", "84,000")
+    assert told.replace("find 2.", "find 3.") == missing["message"]
+
 
 def test_the_metrics_that_the_guides_name_exist(tmp_path: Path) -> None:
     data, archive = tmp_path / "data", tmp_path / "archive"
@@ -186,6 +379,7 @@ def test_the_metrics_that_the_guides_name_exist(tmp_path: Path) -> None:
         data, create=True, encryption="none", wal_archive=str(archive)
     ) as cluster:
         cluster["shop"]["products"].insert_one({})
+        cluster.backup(tmp_path / "backup")
         deadline = time.monotonic() + 30
         while "archive" not in cluster.metrics():  # it starts in the background
             assert time.monotonic() < deadline

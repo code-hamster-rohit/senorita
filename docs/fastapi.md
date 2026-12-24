@@ -749,7 +749,7 @@ async def tags_for_all(shop):
 
 
 MIGRATIONS = [
-    senorita.Migration(1, "every product has tags", tags_for_all),
+    senorita.Migration(1, "every product has tags", tags_for_all, transaction=True),
 ]
 
 
@@ -760,7 +760,7 @@ async def lifespan(app: FastAPI):
         yield
 ```
 
-The database remembers which numbers it has done, so you leave the list as it is, and write the next change to its end. Each one is done as a whole or not at all, before the first request comes in.
+The database remembers which numbers it has done, so you leave the list as it is, and write the next change to its end. With `transaction=True`, a change is done as a whole or not at all, even if the computer loses its power in the middle of it. And it is done before the first request comes in.
 
 You don't need this for keys and indexes. Those are in `senorita.toml`, and a new index is built at the next start.
 
