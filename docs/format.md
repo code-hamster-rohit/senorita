@@ -268,7 +268,7 @@ Tree 0 is the catalog. Its keys are tuples of strings and numbers in the key enc
 | `("coll", <database>, <collection>)` | `{"name", "tree", "created", "options", "indexes"}` |
 | `("migration", <database>, <version>)` | `{"version", "name", "applied"}` |
 
-Each index in `"indexes"` is `{"name", "fields": [[path, 1 or -1], ...], "unique", "tree", "state", "multikey"}`, and `"expire_after"` (seconds) for an index that makes records expire. `"state"` is `"building"` while an index is being filled, and `"ready"` after. An index still building when a cluster opens was interrupted, and is dropped. A reader takes a missing `"indexes"` as none, a missing `"state"` as `"ready"`, and a missing `"multikey"` as false: older clusters lack them.
+Each index in `"indexes"` is `{"name", "fields": [[path, 1 or -1], ...], "unique", "tree", "state", "multikey", "texts"}`, and `"expire_after"` (seconds) for an index that makes records expire. `"multikey"` is true once a field has held an array. `"texts"` names the fields that have held a text, bytes or a dict directly, not in an array: such a value can contain something that has no entry of its own. `"state"` is `"building"` while an index is being filled, and `"ready"` after. An index still building when a cluster opens was interrupted, and is dropped. A reader takes a missing `"indexes"` as none, a missing `"state"` as `"ready"`, a missing `"multikey"` as false, and a missing `"texts"` as all fields of the index: older clusters lack them.
 
 ### 3.5 The layout version
 

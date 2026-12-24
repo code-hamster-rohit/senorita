@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Self
 
 from .. import _logs as logs
 from .._core import Histogram
+from .._query.text import Template, changes, condition
 
 if TYPE_CHECKING:
     from .._query.limits import Budget
@@ -92,6 +93,8 @@ class Metrics:
             how = stats.plan if stats.winning_index is None else f"index {stats.winning_index}"
             where += f" ({how}, {stats.records_examined} records examined)"
         for what, value in details.items():
+            if isinstance(value, Template):
+                value = changes(value) if what == "update" else condition(value)
             if what == "records":
                 facts[what] = value
             elif value is not None:

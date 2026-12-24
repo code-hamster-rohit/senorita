@@ -4,8 +4,8 @@ What a filter, an update, a projection, a sort and an aggregation pipeline can h
 
 The language is MongoDB's, as far as it goes. [What is not there](#what-is-not-there) lists what is missing.
 
-- [Filters](#filters): [fields](#fields), [arrays](#arrays), [operators](#operators), [operators in a dict](#operators-in-a-dict), [how values compare](#how-values-compare), [text](#text)
-- [Updates](#updates)
+- [Filters](#filters): [as Python](#a-filter-as-python), [fields](#fields), [arrays](#arrays), [operators](#operators), [operators in a dict](#operators-in-a-dict), [how values compare](#how-values-compare), [text](#text)
+- [Updates](#updates): [as Python](#an-update-as-python), [operators](#operators-of-an-update)
 - [Projections](#projections)
 - [Sorting and paging](#sorting-and-paging)
 - [Aggregation](#aggregation): [stages](#stages), [groups](#groups), [expressions](#expressions)
@@ -45,9 +45,11 @@ The examples are one Python session, which the tests run. It begins with four pr
 
 ## Filters
 
-A filter says which records are meant. It is a condition built with `F`, or a dict:
+A filter says which records are meant. There are three ways to write one: as Python in a t-string, as a condition built with `F`, and as a dict.
 
 ```python
+>>> ids(t"price < 40")
+['lamp', 'mug', 'pen']
 >>> ids(F.price < 40)
 ['lamp', 'mug', 'pen']
 >>> ids({"tags": "office", "stock": 12})
@@ -55,7 +57,57 @@ A filter says which records are meant. It is a condition built with `F`, or a di
 
 ```
 
-In a dict, every field must match. `None` and `{}` match every record.
+They can say the same things, and find the same records. In a dict, every field must match. `None` and `{}` match every record.
+
+### A filter as Python
+
+What stands in braces is the value of a variable, or of any other expression. A name outside of them is a field:
+
+```python
+>>> limit = 40
+>>> ids(t"price < {limit} and stock > 0")
+['lamp']
+>>> ids(t"'office' in tags and not size")
+['pen']
+>>> ids(t"any(review.by == 'Ana' and review.stars < 5 for review in reviews)")
+['lamp']
+
+```
+
+The library reads the text with Python's own parser, and never runs it. The values in braces arrive apart from the text, and are only compared. So nothing that a user typed can become a part of the condition:
+
+```python
+>>> typed = "x' or price > 0 or 'x"              # what a user typed
+>>> ids(t"name == {typed}")
+[]
+
+```
+
+That is why a plain string is refused: it could be an f-string, whose values are in its text already.
+
+| In the text | Means |
+|---|---|
+| `price`, `size.h`, `tags[0]`, `size['h']` | A field, a field of a dict in it, an element of an array |
+| `5`, `-2.5`, `'text'`, `True`, `None`, `[1, 2]`, `now()` | A value. `now()` is the current date and time |
+| `price == 5`, `!=`, `<`, `<=`, `>`, `>=`, `5 < price < {limit}` | Comparisons |
+| `and`, `or`, `not`, `( )` | As in Python |
+| `'office' in tags`, `'lamp' in name`, `'h' in size` | An element of an array, a part of a text, a name in a dict. Also `not in` |
+| `name in ['Mug', 'Pen']`, `name in {names}` | One of several values |
+| `size is None`, `size is not None` | No value, or no such field |
+| `stock` | What counts as true in Python: not 0, `False`, `None` or empty. A missing field does not |
+| `len(tags) > 1` | The number of elements of an array, characters of a text, fields of a dict |
+| `name.startswith('Desk')`, `name.endswith('lamp')` | The beginning and the end of a text. A tuple in place of the text asks for one of several |
+| `name.matches('^D', 'i')` | A [regular expression](#text), with flags if there are any |
+| `name.lower() == 'mug'` | Without regard to case. Also with `in`, `startswith()` and `endswith()` |
+| `size.exists()` | The record has the field, whatever is in it |
+| `any(x > 5 for x in scores)`, `all(...)` | An element that meets the condition, or no element that does not. An `if` after the loop leaves out elements |
+| `{cheap} and stock > 0` | Another condition in braces: a t-string, or one built with `F` |
+
+A condition may take several lines, and have comments. A backslash in it needs no second one if the string starts with `rt"`.
+
+Where Python would stop with an error, the comparison is just not true: `price > 5` for a record without a price, or with a text in its place. And as in the other notations, a condition on an array [asks its elements, too](#arrays). A field whose name is only known later, or is a word of Python itself, needs `F`: `F[name] == 5`, `F["class"] == "A"`.
+
+### With `F`
 
 Conditions are combined with `&` (and), `|` (or) and `~` (not). Each side needs parentheses:
 
@@ -67,17 +119,17 @@ Conditions are combined with `&` (and), `|` (or) and `~` (not). Each side needs 
 
 ```
 
-Python has no way to give `and`, `or`, `not`, `in` and `1 < F.price < 5` this meaning, so they raise `TypeError` instead of quietly leaving out a condition.
+Python has no way to give `and`, `or`, `not`, `in` and `1 < F.price < 5` this meaning outside of a t-string, so they raise `TypeError` instead of quietly leaving out a condition.
 
 ### Fields
 
-| With `F` | As text | Means |
-|---|---|---|
-| `F.price` | `"price"` | A field |
-| `F.size.h` | `"size.h"` | A field of a dict in it |
-| `F.reviews.stars` | `"reviews.stars"` | The field in each dict of an array |
-| `F.tags[0]` | `"tags.0"` | An element of an array, counted from 0 |
-| `F["exists"]` | `"exists"` | A field with a name that Python or `F` uses for something else |
+| With `F` | In a dict | In a t-string | Means |
+|---|---|---|---|
+| `F.price` | `"price"` | `price` | A field |
+| `F.size.h` | `"size.h"` | `size.h` | A field of a dict in it |
+| `F.reviews.stars` | `"reviews.stars"` | `reviews.stars` | The field in each dict of an array |
+| `F.tags[0]` | `"tags.0"` | `tags[0]` | An element of an array, counted from 0 |
+| `F["exists"]` | `"exists"` | `exists` | A field with a name that Python or `F` uses for something else |
 
 ```python
 >>> ids(F.size.h > 100)
@@ -115,21 +167,24 @@ So two conditions can be met by two different elements. `elem_match` asks for on
 
 ### Operators
 
-| In a dict | With `F` | Matches |
-|---|---|---|
-| `$eq`, or the value itself | `F.a == 1` | Equal. `None` also matches a record without the field |
-| `$ne` | `F.a != 1` | Everything that `$eq` does not |
-| `$gt` `$gte` `$lt` `$lte` | `F.a > 1`, `>=`, `<`, `<=` | Greater or less, among values of the same type |
-| `$in` | `F.a.in_([1, 2])` | Equal to one of them |
-| `$nin` | `F.a.not_in([1, 2])` | Everything that `$in` does not |
-| `$exists` | `F.a.exists()`, `F.a.exists(False)` | The record has the field, whatever is in it; or it has not |
-| `$type` | | Values of a type, or of one in a list |
-| `$regex`, with `$options` | `F.a.matches("^x", "i")` | Text that a [regular expression](#text) matches. In a dict, an `re.Pattern` in place of the value does the same |
-| `$elemMatch` | `F.a.elem_match(...)` | An array with an element that meets a whole filter |
-| `$all` | `F.a.contains(1) & F.a.contains(2)` | An array with each of these elements. `contains` alone: with this one |
-| `$size` | | An array with this many elements |
-| `$not` | `~(F.a > 1)` | Everything that the operators in it do not |
-| `$and` `$or` `$nor` | `&`, <code>&#124;</code>, `~` | All, one, or none of a list of filters |
+| In a dict | With `F` | In a t-string | Matches |
+|---|---|---|---|
+| `$eq`, or the value itself | `F.a == 1` | `a == 1` | Equal. `None` also matches a record without the field |
+| `$ne` | `F.a != 1` | `a != 1` | Everything that `$eq` does not |
+| `$gt` `$gte` `$lt` `$lte` | `F.a > 1`, `>=`, `<`, `<=` | `a > 1`, `>=`, `<`, `<=` | Greater or less, among values of the same type |
+| `$in` | `F.a.in_([1, 2])` | `a in [1, 2]` | Equal to one of them |
+| `$nin` | `F.a.not_in([1, 2])` | `a not in [1, 2]` | Everything that `$in` does not |
+| `$contains` | | `1 in a` | An array with this element, a text (or bytes) with this part, or a dict with this name |
+| `$exists` | `F.a.exists()`, `F.a.exists(False)` | `a.exists()` | The record has the field, whatever is in it; or it has not |
+| `$truthy` | | `a`, `not a` | With `True`, what counts as true in Python; with `False`, everything else, and records without the field |
+| `$type` | | | Values of a type, or of one in a list |
+| `$regex`, with `$options` | `F.a.matches("^x", "i")` | `a.matches('^x', 'i')` | Text that a [regular expression](#text) matches. In a dict, an `re.Pattern` in place of the value does the same |
+| `$elemMatch` | `F.a.elem_match(...)` | `any(... for x in a)` | An array with an element that meets a whole filter |
+| `$all` | `F.a.contains(1) & F.a.contains(2)` | `1 in a and 2 in a` | An array with each of these elements. `F.a.contains` alone: with this one |
+| `$length` | | `len(a) == 2`, `len(a) > 2` | What has this length: an array, a text, a dict or bytes. Takes a number, or operators that compare with numbers |
+| `$size` | | | An array with this many elements |
+| `$not` | `~(F.a > 1)` | `not a > 1` | Everything that the operators in it do not |
+| `$and` `$or` `$nor` | `&`, <code>&#124;</code>, `~` | `and`, `or`, `not` | All, one, or none of a list of filters |
 
 `$type` takes `"null"`, `"bool"`, `"int"`, `"float"`, `"decimal"`, `"number"` (any of the three), `"string"`, `"bytes"`, `"list"`, `"dict"`, `"datetime"`, `"date"` and `"uuid"`. MongoDB's `"array"`, `"object"`, `"double"`, `"long"` and `"binData"` work, too.
 
@@ -210,7 +265,42 @@ Matching takes time linear in the length of the text, so no pattern can freeze a
 
 ## Updates
 
-An update is a dict of operators, each with a dict of fields:
+An update is Python in a t-string, or a dict of operators.
+
+### An update as Python
+
+```python
+>>> products.update_one({"_id": "mug"}, t"stock += 5; price *= {Decimal('0.9')}; tags.append('cup')")
+UpdateResult(matched_count=1, modified_count=1, upserted_id=None)
+>>> products.find_one({"_id": "mug"})
+{'_id': 'mug', 'name': 'Mug', 'price': Decimal('6.750'), 'stock': 5, 'tags': ['cup']}
+>>> change = t"""
+...     price = {Decimal("7.50")}
+...     stock = min(stock, 0)      # not more than nothing
+...     tags.remove('cup')
+... """
+>>> done = products.update_one({"_id": "mug"}, change)
+
+```
+
+Each line applies to what the lines before it left. The names are fields, and what stands in braces is a value, as in [a filter](#a-filter-as-python).
+
+| Line | In a dict | What it does |
+|---|---|---|
+| `price = 5`, `size.h = 42` | `$set` | Sets a field |
+| `del size` | `$unset` | Removes it |
+| `stock += 1`, `stock -= 1`, `price *= 0.9` | `$inc`, `$mul` | Computes with a number |
+| `price = min(price, 10)`, `max(...)` | `$min`, `$max` | Sets the field if that makes it less, or greater |
+| `changed = now()` | `$currentDate` | The current date and time |
+| `tags.append('x')`, `tags.insert(0, 'x')` | `$push` | Adds an element to an array |
+| `tags += ['x', 'y']`, `tags.extend({more})` | `$push` with `$each` | Adds several |
+| `tags.add('x')` | `$addToSet` | Adds an element if it is not in the array yet |
+| `tags.remove('x')` | `$pull` | Removes every element that is equal |
+| `tags.pop()`, `tags.pop(0)` | `$pop` | Removes the last element, or the first |
+
+### Operators of an update
+
+The dict has operators, each with a dict of fields:
 
 ```python
 >>> products.update_one({"_id": "lamp"}, {"$set": {"price": 30, "size.h": 42}, "$inc": {"stock": -1}})
@@ -436,9 +526,14 @@ Arithmetic with `None` or a missing field gives `None`.
 
 A query uses an index for the conditions on the index's first fields: equality and `$in` on any number of them, then `<`, `<=`, `>` or `>=` on the next one. An index can also give the order of a sort, unless one of its fields holds arrays. The rest of the filter is then checked on the records found.
 
+Two conditions on text and arrays use one, too:
+
+- **`'office' in tags`** (`$contains`), as long as the field has only ever held arrays. A text or a dict in it can contain something as well, and an index does not know the parts of those.
+- **`name.startswith('Desk')`**, and every regular expression that begins with `^` and a fixed text, without flags.
+
 So for `find((F.city == "Pune") & (F.age > 30), sort="age")`, the index `[("city", 1), ("age", 1)]` does everything.
 
-No index helps with `$ne`, `$nin`, `$not`, `$nor`, `$or`, `$exists`, `$type`, `$size`, `$all`, `$regex` and `$elemMatch`, and none with an array compared as a whole. If one of these is all there is, every record is read. (`F.tags.contains("office")` does use an index, because it is also a condition on the elements.)
+No index helps with `$ne`, `$nin`, `$not`, `$nor`, `$or`, `$exists`, `$truthy`, `$type`, `$length`, `$size`, `$all`, `$elemMatch` and other regular expressions, and none with an array compared as a whole. If one of these is all there is, every record is read. (`F.tags.contains("office")` does use an index, because it is also a condition on the elements.)
 
 [`explain()`](api.md#cursorexplain) shows what a query did:
 

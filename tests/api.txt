@@ -50,7 +50,7 @@ class AsyncCollection()
     async def find_one(self, filter: 'Filter' = None, projection: 'Projection' = None, *, sort: 'Any' = None, skip: 'int' = 0, hint: 'str | None' = None, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
     async def find_one_and_delete(self, filter: 'Filter', *, projection: 'Projection' = None, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
     async def find_one_and_replace(self, filter: 'Filter', replacement: 'Mapping[str, Any]', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
-    async def find_one_and_update(self, filter: 'Filter', update: 'Mapping[str, Any]', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
+    async def find_one_and_update(self, filter: 'Filter', update: 'Update', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
     property full_name
     async def import_ndjson(self, source: 'Any', *, batch_size: 'int' = 1000, mode: 'str' = 'insert', start_line: 'int' = 1) -> 'ImportResult'
     async def insert_many(self, records: 'Iterable[Mapping[str, Any]]') -> 'InsertManyResult'
@@ -62,8 +62,8 @@ class AsyncCollection()
     async def set_expire_after(self, name: 'str', expire_after: 'float | str | None') -> 'None'
     async def stats(self) -> 'dict[str, Any]'
     async def truncate(self) -> 'int'
-    async def update_many(self, filter: 'Filter', update: 'Mapping[str, Any]', *, upsert: 'bool' = False, timeout: 'Timeout' = None) -> 'UpdateResult'
-    async def update_one(self, filter: 'Filter', update: 'Mapping[str, Any]', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
+    async def update_many(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, timeout: 'Timeout' = None) -> 'UpdateResult'
+    async def update_one(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
 class AsyncCursor(_Fetching)
     async def __aenter__(self) -> 'Self'
     async def __aexit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
@@ -169,7 +169,7 @@ class Collection()
     def find_one(self, filter: 'Filter' = None, projection: 'Projection' = None, *, sort: 'Any' = None, skip: 'int' = 0, hint: 'str | None' = None, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
     def find_one_and_delete(self, filter: 'Filter', *, projection: 'Projection' = None, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
     def find_one_and_replace(self, filter: 'Filter', replacement: 'Mapping[str, Any]', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
-    def find_one_and_update(self, filter: 'Filter', update: 'Mapping[str, Any]', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
+    def find_one_and_update(self, filter: 'Filter', update: 'Update', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
     property full_name
     def import_ndjson(self, source: 'Any', *, batch_size: 'int' = 1000, mode: 'str' = 'insert', start_line: 'int' = 1) -> 'ImportResult'
     def insert_many(self, records: 'Iterable[Mapping[str, Any]]') -> 'InsertManyResult'
@@ -181,8 +181,8 @@ class Collection()
     def set_expire_after(self, name: 'str', expire_after: 'float | str | None') -> 'None'
     def stats(self) -> 'dict[str, Any]'
     def truncate(self) -> 'int'
-    def update_many(self, filter: 'Filter', update: 'Mapping[str, Any]', *, upsert: 'bool' = False, timeout: 'Timeout' = None) -> 'UpdateResult'
-    def update_one(self, filter: 'Filter', update: 'Mapping[str, Any]', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
+    def update_many(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, timeout: 'Timeout' = None) -> 'UpdateResult'
+    def update_one(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
 class CollectionNotFound(NotFound)
     code = 42
     retryable = False

@@ -5,7 +5,8 @@ and the array operators ``$push`` (with ``$each``, ``$position``, ``$slice``),
 ``$addToSet`` (with ``$each``), ``$pull`` and ``$pop``.
 
 ``compile_update`` validates the whole update once and returns a function that
-applies it to a decoded record in place.
+applies it to a decoded record in place. An update may also be written in a
+t-string (``text.py``): several dicts of operators, applied one after another.
 
 The update operators themselves are structure that the application writes. But
 ``$push``, ``$addToSet`` and ``$pull`` take a value that may also be a dict of
@@ -26,8 +27,9 @@ from ..errors import ResourceLimitExceeded, ValidationError, shown, types_of
 from .filter import compile_filter, element_filter
 from .operators import Trusted, operators_in, unwrap
 from .paths import position, split_path
+from .text import Template, changes, refuse_text
 
-__all__ = ["Updater", "compile_update"]
+__all__ = ["Updater", "compile_update", "own_copy"]
 
 Updater = Callable[[dict[str, Any], bool], None]
 """``updater(doc, is_insert)`` mutates ``doc`` in place."""
@@ -65,13 +67,59 @@ def _is_number(value: Any) -> bool:
 def _arith(a: Any, b: Any, op: str) -> Any:
     try:
         if isinstance(a, Decimal) or isinstance(b, Decimal):
-            a, b = Decimal(a), Decimal(b)  # exact for ints and floats
+            a, b = _decimal(a), _decimal(b)
         return a + b if op == "$inc" else a * b
     except ArithmeticError:  # such as a Decimal past its largest exponent
         raise ValidationError(f"the result of {op} is out of range") from None
 
 
+def _decimal(value: Any) -> Decimal:
+    """A float as Python shows it: 0.9 is ``Decimal("0.9")``, so that nine tenths
+    of ``Decimal("35")`` are 31.5, not 31.50000000000000077715611724."""
+    return Decimal(repr(value)) if type(value) is float else Decimal(value)
+
+
+#: How deep ``own_copy`` goes. No record is nested as deeply as that.
+_MAX_COPY = 500
+
+
+def own_copy(value: Any, depth: int = 0) -> Any:
+    """``value`` as a record has it once it is stored: its lists and dicts are
+    its own, and a tuple is a list."""
+    if isinstance(value, (str, bytes, int, float)) or value is None or depth > _MAX_COPY:
+        return value
+    if isinstance(value, (list, tuple)):
+        return [own_copy(item, depth + 1) for item in value]
+    if isinstance(value, Mapping):
+        return {name: own_copy(item, depth + 1) for name, item in value.items()}
+    return value
+
+
+def _as_it_is(value: Any) -> Any:
+    return value
+
+
 def compile_update(spec: Any, config: Config = _DEFAULTS) -> Updater:
+    if isinstance(spec, Template):
+        steps = changes(spec)
+        if len(steps) == 1:
+            return _compile(steps[0], config)
+        # A later step may change what an earlier one put into the record, and
+        # that value is also the next record's, and the next call's.
+        updaters = [_compile(step, config, own_copy) for step in steps]
+
+        def apply(doc: dict[str, Any], is_insert: bool) -> None:
+            for updater in updaters:
+                updater(doc, is_insert)
+
+        return apply
+    if isinstance(spec, str):
+        raise refuse_text("a change", 't"price *= {factor}"')
+    return _compile(spec, config)
+
+
+def _compile(spec: Any, config: Config, own: Callable[[Any], Any] = _as_it_is) -> Updater:
+    """``own`` makes what the record gets out of a value of the update."""
     if not isinstance(spec, Mapping) or not spec:
         raise ValidationError(
             "an update must be a non-empty dict of operators, e.g. {'$set': {...}}"
@@ -106,7 +154,7 @@ def compile_update(spec: Any, config: Config = _DEFAULTS) -> Updater:
             raise ValidationError(f"{op} needs a non-empty dict of field paths")
         for path, arg in args.items():
             parts = claim(path)
-            steps.append(_compile_step(op, parts, arg, config, claim))
+            steps.append(_compile_step(op, parts, arg, config, claim, own))
 
     def apply(doc: dict[str, Any], is_insert: bool) -> None:
         for step in steps:
@@ -121,11 +169,12 @@ def _compile_step(
     arg: Any,
     config: Config,
     claim: Callable[[Any], tuple[str, ...]],
+    own: Callable[[Any], Any],
 ) -> _Step:
     # These three read operators in their operand, so they look at it as it
     # was given: a literal() there must not turn back into operators.
     if op in ("$push", "$addToSet"):
-        return _compile_push(op, parts, arg, config.strict_values)
+        return _compile_push(op, parts, arg, config.strict_values, own)
     if op == "$pull":
         return _compile_pull(parts, arg, config)
     if isinstance(arg, Trusted) and op != "$currentDate":
@@ -136,7 +185,7 @@ def _compile_step(
 
         def set_(doc: dict[str, Any], is_insert: bool) -> None:
             if is_insert or not only_insert:
-                _set(doc, parts, arg)
+                _set(doc, parts, own(arg))
 
         return set_
     if op == "$unset":
@@ -161,11 +210,11 @@ def _compile_step(
         def minmax(doc: dict[str, Any], _: bool) -> None:
             found, current = _get(doc, parts)
             if not found:
-                _set(doc, parts, arg)
+                _set(doc, parts, own(arg))
                 return
             ck = encode_key(current, "utc")
             if (op == "$min" and target < ck) or (op == "$max" and target > ck):
-                _set(doc, parts, arg)
+                _set(doc, parts, own(arg))
 
         return minmax
     if op == "$rename":
@@ -198,7 +247,9 @@ def _compile_step(
     return pop
 
 
-def _compile_push(op: str, parts: tuple[str, ...], arg: Any, strict: bool) -> _Step:
+def _compile_push(
+    op: str, parts: tuple[str, ...], arg: Any, strict: bool, own: Callable[[Any], Any]
+) -> _Step:
     position: int | None = None
     slice_: int | None = None
     modifiers = operators_in(arg, strict, f"{op} on", parts)
@@ -232,12 +283,12 @@ def _compile_push(op: str, parts: tuple[str, ...], arg: Any, strict: bool) -> _S
                 key = encode_key(item, "utc")
                 if key not in present:
                     present.add(key)
-                    current.append(item)
+                    current.append(own(item))
         else:
             if position is None:
-                current.extend(items)
+                current.extend(map(own, items))
             else:
-                current[position:position] = items
+                current[position:position] = map(own, items)
             if slice_ is not None:
                 current = current[slice_:] if slice_ < 0 else current[:slice_]
         _set(doc, parts, current)

@@ -10,13 +10,18 @@ record. Supported:
 * text: ``$regex`` (with ``$options``), or a compiled ``re.Pattern`` as the value.
   Matching runs in linear time on Rust's regex engine, so no pattern can freeze
   a query (no ReDoS); backreferences and look-around are not supported.
+* as in Python: ``$contains`` (``value in field``: an element of a list, a part
+  of a text or of bytes, a name in a dict), ``$length`` (``len(field)``: a
+  number, or comparisons with numbers) and ``$truthy`` (whether ``bool(field)``
+  is true; a missing field is not)
 
 Comparisons use type bracketing: ``{"age": {"$gt": 5}}`` only matches numbers.
 
-A filter may also be a :class:`~.builder.Condition` built with ``F``. With
-``strict_values``, the default, a plain dict of operators is refused wherever
-a value could stand: see ``operators.py``. ``$and``, ``$or`` and ``$nor`` as
-keys of a filter are not: no value could stand there.
+A filter may also be a :class:`~.builder.Condition` built with ``F``, or a
+t-string (``text.py``). With ``strict_values``, the default, a plain dict of
+operators is refused wherever a value could stand: see ``operators.py``.
+``$and``, ``$or`` and ``$nor`` as keys of a filter are not: no value could stand
+there.
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ from ..errors import ResourceLimitExceeded, ValidationError, shown, types_of
 from .builder import Condition, Field
 from .operators import Literal, Trusted, operators_in, unwrap
 from .paths import candidates, resolve, split_path
+from .text import Template, condition, refuse_text
 
 __all__ = [
     "Node",
@@ -52,6 +58,10 @@ Predicate = Callable[[Mapping[str, Any]], bool]
 _MAX_FILTER_DEPTH = 100
 _DEFAULTS = Config()
 _LOGICAL = ("$and", "$or", "$nor")
+#: Operators whose operand may be operators itself: it is not a mere value.
+_TAKE_OPERATORS = ("$not", "$elemMatch", "$length")
+#: What ``$length`` may compare with.
+_COMPARE = ("$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin")
 _LATER = {"$text", "$near", "$expr", "$mod"}
 _NEVER = {"$where", "$function", "$accumulator"}
 
@@ -82,11 +92,16 @@ _TYPE_CHECKS |= {
 
 
 def filter_spec(filter: Any) -> Mapping[str, Any]:
-    """``filter`` as a dict: a condition built with ``F`` is the dict it stands for."""
+    """``filter`` as a dict: a condition built with ``F``, or written in a
+    t-string, is the dict it stands for."""
     if isinstance(filter, Condition):
         return filter.spec
     if isinstance(filter, Mapping):
         return filter
+    if isinstance(filter, Template):
+        return condition(filter).spec
+    if isinstance(filter, str):
+        raise refuse_text("a condition", 't"price < {limit}"')
     if isinstance(filter, Field):
         raise ValidationError(
             f"{filter!r} is a field, not a filter: compare it, e.g. {filter!r} == 1"
@@ -96,9 +111,7 @@ def filter_spec(filter: Any) -> Mapping[str, Any]:
             "a filter must be a dict of fields; trusted() marks the operators of one field, "
             "e.g. {'age': trusted({'$gt': 18})}"
         )
-    raise ValidationError(
-        f"a filter must be a dict or a condition built with F, got {type(filter).__name__}"
-    )
+    raise ValidationError(f"a filter must be a dict or a condition, got {type(filter).__name__}")
 
 
 # --- keys for the plan cache (M6 design, step 4) ------------------------------------------
@@ -176,7 +189,7 @@ def _operators_key(ops: Mapping[str, Any], out: list[Any], depth: int) -> bool:
     out.append(len(ops))
     for op, arg in ops.items():
         out.append(op)
-        if op in ("$not", "$elemMatch"):
+        if op in _TAKE_OPERATORS:
             if not _condition_key(arg, out, depth + 1):
                 return False
         elif not _value_key(arg, out, depth + 1):
@@ -224,8 +237,8 @@ def element_filter(value: Any) -> Mapping[str, Any] | None:
     """The filter that ``value`` puts on array elements that are dicts, such as
     ``{"sku": "x"}`` or ``{"$or": [...]}``. ``None`` if it is not a filter: a
     value, or operators on the element itself (``{"$gt": 5}``)."""
-    if isinstance(value, Condition):
-        return value.spec
+    if isinstance(value, (Condition, Template)):
+        return filter_spec(value)
     if isinstance(value, Trusted):
         value = value.operators
     if not isinstance(value, Mapping):
@@ -237,7 +250,7 @@ def element_filter(value: Any) -> Mapping[str, Any] | None:
 
 
 def compile_filter(
-    spec: Mapping[str, Any] | Condition | None, config: Config = _DEFAULTS
+    spec: Mapping[str, Any] | Condition | Template | None, config: Config = _DEFAULTS
 ) -> Predicate:
     """Validate ``spec`` by the rules of ``config`` and return a predicate over
     records. What the caller does to ``spec`` afterwards changes nothing."""
@@ -253,7 +266,7 @@ _KNOWN = frozenset({"eq", "in", "cmp", "exists"})
 
 
 def compile_query(
-    spec: Mapping[str, Any] | Condition | None,
+    spec: Mapping[str, Any] | Condition | Template | None,
     config: Config = _DEFAULTS,
     fields: set[str] | None = None,
 ) -> tuple[Predicate, Node]:
@@ -378,10 +391,11 @@ class _Compiler:
             self.fields.add(parts[0])
         if isinstance(cond, re.Pattern):
             return self.regex(parts, self.compile_regex(cond)), _UNKNOWN
-        if isinstance(cond, Condition):
+        if isinstance(cond, (Condition, Template)):
+            what = "a t-string" if isinstance(cond, Template) else "a condition built with F"
             raise ValidationError(
-                f"field {shown('.'.join(parts))} got a condition built with F, which is a whole "
-                "filter: pass it as the filter, or combine conditions with &, | and ~"
+                f"field {shown('.'.join(parts))} got {what}, which is a whole filter: pass it as "
+                "the filter, or combine conditions with &, | and ~"
             )
         ops = operators_in(cond, self.strict, "field", parts)
         return self.eq(parts, cond) if ops is None else self.operators(parts, ops, depth)
@@ -418,12 +432,14 @@ class _Compiler:
     def operator(
         self, parts: tuple[str, ...], op: str, arg: Any, depth: int
     ) -> tuple[Predicate, Node]:
-        # These two take a condition, so their operand is not unwrapped: a
-        # literal() there must not turn back into operators.
+        # These take a condition (_TAKE_OPERATORS), so their operand is not
+        # unwrapped: a literal() there must not turn back into operators.
         if op == "$not":
             return self.not_(parts, arg, depth)
         if op == "$elemMatch":
             return self.elem_match(parts, arg, depth), _UNKNOWN
+        if op == "$length":
+            return self.length(parts, arg, depth), _UNKNOWN
         arg = unwrap(arg)
         if op == "$eq":
             return self.eq(parts, arg)
@@ -442,6 +458,12 @@ class _Compiler:
                 raise ValidationError("$exists needs true or false")
             want = bool(arg)
             return (lambda doc: bool(resolve(doc, parts)) == want), ("exists", parts, want)
+        if op == "$contains":
+            return self.contains(parts, arg), _UNKNOWN
+        if op == "$truthy":
+            if not isinstance(arg, bool):
+                raise ValidationError("$truthy needs true or false")
+            return (lambda doc: any(map(bool, resolve(doc, parts))) is arg), _UNKNOWN
         if op == "$type":
             return self.type_(parts, arg), _UNKNOWN
         if op == "$all":
@@ -453,6 +475,38 @@ class _Compiler:
                 lambda doc: any(isinstance(v, list) and len(v) == arg for v in resolve(doc, parts))
             ), _UNKNOWN
         raise self.unknown(op)
+
+    def contains(self, parts: tuple[str, ...], target: Any) -> Predicate:
+        """``target in field``, as in Python, and false where Python raises."""
+        tkey = self.key(target)
+        is_text, is_bytes = isinstance(target, str), isinstance(target, (bytes, bytearray))
+
+        def holds(value: Any) -> bool:
+            if isinstance(value, list):
+                return any(encode_key(element, "utc") == tkey for element in value)
+            if isinstance(value, (str, Mapping)):
+                return is_text and target in value
+            return is_bytes and isinstance(value, bytes) and target in value
+
+        return lambda doc: any(map(holds, resolve(doc, parts)))
+
+    def length(self, parts: tuple[str, ...], arg: Any, depth: int) -> Predicate:
+        """``len(field)`` compared as a field that holds it would be, one that is
+        missing where the field has no length."""
+        ops = operators_in(arg, self.strict, "$length on", self.shown(parts))
+        for op, value in ({"$eq": arg} if ops is None else ops).items():
+            value = unwrap(value)
+            numbers = value if op in ("$in", "$nin") else [value]
+            if (
+                op not in _COMPARE
+                or not isinstance(numbers, (list, tuple, set, frozenset))
+                or not all(map(_TYPE_CHECKS["number"], map(unwrap, numbers)))
+            ):
+                raise ValidationError(
+                    "$length takes a number, or comparisons with numbers such as {'$gt': 2}"
+                )
+        test = _Compiler(self.config).operators(("n",), ops or {"$eq": arg}, depth + 1)[0]
+        return lambda doc: test({"n": [len(v) for v in resolve(doc, parts) if _has_length(v)]})
 
     def not_(self, parts: tuple[str, ...], arg: Any, depth: int) -> tuple[Predicate, Node]:
         ops = operators_in(arg, self.strict, "$not on", self.shown(parts))
@@ -571,6 +625,10 @@ class _Compiler:
         return lambda doc: any(
             isinstance(v, list) and any(element_ok(e) for e in v) for v in resolve(doc, parts)
         )
+
+
+def _has_length(value: Any) -> bool:
+    return isinstance(value, (str, list, Mapping, bytes))
 
 
 _PY_FLAGS = {re.IGNORECASE: "i", re.MULTILINE: "m", re.DOTALL: "s", re.VERBOSE: "x"}

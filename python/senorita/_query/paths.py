@@ -32,6 +32,8 @@ def resolve(doc: Any, parts: tuple[str, ...]) -> list[Any]:
 
     Arrays are traversed: ``"items.sku"`` collects ``sku`` from every dict in
     ``items``, and a numeric part such as ``"items.0"`` also indexes the array.
+    A tuple is one, too: a record on its way in may hold tuples, which are
+    stored as lists.
     """
     found: list[Any] = []
     _walk(doc, parts, 0, found)
@@ -46,7 +48,7 @@ def _walk(value: Any, parts: tuple[str, ...], i: int, found: list[Any]) -> None:
     if isinstance(value, Mapping):
         if part in value:
             _walk(value[part], parts, i + 1, found)
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)):
         index = position(part)
         if index is not None and index < len(value):
             _walk(value[index], parts, i + 1, found)
@@ -59,5 +61,5 @@ def candidates(values: list[Any]) -> Iterator[Any]:
     """Values to compare against: each value, plus the elements of each array."""
     for value in values:
         yield value
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             yield from value

@@ -44,7 +44,7 @@ values = st.recursive(
 records = st.dictionaries(st.sampled_from([*NAMES, "d"]), values, max_size=4)
 paths = st.sampled_from(["a", "b", "c", "d.a", "d.b", "a.a", "missing"])
 OPERATORS = ["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$not"]
-UNKNOWN = ["$size", "$regex", "$type", "$all"]
+UNKNOWN = ["$size", "$regex", "$type", "$all", "$contains", "$length", "$truthy"]
 
 
 @st.composite
@@ -60,10 +60,12 @@ def filters(draw: st.DrawFn, depth: int = 0) -> dict[str, Any]:
     arg: Any
     if op in ("$in", "$nin", "$all"):
         arg = draw(st.lists(scalars, max_size=3))
-    elif op == "$exists":
+    elif op in ("$exists", "$truthy"):
         arg = draw(st.booleans())
     elif op == "$size":
         arg = draw(st.integers(0, 3))
+    elif op == "$length":
+        arg = draw(st.integers(0, 3) | st.just(trusted({"$gt": 1})))
     elif op == "$regex":
         arg = "a"
     elif op == "$type":

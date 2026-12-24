@@ -34,6 +34,9 @@ The first stable release: an embedded document database for Python on Windows, w
 
 ### Added, since the development builds
 
+- **Conditions and changes as Python, in t-strings:** `find(t"price < {limit} and 'office' in tags")` and `update_many(t"stock == 0", t"price *= 0.9")`. Every method that takes a filter or an update takes them, too. What stands in braces arrives as a value and is only compared, so nothing from outside can become a part of a condition ([docs/queries.md](docs/queries.md#a-filter-as-python)).
+- The filter operators `$contains`, `$length` and `$truthy`: `in`, `len()` and truth as in Python.
+- An index serves `'office' in tags`, `name.startswith('Desk')` and every regular expression with a fixed beginning.
 - `Collection.find_one_and_replace()`, with the options of `find_one_and_update()`.
 - `replace_one()` takes `sort`, as `update_one()` does.
 - `find_one()` takes `skip` and `hint`, as `find()` does.
@@ -46,6 +49,8 @@ The first stable release: an embedded document database for Python on Windows, w
 
 ### Fixed, since the development builds
 
+- **Searches through an index on a field with arrays:** two conditions on the field, such as `(F.tags == "a") & (F.tags == "b")`, found nothing if different elements met them. And a record given with a tuple was stored with an array but not indexed by its elements, so that such a search missed it; `repair()` builds the index of an older cluster again, and `check(deep=True)` finds it.
+- **Decimals:** `$inc` and `$mul` take a float as Python shows it, so that `Decimal("35")` times 0.9 is 31.5, not 31.50000000000000077715611724.
 - **Backups of encrypted clusters** hold every data key that was in use while they were made. Before, one could not be restored if keys were changed, or encryption was turned on, while it was made. Make a new full backup of such a cluster.
 - **Files that are damaged, or were changed on purpose,** are refused as damage. Some of them raised another error, ended the process, or used up its memory or the disk. Fuzzing found most of these: a leaf cell with an unknown flag; page ids outside the file; a large value that is longer than the file can hold; a commit record with bytes after its last page, a page image of an unknown type, or more pages than a file can have; an incremental backup's pages file with pages out of order, an invalid page size, or a page beyond the end of the data; and a manifest that is nested too deeply.
 - **Settings:** a `senorita.toml` that is nested too deeply or not in UTF-8, an integer given as `inf`, and a size of thousands of digits raise `ConfigurationError`.

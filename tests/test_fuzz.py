@@ -25,6 +25,7 @@ import warnings
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
+from string.templatelib import Interpolation, Template
 from typing import Any
 
 from hypothesis import example, given
@@ -69,6 +70,9 @@ OPERATORS = [
         "$text",
         "$comment",
         "$function",
+        "$contains",
+        "$length",
+        "$truthy",
     ],
     *[
         "$set",
@@ -179,6 +183,7 @@ conditions: st.SearchStrategy[Any] = st.deferred(
         [
             *["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$type"],
             *["$regex", "$options", "$not", "$all", "$elemMatch", "$size"],
+            *["$contains", "$length", "$truthy"],
         ],
         st.one_of(values, st.lists(scalars, max_size=3), conditions, filters),
     )
@@ -393,6 +398,116 @@ def test_any_update(spec: Any, change: Any) -> None:
         works_or_refuses(lambda key=record["_id"]: items.update_one({"_id": key}, change))
     works_or_refuses(lambda: items.update_one(spec, change, upsert=True))
     # What an update left must still be records that read back.
+    for record in items.find().to_list():
+        assert isinstance(record, dict)
+
+
+#: Pieces of conditions and changes in t-strings, and what is close to them.
+pieces = st.lists(
+    st.one_of(
+        st.sampled_from(
+            [
+                *"abc()[]{}.,:;=<>!&|+-*/%@'\"\\\n\t #~^",
+                *[
+                    "and",
+                    "or",
+                    "not",
+                    "in",
+                    "is",
+                    "None",
+                    "True",
+                    "for",
+                    "if",
+                    "any(",
+                    "all(",
+                    "len(",
+                ],
+                *[
+                    "now()",
+                    ".lower()",
+                    ".startswith(",
+                    ".matches(",
+                    ".append(",
+                    ".pop()",
+                    "c.d",
+                    "c[0]",
+                ],
+                *[
+                    "==",
+                    "+=",
+                    "-=",
+                    "*=",
+                    "0",
+                    "1.5",
+                    "'x'",
+                    "lambda",
+                    "del",
+                    "min(",
+                    "x in",
+                    "\u00b5",
+                ],
+                *["\ufb01", "\ufdd0", "__given_0__", "__given_7__"],
+            ]
+        ),
+        st.text(max_size=3),
+    ),
+    max_size=14,
+)
+#: Whole ones, with wild values in the braces.
+shapes = st.sampled_from(
+    [
+        *["a < {v}", "a == {v} or not b", "b in {v}", "{v} in b", "{v} not in c", "len(c) > {v}"],
+        *["b.startswith({v})", "b.lower() == {v}", "b.lower() in {v}", "{v} in b.lower()", "{v}"],
+        *[
+            "b.matches({v})",
+            "b.matches('x', {v})",
+            "any(x == {v} for x in c)",
+            "-{v} < a",
+            "len(b) in {v}",
+        ],
+        *[
+            "all(x.f == {v} for x in e if x.f)",
+            "c == [1, {v}]",
+            "e.f != {{'g': {v}}}".replace("{{", "{"),
+        ],
+        *[
+            "a = {v}",
+            "a += {v}",
+            "a -= {v}; a *= {v}",
+            "c.append({v})",
+            "c.extend({v})",
+            "c.add({v})",
+        ],
+        *["c.insert({v}, 1); c.pop()", "c.remove({v})", "a = max(a, {v})", "e.f = {v}; e.f.g = 1"],
+    ]
+).map(lambda text: text.replace("}}", "}"))
+
+
+@given(
+    st.one_of(
+        st.tuples(pieces.map(" ".join), pieces.map(" ".join)),
+        pieces.map(lambda parts: ("".join(parts), "")),
+        shapes.map(lambda text: tuple(text.split("{v}", 1)) if "{v}" in text else (text, "")),
+    ),
+    st.one_of(values, conditions, filters),
+)
+@example(("not " * 3000 + "a", ""), None)
+@example(("(" * 150 + "a" + ")" * 150, ""), None)
+@example(("a" + ".b" * 3000, ""), None)
+@example(("a" + "[0]" * 3000, ""), None)
+@example(("a == " + "-" * 3000 + "1", ""), None)
+@example(("a if 1 else " * 500 + "b", ""), None)
+@example(("a == '" + "\\" * 50 + "'", ""), None)
+def test_any_t_string(text: tuple[str, str], value: Any) -> None:
+    before, after = text
+    parts: list[str | Interpolation[Any]] = [before]
+    for part in after.split("{v}"):
+        parts += [Interpolation(value, "v"), part]
+    items = collection()
+    for template in (Template(before + after), Template(*parts)):
+        works_or_refuses(lambda t=template: items.find(t).to_list())
+        works_or_refuses(lambda t=template: items.count(t))
+        works_or_refuses(lambda t=template: items.update_many({}, t))
     for record in items.find().to_list():
         assert isinstance(record, dict)
 

@@ -173,10 +173,12 @@ def _compare(
         for spec in specs:
             wanted: dict[bytes, bytes] = {}
             for pk, doc in docs:
-                keys, multikey = _indexes.index_keys(spec, doc, pk)
+                keys, multikey, texts = _indexes.index_keys(spec, doc, pk)
                 wanted |= dict.fromkeys(keys, pk)
                 if multikey and not spec.multikey:
                     wrong[spec.name] = "it does not know that it has arrays"
+                elif not texts <= spec.texts:
+                    wrong[spec.name] = "it does not know that it has texts"
             entries[spec.name] += len(wanted)
             names = sorted(wanted)
             for name, found in zip(names, _many(view, spec.tree, names), strict=True):

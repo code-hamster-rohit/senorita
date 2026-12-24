@@ -592,7 +592,7 @@ Distinct values of `field` (array elements counted one by one), in sort order.
 ```python
 update_one(
     filter: Filter,
-    update: Mapping[str, Any],
+    update: Update,
     *,
     upsert: bool = False,
     sort: Any = None,
@@ -611,7 +611,7 @@ that `filter` compares with for equality, changed by `update`.
 ```python
 update_many(
     filter: Filter,
-    update: Mapping[str, Any],
+    update: Update,
     *,
     upsert: bool = False,
     timeout: Timeout = None,
@@ -660,7 +660,7 @@ Atomically replace one record, keeping its `_id`, and return it as
 ```python
 find_one_and_update(
     filter: Filter,
-    update: Mapping[str, Any],
+    update: Update,
     *,
     projection: Projection = None,
     sort: Any = None,

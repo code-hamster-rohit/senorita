@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import random
 from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 import senorita
 from senorita import ASC, DESC, F
 from senorita._client import _catalog, _indexes
-from senorita._codec import decode_record
+from senorita._codec import decode_record, encode_record
 
 from .conftest import DISK_CONFIG
 
@@ -25,7 +28,7 @@ def entries(coll: senorita.Collection, name: str) -> tuple[set[tuple[bytes, byte
     stored = set(snap.scan(spec.tree))
     expected = set()
     for pk, raw in snap.scan(int(meta["tree"])):
-        keys, _ = _indexes.index_keys(spec, decode_record(raw), pk)
+        keys = _indexes.index_keys(spec, decode_record(raw), pk)[0]
         expected |= {(k, pk) for k in keys}
     return stored, expected
 
@@ -126,6 +129,92 @@ def test_multikey_indexes_each_element(coll: senorita.Collection) -> None:
     coll.insert_one({"_id": 3, "items": [{"sku": "p"}, {"sku": "q"}]})
     assert next(i for i in coll.list_indexes() if i["name"] == "tags_1")["multikey"]
     assert_consistent(coll)
+
+
+def texts_of(coll: senorita.Collection, name: str) -> set[str]:
+    [spec] = [spec for spec in coll._specs() if spec.name == name]
+    return set(spec.texts)
+
+
+def test_an_index_notes_which_fields_held_a_text(coll: senorita.Collection) -> None:
+    name = coll.create_index([("kind", ASC), ("tags", ASC)])
+    coll.insert_many(
+        [{"_id": 1, "kind": 1, "tags": ["a", "b"]}, {"_id": 2, "tags": []}, {"_id": 3}]
+    )
+    coll.update_many(
+        {}, {"$set": {"other": "text", "kind": dt.datetime(2026, 1, 1, tzinfo=dt.UTC)}}
+    )
+    assert texts_of(coll, name) == set()
+    with pytest.raises(senorita.DuplicateKeyError):
+        coll.insert_many([{"_id": 4, "kind": "text"}, {"_id": 1}])
+    assert texts_of(coll, name) == set()  # nothing was stored
+    coll.insert_one({"_id": 4, "kind": "text"})
+    assert texts_of(coll, name) == {"kind"}
+    coll.update_one({"_id": 1}, {"$set": {"kind": 1, "tags": {"a": 1}}})
+    assert texts_of(coll, name) == {"kind", "tags"}
+    coll.delete_one({"_id": 1})
+    assert texts_of(coll, name) == {"kind", "tags"}  # what it held once, it may hold again
+    coll.create_index("tags")  # one built from the records there are
+    assert texts_of(coll, "tags_1") == set()
+    coll.create_index("kind")
+    assert texts_of(coll, "kind_1") == {"kind"}
+    assert coll.database.cluster.check(deep=True)["ok"]
+
+
+def test_an_index_without_the_note_may_have_held_texts(coll: senorita.Collection) -> None:
+    coll.create_index("tags")
+    coll.insert_one({"_id": 1, "tags": ["a"]})
+
+    def without(view: Any, batch: Any) -> None:  # as clusters before 1.0 have it
+        meta = _catalog.get_coll(view, coll.database.name, coll.name)
+        assert meta is not None
+        for index in meta["indexes"]:
+            del index["texts"]
+        _catalog.put_coll(batch, coll.database.name, coll.name, meta)
+
+    coll.database.cluster._auto._write(without)
+    assert texts_of(coll, "tags_1") == {"tags"}
+    assert coll.find(t"'a' in tags").explain().winning_index is None
+    assert coll.count(t"'a' in tags") == 1
+
+
+def test_a_tuple_is_indexed_as_the_list_that_is_stored(coll: senorita.Collection) -> None:
+    coll.create_index("tags")
+    coll.create_index("items.sku")
+    coll.insert_one({"_id": 1, "tags": ("a", "b"), "items": ({"sku": 1}, {"sku": 2})})
+    coll.replace_one({"_id": 2}, {"tags": ("a",), "items": [{"sku": (2, 3)}]}, upsert=True)
+    coll.update_one({"_id": 2}, {"$set": {"tags": ("b", "c")}})
+    for condition, ids in [
+        ({"tags": "a"}, [1]),
+        ({"tags": "b"}, [1, 2]),
+        ({"items.sku": 2}, [1, 2]),
+        ({"items.sku": 3}, [2]),
+    ]:
+        assert [d["_id"] for d in coll.find(condition, sort="_id")] == ids
+        assert coll.find(condition).explain().plan == "IXSCAN"
+    assert_consistent(coll)
+    assert coll.database.cluster.check(deep=True)["ok"]
+
+
+values = st.recursive(
+    st.none() | st.booleans() | st.integers(-3, 3) | st.sampled_from(["", "a", b"a", 0.5]),
+    lambda inner: (
+        st.lists(inner, max_size=3)
+        | st.lists(inner, max_size=3).map(tuple)
+        | st.dictionaries(st.sampled_from("ab"), inner, max_size=2)
+    ),
+    max_leaves=6,
+)
+
+
+@given(
+    st.dictionaries(st.sampled_from("ab"), values, max_size=2),
+    st.sampled_from(["a", "b", "a.b", "a.0", "a.0.b"]),
+)
+def test_a_record_is_indexed_as_it_is_stored(record: dict[str, Any], path: str) -> None:
+    spec = _indexes.IndexSpec(name="x", fields=((path, 1),), unique=False, tree=5)
+    stored = decode_record(encode_record(record))
+    assert _indexes.index_keys(spec, record, b"k") == _indexes.index_keys(spec, stored, b"k")
 
 
 def test_parallel_arrays_are_rejected_atomically(coll: senorita.Collection) -> None:

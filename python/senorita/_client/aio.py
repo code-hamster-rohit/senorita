@@ -57,7 +57,7 @@ from ._planner import Explain
 from .aggregation import AggregationCursor
 from .backup import BackupInfo
 from .cluster import Cluster, open_cluster
-from .collection import Collection, Filter, Projection, Timeout
+from .collection import Collection, Filter, Projection, Timeout, Update
 from .compaction import Compacting, CompactReport
 from .cursor import Cursor, _positive_arg
 from .database import Database
@@ -794,7 +794,7 @@ class AsyncCollection:
     async def update_one(
         self,
         filter: Filter,
-        update: Mapping[str, Any],
+        update: Update,
         *,
         upsert: bool = False,
         sort: Any = None,
@@ -808,7 +808,7 @@ class AsyncCollection:
     async def update_many(
         self,
         filter: Filter,
-        update: Mapping[str, Any],
+        update: Update,
         *,
         upsert: bool = False,
         timeout: Timeout = None,
@@ -847,7 +847,7 @@ class AsyncCollection:
     async def find_one_and_update(
         self,
         filter: Filter,
-        update: Mapping[str, Any],
+        update: Update,
         *,
         projection: Projection = None,
         sort: Any = None,

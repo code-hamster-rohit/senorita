@@ -113,6 +113,15 @@ def test_an_index_that_disagrees_with_the_records(cluster: senorita.Cluster) -> 
             index["multikey"] = False
         _catalog.put_coll(batch, "app", "people", meta)
 
+    def without_texts(view: Snapshot, batch: WriteBatch) -> None:
+        meta = _catalog.get_coll(view, "app", "people")
+        assert meta is not None
+        for index in meta["indexes"]:
+            if index["name"] == "email_1":
+                assert index["texts"] == ["email"]
+                index["texts"] = []
+        _catalog.put_coll(batch, "app", "people", meta)
+
     def one_lost(view: Snapshot, batch: WriteBatch) -> None:
         key, _ = next(iter(view.scan(email)))
         batch.delete(email, key)
@@ -129,6 +138,7 @@ def test_an_index_that_disagrees_with_the_records(cluster: senorita.Cluster) -> 
         (another_record, "email_1", "it lacks an entry for a record"),
         (one_too_many, "city_1_age_-1", "it has entries without a record"),
         (without_multikey, "tags_1", "it does not know that it has arrays"),
+        (without_texts, "email_1", "it does not know that it has texts"),
     ]:
         email, city = (specs(cluster)[n].tree for n in ("email_1", "city_1_age_-1"))
         write(cluster, change)

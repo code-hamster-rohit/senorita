@@ -11,6 +11,7 @@ import pytest
 
 import senorita
 from senorita import ASC, DESC, F, trusted
+from senorita._client._planner import _after, fixed_beginning
 
 from ._operators import mark
 
@@ -154,18 +155,154 @@ def test_other_elements_may_meet_the_other_conditions(
         ), spec
 
 
+def _plan(coll: senorita.Collection, condition: Any) -> tuple[str | None, list[Any], int]:
+    """The index used, the records found, and how many were read for them."""
+    found = coll.find(condition)
+    stats = found.explain()
+    return stats.winning_index, sorted(d["_id"] for d in found), stats.records_examined
+
+
+def test_an_element_is_found_by_the_index(coll: senorita.Collection) -> None:
+    coll.create_index("tags")
+    coll.insert_many([{"_id": i, "tags": [f"t{i % 10}", "all"]} for i in range(50)])
+    coll.insert_many([{"_id": 50, "tags": []}, {"_id": 51}, {"_id": 52, "tags": 7}])
+    assert _plan(coll, t"'t3' in tags") == ("tags_1", [3, 13, 23, 33, 43], 5)
+    assert _plan(coll, t"'t3' in tags and 'all' in tags")[:2] == ("tags_1", [3, 13, 23, 33, 43])
+    assert _plan(coll, t"'t3' in tags and 't4' in tags")[:2] == ("tags_1", [])
+    assert _plan(coll, t"7 in tags") == ("tags_1", [], 1)  # it is one, but holds none
+    assert coll.find(t"'t3' in tags").explain().bounds == {"tags": {"contains": "t3"}}
+    # A text can contain it as well, so the index no longer knows every answer.
+    coll.insert_one({"_id": 53, "tags": "not3"})
+    assert _plan(coll, t"'t3' in tags")[:2] == (None, [3, 13, 23, 33, 43, 53])
+    assert _plan(coll, t"7 in tags")[0] == "tags_1"  # but no text contains a number
+    coll.delete_one({"_id": 53})
+    assert _plan(coll, t"'t3' in tags")[0] is None  # it noted that there was one
+    coll.drop_index("tags_1")
+    coll.create_index("tags")
+    assert _plan(coll, t"'t3' in tags") == ("tags_1", [3, 13, 23, 33, 43], 5)
+
+
+@pytest.mark.parametrize("value", ["a t3", {"t3": 1}, b"t3"], ids=repr)
+def test_what_an_index_does_not_know(coll: senorita.Collection, value: Any) -> None:
+    for before in (True, False):  # the index is made before the record, or after it
+        coll.drop()
+        if before:
+            coll.create_index([("kind", ASC), ("tags", ASC)])
+        coll.insert_many([{"_id": 1, "tags": ["t3"]}, {"_id": 2, "tags": ["x"]}])
+        coll.update_one({"_id": 2}, {"$set": {"tags": value}})
+        if not before:
+            coll.create_index([("kind", ASC), ("tags", ASC)])
+        ids = [1] if isinstance(value, bytes) else [1, 2]
+        assert _plan(coll, t"kind is None and 't3' in tags")[:2] == ("kind_1_tags_1", ids)
+        assert coll.count(t"kind is None and {b't3'} in tags") == (isinstance(value, bytes))
+
+
+def test_a_beginning_is_found_by_the_index(coll: senorita.Collection) -> None:
+    names = [
+        "Desk",
+        "Desk lamp",
+        "Des",
+        "Desl",
+        "desk",
+        "Dess",
+        "Lamp",
+        "Desk\x00",
+        "Desk\U0010ffff",
+    ]
+    coll.insert_many([{"_id": i, "name": name} for i, name in enumerate([*names, ["Desk 2"], 5])])
+    for direction in (ASC, DESC):
+        name = coll.create_index([("other", ASC), ("name", direction)])
+        only_texts = coll.create_index([("name", direction)])
+        assert _plan(coll, t"name.startswith('Desk')")[:2] == (only_texts, [0, 1, 7, 8, 9])
+        assert _plan(coll, t"name.startswith('Desk') and other is None")[:2] == (
+            name,
+            [0, 1, 7, 8, 9],
+        )
+        coll.drop_indexes()
+    coll.delete_one({"_id": 9})  # the only list: now both ends of the range hold
+    for direction in (ASC, DESC):
+        index = coll.create_index([("name", direction)])
+        assert _plan(coll, t"name.startswith('Desk')")[:2] == (index, [0, 1, 7, 8])
+        assert _plan(coll, t"name.startswith('Desk')")[2] <= 5
+        assert _plan(coll, t"name.startswith('Desk') and name > 'Desk'")[:2] == (index, [1, 7, 8])
+        assert _plan(coll, {"name": trusted({"$regex": "^Des."})})[:2] == (
+            index,
+            [0, 1, 3, 5, 7, 8],
+        )
+        assert _plan(coll, t"name.lower().startswith('desk')")[0] is None
+        assert coll.find(t"name.startswith('Desk')").explain().bounds == {
+            "name": {"startswith": "Desk"}
+        }
+        coll.drop_indexes()
+
+
+@pytest.mark.parametrize(
+    ("pattern", "options", "text"),
+    [
+        ("^abc", "", "abc"),
+        ("^abc.*x", "s", "abc"),
+        ("^ab+c", "", "ab"),
+        ("^abc*", "", "ab"),
+        ("^abc?d", "", "ab"),
+        ("^abc{0,2}", "", "ab"),
+        (r"^a\.b\ c\-d", "", "a.b c-d"),
+        (r"^a\d", "", "a"),
+        (r"^a\\b", "", "a\\b"),
+        (r"^a\<b", "", "a"),  # the beginning of a word
+        ("^a(b|c)", "", ""),
+        ("^a|b", "", ""),
+        (r"^a\|b", "", "a|b"),
+        ("^[a]b", "", ""),
+        ("^(?i)abc", "", ""),
+        ("abc", "", ""),
+        ("^abc", "i", ""),
+        ("^abc", "m", ""),
+        ("^a b", "x", ""),
+        ("^", "", ""),
+        ("", "", ""),
+    ],
+)
+def test_the_fixed_beginning_of_a_pattern(pattern: str, options: str, text: str) -> None:
+    assert fixed_beginning(pattern, options) == text
+
+
+def test_the_first_text_after_a_beginning() -> None:
+    assert _after("ab") == "ac"
+    assert _after("a\ud7ff") == "a\ue000"
+    assert _after("a\U0010ffff\U0010ffff") == "b"
+    assert _after("\U0010ffff") is None
+
+
 # --- differential: indexes must never change results ---------------------------------------
 
-VALUES: list[Any] = [-3, -1, 0, 0.5, 1, 2, Decimal("2"), 3, 10, "a", "b", "", None, True, {"x": 1}]
+VALUES: list[Any] = [
+    -3,
+    "ab",
+    0,
+    0.5,
+    1,
+    2,
+    Decimal("2"),
+    3,
+    "a",
+    10,
+    "b",
+    "",
+    None,
+    True,
+    {"x": 1},
+]
 
 
-def _record(rng: random.Random, i: int) -> dict[str, Any]:
+def _record(rng: random.Random, i: int, with_texts: bool = False) -> dict[str, Any]:
     doc: dict[str, Any] = {"_id": i}
     for name in ("a", "b", "c"):
         if rng.random() < 0.85:
             doc[name] = rng.choice(VALUES)
     if rng.random() < 0.6:
         doc["arr"] = [rng.choice(VALUES[:9]) for _ in range(rng.randint(0, 3))]
+        if with_texts and rng.random() < 0.3:
+            doc["arr"] = rng.choice(["ab", "", {"a": 1}, 3])
     if rng.random() < 0.5:
         doc["n"] = {"x": rng.choice(VALUES)}
     return doc
@@ -173,9 +310,16 @@ def _record(rng: random.Random, i: int) -> dict[str, Any]:
 
 def _condition(rng: random.Random) -> Any:
     value = rng.choice(VALUES)
-    kind = rng.randint(0, 8)
+    kind = rng.randint(0, 11)
+    if kind == 9:
+        return {"$contains": value}
+    if kind == 10:
+        return {"$length": rng.choice([1, {"$gt": 1}, {"$ne": 2}])}
+    if kind == 11:
+        return {"$truthy": rng.random() < 0.5}
     if kind == 8:
-        return {"$regex": rng.choice(["^a", "b", "^$", "a|b"]), "$options": rng.choice(["", "i"])}
+        pattern = rng.choice(["^a", "b", "^$", "a|b", "^ab", "^ab?", "^b"])
+        return {"$regex": pattern, "$options": rng.choice(["", "", "i"])}
     if kind == 0:
         return value
     if kind == 1:
@@ -218,7 +362,7 @@ def _sort(rng: random.Random) -> list[tuple[str, int]] | None:
 def test_every_plan_returns_the_same_results(cluster: senorita.Cluster, seed: int) -> None:
     rng = random.Random(seed)
     coll = cluster["db"]["diff"]
-    coll.insert_many([_record(rng, i) for i in range(60)])
+    coll.insert_many([_record(rng, i, with_texts=seed % 2 == 1) for i in range(60)])
     names = [
         coll.create_index("a"),
         coll.create_index([("b", DESC)]),

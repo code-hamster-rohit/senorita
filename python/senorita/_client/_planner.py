@@ -28,6 +28,8 @@ from __future__ import annotations
 import heapq
 import itertools
 import re
+import string
+import sys
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -141,6 +143,9 @@ class Bounds:
 
     points: dict[bytes, Any] | None = None  # encoded equality values -> display values
     fewest: dict[bytes, Any] | None = None  # the shortest of the lists that made ``points``
+    #: The key of an element that the field must have, if it holds an array.
+    #: For an index that knows that it holds no text (``IndexSpec.texts``).
+    element: bytes | None = None
     lower: tuple[bytes, bool] | None = None  # (encoded bound, inclusive)
     upper: tuple[bytes, bool] | None = None
     klass: tuple[int, int] | None = None
@@ -158,6 +163,17 @@ class Bounds:
         self.points = {k: v for k, v in self.points.items() if k in values}
         if len(values) < len(self.fewest):
             self.fewest = values
+
+    def keys(self, spec: IndexSpec, path: str) -> list[bytes] | None:
+        """The keys to look for in ``spec``, sorted; ``None`` if there are none
+        that all matches have."""
+        if self.points is not None:
+            if spec.multikey:
+                return sorted(self.fewest or ())
+            return sorted(k for k in self.points if not self.has_range or self.in_range(k))
+        if self.element is not None and path not in spec.texts:
+            return [self.element]
+        return None
 
     def add_range(self, op: str, key: bytes) -> None:
         klass = _class_range(key)
@@ -218,11 +234,65 @@ def _bounds_of(out: dict[str, Bounds], path: str) -> Bounds:
 
 
 def _equal(out: dict[str, Bounds], path: str, value: Any, naive: NaivePolicy) -> None:
+    if isinstance(value, re.Pattern):
+        _beginning(out, path, value, None)
     if _is_listy(value) or isinstance(value, re.Pattern):
         return  # whole-array equality and regexes cannot use index points
     on = _bounds_of(out, path)
     on.add_points({encode_key(value, naive): value})
     on.display.setdefault("eq", []).append(value)
+
+
+#: What may follow a backslash in a regular expression and then stands for
+#: itself. With letters and digits, it is a class, a position or a character,
+#: and with < and > the edge of a word.
+_PUNCTUATION = frozenset(string.punctuation + " \t\n\r\v\f") - {"<", ">"}
+_SPECIAL = frozenset(".[](){}?*+|^$\\")
+
+
+def fixed_beginning(pattern: str, options: str) -> str:
+    """The text that everything which ``pattern`` finds begins with: ``"ab"``
+    for ``^ab.*c``. Empty if there is none, or if it is not plain to see."""
+    if not pattern.startswith("^") or not set(options) <= {"s"}:
+        return ""
+    if "|" in re.sub(r"(?s)\\.", "", pattern):
+        return ""  # it may find something else as well
+    text = ""
+    at = 1
+    while at < len(pattern):
+        char = pattern[at]
+        if char == "\\" and pattern[at + 1 : at + 2] in _PUNCTUATION:
+            at += 1
+            char = pattern[at]
+        elif char in _SPECIAL:
+            break
+        at += 1
+        if pattern[at : at + 1] in ("*", "?", "{"):
+            break  # it may be missing
+        text += char
+    return text
+
+
+def _after(text: str) -> str | None:
+    """The first text after all that begin with ``text``."""
+    text = text.rstrip(chr(sys.maxunicode))
+    if not text:
+        return None
+    last = ord(text[-1]) + 1
+    return text[:-1] + chr(0xE000 if last == 0xD800 else last)  # no halves of surrogate pairs
+
+
+def _beginning(out: dict[str, Bounds], path: str, pattern: Any, options: Any) -> None:
+    """A regular expression with a fixed beginning finds a range of texts."""
+    if isinstance(pattern, re.Pattern):
+        pattern, options = pattern.pattern, "?" if pattern.flags & ~(re.UNICODE | re.DOTALL) else ""
+    text = fixed_beginning(pattern, options or "")
+    if text:
+        on = _bounds_of(out, path)
+        on.add_range("$gte", encode_key(text))
+        if (after := _after(text)) is not None:
+            on.add_range("$lt", encode_key(after))
+        on.display["startswith"] = text
 
 
 def _visit(node: Mapping[str, Any], out: dict[str, Bounds], naive: NaivePolicy) -> None:
@@ -241,6 +311,16 @@ def _visit(node: Mapping[str, Any], out: dict[str, Bounds], naive: NaivePolicy) 
             value = unwrap(arg)
             if op == "$eq":
                 _equal(out, name, value, naive)
+            elif op == "$contains":
+                on = _bounds_of(out, name)
+                key = encode_key(value, naive)
+                if isinstance(value, (str, bytes, bytearray)):
+                    on.element = key
+                else:  # only an array contains it
+                    on.add_points({key: value})
+                on.display["contains"] = value
+            elif op == "$regex":
+                _beginning(out, name, value, unwrap(ops.get("$options")))
             elif op == "$in":
                 values = [unwrap(v) for v in value]
                 if not any(_is_listy(v) for v in values):
@@ -359,12 +439,8 @@ def _index_plan(
     combos = 1
     for path, direction in spec.fields:
         b = found.get(path)
-        if b is not None and b.points is not None:
-            points = sorted(
-                (b.fewest or ())
-                if spec.multikey
-                else [k for k in b.points if not b.has_range or b.in_range(k)]
-            )
+        points = None if b is None else b.keys(spec, path)
+        if points is not None:
             if combos * max(len(points), 1) > _MAX_POINT_COMBOS:
                 break
             combos *= max(len(points), 1)

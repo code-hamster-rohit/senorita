@@ -30,6 +30,7 @@ from .._query.limits import Budget
 from .._query.operators import operators_in, unwrap
 from .._query.paths import resolve, split_path
 from .._query.shape import compiled_projection
+from .._query.text import Template
 from .._query.update import _set
 from ..errors import (
     AlreadyExistsError,
@@ -56,7 +57,8 @@ if TYPE_CHECKING:
 
 __all__ = ["Collection"]
 
-Filter = Mapping[str, Any] | Condition | None
+Filter = Mapping[str, Any] | Condition | Template | None
+Update = Mapping[str, Any] | Template
 Projection = Mapping[str, Any] | Sequence[str] | None
 Timeout = float | str | None
 _ID_TYPES = (str, int, float, Decimal, bytes, uuid.UUID, _dt.date)
@@ -430,7 +432,7 @@ class Collection:
     def update_one(
         self,
         filter: Filter,
-        update: Mapping[str, Any],
+        update: Update,
         *,
         upsert: bool = False,
         sort: Any = None,
@@ -450,7 +452,7 @@ class Collection:
     def update_many(
         self,
         filter: Filter,
-        update: Mapping[str, Any],
+        update: Update,
         *,
         upsert: bool = False,
         timeout: Timeout = None,
@@ -543,7 +545,7 @@ class Collection:
     def find_one_and_update(
         self,
         filter: Filter,
-        update: Mapping[str, Any],
+        update: Update,
         *,
         projection: Projection = None,
         sort: Any = None,
@@ -569,7 +571,7 @@ class Collection:
     def _update(
         self,
         filter: Filter,
-        update: Mapping[str, Any],
+        update: Update,
         *,
         many: bool,
         upsert: bool,
@@ -777,7 +779,7 @@ class Collection:
                 raise NotFound(f"index {shown(name)} not found on {self.full_name}")
             batch.drop_tree(old.tree)
             tree = _catalog.allocate_tree(view, batch)
-            new = replace(old, tree=tree, state="building", multikey=False)
+            new = replace(old, tree=tree, state="building", multikey=False, texts=frozenset())
             specs = [new if s is old else s for s in specs]
             self._store_meta(batch, _indexes.with_specs(meta, specs))
             return new, int(meta["tree"])
@@ -789,7 +791,7 @@ class Collection:
         name = spec.name
         # 2. Index the existing records in chunks.
         try:
-            multikey = self._build_index(spec, tree)
+            built = self._build_index(spec, tree)
         except BaseException:
             self._remove_index(name)
             raise
@@ -801,7 +803,12 @@ class Collection:
             if meta is None or not any(s.tree == spec.tree for s in current):
                 raise InvalidOperation(f"index {shown(name)} was dropped while it was being built")
             done = [
-                replace(s, state="ready", multikey=s.multikey or multikey)
+                replace(
+                    s,
+                    state="ready",
+                    multikey=s.multikey or built.multikey,
+                    texts=s.texts | built.texts,
+                )
                 if s.tree == spec.tree
                 else s
                 for s in current
@@ -827,8 +834,9 @@ class Collection:
 
         self._db.cluster._auto._write(op)
 
-    def _build_index(self, spec: _indexes.IndexSpec, tree: TreeId) -> bool:
-        """Fill ``spec`` from the existing records; returns whether it is multikey.
+    def _build_index(self, spec: _indexes.IndexSpec, tree: TreeId) -> _indexes.IndexSpec:
+        """Fill ``spec`` from the existing records; returns it with what they
+        say about it (``multikey``, ``texts``).
 
         Runs in chunks, each its own transaction, while other writes go on.
         Writers maintain the index too: they index every record they write.
@@ -840,10 +848,11 @@ class Collection:
         removed when the cluster opens again.
         """
         auto = self._db.cluster._auto
-        multikey = False
         lo: bytes | None = None
 
-        def chunk(view: Snapshot, batch: WriteBatch) -> tuple[bytes | None, bool]:
+        def chunk(
+            view: Snapshot, batch: WriteBatch
+        ) -> tuple[bytes | None, list[_indexes.IndexSpec] | None]:
             if not any(s.tree == spec.tree for s in _indexes.specs_of(self._meta(view))):
                 raise InvalidOperation(
                     f"index {shown(spec.name)} was dropped while it was being built"
@@ -856,13 +865,14 @@ class Collection:
                 # The entries come from this version of the record: conflict
                 # if a writer changed or deleted it since the snapshot.
                 batch.check(tree, key)
-            return resume, bool(writer.became_multikey)
+            return resume, writer.updated_specs([spec])
 
         while True:
-            lo, became_multikey = auto._write(chunk)
-            multikey = multikey or became_multikey
+            lo, updated = auto._write(chunk)
+            if updated is not None:
+                [spec] = updated
             if lo is None:
-                return multikey
+                return spec
 
     def _remove_index(self, name: str) -> bool:
         def op(view: Snapshot, batch: WriteBatch) -> bool:
@@ -1149,7 +1159,7 @@ class Collection:
         sort: Any,
         build: Callable[[], dict[str, Any]] | None,
         timeout: Timeout,
-        update: Mapping[str, Any] | None = None,
+        update: Update | None = None,
         returning: bool,
     ) -> _Outcome:
         """Select, transform and write back atomically; insert ``build()`` when nothing matched.

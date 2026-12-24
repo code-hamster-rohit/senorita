@@ -51,7 +51,7 @@ def _condition(cond: Any) -> Any:
 
 
 def _operand(op: str, arg: Any) -> Any:
-    if op == "$not":
+    if op in ("$not", "$length"):
         return _condition(arg)
     return _pull(arg) if op == "$elemMatch" else arg
 

@@ -121,7 +121,8 @@ def test_array_and_type_semantics_follow_mongodb(spec: Any, doc: Any, matches: b
 @pytest.mark.parametrize(
     ("spec", "message"),
     [
-        ("not a dict", "must be a dict"),
+        ("not a dict", "put a t before the quotes"),
+        (5, "must be a dict"),
         ({"a": {"$gt": 1, "b": 2}}, "cannot mix"),
         ({"a": {"$bogus": 1}}, "unknown operator"),
         ({"$where": "this.a > 1"}, "never runs code"),

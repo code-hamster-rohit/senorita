@@ -45,7 +45,7 @@ def is_expired(specs: Sequence[IndexSpec], doc: Mapping[str, Any], now: _dt.date
         cutoff = _cutoff(spec, now)
         if cutoff is None:
             continue
-        values, _ = _field_values(doc, spec.fields[0][0])
+        values = _field_values(doc, spec.fields[0][0])[0]
         if any(isinstance(value, _dt.datetime) and value <= cutoff for value in values):
             return True
     return False
