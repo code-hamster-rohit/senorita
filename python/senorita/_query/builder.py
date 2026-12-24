@@ -27,10 +27,13 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, NoReturn
+from uuid import UUID
 
 from ..errors import ValidationError
-from .operators import Literal, Trusted
+from .operators import Literal, Trusted, marked
 from .paths import split_path
 
 __all__ = ["Condition", "Descending", "F", "Field"]
@@ -152,25 +155,25 @@ class Field:
 
     def in_(self, values: Iterable[Any]) -> Condition:
         """Equal to one of ``values``."""
-        return Condition({self.__path: Trusted({"$in": _values("in_", values)})})
+        return Condition({self.__path: marked({"$in": _values("in_", values)})})
 
     def not_in(self, values: Iterable[Any]) -> Condition:
         """Equal to none of ``values``, or missing."""
-        return Condition({self.__path: Trusted({"$nin": _values("not_in", values)})})
+        return Condition({self.__path: marked({"$nin": _values("not_in", values)})})
 
     def contains(self, value: Any) -> Condition:
         """An array with an element equal to ``value``. (Not a text search: see ``matches``.)"""
         operand = _operand(value)
         # $in lets the planner use an index on the field; $elemMatch leaves out
         # a field that is not an array but equals the value itself.
-        contains = {"$in": [operand], "$elemMatch": Trusted({"$eq": operand})}
-        return Condition({self.__path: Trusted(contains)})
+        contains = {"$in": [operand], "$elemMatch": marked({"$eq": operand})}
+        return Condition({self.__path: marked(contains)})
 
     def exists(self, present: bool = True) -> Condition:
         """The record has this field, even if it is ``None`` (``exists(False)``: it has not)."""
         if not isinstance(present, bool):
             raise ValidationError("exists() takes True or False")
-        return Condition({self.__path: Trusted({"$exists": present})})
+        return Condition({self.__path: marked({"$exists": present})})
 
     def matches(self, pattern: str | re.Pattern[str], flags: str = "") -> Condition:
         """Text that the regular expression ``pattern`` matches anywhere.
@@ -182,7 +185,7 @@ class Field:
         """
         if isinstance(pattern, re.Pattern) and not flags:
             return Condition({self.__path: pattern})
-        return Condition({self.__path: Trusted({"$regex": pattern, "$options": flags})})
+        return Condition({self.__path: marked({"$regex": pattern, "$options": flags})})
 
     def elem_match(self, condition: Condition | Mapping[str, Any] | Trusted) -> Condition:
         """An array with one element that meets the whole ``condition``.
@@ -191,10 +194,10 @@ class Field:
         ``F.items.elem_match((F.sku == "x") & (F.qty > 1))``. For an array of
         values, operators: ``F.scores.elem_match(trusted({"$gte": 80, "$lt": 90}))``.
         """
-        return Condition({self.__path: Trusted({"$elemMatch": condition})})
+        return Condition({self.__path: marked({"$elemMatch": condition})})
 
     def __is(self, op: str, value: object) -> Condition:
-        return Condition({self.__path: Trusted({op: _operand(value)})})
+        return Condition({self.__path: marked({op: _operand(value)})})
 
     # --- the rest ---------------------------------------------------------------------
 
@@ -217,7 +220,13 @@ class Field:
         return f"F[{self.__path!r}]"
 
 
+#: Values that are nothing but themselves.
+_SIMPLE = frozenset({str, int, float, bool, type(None), bytes, Decimal, UUID, date, datetime})
+
+
 def _operand(value: object) -> Literal:
+    if type(value) in _SIMPLE:
+        return Literal(value)
     if isinstance(value, (Field, Fields, Condition, Descending)):
         raise ValidationError("F compares a field with a value, not with another field")
     if isinstance(value, Trusted):

@@ -39,6 +39,7 @@ class Status(enum.StrEnum):
         {"s": Status.OPEN, "r": re.compile("a.c", re.I), "u": uuid.UUID(int=3)},
         {"a": literal("$x"), "b": trusted({"$not": trusted({"$gt": 1})})},
         ((F.a > 1) & (F.b == "x")).spec,
+        ((F.a > 1.5) & (F.b <= NOW) & F.c.in_([1, 2.5]) & (F.d == [1, "x"])).spec,
     ],
 )
 def test_the_same_filter_has_the_same_key(spec: dict[str, Any]) -> None:
@@ -56,6 +57,8 @@ def test_the_same_filter_has_the_same_key(spec: dict[str, Any]) -> None:
         ({"a": 1, "b": 2}, {"b": 2, "a": 1}),
         ({"a": trusted({"$gt": 1})}, {"a": {"$gt": 1}}),
         ({"a": literal("x")}, {"a": "x"}),
+        ({"a": literal(1)}, {"a": literal(1.0)}),
+        ({"a": literal([1, 2])}, {"a": literal((1, 2))}),
         ({"a": [1, 2]}, {"a": (1, 2)}),
         ({"a": Status.OPEN}, {"a": "open"}),
         ({"a": dt.date(2020, 1, 1)}, {"a": dt.datetime(2020, 1, 1)}),
@@ -82,6 +85,10 @@ def test_different_filters_have_different_keys(one: dict[str, Any], other: dict[
         {"a": dt.datetime(2020, 1, 1, fold=1)},
         {"a": {"x": 1}},  # a dict compared whole: the cache would keep the caller's dict
         {"a": trusted({"$in": [{"x": 1}]})},
+        {"a": literal(-0.0)},
+        {"a": trusted({"$gt": literal(Decimal("1.0"))})},
+        {"a": literal(dt.datetime(2020, 1, 1, tzinfo=PLUS_2))},
+        {"a": literal({"x": 1})},
         {"a": object()},
         {1: "x"},
         {"a": trusted({"$in": list(range(1000))})},  # too long to be worth keeping

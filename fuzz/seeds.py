@@ -70,6 +70,19 @@ def recovery_key(secret: bytes) -> str:
     return "-".join("".join(chars[i : i + 4]) for i in range(0, 28, 4))
 
 
+def conditions() -> Iterator[bytes]:
+    """Programs for the matcher, as ``program`` in extension.rs reads them."""
+    name = bytes([0]) + piece(b"name")
+    key = piece(_keys.encode_key("a"))
+    yield bytes([8]) + name + piece(bytes([6, 8]))  # type: a text or a list
+    yield bytes([9]) + name + key + bytes([2]) + piece(b"a") + bytes([1]) + piece(b"a")  # contains
+    yield bytes([9]) + name + piece(_keys.encode_key(b"a")) + bytes([0, 2]) + piece(b"a")
+    yield bytes([10]) + name + bytes([1])  # truthy
+    yield bytes([11]) + name + bytes([1])  # regex
+    longer = bytes([5, 1, 0]) + piece(b"n") + piece(_keys.encode_key(2)) + bytes([0])
+    yield bytes([12]) + name + longer  # length
+
+
 def seeds() -> dict[str, list[bytes]]:
     plain_data = FIXTURES / "plain" / "data.sdb"
     segments = sorted((FIXTURES / "plain" / "wal").glob("*.wal"))
@@ -133,7 +146,9 @@ def seeds() -> dict[str, list[bytes]]:
                 *encoded[:8],
                 b"\x01\x09" + u32(1) + u32(4) + b"name" + b"\x09" + u32(2**32 - 1),
             ]
-        ],
+        ]
+        # The conditions that came with the simple syntax, on two records each.
+        + [condition + record for condition in conditions() for record in encoded[:2]],
         "keys": encoded,
     }
     return out

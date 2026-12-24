@@ -12,12 +12,14 @@ use std::ffi::CStr;
 use std::sync::OnceLock;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyTuple, PyType};
 
-use crate::codec::{Fields, decode_record, encode_record};
+use crate::codec::{Decoder, encode_record};
 use crate::input::Input;
 use crate::keys::encode_key;
 use crate::matcher::Matcher;
+use crate::objects::use_classes;
+use crate::pattern::PyRegex;
 
 /// The limits of `senorita.Config`'s defaults, for encoding again.
 const MAX_SIZE: usize = 16 * 1024 * 1024;
@@ -30,9 +32,15 @@ const PYTHON_DIR_VARIABLE: &str = "SENORITA_FUZZ_PYTHON";
 
 /// Two values are the same record: of the same types, dicts with the same
 /// fields in the same order, floats with the same bits (NaN included), and
-/// decimals with the same digits; `==` says it for the rest.
+/// decimals with the same digits; `==` says it for the rest. `alike` says it for
+/// a record in a class of its own, against the one that Python's `make` makes of
+/// the dict: the same values, with dicts and lists of the same classes.
 const SAME: &CStr = cr#"
 import decimal, struct
+
+def alike(record, fields, make):
+    made = make(fields)
+    return same(record, made) and same(dict(record), dict(made))
 
 def same(a, b):
     if type(a) is not type(b):
@@ -50,8 +58,13 @@ def same(a, b):
 
 /// What the targets take from Python.
 struct Python3 {
-    /// `same`, above.
+    /// `same` and `alike`, above.
     same: Py<PyAny>,
+    alike: Py<PyAny>,
+    /// The decoder that makes dicts, and those that make a `Record` and a
+    /// `Draft`, each with the class.
+    dicts: Py<PyAny>,
+    shapes: [(Py<PyAny>, Py<PyAny>); 2],
     /// `senorita._codec.python_decode_record`, the reference decoder.
     decode: Py<PyAny>,
     /// What the reference decoder raises for bytes that are not a record.
@@ -84,8 +97,31 @@ fn python(py: Python<'_>) -> &'static Python3 {
         )
         .expect("a tuple");
         let module = PyModule::from_code(py, SAME, c"same.py", c"same").expect("same");
+        // As records.py names them to the extension that is installed.
+        let records = py.import("senorita._client.records").expect("records.py");
+        let class = |name| records.getattr(name).expect("a class of records.py");
+        let typed = |name| class(name).cast_into::<PyType>().expect("a class");
+        use_classes(
+            &typed("Record"),
+            &typed("RecordPart"),
+            &typed("Draft"),
+            &typed("RecordList"),
+            class("_has_no_field").unbind(),
+        )
+        .expect("the classes of records");
+        let decoder = |shape: &str| {
+            let made = py.get_type::<Decoder>();
+            let made = made.call1((HashSet::<String>::new(), false, shape));
+            made.expect("a decoder").unbind()
+        };
         Python3 {
             same: module.getattr("same").expect("same").unbind(),
+            alike: module.getattr("alike").expect("alike").unbind(),
+            dicts: decoder("dict"),
+            shapes: [
+                (decoder("record"), class("Record").unbind()),
+                (decoder("draft"), class("Draft").unbind()),
+            ],
             decode: codec
                 .getattr("python_decode_record")
                 .expect("python_decode_record")
@@ -104,19 +140,32 @@ fn same(py: Python<'_>, a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> bool {
         .expect("same() answers")
 }
 
+/// What the decoder makes of a record, or `None` for one that it leaves to the
+/// Python codec.
+fn quickly<'py>(decoder: &Py<PyAny>, data: &Bound<'py, PyBytes>) -> Option<Bound<'py, PyAny>> {
+    let made = decoder.bind(data.py()).call_method1("quickly", (data,));
+    let made = made.expect("the decoder does not raise");
+    (!made.is_none()).then_some(made)
+}
+
+fn decode_record<'py>(py: Python<'py>, data: &Bound<'py, PyBytes>) -> Option<Bound<'py, PyAny>> {
+    quickly(&python(py).dicts, data)
+}
+
 /// Target 12: the record decoder on any bytes, against the Python codec.
 ///
 /// When it decodes, the Python codec must decode the same record, and the
 /// record, encoded again and decoded again, stays the same. When it leaves the
 /// bytes to Python, which it does for every malformed record and for types it
 /// does not decode itself, Python must decode them, or refuse them as a
-/// damaged record or one of a newer format.
+/// damaged record or one of a newer format. As a `Record` or a `Draft`, a record
+/// is what Python's class makes of the dict, and is encoded as the dict is.
 pub fn record(data: &[u8]) {
     Python::attach(|py| {
         let reference = python(py);
         let bytes = PyBytes::new(py, data);
         let python = reference.decode.bind(py).call1((&bytes,));
-        match decode_record(py, bytes.as_any()) {
+        match decode_record(py, &bytes) {
             Some(decoded) => {
                 let python = python.unwrap_or_else(|e| {
                     panic!("the decoder decodes bytes that the Python codec refuses: {e}")
@@ -125,12 +174,28 @@ pub fn record(data: &[u8]) {
                     same(py, &decoded, &python),
                     "the decoder and the Python codec disagree"
                 );
-                if let Some(again) = encode_record(py, &decoded, MAX_SIZE, MAX_DEPTH, false) {
-                    let twice = decode_record(py, again.as_any())
-                        .expect("bytes that the encoder wrote decode");
+                let again = encode_record(py, &decoded, MAX_SIZE, MAX_DEPTH, false);
+                if let Some(again) = &again {
+                    let twice =
+                        decode_record(py, again).expect("bytes that the encoder wrote decode");
                     assert!(
                         same(py, &twice, &decoded),
                         "a round trip changed the record"
+                    );
+                }
+                for (decoder, class) in &reference.shapes {
+                    let made = quickly(decoder, &bytes)
+                        .expect("a record that is decoded as a dict is decoded in every shape");
+                    let alike = reference.alike.bind(py).call1((&made, &decoded, class));
+                    assert!(
+                        alike.and_then(|a| a.is_truthy()).expect("alike() answers"),
+                        "the decoder and the class in Python make different records"
+                    );
+                    let stored = encode_record(py, &made, MAX_SIZE, MAX_DEPTH, false);
+                    assert!(
+                        stored.as_ref().map(|s| s.as_bytes())
+                            == again.as_ref().map(|s| s.as_bytes()),
+                        "a record is stored in another way than its dict"
                     );
                 }
             }
@@ -161,13 +226,13 @@ pub fn fields(data: &[u8]) {
     Python::attach(|py| {
         let bytes = PyBytes::new(py, record);
         let fields = py
-            .get_type::<Fields>()
+            .get_type::<Decoder>()
             .call1((names.clone(), keep))
             .expect("a field decoder");
         let picked = fields
-            .call_method1("decode", (&bytes,))
+            .call_method1("quickly", (&bytes,))
             .expect("the field decoder does not raise");
-        match (picked.is_none(), decode_record(py, bytes.as_any())) {
+        match (picked.is_none(), decode_record(py, &bytes)) {
             (true, None) => {}
             (false, Some(whole)) => {
                 let expected = PyDict::new(py);
@@ -228,9 +293,9 @@ fn plain<'py>(py: Python<'py>, input: &mut Input<'_>) -> Bound<'py, PyAny> {
 /// `node_of`), made from the input; keys are any bytes.
 fn program<'py>(py: Python<'py>, input: &mut Input<'_>, depth: usize) -> Bound<'py, PyAny> {
     let choice = if depth >= 4 {
-        3 + input.byte() % 5
+        3 + input.byte() % 9 // those that have no others in them
     } else {
-        input.byte() % 8
+        input.byte() % 13
     };
     let tuple =
         |items: Vec<Bound<'py, PyAny>>| PyTuple::new(py, items).expect("a tuple").into_any();
@@ -268,9 +333,42 @@ fn program<'py>(py: Python<'py>, input: &mut Input<'_>, depth: usize) -> Bound<'
             let at = path(py, input);
             tuple(vec![text("exists"), at, boolean(input.flag())])
         }
-        _ => tuple(vec![text("unknown")]),
+        7 => tuple(vec![text("unknown")]),
+        8 => {
+            let at = path(py, input);
+            tuple(vec![text("type"), at, key(input)])
+        }
+        9 => {
+            let at = path(py, input);
+            let key = key(input);
+            let plain = plain(py, input);
+            let part = match input.byte() % 3 {
+                0 => py.None().into_bound(py),
+                1 => text(&String::from_utf8_lossy(input.piece(4))),
+                _ => PyBytes::new(py, input.piece(4)).into_any(),
+            };
+            tuple(vec![text("contains"), at, key, plain, part])
+        }
+        10 => {
+            let at = path(py, input);
+            tuple(vec![text("truthy"), at, boolean(input.flag())])
+        }
+        11 => {
+            let at = path(py, input);
+            let pattern = PATTERNS[usize::from(input.byte()) % PATTERNS.len()];
+            let regex = py.get_type::<PyRegex>().call1((pattern, "", 1000));
+            tuple(vec![text("regex"), at, regex.expect("a pattern")])
+        }
+        _ => {
+            let at = path(py, input);
+            tuple(vec![text("length"), at, program(py, input, depth + 1)])
+        }
     }
 }
+
+/// Regular expressions for the matcher. They are fixed: the `regex` crate is
+/// fuzzed by its own project.
+const PATTERNS: [&str; 6] = ["", "a", "^a", "b$", "[^a]", r"(?i)\w+é"];
 
 /// Target 14: the matcher, with a program and a record from the input. It
 /// answers, or leaves the record to Python; it answers only for a record that
@@ -296,7 +394,7 @@ pub fn matcher(data: &[u8]) {
         );
         if !answer.is_none() {
             assert!(
-                decode_record(py, record.as_any()).is_some(),
+                decode_record(py, &record).is_some(),
                 "the matcher answers for a record that the decoder leaves to Python"
             );
         }
@@ -311,7 +409,7 @@ pub fn matcher(data: &[u8]) {
 pub fn keys(data: &[u8]) {
     Python::attach(|py| {
         let bytes = PyBytes::new(py, data);
-        let Some(record) = decode_record(py, bytes.as_any()) else {
+        let Some(record) = decode_record(py, &bytes) else {
             return;
         };
         let record = record.cast_into::<PyDict>().expect("a record is a dict");

@@ -129,8 +129,8 @@ def assert_holds(cluster: senorita.Cluster, expected: Expected, fixture: str, st
             want = expected.records[fixture, state, f"{db}.{name}"]
             assert [ejson.dumps(record) for record in coll.find()] == want, f"{db}.{name}"
             for text in want:  # and each one found by its key
-                record_id = ejson.loads(text)["_id"]
-                assert ejson.dumps(coll.find_one({"_id": senorita.literal(record_id)})) == text
+                key, record_id = next(iter(ejson.loads(text).items()))
+                assert ejson.dumps(coll.find_one({key: senorita.literal(record_id)})) == text
 
 
 def cases(*names: str) -> list[Any]:
@@ -167,8 +167,13 @@ def test_a_cluster_opens_holds_what_it_held_and_takes_writes(
         assert expected.queries[fixture]
         for collection, filter, sort, hint, ids in expected.queries[fixture]:
             db, name = collection.split(".")
-            found = cluster[db][name].find(filter, sort=sort, hint=hint)
-            assert [record["_id"] for record in found] == ids, (collection, filter, hint)
+            coll, filter = cluster[db][name], program.as_filter(filter)
+            found = coll.find(filter, sort=sort, hint=hint)
+            ids_found = [next(iter(record.values())) for record in found]
+            assert ids_found == ids, (collection, filter, hint)
+            same = coll.find(filter, sort=sort, hint="$natural").to_list()
+            assert sorted(map(ejson.dumps, same)) == sorted(map(ejson.dumps, coll.find(filter)))
+            assert len(same) == len(ids)
 
         items = cluster["shop"]["items"]
         items.insert_one(EVERY_TYPE)

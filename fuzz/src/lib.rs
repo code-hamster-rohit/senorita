@@ -10,7 +10,7 @@
 //! [`engine`] holds the targets of the engine (`senorita-core`), which it
 //! reaches through its public entry points, with files on the in-memory file
 //! system. [`extension`] holds those of the extension's byte-level code: its
-//! three files are compiled into this crate as they are, below, and run in an
+//! files are compiled into this crate as they are, below, and run in an
 //! interpreter that the targets start. [`init`] runs once before all of them.
 
 pub mod engine;
@@ -20,15 +20,24 @@ mod windows;
 
 pub use windows::init;
 
-// The extension's record codec, keys and matcher (`crates/senorita-python`),
-// as its build compiles them: they name each other as `crate::codec` and so
-// on, so they sit at the root here too.
+// The extension's record codec, keys and matcher, and what they need
+// (`crates/senorita-python`), as its build compiles them: they name each other
+// as `crate::codec` and so on, so they sit at the root here too.
 #[path = "../../crates/senorita-python/src/codec.rs"]
 #[allow(dead_code, clippy::all)]
 mod codec;
+#[path = "../../crates/senorita-python/src/errors.rs"]
+#[allow(dead_code, clippy::all)]
+mod errors;
 #[path = "../../crates/senorita-python/src/keys.rs"]
 #[allow(dead_code, clippy::all)]
 mod keys;
 #[path = "../../crates/senorita-python/src/matcher.rs"]
 #[allow(dead_code, clippy::all)]
 mod matcher;
+#[path = "../../crates/senorita-python/src/objects.rs"]
+#[allow(dead_code, clippy::all)]
+mod objects;
+#[path = "../../crates/senorita-python/src/pattern.rs"]
+#[allow(dead_code, clippy::all)]
+mod pattern;

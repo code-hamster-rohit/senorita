@@ -25,6 +25,8 @@ senorita-core = { path = "../crates/senorita-core" }
 # The extension's byte-level code is compiled into this crate's library, and
 # runs in an interpreter that the targets start.
 pyo3 = { version = "0.30.1", features = ["auto-initialize"] }
+memchr = "2.8.4"
+regex = "1.13.2"
 
 [workspace]
 members = ["."]

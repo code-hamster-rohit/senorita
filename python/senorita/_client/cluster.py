@@ -480,6 +480,8 @@ class Cluster:
                 f"start: {exc}",
             )
         self._engine.close()
+        for _, lease in self._open_snapshots():  # who reads from them stops at once
+            lease.expired = lease.expired or "cluster is closed"
 
     # --- backups ----------------------------------------------------------------------
 

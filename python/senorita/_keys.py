@@ -24,6 +24,7 @@ import math
 import uuid
 from collections.abc import Mapping
 from decimal import Decimal
+from operator import itemgetter
 from typing import Any
 
 from . import _core
@@ -114,15 +115,16 @@ def _key(v: Any, out: bytearray, naive: NaivePolicy, depth: int) -> None:
     elif isinstance(v, Mapping):
         out.append(K_DICT)
         try:
-            names = sorted(v)
+            # Both at once: another thread may change the dict meanwhile.
+            fields = sorted(v.items(), key=itemgetter(0))
         except TypeError:
             raise ValidationError("dict keys must be str") from None
-        for name in names:
+        for name, value in fields:
             if not isinstance(name, str):
                 raise ValidationError(f"dict keys must be str, got {type(name).__name__}")
             out.append(K_STR)
             _escaped(to_utf8(name), out)
-            _key(v[name], out, naive, depth + 1)
+            _key(value, out, naive, depth + 1)
         out.append(_END)
     elif isinstance(v, (list, tuple)):
         out.append(K_LIST)

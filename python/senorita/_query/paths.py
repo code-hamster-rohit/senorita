@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
+from functools import lru_cache
 from typing import Any
 
 from ..errors import ValidationError, shown
@@ -11,6 +12,18 @@ __all__ = ["candidates", "position", "resolve", "split_path"]
 
 
 def split_path(path: object) -> tuple[str, ...]:
+    """The parts of ``path``, or an error if it is none."""
+    if type(path) is str and len(path) <= _SHORT:
+        return _split(path)
+    return _split.__wrapped__(path)
+
+
+#: Paths up to this length are kept. (Longer ones are no names of fields.)
+_SHORT = 200
+
+
+@lru_cache(maxsize=2048)
+def _split(path: object) -> tuple[str, ...]:
     if not isinstance(path, str) or not path:
         raise ValidationError(f"field path must be a non-empty str, got {shown(path)}")
     parts = tuple(path.split("."))

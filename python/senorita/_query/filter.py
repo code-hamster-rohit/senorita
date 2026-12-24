@@ -32,6 +32,7 @@ import re
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from decimal import Decimal
+from operator import ge, gt, le, lt
 from typing import Any
 
 from .. import _codec
@@ -237,10 +238,7 @@ def _value_key(value: Any, out: list[Any], depth: int) -> bool:
         out.append(len(value))
         return all(_value_key(item, out, depth + 1) for item in value)
     if kind is Literal:
-        inner = value.value
-        out.append(type(inner))
-        out.append(inner)
-        return type(inner) in _EXACT
+        return _value_key(value.value, out, depth + 1)
     if kind is re.Pattern:
         out.append(value.pattern)
         out.append(value.flags)
@@ -279,6 +277,13 @@ def compile_filter(
 #: A filter described for ``senorita._core.Matcher``, which answers on stored
 #: records without decoding them (M6 design, step 5; see ``matcher.rs``).
 Node = tuple[Any, ...]
+#: The comparisons of keys that a filter asks for.
+_ORDER: dict[str, Callable[[bytes, bytes], bool]] = {
+    "$gt": gt,
+    "$gte": ge,
+    "$lt": lt,
+    "$lte": le,
+}
 #: What the matcher does not know: for those records the predicate decides.
 _UNKNOWN: Node = ("unknown",)
 _KNOWN = frozenset({"eq", "in", "cmp", "exists", "type", "contains", "truthy", "length", "regex"})
@@ -323,11 +328,16 @@ def _all_of(preds: list[Predicate]) -> Predicate:
         return _always
     if len(preds) == 1:
         return preds[0]
+    if len(preds) == 2:
+        first, second = preds
+        return lambda doc: first(doc) and second(doc)
     return lambda doc: all(p(doc) for p in preds)
 
 
 def _both(compiled: list[tuple[Predicate, Node]]) -> tuple[Predicate, Node]:
     """All of ``compiled``: the predicate and the node of their conjunction."""
+    if len(compiled) == 1:
+        return compiled[0]
     nodes = [node for _, node in compiled]
     return _all_of([pred for pred, _ in compiled]), (
         nodes[0] if len(nodes) == 1 else ("and", nodes)
@@ -373,9 +383,10 @@ class _Compiler:
             raise ResourceLimitExceeded("filter is nested too deeply")
 
     def filter(self, spec: Any, depth: int) -> tuple[Predicate, Node]:
-        self.check_depth(depth)
+        if depth > _MAX_FILTER_DEPTH:
+            self.check_depth(depth)
         compiled: list[tuple[Predicate, Node]] = []
-        for name, cond in filter_spec(spec).items():
+        for name, cond in (spec if type(spec) is dict else filter_spec(spec)).items():
             if not isinstance(name, str):
                 raise ValidationError(f"filter keys must be str, got {types_of(name)}")
             if name.startswith("$"):
@@ -408,6 +419,12 @@ class _Compiler:
     def field(self, parts: tuple[str, ...], cond: Any, depth: int) -> tuple[Predicate, Node]:
         if self.fields is not None:
             self.fields.add(parts[0])
+        # What most conditions are, first.
+        kind = type(cond)
+        if kind is Trusted:
+            return self.operators(parts, cond.operators, depth)
+        if kind is Literal or kind in _EXACT:
+            return self.eq(parts, cond)
         if isinstance(cond, re.Pattern):
             return self.regex(parts, self.compile_regex(cond))
         if isinstance(cond, (Condition, Template)):
@@ -424,6 +441,10 @@ class _Compiler:
     ) -> tuple[Predicate, Node]:
         """Every operator of one dict, applied to the field at ``parts``."""
         self.check_depth(depth)
+        if len(ops) == 1:
+            [(only, arg)] = ops.items()
+            if only in _ORDER:
+                return self.compare(parts, only, arg)
         compiled: list[tuple[Predicate, Node]] = []
         if "$regex" in ops:
             pattern, options = unwrap(ops["$regex"]), unwrap(ops.get("$options"))
@@ -470,7 +491,7 @@ class _Compiler:
             if op == "$in":
                 return pred, node
             return (lambda doc: not pred(doc)), ("not", node)
-        if op in ("$gt", "$gte", "$lt", "$lte"):
+        if op in _ORDER:
             return self.compare(parts, op, arg)
         if op == "$exists":
             if not isinstance(arg, (bool, int)):
@@ -597,24 +618,20 @@ class _Compiler:
         return pred, ("in", parts, list(tkeys), match_missing)
 
     def compare(self, parts: tuple[str, ...], op: str, arg: Any) -> tuple[Predicate, Node]:
-        tkey = self.key(arg)
+        value = unwrap(arg)
+        tkey = encode_key(value, self.naive)
         tclass = type_class(tkey)
-        test: Callable[[bytes], bool] = {
-            "$gt": lambda k: k > tkey,
-            "$gte": lambda k: k >= tkey,
-            "$lt": lambda k: k < tkey,
-            "$lte": lambda k: k <= tkey,
-        }[op]
+        test = _ORDER[op]
         expand = self.expand
 
         def pred(doc: Mapping[str, Any]) -> bool:
             for c in expand(resolve(doc, parts)):
                 k = encode_key(c, "utc")
-                if type_class(k) == tclass and test(k):
+                if type_class(k) == tclass and test(k, tkey):
                     return True
             return False
 
-        return pred, ("cmp", op, parts, tkey, _plain(unwrap(arg)))
+        return pred, ("cmp", op, parts, tkey, _plain(value))
 
     def type_(self, parts: tuple[str, ...], arg: Any) -> tuple[Predicate, Node]:
         names = list(arg) if isinstance(arg, (list, tuple)) else [arg]

@@ -68,7 +68,7 @@ from .aggregation import AggregationCursor
 from .cursor import Cursor, _count_arg
 from .records import Record, read_record
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
-from .selection import Records, Selection, _Distinct, every_record
+from .selection import Records, Selection, _Distinct, every_record, filter_of
 
 if TYPE_CHECKING:
     from .database import Database
@@ -192,6 +192,8 @@ class Collection(Records):
     def _selected(self) -> Selection:
         return Selection(self)
 
+    _copy = _selected
+
     @overload
     def add(self, record: Mapping[str, Any] = ..., /, **values: Any) -> Record: ...
     @overload
@@ -242,9 +244,9 @@ class Collection(Records):
                     'get() needs a key, get("Desk lamp"), or fields with their values, '
                     "get(email=address)"
                 )
-            return self.where(**values).first()
+            return self._first(None, values)
         if isinstance(key, (Template, Condition)):
-            return self.where(key, **values).first()
+            return self._first(key, values)
         if values:
             raise ValidationError(
                 "a key finds one record by itself. For more conditions use where(...).first()"
@@ -258,6 +260,12 @@ class Collection(Records):
             if is_key:
                 record: Record | None = found
                 return record
+
+    def _first(self, what: Template | Condition | None, values: dict[str, Any]) -> Record | None:
+        """``where(what, **values).first()``, without a selection."""
+        record: Record | None
+        record = self._find_one(filter_of(what, values), None, None, 0, None, None, "record")
+        return record
 
     @overload
     def update(

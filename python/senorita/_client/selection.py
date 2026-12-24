@@ -99,9 +99,9 @@ def _checked(what: object) -> _Condition:
 
 
 def _spec_of(part: _Condition | dict[str, Any]) -> Mapping[str, Any]:
-    if isinstance(part, dict):
+    if type(part) is dict:
         return part
-    spec = (condition(part) if isinstance(part, Template) else part).spec
+    spec = (condition(part) if type(part) is Template else cast(Condition, part)).spec
     if len(spec) == 1:
         # t"name == {value}" asks for a record by its key as name=value does.
         [(name, value)] = spec.items()
@@ -110,19 +110,29 @@ def _spec_of(part: _Condition | dict[str, Any]) -> Mapping[str, Any]:
     return spec
 
 
-def _filter_of(parts: tuple[_Condition | dict[str, Any], ...]) -> Mapping[str, Any] | None:
+def _filter_of(parts: tuple[_Condition | dict[str, Any], ...]) -> Mapping[str, Any]:
     """All of ``parts`` as one filter."""
     if len(parts) == 1:
         return _spec_of(parts[0])
-    if not parts:
-        return None
     return {"$and": [one for part in parts for one in Condition(_spec_of(part))._parts("$and")]}
 
 
-def _tells_the_time(part: object) -> bool:
-    """Whether ``part`` may have ``now()`` in it, which is another moment each
-    time a selection is used."""
-    return isinstance(part, Template) and any("now" in text for text in part.strings)
+def filter_of(what: _Condition | None, values: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The filter for ``get(what, **values)``: a condition, or values, or both."""
+    if what is None:
+        return names_and_values(values)
+    return _filter_of((what, names_and_values(values)) if values else (what,))
+
+
+def _tell_the_time(parts: tuple[object, ...]) -> bool:
+    """Whether one of ``parts`` may have ``now()`` in it, which is another moment
+    each time a selection is used."""
+    for part in parts:
+        if type(part) is Template:
+            for text in part.strings:
+                if "now" in text:
+                    return True
+    return False
 
 
 def steps_of(given: tuple[object, ...], values: Mapping[str, Any]) -> Steps:
@@ -150,14 +160,16 @@ def steps_of(given: tuple[object, ...], values: Mapping[str, Any]) -> Steps:
                 f"value, such as update(price=30). Got {types_of(change)}"
             )
     if values:
+        new = {}
         for name, value in values.items():
             split_path(name)
-            if isinstance(value, Template):
+            if type(value) is Template:
                 raise ValidationError(
                     f"{name}= takes a value. A change in a t-string stands alone, without a name: "
                     f'update(t"{name} += {{n}}")'
                 )
-        steps.append({"$set": {name: _operand(value) for name, value in values.items()}})
+            new[name] = _operand(value)
+        steps.append({"$set": new})
     if not steps:
         raise ValidationError(
             'update() needs a change: update(price=30), or update(t"price *= {factor}")'
@@ -308,6 +320,11 @@ class Records:
     __slots__ = ()
 
     def _selected(self) -> Selection:
+        """These records, to read."""
+        raise NotImplementedError
+
+    def _copy(self) -> Selection:
+        """The same as a new selection, to change."""
         raise NotImplementedError
 
     # --- which records ----------------------------------------------------------------
@@ -321,14 +338,16 @@ class Records:
         If there are several, a record has to meet all of them. Nothing is read
         before the selection is used.
         """
-        more: tuple[_Condition | dict[str, Any], ...] = tuple(map(_checked, conditions))
+        found = self._copy()
+        parts = found._parts
+        for one in conditions:
+            parts += (one if type(one) is Template else _checked(one),)
         if values:
-            more += (names_and_values(values),)
-        found = self._selected()._copy()
-        if more:
-            found._parts = parts = found._parts + more
+            parts += (names_and_values(values),)
+        if parts is not found._parts:
+            found._parts = parts
             found._filter = _filter_of(parts)  # also finds the mistakes in it
-            if any(map(_tells_the_time, parts)):
+            if _tell_the_time(parts):
                 found._filter = partial(_filter_of, parts)
             found._changeable = True
         return found
@@ -337,7 +356,7 @@ class Records:
         """Every record. Reading does not need it: ``db.products.count()`` is
         enough. ``update()`` and ``delete()`` do, so that a forgotten ``where()``
         cannot change everything: ``db.products.all().delete()``."""
-        found = self._selected()._copy()
+        found = self._copy()
         found._changeable = True
         return found
 
@@ -359,19 +378,19 @@ class Records:
                 'sort() takes names of fields: sort("price"), or sort("-price") for the highest '
                 'first, and sort("city", "-age") for several'
             )
-        found = self._selected()._copy()
+        found = self._copy()
         found._order = normalize_sort(order)
         return found
 
     def limit(self, count: int) -> Selection:
         """At most ``count`` records."""
-        found = self._selected()._copy()
+        found = self._copy()
         found._limit = _count_arg("limit", count)
         return found
 
     def skip(self, count: int) -> Selection:
         """Without the first ``count`` records."""
-        found = self._selected()._copy()
+        found = self._copy()
         found._skip = _count_arg("skip", count)
         return found
 
@@ -380,7 +399,7 @@ class Records:
         rest is not even read into Python, which is faster with big records."""
         if not fields or not all(isinstance(field, str) for field in fields):
             raise ValidationError('only() takes names of fields: only("name", "price")')
-        found = self._selected()._copy()
+        found = self._copy()
         found._only = Only(fields)
         compiled_projection(found._only)  # finds the mistakes in it
         return found
@@ -388,7 +407,7 @@ class Records:
     # --- the records ------------------------------------------------------------------
 
     def __iter__(self) -> Iterator[Record]:
-        return cast("Iterator[Record]", self._selected()._cursor())
+        return cast("Iterator[Record]", self._selected()._cursor()._each())
 
     def __bool__(self) -> bool:
         return self.first() is not None
@@ -501,30 +520,41 @@ class Selection(Records):
         "_skip",
     )
 
-    def __init__(self, collection: Collection) -> None:
+    def __init__(
+        self,
+        collection: Collection,
+        parts: tuple[_Condition | dict[str, Any], ...] = (),
+        filter: Any = None,
+        order: Order | None = None,
+        skip: int = 0,
+        limit: int | None = None,
+        only: Only | None = None,
+        changeable: bool = False,
+    ) -> None:
         self._collection = collection
         #: What ``where()`` got.
-        self._parts: tuple[_Condition | dict[str, Any], ...] = ()
+        self._parts = parts
         #: The same as a filter. A function if it is another one each time.
-        self._filter: Any = None
-        self._order: Order | None = None
-        self._skip = 0
+        self._filter = filter
+        self._order = order
+        self._skip = skip
         #: ``None``: no limit. 0: no records.
-        self._limit: int | None = None
-        self._only: Only | None = None
+        self._limit = limit
+        self._only = only
         #: It has a condition, or ``all()`` said that every record is meant.
-        self._changeable = False
+        self._changeable = changeable
 
     def _copy(self) -> Selection:
-        new = Selection(self._collection)
-        new._parts = self._parts
-        new._filter = self._filter
-        new._order = self._order
-        new._skip = self._skip
-        new._limit = self._limit
-        new._only = self._only
-        new._changeable = self._changeable
-        return new
+        return Selection(
+            self._collection,
+            self._parts,
+            self._filter,
+            self._order,
+            self._skip,
+            self._limit,
+            self._only,
+            self._changeable,
+        )
 
     def _selected(self) -> Selection:
         return self

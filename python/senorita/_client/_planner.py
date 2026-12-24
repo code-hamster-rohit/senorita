@@ -43,7 +43,8 @@ from .._core import Decoder, Matcher, as_record
 from .._keys import K_LIST, K_NAN, K_POS_INF, encode_key, invert
 from .._query import Predicate, compile_sort, filter_spec
 from .._query.limits import Budget
-from .._query.operators import operators_in, unwrap
+from .._query.operators import Literal as LiteralValue
+from .._query.operators import Trusted, operators_in, unwrap
 from .._query.paths import split_path
 from .._query.shape import Projection, SortKey
 from ..errors import ValidationError, shown
@@ -304,17 +305,30 @@ def _visit(node: Mapping[str, Any], out: dict[str, Bounds], naive: NaivePolicy) 
     for name, cond in node.items():
         if name == "$and":
             for sub in cond:
-                _visit(filter_spec(sub), out, naive)
+                _visit(sub if type(sub) is dict else filter_spec(sub), out, naive)
             continue
         if name.startswith("$"):
             continue  # $or / $nor: not used for bounds in M2
-        ops = operators_in(cond)
+        kind = type(cond)
+        ops = (
+            cond.operators
+            if kind is Trusted
+            else None
+            if kind is LiteralValue
+            else operators_in(cond)
+        )
         if ops is None:
             _equal(out, name, unwrap(cond), naive)
             continue
         for op, arg in ops.items():
             value = unwrap(arg)
-            if op == "$eq":
+            if op in _RANGES:
+                key = encode_key(value, naive)
+                if key[0] != K_LIST:
+                    on = _bounds_of(out, name)
+                    on.add_range(op, key)
+                    on.display[op[1:]] = value
+            elif op == "$eq":
                 _equal(out, name, value, naive)
             elif op == "$contains":
                 on = _bounds_of(out, name)
@@ -332,12 +346,9 @@ def _visit(node: Mapping[str, Any], out: dict[str, Bounds], naive: NaivePolicy) 
                     on = _bounds_of(out, name)
                     on.add_points({encode_key(v, naive): v for v in values})
                     on.display.setdefault("in", []).extend(values)
-            elif op in ("$gt", "$gte", "$lt", "$lte"):
-                key = encode_key(value, naive)
-                if key[0] != K_LIST:
-                    on = _bounds_of(out, name)
-                    on.add_range(op, key)
-                    on.display[op.lstrip("$")] = value
+
+
+_RANGES = frozenset({"$gt", "$gte", "$lt", "$lte"})
 
 
 def id_keys(found: dict[str, Bounds], key: str) -> list[bytes] | None:
@@ -465,9 +476,10 @@ def _index_plan(
         return None
 
     ranges: list[tuple[bytes | None, bytes | None]] = []
-    point_lists = [sorted(pts) for _, _, pts in eq]
-    for combo in itertools.product(*point_lists):
-        prefix = b"".join(combo)
+    points_of = [sorted(pts) if len(pts) > 1 else pts for _, _, pts in eq]
+    combos_of = itertools.product(*points_of)
+    prefixes = points_of[0] if len(points_of) == 1 else map(b"".join, combos_of)
+    for prefix in prefixes:
         if range_field is not None:
             _, direction, b = range_field
             ranges.append(_range_bytes(prefix, b, direction, spec.multikey))
@@ -509,7 +521,7 @@ def plan_query(
     optional sort and an optional hint. ``key`` is the field that identifies a
     record of the collection."""
     ready = [s for s in indexes if s.ready]
-    id_sort = sort_fields is not None and [p for p, _ in sort_fields] == [(key,)]
+    id_sort = bool(sort_fields) and [p for p, _ in sort_fields or ()] == [(key,)]
 
     def collscan(use_bounds: bool = True) -> Plan:
         reverse = bool(id_sort and sort_fields and sort_fields[0][1] < 0)
@@ -555,7 +567,7 @@ def plan_query(
     if not scored:
         plan = collscan()
     else:
-        best = max(scored, key=lambda item: (item[0], item[1]))
+        best = scored[0] if len(scored) == 1 else max(scored, key=lambda item: item[:2])
         # An index that only delivers the sort loses to the primary order for the key.
         plan = collscan() if id_sort and not best[0][1] and not best[0][2] else best[2]
     plan.candidates = candidates

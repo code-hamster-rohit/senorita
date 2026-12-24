@@ -38,7 +38,7 @@ class Literal:
     __slots__ = ("value",)
 
     def __init__(self, value: Any) -> None:
-        self.value = unwrap(value)
+        self.value: Any = value.value if isinstance(value, Literal) else value
 
     def __repr__(self) -> str:
         return "literal(...)"  # the value may be personal data or a secret
@@ -79,6 +79,14 @@ class Trusted:
     def __repr__(self) -> str:
         # The operands may be personal data or secrets: leave them out.
         return f"trusted({{{', '.join(f'{op!r}: ...' for op in self.operators)}}})"
+
+
+def marked(operators: dict[str, Any]) -> Trusted:
+    """A :class:`Trusted` of operators that this library wrote itself: there is
+    nothing to check. Nobody else keeps the dict."""
+    made = object.__new__(Trusted)
+    made.operators = operators
+    return made
 
 
 def trusted(operators: Mapping[str, Any]) -> Trusted:

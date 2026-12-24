@@ -34,7 +34,7 @@ from typing import Any
 
 from ..errors import ValidationError, shown, types_of
 from .builder import Condition, _operand, _values
-from .operators import Trusted
+from .operators import Trusted, marked
 from .paths import split_path
 
 __all__ = ["Template", "changes", "condition", "refuse_text"]
@@ -57,12 +57,14 @@ _SHOWN = 200  # characters of a text in an error
 
 
 class _Later:
-    """Something that depends on the values in braces: ``make`` works it out."""
+    """Something that depends on the values in braces: ``make`` works it out.
+    ``place``: it is the value in the braces with this number, and nothing else."""
 
-    __slots__ = ("make",)
+    __slots__ = ("make", "place")
 
-    def __init__(self, make: Callable[[_Given], Any]) -> None:
+    def __init__(self, make: Callable[[_Given], Any], place: int | None = None) -> None:
         self.make = make
+        self.place = place
 
 
 def _with(function: Callable[..., Any], *parts: Any) -> Any:
@@ -275,11 +277,25 @@ def _dict(names: list[str], *values: Any) -> dict[str, Any]:
 
 def _is(path: str, op: str, value: Any) -> Condition:
     operand = _operand(value)
-    return Condition({path: operand if op == "$eq" else Trusted({op: operand})})
+    return Condition({path: operand if op == "$eq" else marked({op: operand})})
+
+
+def _given_is(path: str, op: str, place: int) -> Callable[[_Given], Condition]:
+    """``_is`` for the value in the braces with the number ``place``: most
+    conditions are that, so it takes no detours."""
+
+    def make(given: _Given) -> Condition:
+        found = given[place]
+        if found.conversion or found.format_spec:
+            _value_of(place, given)  # says why not
+        operand = _operand(found.value)
+        return Condition({path: operand if op == "$eq" else marked({op: operand})})
+
+    return make
 
 
 def _one_of(path: str, op: str, values: Any) -> Condition:
-    return Condition({path: Trusted({op: _several(values)})})
+    return Condition({path: marked({op: _several(values)})})
 
 
 def _several(values: Any) -> list[Any]:
@@ -291,16 +307,16 @@ def _several(values: Any) -> list[Any]:
 
 
 def _has(path: str, value: Any) -> Condition:
-    return Condition({path: Trusted({"$contains": _operand(value)})})
+    return Condition({path: marked({"$contains": _operand(value)})})
 
 
 def _length(path: str, op: str, value: Any) -> Condition:
     operand = _several(value) if op in ("$in", "$nin") else _operand(value)
-    return Condition({path: Trusted({"$length": Trusted({op: operand})})})
+    return Condition({path: marked({"$length": marked({op: operand})})})
 
 
 def _truthy(path: str, want: bool) -> Condition:
-    return Condition({path: Trusted({"$truthy": want})})
+    return Condition({path: marked({"$truthy": want})})
 
 
 def _text(what: str, value: Any) -> str:
@@ -312,7 +328,7 @@ def _text(what: str, value: Any) -> str:
 def _around(path: str, options: str, before: str, after: str, texts: list[str]) -> Condition:
     """Text with one of ``texts`` in it, as a regular expression around it."""
     if not texts:
-        return Condition({path: Trusted({"$in": []})})  # nothing matches
+        return Condition({path: marked({"$in": []})})  # nothing matches
     inner = "|".join(map(re.escape, texts))
     if len(texts) > 1:
         inner = f"(?:{inner})"
@@ -350,8 +366,8 @@ def _matches(path: str, pattern: Any, options: Any = "") -> Condition:
             'an r before them, as in rt"..."'
         )
     if isinstance(pattern, re.Pattern) and options == "":
-        return Condition({path: Trusted({"$regex": pattern})})
-    return Condition({path: Trusted({"$regex": pattern, "$options": options})})
+        return Condition({path: marked({"$regex": pattern})})
+    return Condition({path: marked({"$regex": pattern, "$options": options})})
 
 
 def _joined(op: str, *conditions: Condition) -> Condition:
@@ -376,7 +392,7 @@ _ITSELF = ""
 def _elements(path: str, inner: Condition) -> Condition:
     """An element of the list at ``path`` that meets the whole ``inner``."""
     own = _own_operators(inner.spec)
-    return Condition({path: Trusted({"$elemMatch": inner if own is None else Trusted(own)})})
+    return Condition({path: marked({"$elemMatch": inner if own is None else Trusted(own)})})
 
 
 def _own_operators(spec: Any) -> dict[str, Any] | None:
@@ -422,13 +438,13 @@ def _add(path: str, value: Any) -> dict[str, Any]:
 
 
 def _extend(path: str, values: Any) -> dict[str, Any]:
-    return {"$push": {path: Trusted({"$each": _values("extend", values)})}}
+    return {"$push": {path: marked({"$each": _values("extend", values)})}}
 
 
 def _insert(path: str, place: Any, value: Any) -> dict[str, Any]:
     if isinstance(place, bool) or not isinstance(place, int):
         raise ValidationError(f"insert() takes a position first, got {types_of(place)}")
-    return {"$push": {path: Trusted({"$each": [_operand(value)], "$position": place})}}
+    return {"$push": {path: marked({"$each": [_operand(value)], "$position": place})}}
 
 
 # --- reading ----------------------------------------------------------------------------------
@@ -478,7 +494,8 @@ class _Reader:
             case ast.Name(id=name):
                 place = _A_PLACE.fullmatch(name)
                 if place is not None:
-                    return "value", _Later(partial(_value_of, int(place[1])))
+                    number = int(place[1])
+                    return "value", _Later(partial(_value_of, number), number)
                 return "field", self.name(node, name)
             case ast.Attribute(value=inner, attr=part):
                 return "field", self.inside(inner, self.plain(node, part))
@@ -690,6 +707,8 @@ class _Reader:
                 raise ValidationError(f"{self.code(left)} can only be compared with == and !=")
             same = _with(partial(_alike, path), value)
             return same if name == "$eq" else _with(Condition.__invert__, same)
+        if type(value) is _Later and value.place is not None:
+            return _Later(_given_is(path, name, value.place))
         return _with(partial(_is, path, name), value)
 
     def contained(self, left: ast.expr, right: ast.expr, negated: bool) -> Any:
@@ -744,7 +763,7 @@ class _Reader:
             case "matches", [_] | [_, _]:
                 return _with(partial(_matches, path), *map(self.value, args))
             case "exists", []:
-                return Condition({path: Trusted({"$exists": True})})
+                return Condition({path: marked({"$exists": True})})
         takes = {"matches": "a pattern, and flags such as 'i'", "exists": "nothing"}
         raise ValidationError(f"{method}() takes {takes.get(method, 'one text')}")
 

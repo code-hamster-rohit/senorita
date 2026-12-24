@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import itertools
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from time import monotonic
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
@@ -26,9 +26,15 @@ from ._indexes import IndexSpec
 from ._planner import Explain, Match, Plan, Shape, SortFields, decoding, execute, explain_of
 
 if TYPE_CHECKING:
+    from ._maintenance import Lease
     from .collection import Collection, Filter
 
 __all__ = ["Cursor"]
+
+#: What a loop over a selection reads ahead (``Cursor._each``): so many records,
+#: or as many as have so many bytes. The first groups are smaller.
+_AHEAD = 64
+_AHEAD_BYTES = 1 << 20
 
 
 def _count_arg(name: str, value: object) -> int:
@@ -225,6 +231,10 @@ class Cursor(Results):
         self._after = after
         #: The last record returned: its key in the tree, and as it is stored.
         self._last: Match | None = None
+        self._ahead = False  # see _each()
+        #: How long its snapshot stays open (``None``: not begun, or as long as
+        #: the transaction).
+        self._lease: Lease | None = None
         self._sort: SortFields | None = None
         self._skip = _count_arg("skip", skip)
         self._limit = _count_arg("limit", limit)
@@ -383,6 +393,64 @@ class Cursor(Results):
             )
             return sum(1 for _ in found)
 
+    def _each(self) -> Generator[dict[str, Any]]:
+        """The records, for a reader who loops over them and has no other use for
+        the cursor. They are read ahead in small groups. So the clock is looked
+        at twice for each group, and not for each record as in ``__next__``.
+        Apart from that there is no difference: an error comes after the records
+        before it, and an expired cursor fails at once."""
+        self._ahead = True
+        self._cluster._check_open()
+        budget = self._budget
+        try:
+            groups: Iterator[Any] = self._resume()
+            for group in groups:
+                paused = self._paused = monotonic()
+                self._waiting = True
+                lease = self._lease
+                if lease is None:  # in a transaction, which has its own limit
+                    yield from group
+                else:
+                    for record in group:
+                        yield record
+                        if lease.expired is not None:
+                            raise self._over(lease)
+                        lease.read = True
+                # As _go_on() does.
+                pause = monotonic() - paused
+                budget.deadline += pause
+                budget.began += pause
+                self._waiting = False
+            self._iter, self._closed = None, True
+        finally:
+            if not self._closed:
+                self.close()
+
+    def _over(self, lease: Lease) -> TransactionExpired:
+        """The error for a cursor whose snapshot is gone."""
+        self._cluster._check_open()
+        return TransactionExpired(lease.expired or "")
+
+    def _groups(self, found: Iterator[Match], finish: Callable[[Any], Any] | None) -> Iterator[Any]:
+        """The records in lists of 1, 2, 4 and so on: a reader who stops early has
+        not paid for many more than it took."""
+        group: list[Any] = []
+        most, size = 1, 0
+        try:
+            for match in found:
+                group.append(match[2] if finish is None else finish(match[2]))
+                size += len(match[1])
+                if len(group) >= most or size >= _AHEAD_BYTES:
+                    full, group, size = group, [], 0
+                    most = min(2 * most, _AHEAD)
+                    yield full
+        except Exception:
+            if group:
+                yield group  # those that came before the error
+            raise
+        if group:
+            yield group
+
     def _details(self) -> dict[str, Any]:
         order = self._order()
         sort = None if order is None else {".".join(parts): way for parts, way in order}
@@ -407,6 +475,7 @@ class Cursor(Results):
             # (inside a transaction, the transaction's own limit applies).
             cluster = self._collection.database.cluster
             lease = None if ctx._in_transaction else cluster._cursor_lease(snapshot)
+            self._lease = lease
             planned = self._plan(snapshot)
             position = self._position()  # validate the token before reading anything
             if planned is None:
@@ -419,7 +488,7 @@ class Cursor(Results):
             decode, finish = decoding(projected, self._query.fields, order, expiring, self._shape)
             if self._reads is not None:
                 finish = None  # it does not mind what else there is
-            for match in execute(
+            found = execute(
                 snapshot,
                 tree,
                 plan,
@@ -434,14 +503,18 @@ class Cursor(Results):
                 matcher_of=self._query.matcher,
                 decode=decode,
                 batch=self._batch,
-            ):
+            )
+            if self._ahead:
+                yield from self._groups(found, finish)
+                return
+            for match in found:
                 self._last = match
                 yield match[2] if finish is None else finish(match[2])
                 if lease is not None:
                     # Read again. An expired cursor fails at once, even when
                     # it already holds the records that come next.
                     if lease.expired is not None:
-                        raise TransactionExpired(lease.expired)
+                        raise self._over(lease)
                     lease.read = True
 
     def __repr__(self) -> str:

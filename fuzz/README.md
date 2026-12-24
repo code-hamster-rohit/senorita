@@ -12,7 +12,7 @@ pip install -e .                                     # the extension, for the re
 $env:PYO3_PYTHON = (Resolve-Path .venv/Scripts/python.exe)
 ```
 
-The extension's targets (`record`, `fields`, `matcher`, `keys`) compile its `codec.rs`, `keys.rs` and `matcher.rs` into this crate as they are (`src/lib.rs`), and run them in an interpreter that they start: the Python of `PYO3_PYTHON`, whose DLL must be on `PATH` when they run. The `record` target also imports `senorita` from the checkout's `python/` folder, to compare the decoder with the Python codec.
+The extension's targets (`record`, `fields`, `matcher`, `keys`) compile its `codec.rs`, `keys.rs` and `matcher.rs`, and what these need, into this crate as they are (`src/lib.rs`), and run them in an interpreter that they start: the Python of `PYO3_PYTHON`, whose DLL must be on `PATH` when they run. They also import `senorita` from the checkout's `python/` folder, to compare the decoder with the Python codec and with the classes of records.
 
 ## The targets
 

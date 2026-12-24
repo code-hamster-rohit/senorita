@@ -29,7 +29,8 @@ next to itself:
     archive's end) and ``final`` (the cluster after recovery). A line has a
     ``collection`` and a ``record``; or the ``databases`` and their
     collections; or a database's ``migrations``; or a ``collection``, a
-    ``filter``, a ``sort`` and a ``hint``, with the ``ids`` that they find.
+    ``filter``, a ``sort`` and a ``hint``, with the ``ids`` that they find: the
+    keys of the records, which are their first fields.
     Values are in extended JSON (``senorita.ejson``).
 """
 
@@ -114,7 +115,27 @@ QUERIES: list[tuple[str, dict[str, Any], list[list[Any]] | None, str]] = [
     ("shop.items", {"tags": "sale"}, [["_id", 1]], "by_tags"),
     ("shop.items", {"name": "Desk 7"}, None, "by_name"),
     ("shop.sessions", {"seen": dt.datetime(2100, 1, 1, 0, 12, tzinfo=UTC)}, None, "by_seen"),
+    # Two collections with a key of their own. The index on tags notes that a
+    # field held a text: then it cannot answer "in" by itself.
+    ("shop.products", {"name": "Lamp 3"}, None, "_id_"),
+    ("shop.products", {"tags": "office"}, [["name", 1]], "by_tags"),
+    ("shop.products", {"tags": {"contains": "office"}}, [["name", 1]], "by_tags"),
+    ("shop.products", {"kinds": {"contains": "b"}}, [["name", -1]], "by_kinds"),
+    ("shop.visits", {"page": 3}, [["id", 1]], "by_page"),
 ]
+
+
+def as_filter(filter: dict[str, Any]) -> dict[str, Any]:
+    """``filter`` as the library takes it. Here, operators stand without their
+    ``$``, because extended JSON keeps such names for its types."""
+
+    def operators(given: dict[str, Any]) -> Any:
+        return senorita.trusted({f"${name}": value for name, value in given.items()})
+
+    return {
+        name: operators(value) if isinstance(value, dict) else value
+        for name, value in filter.items()
+    }
 
 
 def key() -> str:
@@ -145,6 +166,14 @@ def item(i: int) -> dict[str, Any]:
         "flags": {"active": i % 2 == 0, "note": None},
         "nested": {"a": [1, 2.5, "x", None, True], "b": {"c": "ñ漢🙂", "d": []}},
     }
+
+
+def product(i: int) -> dict[str, Any]:
+    """A record of the collection whose key is ``name``."""
+    tags: Any = ["office", "light"][: i % 3]
+    if i == 7:
+        tags = "office"  # a text, not a list with one
+    return {"price": i * 5, "name": f"Lamp {i}", "tags": tags, "kinds": ["a", "b", "c"][: i % 4]}
 
 
 def line(out: list[str], **fields: Any) -> None:
@@ -207,6 +236,13 @@ def build(fixture: str, tmp: Path) -> None:
             for n in range(20)
         )
         shop["old"].insert_many({"_id": n, "v": n} for n in range(10))
+        products = shop.create_collection("products", key="name")
+        products.create_index("tags", name="by_tags")
+        products.create_index("kinds", name="by_kinds")
+        products.add([product(i) for i in range(20)])
+        visits = shop.create_collection("visits", key="id")
+        visits.create_index("page", name="by_page")
+        visits.add([{"page": n % 5, "n": n} for n in range(20)])  # they get their keys
         other["notes"].insert_many(
             [
                 {"_id": "n1", "text": "hello"},
@@ -243,6 +279,9 @@ def build(fixture: str, tmp: Path) -> None:
                 },
             )
         items.insert_many([item(i) for i in range(120, 130)])
+        products.where(t"price < {20}").delete()
+        products.where(name="Lamp 5").update(t"price += 1; tags.append('office')")
+        visits.add(page=3, n=100)
         c.backup(backups / f"{fixture}-incremental", incremental=True)
         dump(c, fixture, "incremental", out)
 
@@ -266,6 +305,8 @@ def build(fixture: str, tmp: Path) -> None:
     items.delete_one({"_id": 2})
     items.insert_many([item(i) for i in range(130, 133)])
     c["other"]["notes"].insert_one({"_id": "n3", "text": "after the last checkpoint"})
+    c["shop"]["products"].add(product(3))
+    c["shop"]["visits"].add(page=3, n=101)
     (tmp / "export").mkdir(exist_ok=True)
     items.export_ndjson(tmp / "export" / f"{fixture}-items.ndjson")
     dump(c, fixture, "final", out)
@@ -275,8 +316,8 @@ def build(fixture: str, tmp: Path) -> None:
             line(out, fixture=fixture, state="final", database=db, migrations=applied)
     for collection, filter, sort, hint in QUERIES:
         db, name = collection.split(".")
-        found = c[db][name].find(filter, sort=sort, hint=hint)
-        ids = [record["_id"] for record in found]
+        found = c[db][name].find(as_filter(filter), sort=sort, hint=hint)
+        ids = [next(iter(record.values())) for record in found]
         line(
             out,
             fixture=fixture,

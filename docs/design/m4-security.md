@@ -348,6 +348,6 @@ Each step ends with every check green, a commit and a push. The pull request ope
 | Lost key means lost data | Recovery key, a repeated warning until one exists, and two copies of the key file |
 | Encryption slows the engine | Pages are encrypted only when they reach or leave the disk, so cached reads cost nothing extra. Commits encrypt their WAL record inside the latch; smaller records follow in M6 |
 | DPAPI behaves differently under a service account | Tested under the account that runs CI; the guide explains how to test the real one, and the recovery key covers a failure |
-| `unsafe` code for the Windows calls | One small module, the only exception to the workspace's `unsafe_code = "deny"` |
+| `unsafe` code for the Windows calls | One small module, the only exception to the workspace's `unsafe_code = "deny"`. (M7 added a second one, `objects.rs` in the extension: see the [M7 design](m7-v1.md), step 7b.) |
 | A 30-second query limit breaks long jobs | The limit is per operation, can be raised per call, and the error names the setting |
 | No independent review | Standard constructions only, published test vectors, and a plain statement in the documentation |

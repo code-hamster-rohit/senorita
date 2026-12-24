@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import io
 import struct
@@ -408,12 +409,11 @@ def test_a_record_that_changes_while_it_is_stored() -> None:
         until = time.monotonic() + 0.5
         while time.monotonic() < until:
             for encode in (encode_record, python_encode_record):
-                try:
-                    data = encode(doc)
-                except RuntimeError:  # as Python says it: it changed size during iteration
-                    continue
-                assert set(python_decode_record(data)) == {"items", "fields"}
-            encode_key(doc)
+                with contextlib.suppress(RuntimeError):  # "changed size during iteration"
+                    assert set(python_decode_record(encode(doc))) == {"items", "fields"}
+            for key_of in (encode_key, python_encode_key):
+                with contextlib.suppress(RuntimeError):
+                    assert key_of(doc)
     finally:
         done.set()
         thread.join()

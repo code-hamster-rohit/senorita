@@ -9,8 +9,10 @@ import gc
 import json
 import math
 import pickle
+import time
+import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from itertools import product as pairs
@@ -583,6 +585,126 @@ def test_a_loop_that_is_left_releases_its_snapshot(cluster: senorita.Cluster) ->
     assert numbers.count() == 2_000
     if type(cluster) is senorita.Cluster:  # the async API may still fetch the next batch
         assert cluster.stats()["open_snapshots"] == 0
+
+
+@pytest.fixture
+def quick() -> Iterator[senorita.Database]:
+    """In memory, with 300 records in ``numbers``. An operation may take 0.3 s, and
+    a cursor go unread for 0.5 s."""
+    with senorita.open(":memory:", query_timeout="300ms", cursor_idle_timeout="500ms") as db:
+        db.numbers.add({"n": n} for n in range(300))
+        yield db
+
+
+def test_a_loop_reads_ahead_in_small_groups(quick: senorita.Database) -> None:
+    def groups(records: Any) -> list[int]:
+        cursor = records._selected()._cursor()
+        cursor._ahead = True
+        return [len(group) for group in cursor._resume()]
+
+    # So the first record comes as soon as it is found, and who stops early has
+    # not waited for many more.
+    assert groups(quick.numbers) == [1, 2, 4, 8, 16, 32, 64, 64, 64, 45]
+    assert groups(quick.numbers.limit(3)) == [1, 2]
+    assert groups(quick.numbers.where(n=-1)) == []
+    # Big records: about a megabyte at a time.
+    quick.pictures.add({"data": bytes(400_000)} for _ in range(12))
+    assert groups(quick.pictures) == [1, 2, 3, 3, 3]
+    for size in (0, 1, 2, 3, 4, 7, 8, 63, 64, 65, 300):
+        assert [r.n for r in quick.numbers.sort("n").limit(size)] == list(range(size))
+
+
+def test_only_the_time_of_the_search_counts(quick: senorita.Database) -> None:
+    loop = iter(quick.numbers.sort("n").limit(40))
+    first = [next(loop).n for _ in range(9)]  # the next ones are read already
+    time.sleep(0.4)
+    assert first + [record.n for record in loop] == list(range(40))
+
+    def slow(*_: object) -> bool:
+        time.sleep(0.02)
+        return True
+
+    cursor = quick.numbers.all()._cursor()
+    cursor._query = types.SimpleNamespace(  # type: ignore[assignment]
+        pred=slow, matcher=lambda: None, fields=frozenset(), plan=cursor._query.plan
+    )
+    seen = []
+    with pytest.raises(ResourceLimitExceeded, match="query_timeout"):
+        seen.extend(cursor._each())
+    assert 0 < len(seen) < 40  # those that were found in time
+
+
+def test_a_loop_being_read_keeps_its_snapshot(quick: senorita.Database) -> None:
+    seen = []
+    for record in quick.numbers.sort("n"):
+        seen.append(record.n)
+        if 63 <= record.n < 127:  # one group: it takes longer than the timeout
+            time.sleep(0.02)
+        if record.n in (0, 126):
+            assert quick.cluster.stats()["open_snapshots"] == 1
+    assert seen == list(range(300))
+
+
+def test_a_forgotten_loop_expires(quick: senorita.Database) -> None:
+    loop = iter(quick.numbers.sort("n"))
+    assert [next(loop).n for _ in range(4)] == [0, 1, 2, 3]  # the last one of a group of four
+    until = time.monotonic() + 5
+    while quick.cluster.stats()["open_snapshots"]:
+        assert time.monotonic() < until
+        time.sleep(0.02)
+    # At once, although the next three are read already.
+    with pytest.raises(senorita.TransactionExpired, match="cursor_idle_timeout"):
+        next(loop)
+    with pytest.raises(StopIteration):
+        next(loop)
+
+
+def test_a_loop_ends_when_the_database_is_closed(quick: senorita.Database) -> None:
+    loops = [iter(quick.numbers.sort("n")) for _ in range(2)]
+    for loop, count in zip(loops, (4, 1), strict=True):
+        for _ in range(count):
+            next(loop)
+    cursor = quick.numbers.find()
+    next(cursor)
+    unused = iter(quick.numbers)
+    quick.close()
+    for loop in (*loops, cursor, unused):
+        with pytest.raises(senorita.InvalidOperation, match="closed"):
+            next(loop)
+
+
+def test_an_error_comes_after_the_records_before_it(quick: senorita.Database) -> None:
+    coll = quick.numbers
+    with coll._ctx._read() as view:
+        layout = coll._layout(view)
+        assert layout is not None
+        rows, _ = view.chunk(layout.tree, None, None, reverse=False, limit=6)
+    key, raw = rows[5]  # the third one of a group of four
+    coll._ctx._write(lambda _, batch: batch.put(layout.tree, key, raw[:-1]))
+    for loop in (iter(coll), iter(coll.find())):
+        assert [next(loop)["n"] for _ in range(5)] == [0, 1, 2, 3, 4]
+        with pytest.raises(senorita.CorruptionError):
+            next(loop)
+    assert quick.cluster.stats()["open_snapshots"] == 0
+
+
+def test_a_loop_in_a_transaction(quick: senorita.Database) -> None:
+    numbers = quick.numbers
+
+    @quick.transaction
+    def add(more: int, fail: bool = False) -> list[int]:
+        for record in numbers.sort("-n"):  # it does not see what it adds itself
+            numbers.add(n=record.n + more)
+            if record.n == 290:
+                break
+        if fail:
+            raise RuntimeError
+        return [record.n for record in numbers.sort("n")]
+
+    assert add(1_000) == [*range(300), *range(1_290, 1_300)]
+    with pytest.raises(RuntimeError):
+        add(2_000, fail=True)
+    assert numbers.count() == 310
 
 
 # --- records ------------------------------------------------------------------------------
