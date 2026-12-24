@@ -48,7 +48,16 @@ if TYPE_CHECKING:
     from .cluster import Cluster
     from .collection import Collection
 
-__all__ = ["CONFIG_FILE", "MEMORY_PATH", "Setup", "apply", "leftovers", "program_folder", "read"]
+__all__ = [
+    "CONFIG_FILE",
+    "MEMORY_PATH",
+    "Setup",
+    "apply",
+    "leftovers",
+    "program_folder",
+    "read",
+    "section_of",
+]
 
 CONFIG_FILE = "senorita.toml"
 MEMORY_PATH = ":memory:"
@@ -100,8 +109,13 @@ class Setup:
         if meant is not None:
             raise CollectionNotFound(
                 f"there is no collection {shown(name)}. Did you mean {shown(meant)}? (If it is a "
-                f"new one, name it in the setup file: [collections.{name}])"
+                f"new one, name it in the setup file: {section_of(name)})"
             )
+
+
+def section_of(collection: str) -> str:
+    """How the file names a collection. A name with a dot needs quotes there."""
+    return f'[collections."{collection}"]' if "." in collection else f"[collections.{collection}]"
 
 
 # --- finding the file ---------------------------------------------------------------------
@@ -185,7 +199,7 @@ def read(file: Path | None, *, main: bool) -> tuple[Setup, Config]:
     collections = None
     if "collections" in sections:
         collections = {
-            name: _collection(f"{file}: [collections.{name}]", name, table)
+            name: _collection(f"{file}: {section_of(name)}", name, table)
             for name, table in sections["collections"].items()
         }
     return Setup(file, database.get("folder"), named, create, collections), config
@@ -296,7 +310,7 @@ def apply(setup: Setup, cluster: Cluster) -> None:
             _prepare(setup, cluster, name, wanted)
         except SenoritaError as error:
             if not isinstance(error, ConfigurationError):
-                error.add_note(f"The setup file asks for it: {setup.file}, [collections.{name}]")
+                error.add_note(f"The setup file asks for it: {setup.file}, {section_of(name)}")
             raise
     for collection, spec in leftovers(setup, cluster):
         name = collection.name
@@ -378,7 +392,7 @@ def _log(message: str, *, quiet: bool = False) -> None:
 def _another_key(setup: Setup, name: str, has: str, wanted: str) -> str:
     old, new, key = shown(name), shown(f"{name}_new"), shown(wanted)
     return (
-        f"{setup.file}: [collections.{name}] says key = {key}, but {name} has the key "
+        f"{setup.file}: {section_of(name)} says key = {key}, but {name} has the key "
         f"{shown(has)}, and a key never changes. To move the records into a new collection, "
         "take that line out, run this once, and put it back:\n"
         f"    db.create_collection({new}, key={key}).add(db[{old}])\n"

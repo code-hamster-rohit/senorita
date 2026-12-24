@@ -48,6 +48,7 @@ def test_a_full_disk(
             "maintenance_error": None,
             "checkpoint_failure": None,
             "archive_error": None,
+            "backup_error": None,
         }
         disk.free = 100 * MIB
         wait_for(lambda: cluster._health.read_only)

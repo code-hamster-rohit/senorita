@@ -147,7 +147,8 @@ class BTreeEngine:
         config: Config,
         encryption: Encryption | None = None,
     ) -> None:
-        self.path = Path(path)
+        # Files are opened later, too, and the working directory may be another then.
+        self.path = Path(path).absolute()
         # A commit keeps every page it writes in the cache, and the pages hold
         # at least what the batch writes. Twice, because an index entry that
         # moves between two records of one batch is written twice.

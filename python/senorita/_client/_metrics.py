@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Self
 from .. import _logs as logs
 from .._core import Histogram
 from .._query.text import Template, changes, condition
+from ._hints import MANY, Hints
 
 if TYPE_CHECKING:
     from .._query.limits import Budget
@@ -39,6 +40,8 @@ class Metrics:
         # whatever this thread is doing, which may be counting.
         self._lock = threading.RLock()
         self._counts: Counter[str] = Counter()
+        #: Indexes that would help.
+        self.hints = Hints()
 
     def count(self, what: str, n: int = 1) -> None:
         with self._lock:
@@ -61,6 +64,10 @@ class Metrics:
         self.latency[name].record(max(nanoseconds, 0))
         if isinstance(error, Exception):
             self.count(f"errors.{name}")
+        stats = None if budget is None else budget.stats
+        if stats is not None and stats.records_examined >= MANY:
+            assert coll is not None
+            self.hints.note(coll, details or {}, stats)
         if nanoseconds >= self._threshold:
             self.count("slow")
             if logs.slow.isEnabledFor(logging.WARNING):
@@ -93,6 +100,8 @@ class Metrics:
             how = stats.plan if stats.winning_index is None else f"index {stats.winning_index}"
             where += f" ({how}, {stats.records_examined} records examined)"
         for what, value in details.items():
+            if what == "find":
+                continue
             if isinstance(value, Template):
                 value = changes(value) if what == "update" else condition(value)
             if what in ("records", "function"):
@@ -213,6 +222,8 @@ def _lines(metrics: dict[str, Any]) -> Iterator[str]:
         ("free_bytes", "gauge", "Unused space in it.", "storage.free_bytes"),
         ("disk_free_bytes", "gauge", "Space left on the disk.", "storage.disk_free_bytes"),
         ("archive_behind_bytes", "gauge", "Log not archived yet.", "archive.behind_bytes"),
+        ("backup_age_seconds", "gauge", "Since the last backup.", "backups.age"),
+        ("backup_failures_total", "counter", "Scheduled backups that failed.", "backups.failed"),
         ("scrubbed_pages_total", "counter", "Pages checked on the disk.", "scrub.checked"),
         ("damaged_pages_total", "counter", "Damaged pages found.", "scrub.damaged"),
     ]

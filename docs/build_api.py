@@ -191,7 +191,8 @@ began in.
 
 SETUP = """\
 The file `senorita.toml` says where the database of a program is, what its collections need,
-and any of the settings below:
+and any of the settings below. `python -m senorita init` writes one with comments into the
+folder in which you are.
 
 ```toml
 [database]
@@ -203,11 +204,15 @@ index = ["price", "tags"]
 
 [collections.sessions]
 expire = { last_seen = "30m" }
+
+[backup]
+folder = "E:/backups"
+every = "1d"
 ```
 
 `senorita.db` looks for it where the environment variable `SENORITA_CONFIG` says, then in the
 working directory, then next to the program. `senorita.open(folder)` takes the one in the folder.
-A word that does not belong in these two sections is an error.
+A word that does not belong in the first two sections is an error.
 
 | In `[database]` | Meaning |
 |---|---|
@@ -233,7 +238,15 @@ the field |
 
 What is missing is created when the database opens. An index that the file no longer names stays,
 because building one again can take long, and `doctor()` mentions it. But records no longer
-expire by it, and while it keeps a field unique, a warning says so.
+expire by it, and while it keeps a field unique, a warning says so. The other way round, if
+queries keep reading many records to find a few, `doctor()` and the log name the line for
+`index` that makes them fast.
+
+With `[backup]`, the database makes [backups](#backups) by itself while the program runs, from
+its first start on. The age of the newest one in the folder decides when the next is due, so a
+program that is often restarted has them, too. When the program ends while one is being made,
+it waits for that. `doctor()` and `health()` say if something is wrong with them. How long they
+are kept is one of the [settings](#backup-backup).
 """
 
 SETTINGS = """\

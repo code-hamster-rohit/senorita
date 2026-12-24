@@ -8,10 +8,12 @@ import datetime as dt
 import logging
 import os
 import pickle
+import re
 import subprocess
 import sys
 import textwrap
 import threading
+import tomllib
 import warnings
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -22,6 +24,7 @@ from hypothesis import event, given
 from hypothesis import strategies as st
 
 import senorita
+import senorita.__main__
 from senorita import (
     AlreadyExistsError,
     ClusterLockedError,
@@ -852,3 +855,72 @@ def test_create_collection_says_which_key_it_has(tmp_path: Path) -> None:
         db.create_collection("products", key="code")
         with pytest.raises(AlreadyExistsError, match="with the key 'code', not 'name'"):
             db.create_collection("products", key="name", exist_ok=True)
+
+
+# --- python -m senorita init --------------------------------------------------------------------
+
+
+def test_init(program: Program, capsys: pytest.CaptureFixture[str]) -> None:
+    assert command_line([]) == 0
+    file = program.folder / "senorita.toml"
+    out = capsys.readouterr().out
+    assert out.startswith(f"wrote {file}\n")
+    program.db.close()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # it says what is needed about encryption
+        exec(
+            textwrap.dedent(out.partition("now:")[2]).replace("from senorita import", "#"),
+            {"db": program.db},
+        )
+    assert "Desk lamp" in capsys.readouterr().out
+    assert (program.folder / "data" / "data.sdb").is_file()
+    # A second time, it changes nothing.
+    file.write_text("# mine", encoding="utf-8")
+    assert command_line([]) == 1
+    assert "is there already, and stays as it is" in capsys.readouterr().err
+    assert file.read_text("utf-8") == "# mine"
+    (program.folder / "sub").mkdir()
+    assert command_line(["sub"]) == 0
+    assert (program.folder / "sub" / "senorita.toml").is_file()
+    assert command_line(["nowhere"]) == 1
+    assert "cannot be written" in capsys.readouterr().err
+
+
+def command_line(arguments: list[str]) -> int:
+    return senorita.__main__.main(["init", *arguments])
+
+
+def test_every_line_of_that_file_works(program: Program) -> None:
+    """Also those that are comments at first."""
+    text = senorita.__main__._SETUP
+    lines = [re.sub(r"^# (?=\[|\w+ = )", "", line) for line in text.splitlines()]
+    lines = [line for line in lines if not line.startswith("encryption = ")]
+    full = "\n".join(lines).replace("E:/backups", (program.folder / "backups").as_posix())
+    program.says(full, quick=False)
+    assert key_of(program.db.products) == "name"
+    assert set(program.indexes()) == {"price_1", "tags_1", "barcode_1"}
+    assert program.indexes("sessions")["last_seen_1"]["expire_after"] == 1800
+    config = program.db.cluster.config
+    assert (config.key_provider, config.backup_every) == ("keyring", 86400)
+    program.db.close()
+    assert len(senorita.list_backups(program.folder / "backups")) == 1
+
+
+def test_the_address_in_that_file() -> None:
+    root = Path(__file__).parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))["project"]
+    (address,) = re.findall(r"https://\S+", senorita.__main__._SETUP)
+    base, _, anchor = address.partition("/blob/main/docs/api.md#")
+    assert base == project["urls"]["Source"]
+    assert f"(#{anchor})" in (root / "docs" / "api.md").read_text("utf-8")
+
+
+def test_from_the_command_line(program: Program) -> None:
+    done = subprocess.run(
+        [sys.executable, "-m", "senorita", "--version"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    assert done.stdout == f"senorita {senorita.__version__}\n"

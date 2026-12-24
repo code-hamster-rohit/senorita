@@ -43,6 +43,9 @@ The first stable release: an embedded document database for Python on Windows, w
 - **Short words for everyday work:** `db.products.add(name="Desk lamp", price=35)`, `get("Desk lamp")`, `where(t"price < 200").sort("-price").limit(10)`, `update(price=30)` and `delete()`; `count()`, `sum()`, `average()`, `min()`, `max()`, `distinct()` and `group()`, and `show()` for a table. What they give are `Record`s: dicts whose fields are attributes, too, as in `lamp.price`. Collections are attributes of their database: `db.products`. ([docs/api.md](docs/api.md#collection)).
 - **Functions that change records:** below `@db.products.update`, a function gets a record that it can change, and is called with a key or a condition: `sell("Desk lamp", 2)`. Below `@db.transaction`, everything that a function does belongs together. Both run again after a conflict, and undo all of their changes if there is an error. `@db.products.rule` is for a function that says whether a record may be stored ([docs/api.md](docs/api.md#collectionupdate)).
 - **The same for asyncio:** `from senorita.asyncio import db`, with `await db.products.get("Desk lamp")`, `async for`, and an `async def` below the three lines. It is the database of `senorita.db`, so a program can use both sides. `senorita.asyncio.open("data")` opens another one. A cluster of `open_async()` can be used in several event loops, too ([docs/api.md](docs/api.md#asyncio)).
+- **Backups by themselves:** with `[backup] folder = "E:/backups"` in the setup file, a database makes one every day while the program runs, and deletes old ones. `every` and `keep` say it differently. `health()`, `doctor()` and the metrics tell if there is none ([docs/api.md](docs/api.md#the-setup-file)).
+- **Missing indexes are pointed out:** if queries keep reading many records to find a few, `doctor()` and the log name the line for the setup file that makes them fast.
+- **`python -m senorita init`** writes a setup file with comments.
 - **Conditions and changes as Python, in t-strings:** `find(t"price < {limit} and 'office' in tags")` and `update_many(t"stock == 0", t"price *= 0.9")`. Every method that takes a filter or an update takes them, too. What stands in braces arrives as a value and is only compared, so nothing from outside can become a part of a condition ([docs/queries.md](docs/queries.md#a-filter-as-python)).
 - The filter operators `$contains`, `$length` and `$truthy`: `in`, `len()` and truth as in Python.
 - **A collection can have a key of its own:** `create_collection("products", key="name")`. Records are then found and kept by their name, as they are by `_id` otherwise. With `key="id"`, a record without one gets a short text such as `CotS5hxPSXeng4EH`, which `senorita.new_id()` makes, too.
@@ -54,11 +57,13 @@ The first stable release: an embedded document database for Python on Windows, w
 - `batch_size()` on the synchronous cursors, as on the asynchronous ones; on both it sets how many records each read of the engine fetches.
 - `senorita.SenoritaDeprecationWarning`, for deprecations from now on.
 - `BackupInfo.page_size`.
+- `wal_archive` takes a `pathlib.Path` as well.
 - `Explain`, which `Cursor.explain()` returns, is part of the API that versions cover.
 - The Apache License 2.0.
 
 ### Fixed, since the development builds
 
+- **A changed working directory:** after `os.chdir()`, a cluster that was opened with a relative path, as in `open("data")`, could not be written to any more.
 - **Searches through an index on a field with arrays:** two conditions on the field, such as `(F.tags == "a") & (F.tags == "b")`, found nothing if different elements met them. And a record given with a tuple was stored with an array but not indexed by its elements, so that such a search missed it; `repair()` builds the index of an older cluster again, and `check(deep=True)` finds it.
 - **Decimals:** `$inc`, `$mul`, `$sum` and `$avg` take a float as Python shows it, so that `Decimal("35")` times 0.9 is 31.5, not 31.50000000000000077715611724.
 - **Sums of floats** in pipelines: `$sum` and `$avg` keep the rounding errors apart, as Python's `sum()` does. Ten times 0.1 is 1.0, not 0.9999999999999999.

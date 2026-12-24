@@ -68,7 +68,8 @@ class AggregationCursor(Results):
     _kind = "aggregate"
 
     def _details(self) -> dict[str, Any]:
-        return {"pipeline": list(self._pipeline)}
+        # ``find`` is for the hints about indexes. The log has the pipeline.
+        return {"pipeline": list(self._pipeline), "find": self._find._details()}
 
     def _execute(self) -> Generator[Doc]:
         error = None

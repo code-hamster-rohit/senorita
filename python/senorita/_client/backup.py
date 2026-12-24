@@ -22,6 +22,7 @@ import datetime as _dt
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import socket
@@ -69,6 +70,10 @@ _EPOCH = _dt.datetime(1970, 1, 1, tzinfo=_dt.UTC)
 _MICROSECOND = _dt.timedelta(microseconds=1)
 #: What a backup consists of, by the part of the name before the first dot.
 _PARTS = ("data", "pages", "KEYS", "senorita", "BACKUP")
+#: How often a full backup is made in place of an incremental one.
+FULL_EVERY = "7d"
+#: How many days, weeks and months are remembered, if nobody says how many.
+_DAILY, _WEEKLY, _MONTHLY = 7, 4, 12
 
 StrPath = str | os.PathLike[str]
 Until = _dt.datetime | str | int | None
@@ -523,9 +528,9 @@ def _check(path: Path, encryption: Encryption | None) -> None:
 def prune_backups(
     folder: StrPath,
     *,
-    daily: int = 7,
-    weekly: int = 4,
-    monthly: int = 12,
+    daily: int = _DAILY,
+    weekly: int = _WEEKLY,
+    monthly: int = _MONTHLY,
     archive: StrPath | None = None,
     dry_run: bool = False,
 ) -> list[Path]:
@@ -543,17 +548,60 @@ def prune_backups(
     for name, value in (("daily", daily), ("weekly", weekly), ("monthly", monthly)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValidationError(f"{name} must be a non-negative int")
-    root = Path(folder)
+    counts = (daily, weekly, monthly)
+    return _prune(Path(folder), lambda backups: _to_keep(backups, *counts), archive, dry_run)
+
+
+def prune(folder: Path, keep: float | None, archive: str | None) -> list[Path]:
+    """What follows a backup that a cluster made by itself: delete those that are
+    older than ``keep`` seconds. ``None``: keep all of the last day, and what
+    ``prune_backups()`` keeps.
+
+    The archive then reaches as far back as there is a backup for every day, not
+    as far as the oldest one: a year of log can be much more than all backups."""
+    now = _dt.datetime.now(_dt.UTC)
+    if keep is None:
+        counts, every, archived = (_DAILY, _WEEKLY, _MONTHLY), 86400.0, _DAILY * 86400.0
+    elif math.isinf(keep):
+        return []
+    else:
+        counts, every, archived = (0, 0, 0), keep, keep
+
+    def since(seconds: float) -> _dt.datetime:
+        try:
+            return now - _dt.timedelta(seconds=seconds)
+        except OverflowError:  # since before there were calendars
+            return _dt.datetime.min.replace(tzinfo=_dt.UTC)
+
+    return _prune(
+        folder,
+        lambda backups: _to_keep(backups, *counts, since=since(every)),
+        archive,
+        archive_from=since(archived),
+    )
+
+
+def _prune(
+    root: Path,
+    choose: Callable[[list[BackupInfo]], set[str]],
+    archive: StrPath | None,
+    dry_run: bool = False,
+    archive_from: _dt.datetime | None = None,
+) -> list[Path]:
+    """Delete all backups but those whose ids ``choose`` gives, and what the archive
+    has from before the oldest one left. ``archive_from``: before the oldest one left
+    from since then."""
     gone: list[Path] = []
     by_history: dict[str, list[BackupInfo]] = {}
     for backup in list_backups(root):
         by_history.setdefault(backup.history, []).append(backup)
     for history, backups in by_history.items():
-        keep = _to_keep(backups, daily, weekly, monthly)
+        keep = choose(backups)
         gone += [b.path for b in reversed(backups) if b.id not in keep]
         left = [b for b in backups if b.id in keep]
         if archive is not None and left:
-            oldest = min(b.log_from for b in left)
+            recent = [b for b in left if archive_from is None or b.created >= archive_from]
+            oldest = min(b.log_from for b in recent or left[-1:])
             gone += _old_segments(Path(archive) / history, oldest)
     if root.is_dir():
         gone += [
@@ -576,8 +624,15 @@ def prune_backups(
     return gone
 
 
-def _to_keep(backups: Iterable[BackupInfo], daily: int, weekly: int, monthly: int) -> set[str]:
-    """The ids of the backups to keep; ``backups`` come oldest first."""
+def _to_keep(
+    backups: Iterable[BackupInfo],
+    daily: int,
+    weekly: int,
+    monthly: int,
+    since: _dt.datetime | None = None,
+) -> set[str]:
+    """The ids of the backups to keep; ``backups`` come oldest first. All of them
+    ``since`` then stay."""
     newest_first = list(reversed(list(backups)))
     by_id = {b.id: b for b in newest_first}
     periods: list[tuple[int, Callable[[_dt.datetime], Any]]] = [
@@ -586,6 +641,8 @@ def _to_keep(backups: Iterable[BackupInfo], daily: int, weekly: int, monthly: in
         (monthly, lambda t: (t.year, t.month)),
     ]
     keep = {newest_first[0].id}
+    if since is not None:
+        keep.update(b.id for b in newest_first if b.created >= since)
     for count, period in periods:
         seen: set[Any] = set()
         for backup in newest_first:

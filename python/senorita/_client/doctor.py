@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 from ..errors import shown
 from . import _catalog
 from ._setup import leftovers
-from .backup import archive_reaches
+from .backup import archive_reaches, list_backups
 
 if TYPE_CHECKING:
     from .cluster import Cluster
@@ -30,6 +30,8 @@ __all__ = ["Finding"]
 
 _LEVELS = ("problem", "warning", "advice", "ok")
 _MIB = 2**20
+#: Missing indexes that are named.
+_MOST_HINTS = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +57,8 @@ def examine(cluster: Cluster) -> list[Finding]:
 def _look(cluster: Cluster) -> Iterator[Finding]:
     config = cluster.config
     core = cluster._core
+    for advice in cluster._metrics.hints.advice(cluster)[:_MOST_HINTS]:
+        yield Finding("advice", "indexes", advice)
     if core is None:
         yield Finding("advice", "storage", "the cluster is in memory: nothing is kept on disk")
         return
@@ -268,16 +272,63 @@ def _setup_file(cluster: Cluster) -> Iterator[Finding]:
 def _backups(cluster: Cluster, history: str) -> Iterator[Finding]:
     with cluster._snapshot() as view:
         last = _catalog.last_backup(view)
+    schedule = cluster._schedule
+    if schedule is None:
+        advice = (
+            'cluster.backup(folder) makes one. To have them made, write [backup] folder = "..." '
+            "into senorita.toml, with a folder on another disk"
+        )
+        longest = 7.0
+    else:
+        advice = f"they are made every {_duration(cluster.config.backup_every)}"
+        longest = 2 * cluster.config.backup_every / 86400
+        yield from _place_of_backups(cluster, schedule.folder)
+        if schedule.error is not None:
+            yield Finding("problem", "backups", f"the last one could not be made: {schedule.error}")
     if last is None:
-        yield Finding("warning", "backups", "there was never a backup: cluster.backup(folder)")
+        if schedule is None or schedule.error is None:
+            yield Finding("warning", "backups", f"there was never a backup: {advice}")
     else:
         time: _dt.datetime = last["time"]
         days = (_dt.datetime.now(_dt.UTC) - time).total_seconds() / 86400
-        if days > 7:
-            yield Finding("warning", "backups", f"the last one is {days:.0f} days old")
+        if days > longest:
+            yield Finding(
+                "warning", "backups", f"the last one is {_duration(days * 86400)} old: {advice}"
+            )
         else:
             yield Finding("ok", "backups", f"the last one is from {time:%Y-%m-%d %H:%M} UTC")
     yield from _archive(cluster, history, last)
+
+
+def _duration(seconds: float) -> str:
+    for size, name in ((86400, "days"), (3600, "hours"), (60, "minutes")):
+        if seconds >= 2 * size or (seconds >= size and seconds % size == 0):
+            count = round(seconds / size)
+            return f"{count} {name}" if count > 1 else name[:-1]
+    return f"{seconds:.0f} seconds"
+
+
+def _place_of_backups(cluster: Cluster, folder: Path) -> Iterator[Finding]:
+    home: Path = cluster._engine.path  # type: ignore[attr-defined]
+    try:
+        if home.stat().st_dev == folder.stat().st_dev:
+            yield Finding(
+                "warning",
+                "backups",
+                f"{folder} is on the same disk as the database: if it breaks, both are lost",
+            )
+        history = cluster._core.stats()["history"]  # type: ignore[union-attr]
+        found = list_backups(folder)
+    except OSError:
+        return  # it is not there, and the schedule says so
+    ours = [backup.created for backup in found if backup.history == history]
+    if ours and any(b.history != history and b.created > min(ours) for b in found):
+        yield Finding(
+            "advice",
+            "backups",
+            f"another database has its backups in {folder}, too. To restore the newest one of "
+            "this database, you would have to know which it is: give each a folder of its own",
+        )
 
 
 def _archive(cluster: Cluster, history: str, last: dict[str, Any] | None) -> Iterator[Finding]:

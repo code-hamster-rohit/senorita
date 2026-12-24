@@ -51,7 +51,12 @@ _DURATION_FIELDS = (
     "checkpoint_interval",
     "scrub_interval",
     "slow_query_threshold",
+    "backup_every",
 )
+#: Durations that may be missing.
+_OPTIONAL_DURATIONS = ("backup_keep",)
+#: A shorter one is a mistake: ``every = 1`` is one second.
+_SHORTEST_PAUSE = 60.0
 _POSITIVE_FIELDS = (
     "max_concurrent_ops",
     "sort_memory_limit",
@@ -60,7 +65,7 @@ _POSITIVE_FIELDS = (
 )
 _DURABILITY_MODES = ("group", "relaxed")
 #: A relative one in a file starts at the folder of the file.
-_PATH_FIELDS = ("wal_archive",)
+_PATH_FIELDS = ("wal_archive", "backup_folder")
 CIPHERS = ("aes-256-gcm", "xchacha20-poly1305")
 KEY_PROVIDERS = ("keyring", "passphrase", "env")
 _NAIVE_POLICIES = ("reject", "utc")
@@ -178,6 +183,9 @@ _SCHEMA: dict[tuple[str, str], tuple[str, Callable[[Any], Any]]] = {
     ("security", "strict_values"): ("strict_values", _parse_bool),
     ("security", "encryption"): ("encryption", _parse_str),
     ("security", "key_provider"): ("key_provider", _parse_str),
+    ("backup", "folder"): ("backup_folder", _parse_path),
+    ("backup", "every"): ("backup_every", parse_duration),
+    ("backup", "keep"): ("backup_keep", parse_duration),
     ("backup", "wal_archive"): ("wal_archive", _parse_path),
     ("observability", "slow_query_threshold"): ("slow_query_threshold", parse_duration),
     ("observability", "redact_literals"): ("redact_literals", _parse_bool),
@@ -261,6 +269,18 @@ class Config:
     #: ``"env"`` (``SENORITA_MASTER_KEY``). ``senorita.Encryption`` in code offers
     #: more, and wins.
     key_provider: str | None = None
+    #: A folder, best on another disk, in which the cluster makes backups by itself,
+    #: while it is open. ``senorita.restore()`` makes a cluster of one.
+    backup_folder: str | None = None
+    #: How often, in seconds, or as text such as ``"1d"`` or ``"6h"``. One is due when
+    #: the newest one in the folder is older than that, so it does not matter how
+    #: often the program is restarted. Most of them hold only what changed.
+    backup_every: float = 86400.0
+    #: How long they stay, in seconds, or as text such as ``"30d"``; ``inf``: for
+    #: ever. Without it, all of the last day stay, and the newest one of each of the
+    #: last 7 days, 4 weeks and 12 months. The newest one always stays, and so does
+    #: what a backup builds on.
+    backup_keep: float | None = None
     #: A folder, best on another disk, that gets a copy of the log about every
     #: half second. With it and a backup, ``senorita.restore(until=...)`` can go
     #: back to any moment.
@@ -316,8 +336,19 @@ class Config:
         for name in ("strict_values", "redact_literals"):
             if not isinstance(getattr(self, name), bool):  # "false" would count as true
                 raise ConfigurationError(f"{name} must be True or False")
-        if self.wal_archive is not None and not isinstance(self.wal_archive, str):
-            raise ConfigurationError("wal_archive must be the path of a folder, as text")
+        for name in _PATH_FIELDS:
+            value = getattr(self, name)
+            if isinstance(value, os.PathLike):
+                object.__setattr__(self, name, os.fspath(value))
+            elif value is not None and not isinstance(value, str):
+                raise ConfigurationError(f"{name} must be the path of a folder")
+        if self.backup_every < _SHORTEST_PAUSE:
+            raise ConfigurationError(
+                f"backup_every must be at least {_SHORTEST_PAUSE:.0f} seconds: a number means "
+                'seconds, so write "1d" for a day, or "6h"'
+            )
+        if self.backup_keep is not None and not self.backup_keep > 0:  # also refuses NaN
+            raise ConfigurationError("backup_keep must be positive")
         if self.encryption not in ("auto", "none", *CIPHERS):
             # Without the value: it may be a passphrase in the wrong place.
             raise ConfigurationError(
@@ -372,7 +403,7 @@ def _sizes(values: dict[str, Any]) -> dict[str, Any]:
     for k, v in values.items():
         if k in _SIZE_FIELDS:
             parsed[k] = parse_size(v)
-        elif k in _DURATION_FIELDS:
+        elif k in _DURATION_FIELDS or (k in _OPTIONAL_DURATIONS and v is not None):
             parsed[k] = parse_duration(v)
     return parsed
 

@@ -10,6 +10,7 @@ every half second.
 * **expiry:** delete the records that have expired.
 * **encryption, compaction:** go on with what an earlier program left unfinished.
 * **scrubbing:** read some pages from the disk, to find damage in time.
+* **hints:** log which indexes are missing.
 
 A job that fails is logged, shows in ``Cluster.health()``, and is tried again
 later. The others go on. While the cluster is read-only, only the jobs that do
@@ -152,6 +153,7 @@ class Maintenance(threading.Thread):
             _Job("encryption", lambda cluster: cluster._encryption._go_on(_SECONDS)),
             _Job("compaction", _compact),
             _Job("scrubbing", self._scrub),
+            _Job("hints", lambda cluster: cluster._metrics.hints.tell(cluster), always=True),
         ]
         #: Failures since the cluster was opened.
         self.failures = 0

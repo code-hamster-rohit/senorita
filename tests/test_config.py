@@ -68,7 +68,7 @@ def test_settings_for_operations(tmp_path: Path) -> None:
     assert Config.load(toml, env={"SENORITA_BACKUP__WAL_ARCHIVE": ""}).wal_archive is None
     wrong: list[dict[str, object]] = [
         {"redact_literals": "no"},
-        {"wal_archive": Path("archive")},
+        {"wal_archive": 5},
         {"scrub_interval": 0},
         {"min_free_space": -1},
         {"checkpoint_interval": "often"},

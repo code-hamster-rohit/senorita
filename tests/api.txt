@@ -290,6 +290,9 @@ class Config()
     field strict_values: bool
     field encryption: str
     field key_provider: str | None
+    field backup_folder: str | None
+    field backup_every: float
+    field backup_keep: float | None
     field wal_archive: str | None
     field slow_query_threshold: float
     field redact_literals: bool

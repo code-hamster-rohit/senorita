@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import os
 import threading
 import time
@@ -37,6 +38,7 @@ from ._health import Health
 from ._maintenance import Lease, LeaseKind, Maintenance, archive
 from ._metrics import Metrics, prometheus
 from ._plans import Plans
+from ._schedule import Schedule
 from ._setup import CONFIG_FILE, MEMORY_PATH, Setup
 from ._texts import Known
 from .backup import BackupInfo
@@ -178,17 +180,20 @@ def open_cluster(
 
     if cfg.engine == "memory":
         raise ConfigurationError("engine='memory' keeps nothing on disk; open it without a path")
-    directory = Path(os.fspath(path))  # type: ignore[arg-type]
+    # Absolute from here on: the program may change its working directory.
+    directory = Path(os.fspath(path)).absolute()  # type: ignore[arg-type]
+    folders = {name: getattr(cfg, name) for name in ("wal_archive", "backup_folder")}
+    folders = {name: str(Path(at).absolute()) for name, at in folders.items() if at is not None}
+    cfg = cfg.with_overrides(**folders)
     key = resolve(cfg, given)
     if any((directory / name).exists() for name in (_backup.MANIFEST, _backup.INCOMPLETE)):
         raise ConfigurationError(
             f"{directory} is a backup: opening it would change it. Make a cluster of it with "
             "senorita.restore()"
         )
-    if cfg.wal_archive is not None and Path(cfg.wal_archive).resolve().is_relative_to(
-        directory.resolve()
-    ):
-        raise ConfigurationError("wal_archive must not be inside the cluster's own folder")
+    for name, folder in folders.items():
+        if Path(folder).resolve().is_relative_to(directory.resolve()):
+            raise ConfigurationError(f"{name} must not be inside the cluster's own folder")
     new = not (directory / DATA_FILE).exists()
     if new:
         if not create:
@@ -305,12 +310,19 @@ class Cluster:
         self._snapshots_lock = threading.Lock()
         self._commits = 0  # commits since the cluster opened (approximate)
         self._backing_up = threading.Lock()
+        #: Makes backups by itself, if the settings say so.
+        self._schedule: Schedule | None = None
         try:
             self._check_layout()  # before anything writes
             self._drop_unfinished_indexes()
             self._health.look()
             self._maintenance = Maintenance(self)
             self._maintenance.start()
+            backups = config.backup_folder
+            if self._core is not None and backups and not math.isinf(config.backup_every):
+                schedule = Schedule(self, backups)
+                schedule.start()
+                self._schedule = schedule
         except BaseException:
             with contextlib.suppress(SenoritaError):
                 engine.close()
@@ -451,7 +463,10 @@ class Cluster:
 
     def close(self) -> None:
         """Close the cluster. From then on its operations raise
-        ``InvalidOperation``, and closing it again does nothing."""
+        ``InvalidOperation``, and closing it again does nothing. If a backup is
+        being made that the settings ask for, this waits until it is complete."""
+        if self._schedule is not None:
+            self._schedule.stop()
         self._maintenance.stop()
         if self._engine.closed:
             return
@@ -473,7 +488,7 @@ class Cluster:
         target: str | os.PathLike[str],
         *,
         incremental: bool = False,
-        full_every: float | str | None = "7d",
+        full_every: float | str | None = _backup.FULL_EVERY,
         encryption: Encryption | None = None,
     ) -> BackupInfo:
         """Copy the cluster into ``target``, a missing or empty folder, while
@@ -489,8 +504,11 @@ class Cluster:
         opens with what opens the cluster now, or with ``encryption``.
         """
         self._check_open()
-        if not self._backing_up.acquire(blocking=False):
-            raise InvalidOperation("another backup of this cluster is running")
+        while not self._backing_up.acquire(blocking=False):
+            # One that the cluster makes by itself is no mistake of the caller.
+            if self._schedule is None or not self._schedule.busy:
+                raise InvalidOperation("another backup of this cluster is running")
+            time.sleep(0.05)
         try:
             return _backup.back_up(
                 self,
@@ -562,8 +580,8 @@ class Cluster:
 
         * ``"ok"``.
         * ``"degraded"``: it can be used, but something needs attention:
-          ``maintenance_error``, ``checkpoint_failure`` or ``archive_error``
-          says what.
+          ``maintenance_error``, ``checkpoint_failure``, ``archive_error`` or
+          ``backup_error`` says what.
         * ``"read-only"``: nothing can be written, because of ``cause`` (the disk
           is full, something is damaged, or a sync failed), with ``reason``,
           ``since`` and ``advice``.
@@ -575,6 +593,7 @@ class Cluster:
             "maintenance_error": self._maintenance.error,
             "checkpoint_failure": None if core is None else core.checkpoints()["failure"],
             "archive_error": self._maintenance.archive_error,
+            "backup_error": None if self._schedule is None else self._schedule.error,
         }
         out = self._health.status()
         if out["status"] == "ok" and any(errors.values()):
@@ -643,6 +662,10 @@ class Cluster:
             behind = core.archive_behind()
             if behind is not None:
                 out["archive"] = {"behind_bytes": behind}
+            with self._snapshot() as view:
+                last = _catalog.last_backup(view)
+            age = None if last is None else time.time() - last["time"].timestamp()
+            out["backups"] = {"age": age, "failed": counts["backups.failed"]}
         return out
 
     def metrics_text(self) -> str:
