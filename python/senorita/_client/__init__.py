@@ -10,6 +10,8 @@ from .aio import (
     AsyncCollection,
     AsyncCursor,
     AsyncDatabase,
+    AsyncGroups,
+    AsyncSelection,
     AsyncTransaction,
     open_async,
 )
@@ -36,7 +38,9 @@ from .encryption import (
 )
 from .integrity import Problem, RepairReport, SalvageReport, salvage
 from .migrations import AppliedMigration, Migration
+from .records import Record
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
+from .selection import Groups, Selection
 from .transaction import Transaction
 
 __all__ = [
@@ -48,6 +52,8 @@ __all__ = [
     "AsyncCollection",
     "AsyncCursor",
     "AsyncDatabase",
+    "AsyncGroups",
+    "AsyncSelection",
     "AsyncTransaction",
     "BackupInfo",
     "CloudSyncWarning",
@@ -60,16 +66,19 @@ __all__ = [
     "DeleteResult",
     "Encryption",
     "Finding",
+    "Groups",
     "ImportResult",
     "InsertManyResult",
     "InsertOneResult",
     "Migration",
     "NoRecoveryKeyWarning",
     "Problem",
+    "Record",
     "RepairReport",
     "RestoreResult",
     "ReturnDocument",
     "SalvageReport",
+    "Selection",
     "Transaction",
     "UnencryptedClusterWarning",
     "UpdateResult",

@@ -18,7 +18,6 @@ from __future__ import annotations
 import copy
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal
 from itertools import islice
 from typing import Any
 
@@ -31,6 +30,7 @@ from .filter import compile_filter, filter_spec
 from .limits import MOST_RECORDS, Budget, size_of
 from .paths import candidates, resolve, split_path
 from .shape import compile_projection, compile_sort, normalize_sort
+from .totals import Total, is_number
 from .update import _set, _unset
 
 __all__ = ["MAX_GROUPS", "Pushdown", "Stage", "compile_stages", "split_pipeline"]
@@ -250,9 +250,9 @@ class _Accumulator:
         self.held = 0  # bytes, in every group together
 
     def start(self) -> Any:
+        if self.op in ("$sum", "$avg"):
+            return Total()
         return {
-            "$sum": 0,
-            "$avg": [0, 0],
             "$min": MISSING,
             "$max": MISSING,
             "$push": [],
@@ -268,12 +268,12 @@ class _Accumulator:
         if op == "$count":
             return state + 1
         value = self.expr(doc)
-        if op == "$sum":
-            return _add(state, value) if _is_number(value) else state
-        if op == "$avg":
-            if _is_number(value):
-                state[0] = _add(state[0], value)
-                state[1] += 1
+        if op in ("$sum", "$avg"):
+            if is_number(value):
+                try:
+                    state.add(value)
+                except ArithmeticError:
+                    raise ValidationError(f"the result of {op} is out of range") from None
             return state
         if op in ("$min", "$max"):
             if value is MISSING or value is None:
@@ -299,30 +299,16 @@ class _Accumulator:
         return None if value is MISSING else value
 
     def result(self, state: Any) -> Any:
-        if self.op == "$avg":
-            total, count = state
+        if isinstance(state, Total):
             try:
-                return None if count == 0 else total / count
+                return state.sum() if self.op == "$sum" else state.average()
             except ArithmeticError:
-                raise ValidationError("the result of $avg is out of range") from None
+                raise ValidationError(f"the result of {self.op} is out of range") from None
         if self.op == "$addToSet":
             return list(state.values())
         if state is MISSING:
             return None
         return state
-
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
-
-
-def _add(a: Any, b: Any) -> Any:
-    try:
-        if isinstance(a, Decimal) or isinstance(b, Decimal):
-            return Decimal(a) + Decimal(b)
-        return a + b
-    except ArithmeticError:
-        raise ValidationError("a sum in $group is out of range") from None
 
 
 def _group(spec: Any, budget: Budget) -> Stage:

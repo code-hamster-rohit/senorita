@@ -29,7 +29,7 @@ from .operators import Trusted, operators_in, unwrap
 from .paths import position, split_path
 from .text import Template, changes, refuse_text
 
-__all__ = ["Updater", "compile_update", "key_stays", "own_copy"]
+__all__ = ["Steps", "Updater", "compile_update", "key_stays", "own_copy"]
 
 Updater = Callable[[dict[str, Any], bool], None]
 """``updater(doc, is_insert)`` mutates ``doc`` in place."""
@@ -87,6 +87,12 @@ def _decimal(value: Any) -> Decimal:
     return Decimal(repr(value)) if type(value) is float else Decimal(value)
 
 
+class Steps(list[dict[str, Any]]):
+    """Several updates, each a dict of operators, to be applied one after another."""
+
+    __slots__ = ()
+
+
 #: How deep ``own_copy`` goes. No record is nested as deeply as that.
 _MAX_COPY = 500
 
@@ -110,8 +116,8 @@ def _as_it_is(value: Any) -> Any:
 def compile_update(spec: Any, config: Config = _DEFAULTS, key: str = "_id") -> Updater:
     """``key``: the field that identifies a record of the collection. No update
     can change it."""
-    if isinstance(spec, Template):
-        steps = changes(spec)
+    if isinstance(spec, (Template, Steps)):
+        steps = changes(spec) if isinstance(spec, Template) else spec
         if len(steps) == 1:
             return _compile(steps[0], config, key)
         # A later step may change what an earlier one put into the record, and

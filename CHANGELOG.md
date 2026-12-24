@@ -34,6 +34,7 @@ The first stable release: an embedded document database for Python on Windows, w
 
 ### Added, since the development builds
 
+- **Short words for everyday work:** `db.products.add(name="Desk lamp", price=35)`, `get("Desk lamp")`, `where(t"price < 200").sort("-price").limit(10)`, `update(price=30)` and `delete()`; `count()`, `sum()`, `average()`, `min()`, `max()`, `distinct()` and `group()`, and `show()` for a table. What they give are `Record`s: dicts whose fields are attributes, too, as in `lamp.price`. Collections are attributes of their database: `db.products`. All of it is there for asyncio as well ([docs/api.md](docs/api.md#collection)).
 - **Conditions and changes as Python, in t-strings:** `find(t"price < {limit} and 'office' in tags")` and `update_many(t"stock == 0", t"price *= 0.9")`. Every method that takes a filter or an update takes them, too. What stands in braces arrives as a value and is only compared, so nothing from outside can become a part of a condition ([docs/queries.md](docs/queries.md#a-filter-as-python)).
 - The filter operators `$contains`, `$length` and `$truthy`: `in`, `len()` and truth as in Python.
 - **A collection can have a key of its own:** `create_collection("products", key="name")`. Records are then found and kept by their name, as they are by `_id` otherwise. With `key="id"`, a record without one gets a short text such as `CotS5hxPSXeng4EH`, which `senorita.new_id()` makes, too.
@@ -51,7 +52,8 @@ The first stable release: an embedded document database for Python on Windows, w
 ### Fixed, since the development builds
 
 - **Searches through an index on a field with arrays:** two conditions on the field, such as `(F.tags == "a") & (F.tags == "b")`, found nothing if different elements met them. And a record given with a tuple was stored with an array but not indexed by its elements, so that such a search missed it; `repair()` builds the index of an older cluster again, and `check(deep=True)` finds it.
-- **Decimals:** `$inc` and `$mul` take a float as Python shows it, so that `Decimal("35")` times 0.9 is 31.5, not 31.50000000000000077715611724.
+- **Decimals:** `$inc`, `$mul`, `$sum` and `$avg` take a float as Python shows it, so that `Decimal("35")` times 0.9 is 31.5, not 31.50000000000000077715611724.
+- **Sums of floats** in pipelines: `$sum` and `$avg` keep the rounding errors apart, as Python's `sum()` does. Ten times 0.1 is 1.0, not 0.9999999999999999.
 - **Backups of encrypted clusters** hold every data key that was in use while they were made. Before, one could not be restored if keys were changed, or encryption was turned on, while it was made. Make a new full backup of such a cluster.
 - **Files that are damaged, or were changed on purpose,** are refused as damage. Some of them raised another error, ended the process, or used up its memory or the disk. Fuzzing found most of these: a leaf cell with an unknown flag; page ids outside the file; a large value that is longer than the file can hold; a commit record with bytes after its last page, a page image of an unknown type, or more pages than a file can have; an incremental backup's pages file with pages out of order, an invalid page size, or a page beyond the end of the data; and a manifest that is nested too deeply.
 - **Salvage** reports which collections lost a page with records, and that the list of applied migrations may be incomplete, if a page of the catalog cannot be read.

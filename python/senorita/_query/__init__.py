@@ -14,6 +14,8 @@ from .operators import Literal, Trusted, literal, trusted
 from .shape import (
     ASC,
     DESC,
+    Only,
+    Order,
     compile_projection,
     compile_sort,
     compiled_projection,
@@ -29,6 +31,8 @@ __all__ = [
     "F",
     "Literal",
     "Node",
+    "Only",
+    "Order",
     "Predicate",
     "Trusted",
     "Updater",

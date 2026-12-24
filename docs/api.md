@@ -10,6 +10,7 @@ package: change those, then run `python docs/build_api.py`.
 
 - [Opening a cluster](#opening-a-cluster)
 - [Databases and collections](#databases-and-collections)
+- [Selections and records](#selections-and-records)
 - [What operations return](#what-operations-return)
 - [Cursors](#cursors)
 - [Building filters](#building-filters)
@@ -32,7 +33,8 @@ Signatures use these short names:
 
 | Name | Stands for |
 |---|---|
-| `Filter` | a dict such as `{"price": 5}`, a condition built with [`F`](#f), or `None`: all |
+| `Filter` | `{"price": 5}`, or a condition: `t"price < {limit}"`, or with [`F`](#f); `None`: all |
+| `Update` | changes: `t"price *= {factor}"`, or operators in a dict: `{"$set": {"price": 5}}` |
 | `Projection` | which fields to return: `{"name": 1}`, a list of names, or `None`: all of them |
 | `Timeout` | seconds, or text such as `"500ms"` or `"2m"`; `None`: the setting `query_timeout` |
 | `Doc` | `dict[str, Any]`: a record |
@@ -324,7 +326,8 @@ missing.
 ### Database
 
 A database: `cluster["shop"]`. Its collection `products` is
-`database["products"]`.
+`database.products`, or `database["products"]`, which works for every name,
+also for one that this class uses itself, such as `name` or `stats`.
 
 It is only a handle, which holds nothing but the name. One that comes from
 a transaction works in that transaction. One from the cluster commits every
@@ -443,17 +446,225 @@ record.
 
 ### Collection
 
-A collection: `cluster["shop"]["products"]`. It is only a handle, and all
-threads can share it.
+A collection of records: `db.products`, or `db["products"]` for a name
+that `Database` uses itself. It is only a handle, and all threads can share
+it.
 
-Every write is atomic. `insert_many()` and the `*_many()` writes are, too:
-they apply all of their changes or none. Only `import_ndjson()` works in
-batches.
+There are two ways to work with one, and they can be mixed. The short words
+are `add()`, `get()`, `where()`, `update()` and `delete()`, with
+conditions and changes in t-strings:
+
+```python
+db.products.add(name="Desk lamp", price=35)
+for product in db.products.where(t"price < 200").sort("-price"):
+    print(product.name)
+```
+
+The others are named as in pymongo: `insert_one()`, `find()`,
+`update_many()`. They have more options, and give plain dicts.
+
+Every write is atomic. Those that change several records apply all of their
+changes or none. Only `import_ndjson()` works in batches.
 
 `timeout` limits the time of one call, in seconds or as `"5s"`
 (`float("inf")`: no limit). Without it, `query_timeout` applies. An
 operation that runs out of time raises `ResourceLimitExceeded`, and a
 write has then written nothing.
+
+#### Collection.add
+
+```python
+add(record: Any = ..., /, **values: Any) -> Record | list[Record]
+```
+
+Add a record: `add(name="Desk lamp", price=35)`, or `add(record)` for
+a dict. Gives back the record as it is stored, with its key.
+
+`add(records)` adds all records of a list, or none if there is an error,
+and gives back a list. This is much faster than one after another.
+
+If the collection does not exist, this creates it. Its records then get an
+`id`, a short text such as `CotS5hxPSXeng4EH`, unless it was created
+with another key (see [`Database.create_collection()`](#databasecreate_collection)). What was
+passed in is not changed.
+
+#### Collection.get
+
+```python
+get(key: Any = ..., /, **values: Any) -> Record | None
+```
+
+The record with this key, or `None` if there is none:
+`get("Desk lamp")`.
+
+Also the first record that matches a condition, `get(t"price > {limit}")`,
+or that has these values, `get(email=address)`. `where()` finds all of
+them.
+
+#### Collection.where
+
+```python
+where(*conditions: Template | Condition, **values: Any) -> Selection
+```
+
+The records that match: `where(t"price < {limit} and stock > 0")`, or
+`where(name="Desk lamp")` for fields with their values.
+
+A condition is Python in a t-string: the text names fields, and what
+stands in braces is a value. (Conditions made with `F` work as well.)
+If there are several, a record has to meet all of them. Nothing is read
+before the selection is used.
+
+#### Collection.all
+
+```python
+all() -> Selection
+```
+
+Every record. Reading does not need it: `db.products.count()` is
+enough. `update()` and `delete()` do, so that a forgotten `where()`
+cannot change everything: `db.products.all().delete()`.
+
+#### Collection.sort
+
+```python
+sort(*fields: str | Field | Descending) -> Selection
+```
+
+In the order of a field: `sort("price")`, or `sort("-price")` for the
+highest first. With several, `sort("city", "-age")`, the later ones
+decide where the earlier ones are equal.
+
+#### Collection.limit
+
+```python
+limit(count: int) -> Selection
+```
+
+At most `count` records.
+
+#### Collection.skip
+
+```python
+skip(count: int) -> Selection
+```
+
+Without the first `count` records.
+
+#### Collection.only
+
+```python
+only(*fields: str) -> Selection
+```
+
+Records with nothing but these fields: `only("name", "price")`. The
+rest is not even read into Python, which is faster with big records.
+
+#### Collection.first
+
+```python
+first() -> Record | None
+```
+
+The first record, or `None` if there is none.
+
+#### Collection.show
+
+```python
+show(count: int = 20) -> None
+```
+
+Print the first `count` records as a table, and how many more there
+are.
+
+#### Collection.count
+
+```python
+count(filter: Filter = None, *, timeout: Timeout = None) -> int
+```
+
+How many records match `filter`; without one, how many there are.
+It uses indexes as [`find()`](#collectionfind) does.
+
+#### Collection.sum
+
+```python
+sum(field: str) -> Any
+```
+
+The sum of the numbers in `field`, 0 if there are none. A record
+without the field does not count, a list counts for each of its elements,
+and anything else that is no number is an error.
+
+#### Collection.average
+
+```python
+average(field: str) -> Any
+```
+
+The average of the numbers in `field`, or `None` if there are none
+(see [`sum()`](#collectionsum)).
+
+#### Collection.min
+
+```python
+min(field: str) -> Any
+```
+
+The least value of `field`, the first in the order of [`sort()`](#collectionsort), or
+`None` if no record has one. A list counts for each of its elements.
+
+#### Collection.max
+
+```python
+max(field: str) -> Any
+```
+
+The greatest value of `field`, or `None` if no record has one (see
+[`min()`](#collectionmin)).
+
+#### Collection.distinct
+
+```python
+distinct(field: str, filter: Filter = None, *, timeout: Timeout = None) -> list[Any]
+```
+
+The different values of `field`, in order. An array counts for each of
+its elements.
+
+#### Collection.group
+
+```python
+group(*fields: str) -> Groups
+```
+
+The records by the value of a field, to count or add up each group:
+`db.orders.group("product").sum("pieces")` is a dict from each product to
+the sum of its pieces.
+
+With several fields, the keys are tuples. A record with a list in the
+field is in the group of each of its elements. One that has no value there
+is in the group `None`.
+
+#### Collection.update
+
+```python
+update(*changes: Any, **values: Any) -> NoReturn
+```
+
+Refused, so that a forgotten `where()` cannot change everything: use
+[`Selection.update()`](#selectionupdate) as `where(...).update(price=30)`, or
+`all().update(price=30)` for every record.
+
+#### Collection.delete
+
+```python
+delete(*what: Any, **values: Any) -> NoReturn
+```
+
+Refused, so that a forgotten `where()` cannot delete everything: use
+[`Selection.delete()`](#selectiondelete) as `where(...).delete()`, or `all().delete()`
+for every record.
 
 #### Collection.name
 
@@ -580,23 +791,6 @@ Insert records from NDJSON (extended JSON), in atomic batches.
 records whose `_id` exists already. If a batch fails, a note of the
 error says how many records were imported before it, and with which
 `start_line` to go on.
-
-#### Collection.count
-
-```python
-count(filter: Filter = None, *, timeout: Timeout = None) -> int
-```
-
-How many records match `filter`; without one, how many there are.
-It uses indexes as [`find()`](#collectionfind) does.
-
-#### Collection.distinct
-
-```python
-distinct(field: str, filter: Filter = None, *, timeout: Timeout = None) -> list[Any]
-```
-
-Distinct values of `field` (array elements counted one by one), in sort order.
 
 #### Collection.update_one
 
@@ -828,6 +1022,133 @@ stats() -> dict[str, Any]
 
 `records`: how many there are, and `size_bytes`: how many bytes they
 take as they are stored. This reads every record.
+
+## Selections and records
+
+What the short words of a collection give.
+
+### Selection
+
+Some records of a collection: what [`Collection.where()`](#collectionwhere) gives.
+
+It reads nothing before it is used, and can be used again, each time on the
+records as they are then:
+
+```python
+cheap = db.products.where(t"price < 100").sort("price")
+for product in cheap.limit(10):
+    print(product.name, product.price)
+print(cheap.count())
+```
+
+`where()`, `sort()`, `limit()`, `skip()` and `only()` give a new
+selection each, and it does not matter in which order they are written: first
+come the conditions, then the order, then `skip()` and `limit()`. All other
+words are about the records that are left. `if selection:` asks whether
+there is any.
+
+It shares these words with `Collection`: [`where()`](#collectionwhere),
+[`all()`](#collectionall), [`sort()`](#collectionsort), [`limit()`](#collectionlimit),
+[`skip()`](#collectionskip), [`only()`](#collectiononly), [`first()`](#collectionfirst),
+[`show()`](#collectionshow), [`count()`](#collectioncount), [`sum()`](#collectionsum),
+[`average()`](#collectionaverage), [`min()`](#collectionmin), [`max()`](#collectionmax),
+[`distinct()`](#collectiondistinct), [`group()`](#collectiongroup).
+
+#### Selection.update
+
+```python
+update(*changes: Template, **values: Any) -> int
+```
+
+Change these records, all of them in one commit, and return how many
+they are: `update(price=30)` for new values, or
+`update(t"price *= {factor}; tags.append('sale')")`.
+
+A change is Python in a t-string: the text names fields, and what stands
+in braces is a value. If there are several, each record gets them one
+after another, the new values last. A record that would not change is
+left alone, and counted.
+
+#### Selection.delete
+
+```python
+delete() -> int
+```
+
+Delete these records, all of them in one commit, and return how many
+they were.
+
+### Groups
+
+Records by the value of a field: what `group()` gives. Each word answers
+with a dict, from the value to what it comes to in its group, in the order of
+the values:
+
+```python
+db.orders.group("product").sum("pieces")  # {"Desk lamp": 5, "Mug": 12}
+db.orders.group("city", "product").count()  # {("Pune", "Mug"): 3, ...}
+```
+
+#### Groups.count
+
+```python
+count() -> dict[Any, int]
+```
+
+How many records each group has.
+
+#### Groups.sum
+
+```python
+sum(field: str) -> dict[Any, Any]
+```
+
+The sum of the numbers in `field` (see [`Collection.sum()`](#collectionsum)).
+
+#### Groups.average
+
+```python
+average(field: str) -> dict[Any, Any]
+```
+
+The average of the numbers in `field` (see
+[`Collection.average()`](#collectionaverage)).
+
+#### Groups.min
+
+```python
+min(field: str) -> dict[Any, Any]
+```
+
+The least value of `field` (see [`Collection.min()`](#collectionmin)).
+
+#### Groups.max
+
+```python
+max(field: str) -> dict[Any, Any]
+```
+
+The greatest value of `field` (see [`Collection.max()`](#collectionmax)).
+
+#### Groups.distinct
+
+```python
+distinct(field: str) -> dict[Any, list[Any]]
+```
+
+The different values of `field` (see [`Collection.distinct()`](#collectiondistinct)).
+
+### Record
+
+A record as [`Collection.get()`](#collectionget), [`Collection.where()`](#collectionwhere) and the other
+short words give it: a dict whose fields are attributes, too. `lamp.price`
+is `lamp["price"]`, and `user.address.city` works as well. (A field that
+is named like a method of dicts, such as `items`, needs the brackets.)
+
+It is a copy of what is stored. A change to it would be lost, so it refuses
+every change, also in the lists and dicts inside it. To change the record that
+is stored, use `where(...).update(...)`. `copy()` makes a plain dict, to do
+with as you like.
 
 ## What operations return
 
@@ -1672,6 +1993,8 @@ results:
 | `AsyncCluster` | [`Cluster`](#cluster) |
 | `AsyncDatabase` | [`Database`](#database) |
 | `AsyncCollection` | [`Collection`](#collection) |
+| `AsyncSelection` | [`Selection`](#selection) |
+| `AsyncGroups` | [`Groups`](#groups) |
 | `AsyncCursor` | [`Cursor`](#cursor) |
 | `AsyncAggregationCursor` | [`AggregationCursor`](#aggregationcursor) |
 | `AsyncTransaction` | [`Transaction`](#transaction) |
@@ -1682,8 +2005,10 @@ What differs:
 - A method that does something is a coroutine: `await products.insert_one({...})`. Those that
   only prepare something are not:
   `Cluster.database()`, `Cluster.transaction()`, `Database.collection()`,
-  `Collection.find()`, `Collection.aggregate()`, `Cursor.sort()`, `Cursor.skip()`,
-  `Cursor.limit()`, `Cursor.hint()`, `Cursor.after()`, `Cursor.batch_size()`,
+  `Collection.where()`, `Collection.all()`, `Collection.sort()`, `Collection.limit()`,
+  `Collection.skip()`, `Collection.only()`, `Collection.group()`, `Collection.find()`,
+  `Collection.aggregate()`, `Cursor.sort()`, `Cursor.skip()`, `Cursor.limit()`,
+  `Cursor.hint()`, `Cursor.after()`, `Cursor.batch_size()`,
   `AggregationCursor.batch_size()`, `Transaction.database()`.
 - It is `async with` in place of `with`, and `async for` in place of `for`.
 - `txn = await cluster.transaction()` starts a transaction without `async with`.

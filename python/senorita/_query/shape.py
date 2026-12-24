@@ -13,6 +13,8 @@ from .paths import resolve, split_path
 __all__ = [
     "ASC",
     "DESC",
+    "Only",
+    "Order",
     "Projector",
     "SortKey",
     "compile_projection",
@@ -29,6 +31,13 @@ SortKey = Callable[[Mapping[str, Any]], tuple[bytes, ...]]
 
 
 # --- projection ---------------------------------------------------------------
+
+
+class Only(tuple[str, ...]):
+    """A projection that keeps the named fields and no other: the key, too, only
+    if it is one of them."""
+
+    __slots__ = ()
 
 
 def compile_projection(
@@ -106,8 +115,8 @@ def _projection_key(spec: Any, key: str) -> tuple[Any, ...] | None:
         items = tuple(spec.items())
         if all(type(name) is str and type(flag) in (int, bool) for name, flag in items):
             return (key, "dict", *items)
-    elif type(spec) in (list, tuple) and all(type(name) is str for name in spec):
-        return (key, "list", *spec)
+    elif type(spec) in (list, tuple, Only) and all(type(name) is str for name in spec):
+        return (key, "only" if type(spec) is Only else "list", *spec)
     return None
 
 
@@ -145,13 +154,13 @@ def _parse_projection(
     it is kept; ``None`` without a projection."""
     if spec is None or spec == {}:
         return None
+    keep_key = not isinstance(spec, Only) or key in spec
     if isinstance(spec, (list, tuple)):
         if not all(isinstance(name, str) for name in spec):
             raise ValidationError("a projection given as a list must hold field names")
         spec = dict.fromkeys(spec, 1)
     if not isinstance(spec, Mapping):
         raise ValidationError("projection must be a dict such as {'name': 1} or a list of names")
-    keep_key = True
     flags: dict[tuple[str, ...], bool] = {}
     for path, flag in spec.items():
         if flag not in (0, 1) or not isinstance(flag, (bool, int)):
@@ -210,9 +219,17 @@ def _exclude(value: Any, tree: dict[str, Any]) -> Any:
 # --- sort ---------------------------------------------------------------------
 
 
-def normalize_sort(spec: Any, direction: int | None = None) -> list[tuple[tuple[str, ...], int]]:
+class Order(list[tuple[tuple[str, ...], int]]):
+    """What ``normalize_sort`` makes. It takes one as it is."""
+
+    __slots__ = ()
+
+
+def normalize_sort(spec: Any, direction: int | None = None) -> Order:
     """Accepts ``"price"``, ``("price", -1)``, ``[("a", 1), ("b", -1)]`` or ``{"a": 1}``,
     and with ``F``: ``F.price``, ``-F.price`` or ``[F.city, -F.price]``."""
+    if type(spec) is Order and direction is None:
+        return spec
     items: list[Any]
     spec = _plain(spec)
     if isinstance(spec, str):
@@ -227,7 +244,7 @@ def normalize_sort(spec: Any, direction: int | None = None) -> list[tuple[tuple[
         items = [(s, ASC) if isinstance(s, str) else s for s in map(_plain, spec)]
     else:
         raise ValidationError(f"invalid sort specification: {types_of(spec)}")
-    result = []
+    result = Order()
     for item in items:
         if not (isinstance(item, (list, tuple)) and len(item) == 2):
             raise ValidationError("invalid sort item; use (field, 1 or -1)")

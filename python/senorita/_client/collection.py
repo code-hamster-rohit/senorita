@@ -1,4 +1,4 @@
-"""Collection: record-level CRUD."""
+"""Collection: what can be done with its records."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from dataclasses import replace
 from decimal import Decimal
 from functools import cached_property, partial
 from time import monotonic
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar, overload
 
 from .._codec import decode_record, encode_record
 from .._config import parse_duration
@@ -22,6 +22,7 @@ from .._ids import uuid7
 from .._keys import encode_key
 from .._query import (
     Condition,
+    Literal,
     Predicate,
     compile_filter,
     compile_update,
@@ -30,10 +31,10 @@ from .._query import (
 )
 from .._query.limits import Budget
 from .._query.operators import operators_in, unwrap
-from .._query.paths import resolve, split_path
+from .._query.paths import split_path
 from .._query.shape import compiled_projection
 from .._query.text import Template
-from .._query.update import _set, key_stays
+from .._query.update import Steps, _set, key_stays
 from ..errors import (
     AlreadyExistsError,
     CollectionNotFound,
@@ -45,6 +46,7 @@ from ..errors import (
     SenoritaError,
     ValidationError,
     shown,
+    types_of,
 )
 from ..storage import CHUNK_BYTES, Snapshot, TreeId, WriteBatch
 from . import _catalog, _indexes, _ndjson, _planner, _plans, _ttl
@@ -53,7 +55,9 @@ from ._ndjson import ImportResult
 from ._texts import TextNotes
 from .aggregation import AggregationCursor
 from .cursor import Cursor, _count_arg
+from .records import Record
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
+from .selection import Records, Selection, _Distinct, every_record
 
 if TYPE_CHECKING:
     from .database import Database
@@ -62,7 +66,7 @@ if TYPE_CHECKING:
 __all__ = ["Collection"]
 
 Filter = Mapping[str, Any] | Condition | Template | None
-Update = Mapping[str, Any] | Template
+Update = Mapping[str, Any] | Template | Steps
 Projection = Mapping[str, Any] | Sequence[str] | None
 Timeout = float | str | None
 T = TypeVar("T")
@@ -84,6 +88,12 @@ def _plain_id(value: Any) -> bool:
     return kind is _dt.datetime and value.utcoffset() is not None
 
 
+def _bare(value: Any) -> Any:
+    """The value that a filter compares with, as conditions in t-strings and with
+    ``F`` hold it."""
+    return value.value if type(value) is Literal else value
+
+
 class _Prepared(NamedTuple):
     record_id: Any
     key: bytes
@@ -99,13 +109,24 @@ class _Outcome(NamedTuple):
     after: dict[str, Any] | None
 
 
-class Collection:
-    """A collection: ``cluster["shop"]["products"]``. It is only a handle, and all
-    threads can share it.
+class Collection(Records):
+    """A collection of records: ``db.products``, or ``db["products"]`` for a name
+    that ``Database`` uses itself. It is only a handle, and all threads can share
+    it.
 
-    Every write is atomic. ``insert_many()`` and the ``*_many()`` writes are, too:
-    they apply all of their changes or none. Only ``import_ndjson()`` works in
-    batches.
+    There are two ways to work with one, and they can be mixed. The short words
+    are ``add()``, ``get()``, ``where()``, ``update()`` and ``delete()``, with
+    conditions and changes in t-strings::
+
+        db.products.add(name="Desk lamp", price=35)
+        for product in db.products.where(t"price < 200").sort("-price"):
+            print(product.name)
+
+    The others are named as in pymongo: ``insert_one()``, ``find()``,
+    ``update_many()``. They have more options, and give plain dicts.
+
+    Every write is atomic. Those that change several records apply all of their
+    changes or none. Only ``import_ndjson()`` works in batches.
 
     ``timeout`` limits the time of one call, in seconds or as ``"5s"``
     (``float("inf")``: no limit). Without it, ``query_timeout`` applies. An
@@ -152,6 +173,89 @@ class Collection:
     def __repr__(self) -> str:
         return f"<Collection {self.full_name!r}>"
 
+    # --- the short words --------------------------------------------------------------
+
+    def _selected(self) -> Selection:
+        return Selection(self)
+
+    @overload
+    def add(self, record: Mapping[str, Any] = ..., /, **values: Any) -> Record: ...
+    @overload
+    def add(self, records: Iterable[Mapping[str, Any]], /) -> list[Record]: ...
+    def add(self, record: Any = ..., /, **values: Any) -> Record | list[Record]:
+        """Add a record: ``add(name="Desk lamp", price=35)``, or ``add(record)`` for
+        a dict. Gives back the record as it is stored, with its key.
+
+        ``add(records)`` adds all records of a list, or none if there is an error,
+        and gives back a list. This is much faster than one after another.
+
+        If the collection does not exist, this creates it. Its records then get an
+        ``id``, a short text such as ``CotS5hxPSXeng4EH``, unless it was created
+        with another key (see :meth:`Database.create_collection`). What was
+        passed in is not changed.
+        """
+        if record is ... and values:
+            records = [values]
+        elif isinstance(record, Mapping):
+            records = [{**record, **values}]
+        elif record is ... or isinstance(record, (str, bytes)) or not isinstance(record, Iterable):
+            got = "" if record is ... else f". Got {types_of(record)}"
+            raise ValidationError(
+                'add() takes a record, as names with values: add(name="Desk lamp", price=35), or '
+                f"as a dict, or a list of dicts{got}"
+            )
+        elif values:
+            raise ValidationError("names with values go with one record, not with a list of them")
+        else:
+            return self._add(list(record))
+        return self._add(records)[0]
+
+    def _add(self, records: list[Any]) -> list[Record]:
+        prepared = self._insert(records, _catalog.SIMPLE_KEY)
+        return [Record(decode_record(p.raw)) for p in prepared]
+
+    def get(self, key: Any = ..., /, **values: Any) -> Record | None:
+        """The record with this key, or ``None`` if there is none:
+        ``get("Desk lamp")``.
+
+        Also the first record that matches a condition, ``get(t"price > {limit}")``,
+        or that has these values, ``get(email=address)``. ``where()`` finds all of
+        them.
+        """
+        if key is ...:
+            if not values:
+                raise ValidationError(
+                    'get() needs a key, get("Desk lamp"), or fields with their values, '
+                    "get(email=address)"
+                )
+            return self.where(**values).first()
+        if isinstance(key, (Template, Condition)):
+            return self.where(key, **values).first()
+        if values:
+            raise ValidationError(
+                "a key finds one record by itself. For more conditions use where(...).first()"
+            )
+        if key is None:
+            return None  # no record has this key
+        while True:
+            name = self._key
+            _check_id(key, name)
+            is_key, doc = self._find_by_key({name: key}, name, key, None, None)
+            if is_key:
+                return None if doc is None else Record(doc)
+
+    def update(self, /, *changes: Any, **values: Any) -> NoReturn:
+        """Refused, so that a forgotten ``where()`` cannot change everything: use
+        :meth:`Selection.update` as ``where(...).update(price=30)``, or
+        ``all().update(price=30)`` for every record."""
+        raise every_record(self, "change", "update(...)")
+
+    def delete(self, /, *what: Any, **values: Any) -> NoReturn:
+        """Refused, so that a forgotten ``where()`` cannot delete everything: use
+        :meth:`Selection.delete` as ``where(...).delete()``, or ``all().delete()``
+        for every record."""
+        raise every_record(self, "delete", "delete()")
+
     # --- create ---------------------------------------------------------------------
 
     def insert_one(self, record: Mapping[str, Any]) -> InsertOneResult:
@@ -168,25 +272,26 @@ class Collection:
             raise ValidationError("insert_many needs an iterable of records, not a single record")
         return InsertManyResult([p.record_id for p in self._insert(list(records))])
 
-    def _insert(self, records: list[Any]) -> list[_Prepared]:
-        """Insert ``records``, all or none of them."""
+    def _insert(self, records: list[Any], new: str = _catalog.DEFAULT_KEY) -> list[_Prepared]:
+        """Insert ``records``, all or none of them. If the collection does not
+        exist, it is created with the key ``new``."""
         for record in records:
             if not isinstance(record, Mapping):
                 raise ValidationError(f"a record must be a dict, got {type(record).__name__}")
         if not records:
             return []
         # Encode outside the lock.
-        key, prepared = self._for_key(partial(self._prepare_all, records))
+        key, prepared = self._for_key(partial(self._prepare_all, records), new)
         cluster = self._db.cluster
 
         def op(view: Snapshot, batch: WriteBatch) -> None:
             nonlocal key, prepared
             layout = self._layout(view)
-            now = _catalog.DEFAULT_KEY if layout is None else layout.key
+            now = new if layout is None else layout.key
             if now != key:  # the collection was made again, or is another one
                 key, prepared = now, self._prepare_all(records, now)
             if layout is None:
-                tree = cluster._ensure_collection(view, batch, self._db.name, self._name)
+                tree = cluster._ensure_collection(view, batch, self._db.name, self._name, new)
             else:
                 tree = layout.tree
             writer, finished_meta = self._index_writer(view, batch, layout)
@@ -263,18 +368,26 @@ class Collection:
     ) -> dict[str, Any] | None:
         """The first record ``find()`` would return with the same arguments, or
         ``None``."""
-        if (
-            sort is None
-            and hint is None
-            and skip == 0
-            and type(filter) is dict
-            and len(filter) == 1
-        ):
-            [(name, value)] = filter.items()
-            if name == self._key and _plain_id(value):
-                is_key, found = self._find_by_key(filter, name, value, projection, timeout)
-                if is_key:
-                    return found
+        return self._find_one(filter, projection, sort, skip, hint, timeout)
+
+    def _find_one(
+        self,
+        filter: Filter,
+        projection: Projection,
+        sort: Any,
+        skip: int,
+        hint: str | None,
+        timeout: Timeout,
+    ) -> dict[str, Any] | None:
+        if sort is None and hint is None and skip == 0:
+            if isinstance(filter, (Condition, Template)):
+                filter = filter_spec(filter)
+            if type(filter) is dict and len(filter) == 1:
+                [(name, value)] = filter.items()
+                if name == self._key and _plain_id(value := _bare(value)):
+                    is_key, found = self._find_by_key(filter, name, value, projection, timeout)
+                    if is_key:
+                        return found
         return self._find_first(filter, projection, sort, skip, hint, timeout)
 
     def _find_first(
@@ -454,24 +567,12 @@ class Collection:
             return Cursor(self, filter, budget=budget, running=True)._count()
 
     def distinct(self, field: str, filter: Filter = None, *, timeout: Timeout = None) -> list[Any]:
-        """Distinct values of ``field`` (array elements counted one by one), in sort order."""
-        parts = split_path(field)
-        values: dict[bytes, Any] = {}
-        budget = self._budget(timeout)
-        held = 0
-        cursor = Cursor(self, filter, budget=budget, running=True)
-        with Timer(self, "distinct", budget, filter=filter):
-            budget.start()
-            for doc in cursor._resume():
-                for value in resolve(doc, parts):
-                    for item in value if isinstance(value, list) else [value]:
-                        key = encode_key(item, "utc")
-                        if key not in values:
-                            values[key] = item
-                            held += 2 * len(key)  # the key, and the value it stands for
-                            if held > budget.memory:
-                                raise budget.out_of_memory("distinct()")
-            return [values[k] for k in sorted(values)]
+        """The different values of ``field``, in order. An array counts for each of
+        its elements."""
+        found = Selection(self)
+        found._filter = None if filter is None else filter_spec(filter)
+        values: list[Any] = found._answer(field, _Distinct, "distinct", timeout)
+        return values
 
     # --- update ---------------------------------------------------------------------
 
@@ -619,6 +720,8 @@ class Collection:
         sort: Any,
         timeout: Timeout,
         returning: bool,
+        skip: int = 0,
+        limit: int | None = None,
     ) -> _Outcome:
         config = self._db.cluster.config
 
@@ -640,6 +743,8 @@ class Collection:
             timeout=timeout,
             update=update,
             returning=returning,
+            skip=skip,
+            limit=limit,
         )
 
     # --- delete ---------------------------------------------------------------------
@@ -671,12 +776,20 @@ class Collection:
         return self._projected(deleted, projection)
 
     def _delete(
-        self, filter: Filter, *, many: bool, sort: Any, timeout: Timeout
+        self,
+        filter: Filter,
+        *,
+        many: bool,
+        sort: Any,
+        timeout: Timeout,
+        skip: int = 0,
+        limit: int | None = None,
     ) -> tuple[int, dict[str, Any] | None]:
-        """Delete one or all matches; returns how many, and the last one deleted."""
+        """Delete one or all matches, or those that ``skip`` and ``limit`` leave of
+        them; returns how many, and the last one deleted."""
         if filter is None:
             raise ValidationError("delete needs a filter; use {} to match every record")
-        query = self._query(filter, sort, None if many else 1)
+        query = self._query(filter, sort, limit if many else 1, skip)
         budget = self._budget(timeout)
 
         def op(view: Snapshot, batch: WriteBatch) -> tuple[int, dict[str, Any] | None]:
@@ -1061,22 +1174,23 @@ class Collection:
             self._key = layout.key
         return layout
 
-    def _look(self) -> str:
-        """The collection's key now."""
+    def _look(self, new: str = _catalog.DEFAULT_KEY) -> str:
+        """The collection's key now, or ``new`` if it does not exist."""
         with contextlib.suppress(SenoritaError), self._ctx._read() as view:
             if self._layout(view) is None:
-                self._key = _catalog.DEFAULT_KEY
+                self._key = new
         return self._key
 
-    def _for_key(self, make: Callable[[str], T]) -> tuple[str, T]:
+    def _for_key(self, make: Callable[[str], T], new: str = _catalog.DEFAULT_KEY) -> tuple[str, T]:
         """``make(key)``, for something to be checked before an operation runs,
         and the key it was made for: the one that this handle saw last. The
-        operation has to ask whether that is still the one."""
+        operation has to ask whether that is still the one. ``new``: the key if
+        the collection does not exist."""
         key = self._key
         try:
             return key, make(key)
         except ValidationError:
-            now = self._look()
+            now = self._look(new)
             if now == key:
                 raise
         return now, make(now)  # it was checked for another key
@@ -1103,18 +1217,22 @@ class Collection:
         return None if layout is None else layout.tree
 
     def _query(
-        self, filter: Filter, sort: Any, limit: int | None
+        self, filter: Filter, sort: Any, limit: int | None, skip: int = 0
     ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
         """Validate the query of a write. The function returned runs it on a
         view, with the planner, and yields the matching records one by one."""
-        if sort is None and type(filter) is dict and len(filter) == 1:
+        if isinstance(filter, (Condition, Template)):
+            filter = filter_spec(filter)
+        if not skip and type(filter) is dict and len(filter) == 1:
             [(name, value)] = filter.items()
-            if name == self._key and _plain_id(value):
+            if name == self._key and _plain_id(value := _bare(value)):
+                if sort is not None:
+                    normalize_sort(sort)  # makes no difference to one record
                 return self._by_key(filter, name, value, limit)
-        return self._planned(filter, sort, limit)
+        return self._planned(filter, sort, limit, skip)
 
     def _planned(
-        self, filter: Filter, sort: Any, limit: int | None
+        self, filter: Filter, sort: Any, limit: int | None, skip: int = 0
     ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
         query = self._compiled(None if filter is None else filter_spec(filter))
         sort_fields = normalize_sort(sort) if sort is not None else None
@@ -1129,7 +1247,7 @@ class Collection:
                 query.plan(view, layout, sort_fields),
                 query.pred,
                 sort_fields,
-                0,
+                skip,
                 limit,
                 budget,
                 alive=self._alive(layout.expiring) if layout.expiring else None,
@@ -1252,6 +1370,8 @@ class Collection:
         timeout: Timeout,
         update: Update | None = None,
         returning: bool,
+        skip: int = 0,
+        limit: int | None = None,
     ) -> _Outcome:
         """Select, change and write back atomically. With ``upsert``, a record
         is inserted if nothing matched: what the filter compares with, changed.
@@ -1259,11 +1379,11 @@ class Collection:
         ``make`` gives the change for a collection with this key. ``returning``:
         the outcome holds the record before and after (one record only);
         otherwise it holds neither, and the record is decoded only as often as
-        the indexes need."""
+        the indexes need. ``skip`` and ``limit`` are for ``many``."""
         if filter is None:
             raise ValidationError("update needs a filter; use {} to match every record")
         key, change = self._for_key(make)
-        query = self._query(filter, sort, None if many else 1)
+        query = self._query(filter, sort, limit if many else 1, skip)
         budget = self._budget(timeout)
         cluster = self._db.cluster
 

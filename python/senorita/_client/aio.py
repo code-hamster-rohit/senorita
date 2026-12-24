@@ -44,10 +44,13 @@ from collections.abc import (
     Sequence,
 )
 from types import TracebackType
-from typing import Any, Self, TypeVar
+from typing import Any, NoReturn, Self, TypeVar, cast, overload
 
 from .._config import Config
+from .._query import Condition
+from .._query.builder import Descending, Field
 from .._query.limits import size_of
+from .._query.text import Template
 from ..errors import InvalidOperation, ValidationError, WriteConflict
 from ..storage import CHUNK_BYTES
 from . import migrations as _migrations
@@ -65,7 +68,9 @@ from .doctor import Finding
 from .encryption import PAUSE, Encryption
 from .integrity import RepairReport
 from .migrations import AppliedMigration, Migration
+from .records import Record
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
+from .selection import Groups, Selection, every_record
 from .transaction import Transaction, _backoff_delay
 
 __all__ = [
@@ -75,6 +80,8 @@ __all__ = [
     "AsyncCollection",
     "AsyncCursor",
     "AsyncDatabase",
+    "AsyncGroups",
+    "AsyncSelection",
     "AsyncTransaction",
     "open_async",
 ]
@@ -621,6 +628,13 @@ class AsyncDatabase:
     def __getitem__(self, name: str) -> AsyncCollection:
         return self.collection(name)
 
+    def __getattr__(self, name: str) -> AsyncCollection:
+        if name.startswith("_"):  # also what is not there yet while this is made
+            raise AttributeError(name)
+        collection = AsyncCollection(self, getattr(self._sync, name))
+        self.__dict__[name] = collection  # from now on, Python finds it by itself
+        return collection
+
     async def list_collections(self) -> list[str]:
         """The names of its collections, in order."""
         return await self._run(self._sync.list_collections)
@@ -690,12 +704,189 @@ class AsyncDatabase:
         return await self._cluster._runner.run(fn, *args, **kwargs)
 
 
-class AsyncCollection:
-    """The async counterpart of :class:`Collection`."""
+class AsyncRecords:
+    """What an async collection and an :class:`AsyncSelection` have in common.
+    The words that only say which records are meant need no ``await``."""
+
+    __slots__ = ()
+
+    def _selected(self) -> Selection:
+        raise NotImplementedError
+
+    @property
+    def _runner(self) -> _Runner:
+        raise NotImplementedError
+
+    async def _run(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+        return await self._runner.run(fn, *args, **kwargs)
+
+    # --- which records ----------------------------------------------------------------
+
+    def where(self, /, *conditions: Template | Condition, **values: Any) -> AsyncSelection:
+        """The records that match (see :meth:`Collection.where`)."""
+        return AsyncSelection(self._runner, self._selected().where(*conditions, **values))
+
+    def all(self) -> AsyncSelection:
+        """Every record. Only ``update()`` and ``delete()`` need it (see
+        :meth:`Collection.all`)."""
+        return AsyncSelection(self._runner, self._selected().all())
+
+    def sort(self, /, *fields: str | Field | Descending) -> AsyncSelection:
+        """In the order of a field: ``sort("price")``, or ``sort("-price")`` for the
+        highest first."""
+        return AsyncSelection(self._runner, self._selected().sort(*fields))
+
+    def limit(self, count: int) -> AsyncSelection:
+        """At most ``count`` records."""
+        return AsyncSelection(self._runner, self._selected().limit(count))
+
+    def skip(self, count: int) -> AsyncSelection:
+        """Without the first ``count`` records."""
+        return AsyncSelection(self._runner, self._selected().skip(count))
+
+    def only(self, /, *fields: str) -> AsyncSelection:
+        """Records with nothing but these fields: ``only("name", "price")``."""
+        return AsyncSelection(self._runner, self._selected().only(*fields))
+
+    # --- the records ------------------------------------------------------------------
+
+    def __aiter__(self) -> AsyncIterator[Record]:
+        cursor = AsyncCursor(self._runner, self._selected()._cursor())
+        return cast("AsyncIterator[Record]", cursor)
+
+    def __bool__(self) -> NoReturn:
+        # It would always be true, because the answer has to be awaited.
+        raise TypeError("to ask whether there is a record, write: if await ....first()")
+
+    async def first(self) -> Record | None:
+        """The first record, or ``None`` if there is none."""
+        return await self._run(self._selected().first)
+
+    async def show(self, count: int = 20) -> None:
+        """Print the first ``count`` records as a table, and how many more there
+        are."""
+        return await self._run(self._selected().show, count)
+
+    # --- numbers ----------------------------------------------------------------------
+
+    async def count(self) -> int:
+        """How many records there are."""
+        return await self._run(self._selected().count)
+
+    async def sum(self, field: str) -> Any:
+        """The sum of the numbers in ``field`` (see :meth:`Selection.sum`)."""
+        return await self._run(self._selected().sum, field)
+
+    async def average(self, field: str) -> Any:
+        """The average of the numbers in ``field`` (see
+        :meth:`Selection.average`)."""
+        return await self._run(self._selected().average, field)
+
+    async def min(self, field: str) -> Any:
+        """The least value of ``field`` (see :meth:`Selection.min`)."""
+        return await self._run(self._selected().min, field)
+
+    async def max(self, field: str) -> Any:
+        """The greatest value of ``field`` (see :meth:`Selection.max`)."""
+        return await self._run(self._selected().max, field)
+
+    async def distinct(self, field: str) -> list[Any]:
+        """The different values of ``field`` (see :meth:`Selection.distinct`)."""
+        return await self._run(self._selected().distinct, field)
+
+    def group(self, /, *fields: str) -> AsyncGroups:
+        """The records by the value of a field:
+        ``await db.orders.group("product").sum("pieces")`` (see
+        :meth:`Selection.group`)."""
+        return AsyncGroups(self._runner, self._selected().group(*fields))
+
+
+class AsyncSelection(AsyncRecords):
+    """The async counterpart of :class:`Selection`::
+
+    async for product in db.products.where(t"price < 100").sort("price"):
+        print(product.name, product.price)
+    await db.products.where(name="Mug").update(price=9)
+    """
+
+    __slots__ = ("_pool", "_sync")
+
+    def __init__(self, runner: _Runner, selection: Selection) -> None:
+        self._pool = runner
+        self._sync = selection
+
+    def _selected(self) -> Selection:
+        return self._sync
+
+    @property
+    def _runner(self) -> _Runner:
+        return self._pool
+
+    async def update(self, /, *changes: Template, **values: Any) -> int:
+        """Change these records, and return how many they are (see
+        :meth:`Selection.update`)."""
+        return await self._run(self._sync.update, *changes, **values)
+
+    async def delete(self) -> int:
+        """Delete these records, and return how many they were (see
+        :meth:`Selection.delete`)."""
+        return await self._run(self._sync.delete)
+
+    def __repr__(self) -> str:
+        return _async_repr(self._sync)
+
+
+class AsyncGroups:
+    """The async counterpart of :class:`Groups`."""
+
+    __slots__ = ("_pool", "_sync")
+
+    def __init__(self, runner: _Runner, groups: Groups) -> None:
+        self._pool = runner
+        self._sync = groups
+
+    async def count(self) -> dict[Any, int]:
+        """How many records each group has."""
+        return await self._pool.run(self._sync.count)
+
+    async def sum(self, field: str) -> dict[Any, Any]:
+        """The sum of the numbers in ``field`` (see :meth:`Selection.sum`)."""
+        return await self._pool.run(self._sync.sum, field)
+
+    async def average(self, field: str) -> dict[Any, Any]:
+        """The average of the numbers in ``field`` (see
+        :meth:`Selection.average`)."""
+        return await self._pool.run(self._sync.average, field)
+
+    async def min(self, field: str) -> dict[Any, Any]:
+        """The least value of ``field`` (see :meth:`Selection.min`)."""
+        return await self._pool.run(self._sync.min, field)
+
+    async def max(self, field: str) -> dict[Any, Any]:
+        """The greatest value of ``field`` (see :meth:`Selection.max`)."""
+        return await self._pool.run(self._sync.max, field)
+
+    async def distinct(self, field: str) -> dict[Any, list[Any]]:
+        """The different values of ``field`` (see :meth:`Selection.distinct`)."""
+        return await self._pool.run(self._sync.distinct, field)
+
+    def __repr__(self) -> str:
+        return _async_repr(self._sync)
+
+
+class AsyncCollection(AsyncRecords):
+    """The async counterpart of :class:`Collection`::
+
+    await db.products.add(name="Desk lamp", price=35)
+    lamp = await db.products.get("Desk lamp")
+    """
 
     def __init__(self, database: AsyncDatabase, collection: Collection) -> None:
         self._db = database
         self._sync = collection
+
+    def _selected(self) -> Selection:
+        return self._sync._selected()
 
     @property
     def name(self) -> str:
@@ -711,6 +902,32 @@ class AsyncCollection:
     def full_name(self) -> str:
         """``database.collection``."""
         return self._sync.full_name
+
+    # --- the short words --------------------------------------------------------------
+
+    @overload
+    async def add(self, record: Mapping[str, Any] = ..., /, **values: Any) -> Record: ...
+    @overload
+    async def add(self, records: Iterable[Mapping[str, Any]], /) -> list[Record]: ...
+    async def add(self, record: Any = ..., /, **values: Any) -> Record | list[Record]:
+        """Add a record, or all records of a list (see :meth:`Collection.add`)."""
+        added: Record | list[Record] = await self._run(self._sync.add, record, **values)
+        return added
+
+    async def get(self, key: Any = ..., /, **values: Any) -> Record | None:
+        """The record with this key, or the first that matches, or ``None`` (see
+        :meth:`Collection.get`)."""
+        return await self._run(self._sync.get, key, **values)
+
+    def update(self, /, *changes: Any, **values: Any) -> NoReturn:
+        """Refused, so that a forgotten ``where()`` cannot change everything (see
+        :meth:`Collection.update`)."""
+        raise every_record(self._sync, "change", "update(...)")
+
+    def delete(self, /, *what: Any, **values: Any) -> NoReturn:
+        """Refused, so that a forgotten ``where()`` cannot delete everything (see
+        :meth:`Collection.delete`)."""
+        raise every_record(self._sync, "delete", "delete()")
 
     # --- reads ------------------------------------------------------------------------
 
@@ -995,9 +1212,6 @@ class AsyncCollection:
     @property
     def _runner(self) -> _Runner:
         return self._db.cluster._runner
-
-    async def _run(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
-        return await self._runner.run(fn, *args, **kwargs)
 
 
 class _Fetching:

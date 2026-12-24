@@ -33,11 +33,17 @@ class AsyncCluster()
     async def stats(self) -> 'dict[str, Any]'
     property sync
     def transaction(self) -> 'AsyncTransaction'
-class AsyncCollection()
+class AsyncCollection(AsyncRecords)
+    def __aiter__(self) -> 'AsyncIterator[Record]'
+    def __bool__(self) -> 'NoReturn'
+    async def add(self, record: 'Any' = Ellipsis, /, **values: 'Any') -> 'Record | list[Record]'
     def aggregate(self, pipeline: 'Sequence[Mapping[str, Any]]', *, hint: 'str | None' = None, timeout: 'Timeout' = None) -> 'AsyncAggregationCursor'
+    def all(self) -> 'AsyncSelection'
+    async def average(self, field: 'str') -> 'Any'
     async def count(self, filter: 'Filter' = None, *, timeout: 'Timeout' = None) -> 'int'
     async def create_index(self, keys: 'Any', *, unique: 'bool' = False, name: 'str | None' = None, expire_after: 'float | str | None' = None) -> 'str'
     property database
+    def delete(self, /, *what: 'Any', **values: 'Any') -> 'NoReturn'
     async def delete_many(self, filter: 'Filter', *, timeout: 'Timeout' = None) -> 'DeleteResult'
     async def delete_one(self, filter: 'Filter', *, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'DeleteResult'
     async def distinct(self, field: 'str', filter: 'Filter' = None, *, timeout: 'Timeout' = None) -> 'list[Any]'
@@ -51,19 +57,32 @@ class AsyncCollection()
     async def find_one_and_delete(self, filter: 'Filter', *, projection: 'Projection' = None, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
     async def find_one_and_replace(self, filter: 'Filter', replacement: 'Mapping[str, Any]', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
     async def find_one_and_update(self, filter: 'Filter', update: 'Update', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
+    async def first(self) -> 'Record | None'
     property full_name
+    async def get(self, key: 'Any' = Ellipsis, /, **values: 'Any') -> 'Record | None'
+    def group(self, /, *fields: 'str') -> 'AsyncGroups'
     async def import_ndjson(self, source: 'Any', *, batch_size: 'int' = 1000, mode: 'str' = 'insert', start_line: 'int' = 1) -> 'ImportResult'
     async def insert_many(self, records: 'Iterable[Mapping[str, Any]]') -> 'InsertManyResult'
     async def insert_one(self, record: 'Mapping[str, Any]') -> 'InsertOneResult'
+    def limit(self, count: 'int') -> 'AsyncSelection'
     async def list_indexes(self) -> 'list[dict[str, Any]]'
+    async def max(self, field: 'str') -> 'Any'
+    async def min(self, field: 'str') -> 'Any'
     property name
+    def only(self, /, *fields: 'str') -> 'AsyncSelection'
     async def rename(self, new_name: 'str') -> 'AsyncCollection'
     async def replace_one(self, filter: 'Filter', replacement: 'Mapping[str, Any]', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
     async def set_expire_after(self, name: 'str', expire_after: 'float | str | None') -> 'None'
+    async def show(self, count: 'int' = 20) -> 'None'
+    def skip(self, count: 'int') -> 'AsyncSelection'
+    def sort(self, /, *fields: 'str | Field | Descending') -> 'AsyncSelection'
     async def stats(self) -> 'dict[str, Any]'
+    async def sum(self, field: 'str') -> 'Any'
     async def truncate(self) -> 'int'
+    def update(self, /, *changes: 'Any', **values: 'Any') -> 'NoReturn'
     async def update_many(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, timeout: 'Timeout' = None) -> 'UpdateResult'
     async def update_one(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
+    def where(self, /, *conditions: 'Template | Condition', **values: 'Any') -> 'AsyncSelection'
 class AsyncCursor(_Fetching)
     async def __aenter__(self) -> 'Self'
     async def __aexit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
@@ -80,6 +99,7 @@ class AsyncCursor(_Fetching)
     def sort(self, key_or_list: 'Any', direction: 'int | None' = None) -> 'Self'
     async def to_list(self, length: 'int | None' = None) -> 'list[Doc]'
 class AsyncDatabase()
+    def __getattr__(self, name: 'str') -> 'AsyncCollection'
     def __getitem__(self, name: 'str') -> 'AsyncCollection'
     property cluster
     def collection(self, name: 'str') -> 'AsyncCollection'
@@ -93,6 +113,26 @@ class AsyncDatabase()
     property name
     async def rename(self, new_name: 'str') -> 'AsyncDatabase'
     async def stats(self) -> 'dict[str, Any]'
+class AsyncSelection(AsyncRecords)
+    def __aiter__(self) -> 'AsyncIterator[Record]'
+    def __bool__(self) -> 'NoReturn'
+    def all(self) -> 'AsyncSelection'
+    async def average(self, field: 'str') -> 'Any'
+    async def count(self) -> 'int'
+    async def delete(self) -> 'int'
+    async def distinct(self, field: 'str') -> 'list[Any]'
+    async def first(self) -> 'Record | None'
+    def group(self, /, *fields: 'str') -> 'AsyncGroups'
+    def limit(self, count: 'int') -> 'AsyncSelection'
+    async def max(self, field: 'str') -> 'Any'
+    async def min(self, field: 'str') -> 'Any'
+    def only(self, /, *fields: 'str') -> 'AsyncSelection'
+    async def show(self, count: 'int' = 20) -> 'None'
+    def skip(self, count: 'int') -> 'AsyncSelection'
+    def sort(self, /, *fields: 'str | Field | Descending') -> 'AsyncSelection'
+    async def sum(self, field: 'str') -> 'Any'
+    async def update(self, /, *changes: 'Template', **values: 'Any') -> 'int'
+    def where(self, /, *conditions: 'Template | Condition', **values: 'Any') -> 'AsyncSelection'
 class AsyncTransaction()
     async def __aenter__(self) -> 'Self'
     async def __aexit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
@@ -152,11 +192,18 @@ class ClusterLockedError(SenoritaError)
     code = 80
     retryable = False
     def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
-class Collection()
+class Collection(Records)
+    def __bool__(self) -> 'bool'
+    def __contains__(self, key: 'object') -> 'NoReturn'
+    def __iter__(self) -> 'Iterator[Record]'
+    def add(self, record: 'Any' = Ellipsis, /, **values: 'Any') -> 'Record | list[Record]'
     def aggregate(self, pipeline: 'Sequence[Mapping[str, Any]]', *, hint: 'str | None' = None, timeout: 'Timeout' = None) -> 'AggregationCursor'
+    def all(self) -> 'Selection'
+    def average(self, field: 'str') -> 'Any'
     def count(self, filter: 'Filter' = None, *, timeout: 'Timeout' = None) -> 'int'
     def create_index(self, keys: 'Any', *, unique: 'bool' = False, name: 'str | None' = None, expire_after: 'float | str | None' = None) -> 'str'
     property database
+    def delete(self, /, *what: 'Any', **values: 'Any') -> 'NoReturn'
     def delete_many(self, filter: 'Filter', *, timeout: 'Timeout' = None) -> 'DeleteResult'
     def delete_one(self, filter: 'Filter', *, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'DeleteResult'
     def distinct(self, field: 'str', filter: 'Filter' = None, *, timeout: 'Timeout' = None) -> 'list[Any]'
@@ -170,19 +217,32 @@ class Collection()
     def find_one_and_delete(self, filter: 'Filter', *, projection: 'Projection' = None, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
     def find_one_and_replace(self, filter: 'Filter', replacement: 'Mapping[str, Any]', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
     def find_one_and_update(self, filter: 'Filter', update: 'Update', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
+    def first(self) -> 'Record | None'
     property full_name
+    def get(self, key: 'Any' = Ellipsis, /, **values: 'Any') -> 'Record | None'
+    def group(self, /, *fields: 'str') -> 'Groups'
     def import_ndjson(self, source: 'Any', *, batch_size: 'int' = 1000, mode: 'str' = 'insert', start_line: 'int' = 1) -> 'ImportResult'
     def insert_many(self, records: 'Iterable[Mapping[str, Any]]') -> 'InsertManyResult'
     def insert_one(self, record: 'Mapping[str, Any]') -> 'InsertOneResult'
+    def limit(self, count: 'int') -> 'Selection'
     def list_indexes(self) -> 'list[dict[str, Any]]'
+    def max(self, field: 'str') -> 'Any'
+    def min(self, field: 'str') -> 'Any'
     property name
+    def only(self, /, *fields: 'str') -> 'Selection'
     def rename(self, new_name: 'str') -> 'Collection'
     def replace_one(self, filter: 'Filter', replacement: 'Mapping[str, Any]', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
     def set_expire_after(self, name: 'str', expire_after: 'float | str | None') -> 'None'
+    def show(self, count: 'int' = 20) -> 'None'
+    def skip(self, count: 'int') -> 'Selection'
+    def sort(self, /, *fields: 'str | Field | Descending') -> 'Selection'
     def stats(self) -> 'dict[str, Any]'
+    def sum(self, field: 'str') -> 'Any'
     def truncate(self) -> 'int'
+    def update(self, /, *changes: 'Any', **values: 'Any') -> 'NoReturn'
     def update_many(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, timeout: 'Timeout' = None) -> 'UpdateResult'
     def update_one(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
+    def where(self, /, *conditions: 'Template | Condition', **values: 'Any') -> 'Selection'
 class CollectionNotFound(NotFound)
     code = 42
     retryable = False
@@ -196,6 +256,7 @@ class CompactReport()
     field after: int
     field moved: int
 class Condition()
+    def __bool__(self) -> 'NoReturn'
     def __init__(self, spec: 'Mapping[str, Any]') -> 'None'
     attribute spec: member_descriptor
 class Config()
@@ -253,6 +314,7 @@ class Cursor(Results)
     def to_list(self, length: 'int | None' = None) -> 'list[dict[str, Any]]'
 DESC = -1
 class Database()
+    def __getattr__(self, name: 'str') -> 'Collection'
     def __getitem__(self, name: 'str') -> 'Collection'
     property cluster
     def collection(self, name: 'str') -> 'Collection'
@@ -348,6 +410,14 @@ class ReadOnlyError(SenoritaError)
     code = 81
     retryable = False
     def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class Record(dict)
+    def __getattr__(self, name: 'str') -> 'Any'
+    def clear(self, /, *_: 'object', **__: 'object') -> 'NoReturn'
+    def copy(self) -> 'dict[str, Any]'
+    def pop(self, /, *_: 'object', **__: 'object') -> 'NoReturn'
+    def popitem(self, /, *_: 'object', **__: 'object') -> 'NoReturn'
+    def setdefault(self, /, *_: 'object', **__: 'object') -> 'NoReturn'
+    def update(self, /, *_: 'object', **__: 'object') -> 'NoReturn'
 class RepairReport()
     field fixed: list[Problem]
     field left: list[Problem]
@@ -373,6 +443,27 @@ class SalvageReport()
     field damaged_pages: int
     field log_gaps: int
     field notes: list[str]
+class Selection(Records)
+    def __bool__(self) -> 'bool'
+    def __contains__(self, key: 'object') -> 'NoReturn'
+    def __iter__(self) -> 'Iterator[Record]'
+    def all(self) -> 'Selection'
+    def average(self, field: 'str') -> 'Any'
+    def count(self) -> 'int'
+    def delete(self) -> 'int'
+    def distinct(self, field: 'str') -> 'list[Any]'
+    def first(self) -> 'Record | None'
+    def group(self, /, *fields: 'str') -> 'Groups'
+    def limit(self, count: 'int') -> 'Selection'
+    def max(self, field: 'str') -> 'Any'
+    def min(self, field: 'str') -> 'Any'
+    def only(self, /, *fields: 'str') -> 'Selection'
+    def show(self, count: 'int' = 20) -> 'None'
+    def skip(self, count: 'int') -> 'Selection'
+    def sort(self, /, *fields: 'str | Field | Descending') -> 'Selection'
+    def sum(self, field: 'str') -> 'Any'
+    def update(self, /, *changes: 'Template', **values: 'Any') -> 'int'
+    def where(self, /, *conditions: 'Template | Condition', **values: 'Any') -> 'Selection'
 class SenoritaDeprecationWarning(DeprecationWarning)
 class SenoritaError(Exception)
     code = 1
@@ -462,6 +553,13 @@ class AsyncClusterEncryption()
     async def rotate_data_key(self) -> 'None'
     async def rotate_master_key(self, encryption: 'Encryption | None' = None) -> 'str | None'
     async def status(self) -> 'dict[str, Any]'
+class AsyncGroups()
+    async def average(self, field: 'str') -> 'dict[Any, Any]'
+    async def count(self) -> 'dict[Any, int]'
+    async def distinct(self, field: 'str') -> 'dict[Any, list[Any]]'
+    async def max(self, field: 'str') -> 'dict[Any, Any]'
+    async def min(self, field: 'str') -> 'dict[Any, Any]'
+    async def sum(self, field: 'str') -> 'dict[Any, Any]'
 class ClusterEncryption()
     def change_provider(self, encryption: 'Encryption') -> 'None'
     def create_recovery_key(self) -> 'str'
@@ -482,6 +580,9 @@ class Explain()
     field candidates: list[dict[str, Any]]
     def to_dict(self) -> 'dict[str, Any]'
 class Field()
+    def __bool__(self) -> 'NoReturn'
+    def __contains__(self, value: 'object') -> 'NoReturn'
+    def __getattr__(self, name: 'str') -> 'Field'
     def __getitem__(self, key: 'str | int') -> 'Field'
     def contains(self, value: 'Any') -> 'Condition'
     def elem_match(self, condition: 'Condition | Mapping[str, Any] | Trusted') -> 'Condition'
@@ -489,6 +590,13 @@ class Field()
     def in_(self, values: 'Iterable[Any]') -> 'Condition'
     def matches(self, pattern: 'str | re.Pattern[str]', flags: 'str' = '') -> 'Condition'
     def not_in(self, values: 'Iterable[Any]') -> 'Condition'
+class Groups()
+    def average(self, field: 'str') -> 'dict[Any, Any]'
+    def count(self) -> 'dict[Any, int]'
+    def distinct(self, field: 'str') -> 'dict[Any, list[Any]]'
+    def max(self, field: 'str') -> 'dict[Any, Any]'
+    def min(self, field: 'str') -> 'dict[Any, Any]'
+    def sum(self, field: 'str') -> 'dict[Any, Any]'
 # senorita.ejson
 def dumps(record: 'Mapping[str, Any]') -> 'str'
 def from_json(value: 'Any') -> 'Any'

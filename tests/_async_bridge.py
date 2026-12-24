@@ -34,9 +34,11 @@ import os
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from types import TracebackType
 from typing import Any, TypeVar
+
+import pytest
 
 from senorita._client.aio import (
     AsyncAggregationCursor,
@@ -44,6 +46,8 @@ from senorita._client.aio import (
     AsyncCollection,
     AsyncCursor,
     AsyncDatabase,
+    AsyncGroups,
+    AsyncSelection,
     AsyncTransaction,
 )
 from senorita.storage import btree, memory
@@ -379,6 +383,11 @@ class SyncDatabase(_Bridged):
     def __getitem__(self, name: str) -> SyncCollection:
         return self.collection(name)
 
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_") or hasattr(type(self._target), name):
+            return super().__getattr__(name)
+        return SyncCollection(self, getattr(self._async, name))
+
     def create_collection(self, name: str, **options: Any) -> SyncCollection:
         made = self._bridge.run(self._async.create_collection(name, **options))
         return SyncCollection(self, made)
@@ -393,7 +402,62 @@ class SyncDatabase(_Bridged):
         return hash(self._async)
 
 
-class SyncCollection(_Bridged):
+class _SyncRecords(_Bridged):
+    """The short words of collections and selections."""
+
+    def where(self, /, *conditions: Any, **values: Any) -> SyncSelection:
+        return SyncSelection(self._bridge, self._async.where(*conditions, **values))
+
+    def all(self) -> SyncSelection:
+        return SyncSelection(self._bridge, self._async.all())
+
+    def sort(self, *fields: Any) -> SyncSelection:
+        return SyncSelection(self._bridge, self._async.sort(*fields))
+
+    def limit(self, count: int) -> SyncSelection:
+        return SyncSelection(self._bridge, self._async.limit(count))
+
+    def skip(self, count: int) -> SyncSelection:
+        return SyncSelection(self._bridge, self._async.skip(count))
+
+    def only(self, *fields: Any) -> SyncSelection:
+        return SyncSelection(self._bridge, self._async.only(*fields))
+
+    def group(self, *fields: Any) -> SyncGroups:
+        return SyncGroups(self._bridge, self._async.group(*fields))
+
+    def __iter__(self) -> Iterator[Any]:
+        records = aiter(self._async)
+        while True:
+            try:
+                yield self._bridge.run(anext(records))
+            except StopAsyncIteration:
+                return
+
+    def __bool__(self) -> bool:
+        with pytest.raises(TypeError, match="await"):
+            bool(self._async)
+        return self._bridge.run(self._async.first()) is not None
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._target
+
+
+class SyncSelection(_SyncRecords):
+    def __init__(self, bridge: Bridge, selection: AsyncSelection) -> None:
+        self._bridge = bridge
+        self._async = selection
+        self._target = selection._sync
+
+
+class SyncGroups(_Bridged):
+    def __init__(self, bridge: Bridge, groups: AsyncGroups) -> None:
+        self._bridge = bridge
+        self._async = groups
+        self._target = groups._sync
+
+
+class SyncCollection(_SyncRecords):
     def __init__(self, database: SyncDatabase, collection: AsyncCollection) -> None:
         self._database = database
         self._bridge = database._bridge
@@ -409,6 +473,12 @@ class SyncCollection(_Bridged):
 
     def aggregate(self, *args: Any, **kwargs: Any) -> SyncCursor:
         return SyncCursor(self._bridge, self._async.aggregate(*args, **kwargs))
+
+    def update(self, *args: Any, **kwargs: Any) -> Any:
+        return self._async.update(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> Any:
+        return self._async.delete(*args, **kwargs)
 
     def rename(self, new_name: str) -> SyncCollection:
         return SyncCollection(self._database, self._bridge.run(self._async.rename(new_name)))
@@ -476,5 +546,7 @@ _bridge_coroutines(SyncCluster, AsyncCluster, skip={"run_transaction"})
 _bridge_coroutines(SyncTransaction, AsyncTransaction, skip=set())
 _bridge_coroutines(SyncDatabase, AsyncDatabase, skip=set())
 _bridge_coroutines(SyncCollection, AsyncCollection, skip=set())
+_bridge_coroutines(SyncSelection, AsyncSelection, skip=set())
+_bridge_coroutines(SyncGroups, AsyncGroups, skip=set())
 _bridge_coroutines(SyncCursor, AsyncCursor, skip=set())
 _bridge_coroutines(SyncCursor, AsyncAggregationCursor, skip=set())

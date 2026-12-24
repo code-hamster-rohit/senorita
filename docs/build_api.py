@@ -28,8 +28,9 @@ import senorita.storage
 from senorita import _config, ejson, errors
 from senorita._client._planner import Explain
 from senorita._client.aggregation import AggregationCursor
-from senorita._client.aio import AsyncAggregationCursor, AsyncClusterEncryption
+from senorita._client.aio import AsyncAggregationCursor, AsyncClusterEncryption, AsyncGroups
 from senorita._client.encryption import ClusterEncryption
+from senorita._client.selection import Groups, Records
 from senorita._query.builder import Field
 
 TARGET = Path(__file__).with_name("api.md")
@@ -52,7 +53,8 @@ Signatures use these short names:
 
 | Name | Stands for |
 |---|---|
-| `Filter` | a dict such as `{"price": 5}`, a condition built with [`F`](#f), or `None`: all |
+| `Filter` | `{"price": 5}`, or a condition: `t"price < {limit}"`, or with [`F`](#f); `None`: all |
+| `Update` | changes: `t"price *= {factor}"`, or operators in a dict: `{"$set": {"price": 5}}` |
 | `Projection` | which fields to return: `{"name": 1}`, a list of names, or `None`: all of them |
 | `Timeout` | seconds, or text such as `"500ms"` or `"2m"`; `None`: the setting `query_timeout` |
 | `Doc` | `dict[str, Any]`: a record |
@@ -72,6 +74,11 @@ TOPICS: list[tuple[str, str, list[str]]] = [
         "Both are handles: making one touches nothing on the disk, and the first write creates "
         "what is missing.",
         ["Database", "Collection"],
+    ),
+    (
+        "Selections and records",
+        "What the short words of a collection give.",
+        ["Selection", "Groups", "Record"],
     ),
     (
         "What operations return",
@@ -247,13 +254,17 @@ NAMES: dict[str, Any] = {
     "AsyncAggregationCursor": AsyncAggregationCursor,
     "AsyncClusterEncryption": AsyncClusterEncryption,
     "ClusterEncryption": ClusterEncryption,
+    "AsyncGroups": AsyncGroups,
     "Explain": Explain,
     "Field": Field,
+    "Groups": Groups,
 }
 ASYNC_OF: dict[str, type] = {
     "Cluster": senorita.AsyncCluster,
     "Database": senorita.AsyncDatabase,
     "Collection": senorita.AsyncCollection,
+    "Selection": senorita.AsyncSelection,
+    "Groups": AsyncGroups,
     "Cursor": senorita.AsyncCursor,
     "AggregationCursor": AsyncAggregationCursor,
     "Transaction": senorita.AsyncTransaction,
@@ -261,6 +272,14 @@ ASYNC_OF: dict[str, type] = {
 }
 #: Classes whose constructor users call.
 BUILT = {"Encryption", "Migration"}
+#: What collections and selections share. It is described at collections, where
+#: readers look for it first.
+SHARED = [name for name in vars(Records) if not name.startswith("_")]
+SHARED_BY = {"Selection": "Collection"}
+#: Methods that come first, in place of the order of the source.
+FIRST = {"Collection": ["add", "get", *SHARED, "update", "delete"]}
+#: Methods that refuse to do anything, also for asyncio.
+REFUSING = {"Collection.update", "Collection.delete"}
 #: How signatures show types that only the package knows.
 TYPES = {
     "_dt.datetime": "datetime",
@@ -312,6 +331,8 @@ def link(target: str, owner: str | None) -> str:
         return f"[`{text}{called}`](#{anchor(text)})"
     cls, _, member = name.rpartition(".")
     cls = cls or owner or ""
+    if member in SHARED:
+        cls = SHARED_BY.get(cls, cls)
     if cls in NAMES and hasattr(NAMES[cls], member):
         called = "" if isinstance(getattr(NAMES[cls], member), property) else "()"
         shown = f"{member}{called}" if cls == owner else f"{cls}.{member}{called}"
@@ -384,6 +405,8 @@ def _annotation(value: Any) -> Any:
 
 
 def _default(value: Any) -> Any:
+    if value is ...:  # nothing
+        return _Raw("...")
     if value is inspect.Parameter.empty or not isinstance(value, enum.Enum):
         return value
     return _Raw(str(value))
@@ -432,7 +455,8 @@ def members(cls: type) -> dict[str, Any]:
             for name, value in vars(base).items():
                 if not name.startswith("_") and not any(hasattr(b, name) for b in theirs):
                     found.setdefault(name, value)
-    return found
+    first = FIRST.get(cls.__name__, [])
+    return {name: found[name] for name in dict.fromkeys([*first, *found])}
 
 
 def field_comments(cls: type) -> dict[str, str]:
@@ -475,8 +499,12 @@ def class_text(name: str, cls: type) -> Iterator[str]:
             text = inline(comments[field.name], name)
             yield f"- `{field.name}: {_annotation(kind)!r}`: {text}"
         yield ""
+    shared = SHARED if name in SHARED_BY else []
+    if shared:
+        words = ", ".join(link(f"{name}.{word}", SHARED_BY[name]) for word in shared)
+        yield wrapped(f"It shares these words with `{SHARED_BY[name]}`: {words}.") + "\n"
     for attr, value in members(cls).items():
-        if attr in fields:
+        if attr in fields or attr in shared:
             continue
         obj = getattr(value, "__func__", value)
         if isinstance(value, property):
@@ -539,8 +567,10 @@ def async_text() -> Iterator[str]:
                 assert isinstance(twin, property), f"{name}.{attr}"
                 continue
             assert parameters_of(value) == parameters_of(twin), f"{name}.{attr}"
-            if not inspect.iscoroutinefunction(twin):
-                plain.append(f"`{name}.{attr}()`")
+            shown = f"{name}.{attr}"
+            described = name not in SHARED_BY or attr not in SHARED
+            if not inspect.iscoroutinefunction(twin) and described and shown not in REFUSING:
+                plain.append(f"`{shown}()`")
     code = signature("senorita.open_async", senorita.open_async)
     yield "## asyncio\n"
     yield f"### senorita.open_async\n\n```python\n{code}\n```\n"

@@ -26,11 +26,13 @@ from senorita._client.aio import (
     AsyncCollection,
     AsyncCursor,
     AsyncDatabase,
+    AsyncGroups,
     AsyncTransaction,
     _Opening,
 )
 from senorita._client.cursor import Cursor
 from senorita._client.encryption import ClusterEncryption
+from senorita._client.selection import Groups
 
 from ._async_bridge import blocked, run_in_debug_loop
 from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
@@ -76,6 +78,8 @@ PAIRS = [
     (AggregationCursor, AsyncAggregationCursor),
     (senorita.Transaction, AsyncTransaction),
     (ClusterEncryption, AsyncClusterEncryption),
+    (senorita.Selection, senorita.AsyncSelection),
+    (Groups, AsyncGroups),
 ]
 #: Async names of sync protocol methods.
 DUNDERS = {
@@ -87,6 +91,9 @@ DUNDERS = {
 #: Methods that stay synchronous: handles and cursor modifiers touch no storage.
 SYNCHRONOUS = {"database", "collection", "__getitem__", "find", "aggregate", "transaction"}
 SYNCHRONOUS |= {"sort", "skip", "limit", "hint", "after", "batch_size", "__iter__"}
+SYNCHRONOUS |= {"where", "all", "only", "group"}
+#: A collection refuses these two at once: there is nothing to wait for.
+REFUSED = {"update", "delete"}
 
 
 def public_members(cls: type) -> dict[str, Any]:
@@ -113,8 +120,8 @@ def test_every_sync_method_has_an_async_twin(sync_cls: type, async_cls: type) ->
         if name in DUNDERS:
             continue
         assert parameters(twin) == parameters(member), f"{async_cls.__name__}.{name}"
-        coroutine = inspect.iscoroutinefunction(twin)
-        assert coroutine is (name not in SYNCHRONOUS), f"{async_cls.__name__}.{name}"
+        at_once = name in SYNCHRONOUS or (sync_cls is senorita.Collection and name in REFUSED)
+        assert inspect.iscoroutinefunction(twin) is not at_once, f"{async_cls.__name__}.{name}"
 
 
 def test_the_checks_catch_a_blocked_loop() -> None:

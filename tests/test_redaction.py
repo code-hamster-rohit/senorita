@@ -204,6 +204,57 @@ def test_collections(coll: senorita.Collection, tmp_path: Path) -> None:
     assert isinstance(error, senorita.DuplicateKeyError) and error.key == {"email": MARKER}
 
 
+def test_the_short_words() -> None:
+    products = senorita.open()["main"].products
+    products.database.create_collection("products", key="name")
+    lamp = products.add(name=MARKER, text=MARKER, tags=[MARKER], size={"a": MARKER})
+    every = products.all()
+    calls: list[Callable[[], Any]] = [
+        lambda: products.add(MARKER),
+        lambda: products.add([MARKER]),
+        lambda: products.add({"text": MARKER}),
+        lambda: products.add([{"name": 1}], text=MARKER),
+        lambda: products.add(name=[MARKER]),
+        lambda: products.get({MARKER: MARKER}),
+        lambda: products.get(MARKER, text=MARKER),
+        lambda: products.get(text={1, MARKER}),
+        lambda: products.where(MARKER),
+        lambda: products.where({"name": MARKER}),
+        lambda: products.where(text=trusted({"$gt": MARKER})),
+        lambda: products.where(t"text > {MARKER} and len({MARKER}) == 1"),
+        lambda: products.sort([MARKER]),
+        lambda: products.limit(MARKER),  # type: ignore[arg-type]
+        lambda: products.skip(MARKER),  # type: ignore[arg-type]
+        lambda: products.show(MARKER),  # type: ignore[arg-type]
+        lambda: products.only([MARKER]),  # type: ignore[arg-type]
+        lambda: products.sum("text"),
+        lambda: products.average("tags"),
+        lambda: products.group("text").sum("tags"),
+        lambda: products.group("size").count(),
+        lambda: products.update(text=MARKER),
+        lambda: products.delete(MARKER),
+        lambda: every.update(MARKER),  # type: ignore[arg-type]
+        lambda: every.update({"text": MARKER}),  # type: ignore[arg-type]
+        lambda: every.update(name=MARKER[1:]),
+        lambda: every.update(t"text -= {MARKER}"),
+        lambda: every.update(t"text += 1"),
+        lambda: every.update(t"size.append({MARKER})"),
+    ]
+    for call in calls:
+        check(call)
+    changes: list[Callable[[], Any]] = [
+        lambda: setattr(lamp, "text", MARKER),
+        lambda: lamp.update(text=MARKER),
+        lambda: lamp.tags.append(MARKER),
+        lambda: lamp.size.pop(MARKER),
+        lambda: lamp.other,
+        lambda: MARKER in products,
+    ]
+    for call in changes:
+        assert MARKER not in logged(call)[1]
+    assert MARKER not in repr(products.where(name=MARKER))
+
+
 @pytest.mark.parametrize(
     "kind", ["date", "dateOnly", "decimal", "binary", "uuid", "bigint", "float"]
 )

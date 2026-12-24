@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import itertools
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from time import monotonic
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
@@ -203,16 +203,24 @@ class Cursor(Results):
         after: str | None = None,
         budget: Budget,
         running: bool = False,
+        make: Callable[[dict[str, Any]], Any] | None = None,
+        reads: frozenset[str] | None = None,
     ) -> None:
+        """``make``: what the reader gets for each record, made from its dict.
+        ``reads``: the only fields that the reader looks at, in place of a
+        ``projection``."""
         super().__init__(collection, budget, running)
+        self._make = make
+        self._reads = reads
         # Both come from the filter as it is now: a dict that the caller
         # changes before the query runs must not change half of the query.
         spec = None if filter is None else filter_spec(filter)
         self._filter = spec
         self._query = collection._compiled(spec)
         # For the collection's key as far as it is known: ``_plan`` asks.
-        self._key, (self._project, self._projected) = collection._projection(projection)
+        self._key, compiled = collection._projection(projection)
         self._projection = None if projection is None else copy.copy(projection)
+        self._give(compiled)
         self._hint = hint
         self._after = after
         self._last: _paging.Position | None = None
@@ -223,6 +231,17 @@ class Cursor(Results):
         self._limit = _count_arg("limit", limit)
         if sort is not None:
             self._sort = normalize_sort(sort)
+
+    def _give(self, compiled: tuple[Any, Any]) -> None:
+        """What the reader gets, for a projection as ``compiled_projection`` gives it."""
+        project, self._projected = compiled
+        if self._reads is not None:
+            self._projected = self._reads, True
+        make = self._make
+        if make is None or project is None:
+            self._project = project or make
+        else:
+            self._project = lambda doc: make(project(doc))
 
     def _check_not_started(self) -> None:
         if self._iter is not None or self._closed:
@@ -340,8 +359,7 @@ class Cursor(Results):
             return None
         if layout.key != self._key:
             self._key = layout.key
-            compiled = compiled_projection(self._projection, layout.key)
-            self._project, self._projected = compiled
+            self._give(compiled_projection(self._projection, layout.key))
         plan = self._query.plan(snapshot, layout, self._order(), self._hint)
         alive = self._collection._alive(layout.expiring) if layout.expiring else None
         return plan, layout.tree, alive, layout.expiring

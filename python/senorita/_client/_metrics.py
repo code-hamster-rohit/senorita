@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from .._query.limits import Budget
     from .collection import Collection
 
-__all__ = ["OPERATIONS", "Metrics", "Timer", "prometheus"]
+__all__ = ["OPERATIONS", "Metrics", "Timed", "Timer", "prometheus"]
 
 OPERATIONS = ("insert", "find", "count", "distinct", "aggregate", "update", "delete", "commit")
 
@@ -136,6 +136,20 @@ class Timer:
         took = perf_counter_ns() - self._start
         metrics = self._coll.database.cluster._metrics
         metrics.finish(self._name, took, exc, self._coll, self._budget, self._details)
+
+
+class Timed(Timer):
+    """A :class:`Timer` for an operation with limits. ``with`` gives its budget,
+    and starts the clock of that, too."""
+
+    __slots__ = ()
+
+    def __enter__(self) -> Budget:  # type: ignore[override]
+        super().__enter__()
+        budget = self._budget
+        assert budget is not None
+        budget.start()
+        return budget
 
 
 _QUANTILES = {"p50": "0.5", "p95": "0.95", "p99": "0.99", "p999": "0.999"}

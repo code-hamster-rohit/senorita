@@ -7,7 +7,13 @@ from typing import TYPE_CHECKING, Any
 
 from .._codec import check_field_name
 from .._names import validate_collection_name, validate_database_name
-from ..errors import AlreadyExistsError, CollectionNotFound, DatabaseNotFound, shown
+from ..errors import (
+    AlreadyExistsError,
+    CollectionNotFound,
+    DatabaseNotFound,
+    ValidationError,
+    shown,
+)
 from ..storage import Snapshot, WriteBatch
 from . import _catalog
 from . import migrations as _migrations
@@ -23,7 +29,8 @@ __all__ = ["Database"]
 
 class Database:
     """A database: ``cluster["shop"]``. Its collection ``products`` is
-    ``database["products"]``.
+    ``database.products``, or ``database["products"]``, which works for every name,
+    also for one that this class uses itself, such as ``name`` or ``stats``.
 
     It is only a handle, which holds nothing but the name. One that comes from
     a transaction works in that transaction. One from the cluster commits every
@@ -51,6 +58,19 @@ class Database:
 
     def __getitem__(self, name: str) -> Collection:
         return self.collection(name)
+
+    def __getattr__(self, name: str) -> Collection:
+        if name.startswith("_"):  # Python and tools ask for such names
+            raise AttributeError(
+                f"a database has no attribute {shown(name)}. A collection whose name starts "
+                "with _ needs brackets: database[name]"
+            )
+        try:
+            collection = self.collection(name)
+        except ValidationError as error:
+            raise AttributeError(str(error)) from None
+        self.__dict__[name] = collection  # from now on, Python finds it by itself
+        return collection
 
     def exists(self) -> bool:
         """Whether the database exists. Making a handle does not create it."""

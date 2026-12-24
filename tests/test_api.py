@@ -26,8 +26,9 @@ import senorita
 import senorita.storage
 from senorita._client._planner import Explain
 from senorita._client.aggregation import AggregationCursor
-from senorita._client.aio import AsyncAggregationCursor, AsyncClusterEncryption
+from senorita._client.aio import AsyncAggregationCursor, AsyncClusterEncryption, AsyncGroups
 from senorita._client.encryption import ClusterEncryption
+from senorita._client.selection import Groups
 from senorita._query.builder import Field
 
 PINNED = Path(__file__).with_name("api.txt")
@@ -36,9 +37,11 @@ RETURNED = {
     "AggregationCursor": AggregationCursor,
     "AsyncAggregationCursor": AsyncAggregationCursor,
     "AsyncClusterEncryption": AsyncClusterEncryption,
+    "AsyncGroups": AsyncGroups,
     "ClusterEncryption": ClusterEncryption,
     "Explain": Explain,
     "Field": Field,
+    "Groups": Groups,
 }
 #: Users get these from open(), indexing and methods: their constructors
 #: take internal objects and are not part of the API.
@@ -50,6 +53,8 @@ HANDLES = {
     "AsyncCollection",
     "AsyncCursor",
     "AsyncDatabase",
+    "AsyncGroups",
+    "AsyncSelection",
     "AsyncTransaction",
     "Cluster",
     "ClusterEncryption",
@@ -57,11 +62,17 @@ HANDLES = {
     "Cursor",
     "Database",
     "Field",
+    "Groups",
+    "Record",
+    "Selection",
     "Transaction",
 }
 _DUNDERS = (
     "__init__",
+    "__bool__",
     "__call__",
+    "__contains__",
+    "__getattr__",
     "__getitem__",
     "__iter__",
     "__next__",
