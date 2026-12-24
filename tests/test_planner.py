@@ -125,6 +125,35 @@ def test_limit_without_sort_returns_any_matching_records(people: senorita.Collec
     assert all(d["age"] < 10 for d in docs)
 
 
+@pytest.mark.parametrize("direction", [ASC, DESC])
+def test_other_elements_may_meet_the_other_conditions(
+    coll: senorita.Collection, direction: int
+) -> None:
+    coll.insert_many(
+        [
+            {"_id": 1, "tags": ["a", "b"]},
+            {"_id": 2, "tags": ["a"]},
+            {"_id": 3, "tags": "a"},
+            {"_id": 4, "tags": [3, "a"]},
+        ]
+    )
+    coll.create_index([("tags", direction)])
+    both = [
+        ((F.tags == "a") & (F.tags == "b"), [1]),
+        (F.tags.contains("a") & F.tags.contains("b"), [1]),
+        (F.tags.in_(["b", "x"]) & F.tags.in_(["a", "y"]), [1]),
+        ((F.tags < 5) & (F.tags < "x"), [4]),  # one element is a number, one a text
+        ((F.tags > 2) & (F.tags >= "a"), [4]),
+        ((F.tags > 5) & (F.tags < "x"), []),
+    ]
+    for spec, ids in both:
+        cursor = coll.find(spec)
+        assert (cursor.explain().winning_index, [d["_id"] for d in cursor]) == (
+            f"tags_{direction}",
+            ids,
+        ), spec
+
+
 # --- differential: indexes must never change results ---------------------------------------
 
 VALUES: list[Any] = [-3, -1, 0, 0.5, 1, 2, Decimal("2"), 3, 10, "a", "b", "", None, True, {"x": 1}]
@@ -170,8 +199,8 @@ def _filter(rng: random.Random) -> dict[str, Any]:
         spec[name] = (
             _condition(rng) if name != "_id" else rng.choice([rng.randint(0, 60), {"$gt": 30}])
         )
-    if rng.random() < 0.15:
-        spec["$and"] = [{rng.choice(fields[:3]): _condition(rng)}]
+    if rng.random() < 0.35:  # often more than one condition on the same field
+        spec["$and"] = [{rng.choice(fields[:4]): _condition(rng)} for _ in range(rng.randint(1, 3))]
     if rng.random() < 0.1:
         spec["$or"] = [{"a": 1}, {"b": "a"}]
     marked: dict[str, Any] = mark(spec)

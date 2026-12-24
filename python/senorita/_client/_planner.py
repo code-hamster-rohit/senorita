@@ -132,9 +132,15 @@ def _class_range(key: bytes) -> tuple[int, int]:
 
 @dataclass(slots=True)
 class Bounds:
-    """Index-usable conditions on one field."""
+    """Index-usable conditions on one field.
+
+    All of them hold for a record that matches. In a field that holds an array,
+    each may be met by another element, so a multikey index looks for one of
+    them only, and the filter checks the others.
+    """
 
     points: dict[bytes, Any] | None = None  # encoded equality values -> display values
+    fewest: dict[bytes, Any] | None = None  # the shortest of the lists that made ``points``
     lower: tuple[bytes, bool] | None = None  # (encoded bound, inclusive)
     upper: tuple[bytes, bool] | None = None
     klass: tuple[int, int] | None = None
@@ -146,10 +152,12 @@ class Bounds:
         return self.lower is not None or self.upper is not None
 
     def add_points(self, values: dict[bytes, Any]) -> None:
-        if self.points is None:
-            self.points = dict(values)
-        else:
-            self.points = {k: v for k, v in self.points.items() if k in values}
+        if self.points is None or self.fewest is None:
+            self.points = self.fewest = values
+            return
+        self.points = {k: v for k, v in self.points.items() if k in values}
+        if len(values) < len(self.fewest):
+            self.fewest = values
 
     def add_range(self, op: str, key: bytes) -> None:
         klass = _class_range(key)
@@ -279,12 +287,16 @@ def _component(key: bytes, direction: int) -> bytes:
 
 def _range_bytes(prefix: bytes, b: Bounds, direction: int, multikey: bool) -> tuple[bytes, bytes]:
     """Byte interval of keys whose next component satisfies ``b``'s range."""
-    lower, upper = b.lower, b.upper
-    if multikey and lower is not None and upper is not None:
-        # Different array elements may satisfy each side: keep one side only.
-        upper = None
-    assert b.klass is not None
-    cls_lo, cls_hi = b.klass
+    lower, upper, klass = b.lower, b.upper, b.klass
+    if multikey:
+        # Different array elements may satisfy each side: keep one side only,
+        # with its own type (the other one's may differ).
+        if lower is not None:
+            upper = None
+        side = lower or upper
+        klass = None if side is None else _class_range(side[0])
+    assert klass is not None
+    cls_lo, cls_hi = klass
     if direction > 0:
         start = prefix + (lower[0] if lower else bytes([cls_lo]))
         if lower is not None and not lower[1]:
@@ -349,9 +361,9 @@ def _index_plan(
         b = found.get(path)
         if b is not None and b.points is not None:
             points = sorted(
-                b.points
-                if spec.multikey or not b.has_range
-                else [k for k in b.points if b.in_range(k)]
+                (b.fewest or ())
+                if spec.multikey
+                else [k for k in b.points if not b.has_range or b.in_range(k)]
             )
             if combos * max(len(points), 1) > _MAX_POINT_COMBOS:
                 break
