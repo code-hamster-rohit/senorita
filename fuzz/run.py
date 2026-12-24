@@ -436,13 +436,17 @@ def targets() -> list[str]:
 
 
 def collect(data: Path, names: Iterable[str]) -> None:
-    """Add to ``fuzz/corpus`` the inputs that cover something the committed
-    ones do not. Those stay: they are seeds, and the inputs of old findings."""
+    """Add to ``fuzz/corpus`` the inputs that reach code the committed ones do
+    not. Those stay: they are seeds, and the inputs of old findings.
+
+    Only code that was not reached counts (``-use_counters=0``), and not how often
+    it runs: that would keep seven times as much for hardly any more coverage.
+    """
     run = Run(data, 0, 0)
     for name in names:
         folder = FUZZ / "corpus" / name
         before = len(list(folder.iterdir()))
-        turn = run.start(name, "-merge=1", str(folder))
+        turn = run.start(name, "-merge=1", "-use_counters=0", str(folder))
         code = turn.process.wait()
         turn.reader.join()
         files = list(folder.iterdir())
