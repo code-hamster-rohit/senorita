@@ -139,6 +139,11 @@ def steps_of(given: tuple[object, ...], values: Mapping[str, Any]) -> Steps:
                 "update(price=30, stock=5), or update(**values). (update_many() takes operators "
                 "such as $set.)"
             )
+        elif callable(change):
+            raise ValidationError(
+                "a function goes with the collection, in the line above it: "
+                "@db.<collection>.update. After that, call the function itself with the condition"
+            )
         else:
             raise ValidationError(
                 'a change is a t-string, such as t"price *= {factor}", or a name with its new '

@@ -1469,10 +1469,11 @@ class AsyncAggregationCursor(_Fetching):
 class AsyncTransaction:
     """A transaction for ``asyncio``: the async counterpart of :class:`Transaction`.
 
-    ``async with cluster.transaction() as txn:`` commits when the block ends
-    and rolls back if it raises, cancellation included, unless the commit has
-    started: a started commit completes, and a cancellation is delivered after
-    it. ``txn = await cluster.transaction()`` starts one without a block. Its
+    ``async with cluster.transaction() as txn:`` commits when the block ends,
+    unless you have called ``rollback()`` in it, and rolls back if it raises,
+    cancellation included, unless the commit has started: a started commit
+    completes, and a cancellation is delivered after it.
+    ``txn = await cluster.transaction()`` starts one without a block. Its
     operations run one at a time; using it from two tasks at once raises
     ``InvalidOperation``.
     """
@@ -1529,10 +1530,10 @@ class AsyncTransaction:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        if exc_type is None:
-            await self.commit()
-        else:
+        if exc_type is not None:
             await self.rollback()
+        elif not self._started()._ended:
+            await self.commit()
 
     def __repr__(self) -> str:
         if self._sync is None:

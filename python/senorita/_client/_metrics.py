@@ -95,7 +95,7 @@ class Metrics:
         for what, value in details.items():
             if isinstance(value, Template):
                 value = changes(value) if what == "update" else condition(value)
-            if what == "records":
+            if what in ("records", "function"):
                 facts[what] = value
             elif value is not None:
                 facts[what] = logs.shape(value, self._values)

@@ -16,6 +16,7 @@ from .. import _logs as logs
 from .._config import PACKAGE, Config
 from ..errors import ConfigurationError
 from . import _setup
+from ._functions import Rules
 from ._setup import CONFIG_FILE, MEMORY_PATH, Setup
 from .cluster import DATA_FILE, Cluster, open_cluster
 from .collection import Collection
@@ -105,18 +106,27 @@ def _close_all() -> None:
             )
 
 
+#: What a database has that is open.
+_OPENED = ("_name", "_own", "_cluster")
+
+
 class MainDatabase(Database):
     """``senorita.db``: the database that the setup file describes. It opens at its
     first use, and is closed when the program ends."""
 
     def __init__(self) -> None:
         # What the others get when they are made (``_cluster``, ``_name`` and
-        # ``_ctx``) is missing until it opens: ``__getattr__`` sees to that.
+        # ``_own``) is missing until it opens: ``__getattr__`` sees to that.
         self._opening = threading.RLock()
         self._named: str | None = None
+        # They are the program's, and stay when it closes and opens again.
+        self._rules: dict[str, Rules] = {}
+
+    def _all_rules(self) -> dict[str, Rules]:
+        return self._rules
 
     def __getattr__(self, name: str) -> Any:
-        if name not in ("_cluster", "_name", "_ctx"):
+        if name not in _OPENED:
             return super().__getattr__(name)
         with self._opening:
             if name not in self.__dict__:  # another thread may have opened it meanwhile
@@ -146,7 +156,8 @@ class MainDatabase(Database):
             )
         opened = _open(folder, setup.create, setup, config, None, {})
         self._named = setup.name
-        self.__dict__.update(_name=opened._name, _ctx=opened._ctx, _cluster=opened._cluster)
+        opened._cluster._rules[setup.name] = self._rules
+        self.__dict__.update({name: getattr(opened, name) for name in _OPENED})
 
     def close(self) -> None:
         """Close the database. The next use opens it again, as the setup file is
@@ -157,7 +168,7 @@ class MainDatabase(Database):
             if cluster is None:
                 return
             for name, value in list(self.__dict__.items()):
-                if name in ("_cluster", "_name", "_ctx") or isinstance(value, Collection):
+                if name in _OPENED or isinstance(value, Collection):
                     del self.__dict__[name]
             cluster.close()
 

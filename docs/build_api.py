@@ -19,6 +19,7 @@ import inspect
 import re
 import sys
 import textwrap
+import typing
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -326,9 +327,15 @@ BUILT = {"Encryption", "Migration"}
 SHARED = [name for name in vars(Records) if not name.startswith("_")]
 SHARED_BY = {"Selection": "Collection"}
 #: Methods that come first, in place of the order of the source.
-FIRST = {"Collection": ["add", "get", *SHARED, "update", "delete"]}
+FIRST = {"Collection": ["add", "get", *SHARED, "update", "rule", "delete"]}
+#: Shown as the first of their forms: the others are refused.
+DECORATORS = {
+    senorita.Collection.update: typing.get_overloads(senorita.Collection.update)[0],
+}
 #: Methods that refuse to do anything, also for asyncio.
 REFUSING = {"Collection.update", "Collection.delete"}
+#: Until part 6 of step 7b of the design for M7.
+LATER = {"transaction", "rule"}
 #: How signatures show types that only the package knows.
 TYPES = {
     "_dt.datetime": "datetime",
@@ -337,6 +344,10 @@ TYPES = {
     "Passphrase": "str | bytes",
     "Cipher": "str",
     "_Opening": "Awaitable[AsyncCluster]",
+    "Callable[Concatenate[Any, P], R]": "Callable",
+    "Callable[Concatenate[Any, P], Any]": "Callable",
+    "Callable[P, R]": "Callable",
+    "Rule": "Callable",
 }
 #: Names that have a place of their own below.
 ELSEWHERE = {
@@ -463,7 +474,7 @@ def _default(value: Any) -> Any:
 
 def signature(name: str, obj: Any, *, drop_first: bool = False) -> str:
     """``name(...) -> ...``, on several lines if it is long."""
-    sig = inspect.signature(obj)
+    sig = inspect.signature(DECORATORS.get(obj, obj))
     parameters = [
         p.replace(annotation=_annotation(p.annotation), default=_default(p.default))
         for p in sig.parameters.values()
@@ -613,9 +624,11 @@ def async_text() -> Iterator[str]:
         rows.append(f"| `{cls.__name__}` | [`{name}`](#{anchor(name)}) |")
         one, other = members(NAMES[name]), members(cls)
         extra = set(other) - set(one) - {"sync"}
-        differ = extra | (set(one) - set(other))
+        differ = (extra | (set(one) - set(other))) - LATER
         assert not differ, f"{name} and {cls.__name__} differ: {differ}"
         for attr, value in one.items():
+            if attr not in other:
+                continue
             twin = other[attr]
             if isinstance(value, property):
                 assert isinstance(twin, property), f"{name}.{attr}"

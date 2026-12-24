@@ -94,6 +94,8 @@ SYNCHRONOUS |= {"sort", "skip", "limit", "hint", "after", "batch_size", "__iter_
 SYNCHRONOUS |= {"where", "all", "only", "group"}
 #: A collection refuses these two at once: there is nothing to wait for.
 REFUSED = {"update", "delete"}
+#: Until part 6 of step 7b of the design for M7.
+LATER = {"Database.transaction", "Collection.rule"}
 
 
 def public_members(cls: type) -> dict[str, Any]:
@@ -111,6 +113,8 @@ def parameters(fn: Callable[..., Any]) -> list[tuple[str, Any, Any]]:
 @pytest.mark.parametrize(("sync_cls", "async_cls"), PAIRS)
 def test_every_sync_method_has_an_async_twin(sync_cls: type, async_cls: type) -> None:
     for name, member in public_members(sync_cls).items():
+        if f"{sync_cls.__name__}.{name}" in LATER:
+            continue
         twin_name = DUNDERS.get(name, name)
         assert hasattr(async_cls, twin_name), f"{async_cls.__name__} lacks {twin_name}"
         twin = getattr(async_cls, twin_name)

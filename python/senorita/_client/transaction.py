@@ -24,6 +24,7 @@ the other writes can both commit. ``serializable`` isolation comes later.
 from __future__ import annotations
 
 import datetime as _dt
+import math
 import random
 import threading
 import time
@@ -57,8 +58,12 @@ __all__ = ["AutoCommit", "Context", "Transaction"]
 T = TypeVar("T")
 Operation = Callable[[Snapshot, WriteBatch], T]
 
-#: Optimistic attempts of a single operation before it runs alone.
-_OPTIMISTIC_ATTEMPTS = 4
+#: Optimistic attempts of a single operation, or of a function in a transaction,
+#: before it runs alone.
+OPTIMISTIC_ATTEMPTS = 4
+#: A function runs alone for this many seconds at most: it is the user's, and may
+#: wait for something that needs the gate.
+FUNCTION_ALONE = 5.0
 _BACKOFF_BASE = 0.0005  # seconds; doubles with every attempt
 _BACKOFF_CAP = 0.05
 
@@ -115,33 +120,71 @@ class Context(Protocol):
         ...
 
 
+class _Alone:
+    """The one that runs alone, until this time at most (of ``time.monotonic()``)."""
+
+    __slots__ = ("until",)
+
+    def __init__(self, seconds: float) -> None:
+        self.until = time.monotonic() + seconds
+
+
 class _Gate:
-    """Keeps single operations from starving under contention.
+    """Keeps operations from starving under contention.
 
     Operations run optimistically, many at once (*shared*). One that keeps
     conflicting runs *alone*: new operations, and the commits of explicit
     transactions, wait until it is done, so its next attempt cannot conflict.
     Contended hot spots are serialised; nothing else is. A thread that already
     holds the gate passes through, so nested use cannot deadlock.
+
+    Those that had to wait for one that ran alone go before the next of that
+    kind, so a hot spot does not keep everybody else out either.
     """
 
     def __init__(self) -> None:
         self._cond = threading.Condition(threading.Lock())
         self._shared = 0
-        self._exclusive = False
+        self._alone: _Alone | None = None
         self._waiting = 0  # threads waiting to run alone
+        self._queue = 0  # threads waiting to run with others
+        self._first = 0  # how many of these go before the next that runs alone
         self._held = threading.local()
 
     def _depth(self) -> int:
         return getattr(self._held, "depth", 0)
+
+    def _wait_while(self, busy: Callable[[], object]) -> None:
+        """Wait, with the lock, until ``busy()`` is false."""
+        while busy():
+            alone = self._alone
+            left = math.inf if alone is None else alone.until - time.monotonic()
+            if left > 0:
+                self._cond.wait(None if left == math.inf else left)
+            else:  # it takes too long, and may be waiting for one of us
+                self._over()
+
+    def _over(self) -> None:
+        self._alone = None
+        self._first = self._queue
+        self._cond.notify_all()
 
     def enter_shared(self) -> None:
         if self._depth():
             self._held.depth += 1
             return
         with self._cond:
-            while self._exclusive or self._waiting:
-                self._cond.wait()
+            if self._alone is not None or self._waiting:
+                self._queue += 1
+                try:
+                    self._wait_while(
+                        lambda: self._alone is not None or (self._waiting and not self._first)
+                    )
+                finally:  # also if it is interrupted
+                    self._queue -= 1
+                    if self._first:
+                        self._first -= 1
+                        self._cond.notify_all()
             self._shared += 1
         self._held.depth = 1
 
@@ -154,30 +197,30 @@ class _Gate:
             if not self._shared:
                 self._cond.notify_all()
 
-    def enter_exclusive(self) -> bool:
-        """Wait until no one else holds the gate, then hold it alone. Returns
-        ``False`` (and holds nothing more) if this thread already holds it:
+    def enter_exclusive(self, seconds: float = math.inf) -> _Alone | None:
+        """Wait until no one else holds the gate, then hold it alone, for this
+        many ``seconds`` at most. Returns what ``exit_exclusive()`` needs, or
+        ``None`` (and holds nothing more) if this thread already holds it:
         waiting for itself would deadlock."""
         if self._depth():
-            return False
+            return None
         with self._cond:
             self._waiting += 1
             try:
-                while self._exclusive or self._shared:
-                    self._cond.wait()
+                self._wait_while(lambda: self._alone is not None or self._shared or self._first)
             finally:
                 self._waiting -= 1
                 if not self._waiting:
                     self._cond.notify_all()  # if interrupted, let shared waiters in
-            self._exclusive = True
+            self._alone = alone = _Alone(seconds)
         self._held.depth = 1
-        return True
+        return alone
 
-    def exit_exclusive(self) -> None:
+    def exit_exclusive(self, alone: _Alone) -> None:
         self._held.depth = 0
         with self._cond:
-            self._exclusive = False
-            self._cond.notify_all()
+            if self._alone is alone:  # it did not take too long
+                self._over()
 
 
 class AutoCommit:
@@ -200,7 +243,7 @@ class AutoCommit:
 
     def _write(self, op: Operation[T]) -> T:
         gate = self._cluster._gate
-        for attempt in range(_OPTIMISTIC_ATTEMPTS):
+        for attempt in range(OPTIMISTIC_ATTEMPTS):
             if attempt:
                 _backoff(attempt)
             gate.enter_shared()
@@ -212,12 +255,17 @@ class AutoCommit:
                 gate.exit_shared()
         # Still conflicting: run alone. Every other operation, and every
         # explicit commit, waits at the gate, so this attempt cannot conflict.
-        if not gate.enter_exclusive():
+        alone = gate.enter_exclusive()
+        if alone is None:
             return self._attempt(op)  # nested in this thread's own operation
         try:
-            return self._attempt(op)
+            while True:
+                try:
+                    return self._attempt(op)
+                except WriteConflict:  # with a function that ran alone for too long
+                    pass
         finally:
-            gate.exit_exclusive()
+            gate.exit_exclusive(alone)
 
     def _attempt(self, op: Operation[T]) -> T:
         with self._cluster._snapshot() as view:
@@ -404,8 +452,9 @@ class Transaction:
     atomically at commit. If another transaction committed a write to the
     same records first, commit raises ``WriteConflict`` and applies nothing.
 
-    Use it as a context manager: leaving the block commits, and an exception
-    rolls back. ``cluster.run_transaction()`` also retries conflicts. A
+    Use it as a context manager: leaving the block commits, unless you have called
+    ``rollback()`` in it, and an exception rolls back.
+    ``cluster.run_transaction()`` also retries conflicts. A
     transaction belongs to one thread (or task): using it from two at once
     raises ``InvalidOperation``.
     """
@@ -493,13 +542,18 @@ class Transaction:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        if exc_type is None:
-            self.commit()
-        else:
+        if exc_type is not None:
             self.rollback()
+        elif not self._ended:
+            self.commit()
 
     def __repr__(self) -> str:
         return f"<Transaction {self._state} at ts {self._snapshot.ts}>"
+
+    @property
+    def _ended(self) -> bool:
+        """Whether it was committed or rolled back by hand, in its block."""
+        return self._state in ("committed", "rolled back")
 
     # --- the context protocol -----------------------------------------------------------
 
@@ -532,6 +586,44 @@ class Transaction:
             return result
         finally:
             self._exit()
+
+    # --- for the functions that run in it (``_functions.py``) ---------------------------
+
+    def _save(self) -> tuple[dict[TreeId, _TreeWrites], int]:
+        """What it has written so far, for :meth:`_undo`."""
+        self._enter()
+        try:
+            self._check_active()
+            self._token = object()  # from now on, writes copy what this holds
+            return dict(self._writes), self._size
+        finally:
+            self._exit()
+
+    def _undo(self, saved: tuple[dict[TreeId, _TreeWrites], int]) -> None:
+        """Forget what it has written since ``saved``. What the commit depends on
+        stays: at worst, it conflicts with more than it has to."""
+        self._enter()
+        try:
+            if self._state == "active":
+                self._token = object()
+                self._writes, self._size = dict(saved[0]), saved[1]
+        finally:
+            self._exit()
+
+    def _newest(self, tree: TreeId, key: bytes, value: bytes) -> bytes | None:
+        """What is stored under ``key`` by now, or ``None`` if it was deleted.
+        ``value`` is what a view of this transaction had there."""
+        writes = self._writes.get(tree)
+        if writes is None:
+            return value
+        written = writes.entries.get(key)
+        if written is None:
+            return None if writes.dropped else value
+        return None if isinstance(written, _Deleted) else written
+
+    def _depend_on(self, tree: TreeId, key: bytes) -> None:
+        """If it writes anything, the commit conflicts with changes of ``key``."""
+        self._checks[(tree, key)] = None
 
     # --- internals ----------------------------------------------------------------------
 

@@ -235,6 +235,7 @@ class Collection(Records)
     def only(self, /, *fields: 'str') -> 'Selection'
     def rename(self, new_name: 'str') -> 'Collection'
     def replace_one(self, filter: 'Filter', replacement: 'Mapping[str, Any]', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
+    def rule(self, function: 'Rule' = Ellipsis, /) -> 'Rule'
     def set_expire_after(self, name: 'str', expire_after: 'float | str | None') -> 'None'
     def show(self, count: 'int' = 20) -> 'None'
     def skip(self, count: 'int') -> 'Selection'
@@ -242,7 +243,7 @@ class Collection(Records)
     def stats(self) -> 'dict[str, Any]'
     def sum(self, field: 'str') -> 'Any'
     def truncate(self) -> 'int'
-    def update(self, /, *changes: 'Any', **values: 'Any') -> 'NoReturn'
+    def update(self, /, *changes: 'Any', **values: 'Any') -> 'Any'
     def update_many(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, timeout: 'Timeout' = None) -> 'UpdateResult'
     def update_one(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
     def where(self, /, *conditions: 'Template | Condition', **values: 'Any') -> 'Selection'
@@ -334,6 +335,7 @@ class Database()
     property name
     def rename(self, new_name: 'str') -> 'Database'
     def stats(self) -> 'dict[str, Any]'
+    def transaction(self, function: 'Callable[P, R]' = Ellipsis, /) -> 'Callable[P, R]'
 class DatabaseNotFound(NotFound)
     code = 41
     retryable = False

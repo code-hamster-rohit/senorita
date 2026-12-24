@@ -15,7 +15,7 @@ from typing import Any, NoReturn
 from .._query.update import own_copy
 from ..errors import shown
 
-__all__ = ["Record", "RecordList", "RecordPart"]
+__all__ = ["Draft", "Record", "RecordList", "RecordPart", "plain"]
 
 _BY_FUNCTION = "a function with @db.<collection>.update above it"
 
@@ -168,6 +168,97 @@ class RecordList(list[Any]):
 
     def __reduce_ex__(self, protocol: object) -> tuple[Any, ...]:
         return self.__reduce__()
+
+
+# --- records that can be changed ----------------------------------------------------------
+
+_METHODS = frozenset(dir(dict))
+
+
+def _open(value: Any) -> Any:
+    """``value`` as a part of a Draft."""
+    kind = type(value)
+    if kind is dict:
+        return Draft(value)
+    if kind is list and any(type(item) in (dict, list) for item in value):
+        return [_open(item) for item in value]
+    return value
+
+
+def plain(value: Any) -> Any:
+    """``value`` without the Drafts in it, as the encoder likes it best."""
+    kind = type(value)
+    if kind is Draft:
+        made = dict(value)
+        for name, item in made.items():
+            if type(item) in (Draft, list):
+                made[name] = plain(item)
+        return made
+    if kind is list and any(type(item) in (Draft, list) for item in value):
+        return [plain(item) for item in value]
+    return value
+
+
+class Draft(dict[str, Any]):
+    """The record that a function below ``@db.<collection>.update`` gets: a dict
+    whose fields are attributes, too, and which it can change as it likes. What it
+    has changed is stored when it returns."""
+
+    __slots__ = ()
+
+    def __init__(self, fields: Mapping[str, Any]) -> None:
+        super().__init__(fields)
+        for name, value in self.items():
+            if type(value) in (dict, list):
+                super().__setitem__(name, _open(value))  # the name is there already
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError:
+            raise self._has_no(name) from None
+
+    def _has_no(self, name: str) -> AttributeError:
+        # Python adds what may have been meant, from dir().
+        return AttributeError(f"this record has no field {shown(name)}", name=name, obj=self)
+
+    def __dir__(self) -> list[str]:
+        return [*super().__dir__(), *self]
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _METHODS:
+            raise AttributeError(
+                f"every dict has a method {shown(name)}, so a field of this name needs brackets: "
+                f"record[{shown(name)}] = ..."
+            )
+        self[name] = value
+
+    def __delattr__(self, name: str) -> None:
+        try:
+            del self[name]
+        except KeyError:
+            raise self._has_no(name) from None
+
+    def __setitem__(self, name: str, value: Any) -> None:
+        super().__setitem__(name, _open(value))
+
+    def setdefault(self, name: str, default: Any = None, /) -> Any:
+        if name not in self:
+            self[name] = default
+        return self[name]
+
+    def update(self, /, *fields: Any, **more: Any) -> None:
+        for name, value in dict(*fields, **more).items():
+            self[name] = value
+
+    def __ior__(self, fields: Any) -> Draft:  # type: ignore[override,misc]
+        self.update(fields)
+        return self
+
+    def copy(self) -> dict[str, Any]:
+        """A plain dict with the same fields. Changing it changes nothing here."""
+        copied: dict[str, Any] = own_copy(self)
+        return copied
 
 
 for _name in ("clear", "pop", "popitem", "setdefault", "update", "__ior__"):

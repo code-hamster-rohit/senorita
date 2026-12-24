@@ -52,10 +52,18 @@ from .encryption import (
     resolve,
 )
 from .integrity import RepairReport
-from .transaction import AutoCommit, Transaction, _backoff, _Gate
+from .transaction import (
+    FUNCTION_ALONE,
+    OPTIMISTIC_ATTEMPTS,
+    AutoCommit,
+    Transaction,
+    _backoff,
+    _Gate,
+)
 
 if TYPE_CHECKING:
     from .._core import BTreeEngine as Core
+    from ._functions import Rules
 
 __all__ = ["CloudSyncWarning", "Cluster", "open_cluster"]
 
@@ -283,6 +291,8 @@ class Cluster:
         self._texts: Known = {}
         #: What the setup file says, if the cluster was opened with one.
         self._setup: Setup | None = None
+        #: What ``@db.<collection>.rule`` checks, by database and collection.
+        self._rules: dict[str, dict[str, Rules]] = {}
         self._health = Health(
             self._core,
             getattr(engine, "path", None),
@@ -377,21 +387,34 @@ class Cluster:
 
         On ``WriteConflict`` the whole function runs again, in a new
         transaction, at most ``max_retries`` more times (with a jittered
-        backoff); then the conflict is raised. Any other exception rolls back
-        and propagates at once.
+        backoff); then the conflict is raised. While its last attempts run, no
+        other write is committed (for 5 seconds at most), so that they succeed.
+        Any other exception rolls back and propagates at once.
         """
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise ValidationError("max_retries must be a non-negative int")
-        attempt = 0
+        return self._transact(lambda txn: fn(txn, *args, **kwargs), max_retries + 1)
+
+    def _transact(self, work: Callable[[Transaction], T], attempts: int) -> T:
+        """``work(txn)`` in a transaction, and its commit. After a conflict, both
+        are done again, ``attempts`` times in all. The last ones run alone (see
+        ``_Gate``): of many at the same records, all get their turn."""
+        attempt = 1
         while True:
+            alone = None
+            if attempt > 1 and (attempt > OPTIMISTIC_ATTEMPTS or attempt == attempts):
+                alone = self._gate.enter_exclusive(FUNCTION_ALONE)
             try:
                 with self.transaction() as txn:
-                    return fn(txn, *args, **kwargs)
+                    return work(txn)
             except WriteConflict:
-                if attempt >= max_retries:
+                if attempt == attempts:
                     raise
-            attempt += 1
+            finally:
+                if alone is not None:
+                    self._gate.exit_exclusive(alone)
             _backoff(attempt)
+            attempt += 1
 
     def stats(self) -> dict[str, Any]:
         """How much there is: ``databases``, ``collections`` and ``records``. Also

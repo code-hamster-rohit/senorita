@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, ParamSpec, Self, TypeVar
 
 from .._codec import check_field_name
 from .._names import validate_collection_name, validate_database_name
@@ -20,6 +20,7 @@ from ..errors import (
 from ..storage import Snapshot, WriteBatch
 from . import _catalog
 from . import migrations as _migrations
+from ._functions import Rules, context_of, in_transaction, running
 from .collection import Collection
 from .migrations import AppliedMigration, Migration
 
@@ -28,6 +29,9 @@ if TYPE_CHECKING:
     from .transaction import Context
 
 __all__ = ["Database"]
+
+P = ParamSpec("P")
+R = TypeVar("R")
 
 
 class Database:
@@ -47,7 +51,17 @@ class Database:
     def __init__(self, cluster: Cluster, name: str, context: Context | None = None) -> None:
         self._cluster = cluster
         self._name = name
-        self._ctx: Context = context if context is not None else cluster._auto
+        #: The cluster's, or the transaction that this handle comes from.
+        self._own: Context = context if context is not None else cluster._auto
+
+    @property
+    def _ctx(self) -> Context:
+        """Where an operation reads and writes: in the function that it is called
+        in, if that is a transaction."""
+        return self._own if running.get() is None else context_of(self._cluster, self._own)
+
+    def _all_rules(self) -> dict[str, Rules]:
+        return self._cluster._rules.setdefault(self._name, {})
 
     @property
     def name(self) -> str:
@@ -187,7 +201,7 @@ class Database:
             _catalog.put_db(batch, new_name, meta)
 
         self._ctx._write(op)
-        return Database(self._cluster, new_name, self._ctx)
+        return Database(self._cluster, new_name, self._own)
 
     def _rename_collection(self, old: str, new: str) -> Collection:
         validate_collection_name(new)
@@ -203,6 +217,33 @@ class Database:
 
         self._ctx._write(op)
         return Collection(self, new)
+
+    def transaction(self, function: Callable[P, R] = ..., /) -> Callable[P, R]:  # type: ignore[assignment]
+        """For the line above a function whose changes belong together: all of them
+        are stored, or none if there is an error::
+
+            @db.transaction
+            def transfer(sender, receiver, amount):
+                db.accounts.where(name=sender).update(t"balance -= {amount}")
+                db.accounts.where(name=receiver).update(t"balance += {amount}")
+
+
+            transfer("Asha", "Ravi", 200)
+
+        In the function, everything that is done with ``db`` belongs to the
+        transaction, also in the functions that it calls. It reads the database as
+        it was at the beginning, with its own changes. A thread that it starts does
+        not take part.
+
+        If somebody else has changed the same records in the meantime, the function
+        runs again. So it should do nothing outside of the database that must not
+        happen twice, such as sending a mail: do that after it. For a change that
+        begins with a record, ``@db.<collection>.update`` is simpler (see
+        :meth:`Collection.update`).
+
+        (``cluster.transaction()`` is for a ``with`` block.)
+        """
+        return in_transaction(self, function)
 
     def migrate(self, migrations: Sequence[Migration]) -> list[AppliedMigration]:
         """Apply the ``migrations`` that this database has not had yet, by version,
@@ -234,7 +275,7 @@ class Database:
             isinstance(other, Database)
             and other._cluster is self._cluster
             and other._name == self._name
-            and other._ctx is self._ctx
+            and other._own is self._own
         )
 
     def __hash__(self) -> int:

@@ -13,7 +13,16 @@ from dataclasses import replace
 from decimal import Decimal
 from functools import cached_property, partial
 from time import monotonic
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Concatenate,
+    NamedTuple,
+    NoReturn,
+    ParamSpec,
+    TypeVar,
+    overload,
+)
 
 from .._codec import decode_record, encode_record
 from .._config import parse_duration
@@ -50,6 +59,7 @@ from ..errors import (
 )
 from ..storage import CHUNK_BYTES, Snapshot, TreeId, WriteBatch
 from . import _catalog, _indexes, _ndjson, _planner, _plans, _ttl
+from ._functions import changing, obey, rules_of, with_rule
 from ._metrics import Timer
 from ._ndjson import ImportResult
 from ._texts import TextNotes
@@ -70,6 +80,9 @@ Update = Mapping[str, Any] | Template | Steps
 Projection = Mapping[str, Any] | Sequence[str] | None
 Timeout = float | str | None
 T = TypeVar("T")
+P = ParamSpec("P")
+R = TypeVar("R")
+Rule = TypeVar("Rule", bound=Callable[..., Any])
 _ID_TYPES = (str, int, float, Decimal, bytes, uuid.UUID, _dt.date)
 
 #: What an update makes of a record: ``change(record, is_insert)``.
@@ -244,11 +257,61 @@ class Collection(Records):
             if is_key:
                 return None if doc is None else Record(doc)
 
-    def update(self, /, *changes: Any, **values: Any) -> NoReturn:
-        """Refused, so that a forgotten ``where()`` cannot change everything: use
-        :meth:`Selection.update` as ``where(...).update(price=30)``, or
-        ``all().update(price=30)`` for every record."""
+    @overload
+    def update(
+        self, function: Callable[Concatenate[Any, P], R], /
+    ) -> Callable[Concatenate[Any, P], Any]: ...
+    @overload
+    def update(self, /, *changes: Any, **values: Any) -> NoReturn: ...
+    def update(self, /, *changes: Any, **values: Any) -> Any:
+        """For the line above a function that changes records::
+
+            @db.products.update
+            def sell(product, pieces):
+                product.stock -= pieces
+                db.orders.add(product=product.name, pieces=pieces)
+
+
+            sell("Desk lamp", 2)
+
+        The function gets a record, which it can change, and then its own arguments.
+        It is called with the key of the record, or with the record itself, and
+        gives back what the function returns. Called with a condition, as in
+        ``discount(t"'office' in tags", 10)``, or with a selection, it goes through
+        all records that match, and gives back how many they were.
+
+        All of its changes are stored together, also those in other collections, or
+        none if there is an error: it is a transaction (see
+        :meth:`Database.transaction`), and runs again if somebody else has changed
+        the same records in the meantime.
+
+        To give records new values, a function is not needed:
+        ``where(...).update(price=30)`` does it (see :meth:`Selection.update`).
+        ``db.products.update(price=30)`` is refused, so that a forgotten ``where()``
+        cannot change everything. ``all().update(price=30)`` is for every record.
+        """
+        if len(changes) == 1 and not values and callable(changes[0]):
+            return changing(self, changes[0])
         raise every_record(self, "change", "update(...)")
+
+    def rule(self, function: Rule = ..., /) -> Rule:  # type: ignore[assignment]
+        """For the line above a function that says whether a record may be stored::
+
+            @db.products.rule
+            def stock_must_not_be_negative(product):
+                return product.stock >= 0
+
+        From then on, this program asks it about every record before it is stored
+        here, whichever method stores it. If the answer is ``False``, or another value
+        that counts as false, nothing is stored, and the error is made of the
+        function's name: ``products: stock must not be negative``. A rule may also
+        raise an error of its own. One that returns nothing (``None``) accepts the
+        record.
+
+        It gets the record as it would be, and can read others, but not change any.
+        Records that are stored already are only checked when they change.
+        """
+        return with_rule(self, function)
 
     def delete(self, /, *what: Any, **values: Any) -> NoReturn:
         """Refused, so that a forgotten ``where()`` cannot delete everything: use
@@ -295,6 +358,9 @@ class Collection(Records):
             else:
                 tree = layout.tree
             writer, finished_meta = self._index_writer(view, batch, layout)
+            rules = rules_of(self)
+            if rules:
+                obey(self, rules, [p.raw for p in prepared])
             for p in prepared:
                 expired = self._check_unique(view, tree, p, writer)
                 batch.put(tree, p.key, p.raw)
@@ -1279,6 +1345,13 @@ class Collection(Records):
 
         return run
 
+    def _with_key(
+        self, key: Any, name: str
+    ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
+        """The query of a write to the record with this ``key``, the field ``name``."""
+        _check_id(key, name)
+        return self._by_key({name: key}, name, key, 1)
+
     def _by_key(
         self, filter: dict[str, Any], name: str, value: Any, limit: int | None
     ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
@@ -1418,6 +1491,7 @@ class Collection(Records):
             if layout is not None and layout.key != key:  # the collection was made again
                 key, change = layout.key, make(layout.key)
             writer, finished_meta = self._index_writer(view, batch, layout)
+            rules = rules_of(self)
             matched = modified = 0
             before = after = None
             upserted_id = None
@@ -1431,6 +1505,8 @@ class Collection(Records):
                 new_doc = change(doc, False)
                 new_raw = self._encode(new_doc)
                 if new_raw != raw:
+                    if rules:
+                        obey(self, rules, (new_raw,))
                     batch.put(tree, pk, new_raw)  # type: ignore[arg-type]
                     writer.change(pk, old, new_doc)
                     modified += 1
@@ -1443,6 +1519,8 @@ class Collection(Records):
                         key, change = _catalog.DEFAULT_KEY, make(_catalog.DEFAULT_KEY)
                 p = self._prepare(change(_upsert_seed(filter), True), key)
                 assert tree is not None
+                if rules:
+                    obey(self, rules, (p.raw,))
                 expired = self._check_unique(view, tree, p, writer)
                 batch.put(tree, p.key, p.raw)
                 writer.change(p.key, expired, p.doc)

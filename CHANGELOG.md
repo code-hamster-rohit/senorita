@@ -30,6 +30,8 @@ The first stable release: an embedded document database for Python on Windows, w
 - `Transaction.read()`, `write()`, `now()` and `in_transaction` are private: they were how a transaction's collections reach it.
 - A collection's tree, and each index's tree, is created with the collection or the index, so the first writes of concurrent transactions into a new collection conflict only when they write the same key.
 - A cluster now records the layout version of its trees in its catalog, and a cluster that a newer release laid out is refused before anything is written. Clusters of development builds without that record open as before.
+- `run_transaction()` lets a transaction run alone after four conflicts, or if it is the last attempt. Of many transactions on the same record, all succeed.
+- Leaving a `with cluster.transaction()` block after `rollback()` or `commit()` in it is no error.
 - `Cursor.last_size` is private.
 - A backup manifest of another format raises `IncompatibleFormatError`, not `ConfigurationError`.
 
@@ -39,6 +41,7 @@ The first stable release: an embedded document database for Python on Windows, w
 - **A setup file for the program:** `senorita.toml` says where the database is, the key of each collection, its indexes, and when its records expire. What is missing is created when the database opens, and a word that is not known there is an error that names the right one ([docs/api.md](docs/api.md#the-setup-file)). The mistyped name of a collection is an error, too, if the file has one like it.
 - `Database.close()`, and databases in `with` blocks.
 - **Short words for everyday work:** `db.products.add(name="Desk lamp", price=35)`, `get("Desk lamp")`, `where(t"price < 200").sort("-price").limit(10)`, `update(price=30)` and `delete()`; `count()`, `sum()`, `average()`, `min()`, `max()`, `distinct()` and `group()`, and `show()` for a table. What they give are `Record`s: dicts whose fields are attributes, too, as in `lamp.price`. Collections are attributes of their database: `db.products`. All of it is there for asyncio as well ([docs/api.md](docs/api.md#collection)).
+- **Functions that change records:** below `@db.products.update`, a function gets a record that it can change, and is called with a key or a condition: `sell("Desk lamp", 2)`. Below `@db.transaction`, everything that a function does belongs together. Both run again after a conflict, and undo all of their changes if there is an error. `@db.products.rule` is for a function that says whether a record may be stored ([docs/api.md](docs/api.md#collectionupdate)).
 - **Conditions and changes as Python, in t-strings:** `find(t"price < {limit} and 'office' in tags")` and `update_many(t"stock == 0", t"price *= 0.9")`. Every method that takes a filter or an update takes them, too. What stands in braces arrives as a value and is only compared, so nothing from outside can become a part of a condition ([docs/queries.md](docs/queries.md#a-filter-as-python)).
 - The filter operators `$contains`, `$length` and `$truthy`: `in`, `len()` and truth as in Python.
 - **A collection can have a key of its own:** `create_collection("products", key="name")`. Records are then found and kept by their name, as they are by `_id` otherwise. With `key="id"`, a record without one gets a short text such as `CotS5hxPSXeng4EH`, which `senorita.new_id()` makes, too.

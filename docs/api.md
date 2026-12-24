@@ -207,8 +207,9 @@ Run `fn(txn, *args, **kwargs)` in a transaction and commit it.
 
 On `WriteConflict` the whole function runs again, in a new
 transaction, at most `max_retries` more times (with a jittered
-backoff); then the conflict is raised. Any other exception rolls back
-and propagates at once.
+backoff); then the conflict is raised. While its last attempts run, no
+other write is committed (for 5 seconds at most), so that they succeed.
+Any other exception rolls back and propagates at once.
 
 #### Cluster.stats
 
@@ -470,6 +471,37 @@ rename(new_name: str) -> Database
 
 Rename this database. Returns a handle with the new name.
 
+#### Database.transaction
+
+```python
+transaction(function: Callable = ..., /) -> Callable
+```
+
+For the line above a function whose changes belong together: all of them
+are stored, or none if there is an error:
+
+```python
+@db.transaction
+def transfer(sender, receiver, amount):
+    db.accounts.where(name=sender).update(t"balance -= {amount}")
+    db.accounts.where(name=receiver).update(t"balance += {amount}")
+
+transfer("Asha", "Ravi", 200)
+```
+
+In the function, everything that is done with `db` belongs to the
+transaction, also in the functions that it calls. It reads the database as
+it was at the beginning, with its own changes. A thread that it starts does
+not take part.
+
+If somebody else has changed the same records in the meantime, the function
+runs again. So it should do nothing outside of the database that must not
+happen twice, such as sending a mail: do that after it. For a change that
+begins with a record, `@db.<collection>.update` is simpler (see
+[`Collection.update()`](#collectionupdate)).
+
+(`cluster.transaction()` is for a `with` block.)
+
 #### Database.migrate
 
 ```python
@@ -705,12 +737,59 @@ is in the group `None`.
 #### Collection.update
 
 ```python
-update(*changes: Any, **values: Any) -> NoReturn
+update(function: Callable, /) -> Callable
 ```
 
-Refused, so that a forgotten `where()` cannot change everything: use
-[`Selection.update()`](#selectionupdate) as `where(...).update(price=30)`, or
-`all().update(price=30)` for every record.
+For the line above a function that changes records:
+
+```python
+@db.products.update
+def sell(product, pieces):
+    product.stock -= pieces
+    db.orders.add(product=product.name, pieces=pieces)
+
+sell("Desk lamp", 2)
+```
+
+The function gets a record, which it can change, and then its own arguments.
+It is called with the key of the record, or with the record itself, and
+gives back what the function returns. Called with a condition, as in
+`discount(t"'office' in tags", 10)`, or with a selection, it goes through
+all records that match, and gives back how many they were.
+
+All of its changes are stored together, also those in other collections, or
+none if there is an error: it is a transaction (see
+[`Database.transaction()`](#databasetransaction)), and runs again if somebody else has changed
+the same records in the meantime.
+
+To give records new values, a function is not needed:
+`where(...).update(price=30)` does it (see [`Selection.update()`](#selectionupdate)).
+`db.products.update(price=30)` is refused, so that a forgotten `where()`
+cannot change everything. `all().update(price=30)` is for every record.
+
+#### Collection.rule
+
+```python
+rule(function: Callable = ..., /) -> Callable
+```
+
+For the line above a function that says whether a record may be stored:
+
+```python
+@db.products.rule
+def stock_must_not_be_negative(product):
+    return product.stock >= 0
+```
+
+From then on, this program asks it about every record before it is stored
+here, whichever method stores it. If the answer is `False`, or another value
+that counts as false, nothing is stored, and the error is made of the
+function's name: `products: stock must not be negative`. A rule may also
+raise an error of its own. One that returns nothing (`None`) accepts the
+record.
+
+It gets the record as it would be, and can read others, but not change any.
+Records that are stored already are only checked when they change.
 
 #### Collection.delete
 
@@ -1555,8 +1634,9 @@ transaction's own writes. Writes are buffered privately and applied
 atomically at commit. If another transaction committed a write to the
 same records first, commit raises `WriteConflict` and applies nothing.
 
-Use it as a context manager: leaving the block commits, and an exception
-rolls back. `cluster.run_transaction()` also retries conflicts. A
+Use it as a context manager: leaving the block commits, unless you have called
+`rollback()` in it, and an exception rolls back.
+`cluster.run_transaction()` also retries conflicts. A
 transaction belongs to one thread (or task): using it from two at once
 raises `InvalidOperation`.
 

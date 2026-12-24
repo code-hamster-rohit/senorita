@@ -86,6 +86,24 @@ def test_rollback_and_finished_transactions(accounts: senorita.Collection) -> No
         done.commit()
 
 
+def test_a_block_whose_transaction_ends_in_it(accounts: senorita.Collection) -> None:
+    cluster = accounts.database.cluster
+    with cluster.transaction() as txn:
+        txn["bank"]["accounts"].delete_many({})
+        txn.rollback()
+    assert not txn.active
+    assert accounts.count() == 3
+    with cluster.transaction() as txn:
+        txn["bank"]["accounts"].delete_one({"_id": "alice"})
+        txn.commit()
+        assert accounts.count() == 2
+    with cluster.transaction() as txn:
+        txn.rollback()
+        with pytest.raises(InvalidOperation, match="over"):
+            txn["bank"]["accounts"].delete_many({})
+    assert accounts.count() == 2
+
+
 # --- reads inside a transaction --------------------------------------------------------
 
 
