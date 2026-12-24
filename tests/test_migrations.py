@@ -215,5 +215,5 @@ def test_async_functions_need_the_async_api(cluster: senorita.Cluster) -> None:
     with pytest.raises(ValidationError, match="must be an async def"):
         cluster["shop"].migrate([hidden])
     assert cluster["shop"].migrations() == []
-    with senorita.open() as plain, pytest.raises(ValidationError, match="open_async"):
+    with senorita.open_cluster() as plain, pytest.raises(ValidationError, match="open_async"):
         plain["shop"].migrate([Migration(1, "x", async_user)])

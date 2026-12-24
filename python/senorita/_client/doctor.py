@@ -18,7 +18,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..errors import shown
 from . import _catalog
+from ._setup import leftovers
 from .backup import archive_reaches
 
 if TYPE_CHECKING:
@@ -64,6 +66,7 @@ def _look(cluster: Cluster) -> Iterator[Finding]:
     yield from _clock(stats["last_commit_time"] / 1e6)
     yield from _encryption(cluster)
     yield from _backups(cluster, stats["history"])
+    yield from _setup_file(cluster)
     free, pages = stats["free_pages"], stats["page_count"]
     if free > pages // 2 and free * stats["page_size"] > 100 * _MIB:
         size = free * stats["page_size"] // _MIB
@@ -246,6 +249,20 @@ def _encryption(cluster: Cluster) -> Iterator[Finding]:
         )
     else:
         yield Finding("ok", "encryption", f"on, with {status['cipher']}")
+
+
+def _setup_file(cluster: Cluster) -> Iterator[Finding]:
+    if cluster._setup is None:
+        return
+    for collection, spec in leftovers(cluster._setup, cluster):
+        name = collection.name
+        yield Finding(
+            "advice",
+            "indexes",
+            f"the setup file no longer names the index {shown(spec.name)} of {name}, which stays. "
+            "If no query needs it, it only makes changes slower: "
+            f"db[{shown(name)}].drop_index({shown(spec.name)})",
+        )
 
 
 def _backups(cluster: Cluster, history: str) -> Iterator[Finding]:

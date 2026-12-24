@@ -64,10 +64,12 @@ Signatures use these short names:
 #: (title, introduction, names). Every public name is in exactly one of them.
 TOPICS: list[tuple[str, str, list[str]]] = [
     (
-        "Opening a cluster",
-        "A cluster is a folder that holds any number of databases, and one process at a time has "
-        "it open. Its handles can be shared by all threads of that process.",
-        ["open", "Cluster"],
+        "Opening a database",
+        "`from senorita import db` is all that a program needs. A database is in a folder, and "
+        "one process at a time has it open. All threads of that process can share it. The folder "
+        "is a cluster: it can hold several databases, and backups, checks and transactions are "
+        "about all of them together.",
+        ["db", "open", "open_cluster", "Cluster"],
     ),
     (
         "Databases and collections",
@@ -155,14 +157,61 @@ under way at once, and others wait their turn. A cluster belongs to the event lo
 was opened.
 """
 
+SETUP = """\
+The file `senorita.toml` says where the database of a program is, what its collections need,
+and any of the settings below:
+
+```toml
+[database]
+folder = "data"
+
+[collections.products]
+key = "name"
+index = ["price", "tags"]
+
+[collections.sessions]
+expire = { last_seen = "30m" }
+```
+
+`senorita.db` looks for it where the environment variable `SENORITA_CONFIG` says, then in the
+working directory, then next to the program. `senorita.open(folder)` takes the one in the folder.
+A word that does not belong in these two sections is an error.
+
+| In `[database]` | Meaning |
+|---|---|
+| `folder = "data"` | Where the records are kept. A relative path starts at the folder of \
+the file, and `":memory:"` keeps them in memory, for tests. Without this line, it is `data` |
+| `name = "main"` | The name of the database in the folder. Without this line, it is `main` |
+| `create = false` | A missing folder is an error. Otherwise it is created |
+
+The environment variables `SENORITA_DATABASE__FOLDER`, `SENORITA_DATABASE__NAME` and
+`SENORITA_DATABASE__CREATE` go before the file.
+
+| In `[collections.<name>]` | Meaning |
+|---|---|
+| `key = "name"` | The field that identifies a record, so that `get("Desk lamp")` goes \
+straight to it. It cannot change later. Without this line, a new collection gives each record \
+an `id` |
+| `index = ["price", "tags"]` | Searching and sorting by these fields is fast. A list in the \
+list, as in `[["city", "-age"]]`, is one index on several fields; `-` is for the highest first |
+| `unique = ["email"]` | No two records can have the same value there. Searching by it is fast \
+as well |
+| `expire = { last_seen = "30m" }` | A record is deleted this long after the date and time in \
+the field |
+
+What is missing is created when the database opens. An index that the file no longer names stays,
+because building one again can take long, and `doctor()` mentions it. But records no longer
+expire by it, and while it keeps a field unique, a warning says so.
+"""
+
 SETTINGS = """\
 A setting comes from the first of these that has it:
 
-1. an argument of `senorita.open()`: `senorita.open(path, cache_size="1GiB")`, by the name in
-   the column "In Python";
+1. an argument of `senorita.open()` or `senorita.open_cluster()`:
+   `senorita.open("data", cache_size="1GiB")`, by the name in the column "In Python";
 2. an environment variable: `SENORITA_<SECTION>__<KEY>`, with two underscores between them,
    such as `SENORITA_STORAGE__CACHE_SIZE=1GiB`;
-3. the file `senorita.toml`, in the cluster's folder or wherever `config=` says;
+3. the [setup file](#the-setup-file) `senorita.toml`;
 4. its default.
 
 Sizes are numbers of bytes, or text such as `"512KB"` or `"16MiB"`. Durations are numbers of
@@ -216,7 +265,7 @@ PYMONGO_INTRO = (
 PYMONGO = [
     (
         "`MongoClient(uri)`, `AsyncMongoClient(uri)`",
-        "`senorita.open(path)`, `senorita.open_async(path)`",
+        "`senorita.open_cluster(path)`, `senorita.open_async(path)`",
     ),
     (
         '`client["shop"]["products"]`, `insert_one`, `insert_many`, `find`, `find_one`, '
@@ -538,6 +587,11 @@ def name_text(name: str) -> Iterator[str]:
 
 
 VALUES = {
+    "db": "The :class:`Database` that the program's [setup file](#the-setup-file) describes: "
+    "``from senorita import db``. Without a file, it is in the folder ``data`` next to the "
+    "program. It opens at its first use, so importing it does nothing yet, and it is closed when "
+    "the program ends. All modules and threads of the program can share it. After "
+    "``db.close()``, the next use opens it again, as the setup file is then.",
     "F": "``F.price`` stands for the field ``price`` in a filter: ``find(F.price < 1000)``. "
     '``F["size.width"]`` is a path as text. Each is a :class:`Field`.',
     "ASC": "``1``: in ascending order, in a sort or an index.",
@@ -614,6 +668,8 @@ def shown_default(field: str, value: Any) -> str:
 def settings_text() -> Iterator[str]:
     config = senorita.Config()
     comments = field_comments(senorita.Config)
+    yield "## The setup file\n"
+    yield SETUP
     yield "## Settings\n"
     yield SETTINGS
     done = set()

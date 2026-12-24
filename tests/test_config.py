@@ -144,14 +144,14 @@ def test_depth_bounds(depth: int) -> None:
 
 
 def test_engine_and_path_must_agree(tmp_path: Path) -> None:
-    with pytest.raises(ConfigurationError, match="needs a directory"):
-        senorita.open(engine="btree")
+    with pytest.raises(ConfigurationError, match="needs a folder"):
+        senorita.open_cluster(engine="btree")
     with pytest.raises(ConfigurationError, match="nothing on disk"):
-        senorita.open(tmp_path / "c", create=True, engine="memory")
+        senorita.open_cluster(tmp_path / "c", create=True, engine="memory")
 
 
 def test_open_memory_with_overrides() -> None:
-    with senorita.open(":memory:", config=Config(), max_nesting_depth=5) as cluster:
+    with senorita.open_cluster(":memory:", config=Config(), max_nesting_depth=5) as cluster:
         assert cluster.config.max_nesting_depth == 5
 
 

@@ -577,7 +577,7 @@ def test_transactions_and_new_collections(cluster: senorita.Cluster) -> None:
 def test_threads_and_a_collection_that_changes_its_key(tmp_path: Path) -> None:
     """While one thread makes the collection again and again with other keys,
     the others get what fits to one of them, or an error that says so."""
-    with senorita.open(tmp_path / "c", create=True, config=DISK_CONFIG) as cluster:
+    with senorita.open_cluster(tmp_path / "c", create=True, config=DISK_CONFIG) as cluster:
         shop = cluster["shop"]
         stop = threading.Event()
         wrong: list[Any] = []

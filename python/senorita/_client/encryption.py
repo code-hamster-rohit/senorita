@@ -3,7 +3,7 @@
 
 ::
 
-    cluster = senorita.open(
+    cluster = senorita.open_cluster(
         "./data", create=True, encryption=senorita.Encryption("keyring")
     )
     print(cluster.encryption.create_recovery_key())  # once: write it down
@@ -297,7 +297,7 @@ class ClusterEncryption:
     def _no_recovery(encryption: Encryption | None) -> None:
         if encryption is not None and encryption.recovery_key is not None:
             raise ConfigurationError(
-                "recovery_key only opens a cluster: senorita.open(..., encryption=...)"
+                "recovery_key only opens a cluster: senorita.open_cluster(..., encryption=...)"
             )
 
     def __repr__(self) -> str:

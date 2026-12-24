@@ -16,10 +16,11 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self, TypeVar
 
 from .. import _logs as logs
-from .._config import Config
+from .._config import PACKAGE, Config
 from .._names import validate_database_name
 from ..errors import (
     AlreadyExistsError,
+    ClusterLockedError,
     ConfigurationError,
     CorruptionError,
     InvalidOperation,
@@ -36,6 +37,7 @@ from ._health import Health
 from ._maintenance import Lease, LeaseKind, Maintenance, archive
 from ._metrics import Metrics, prometheus
 from ._plans import Plans
+from ._setup import CONFIG_FILE, MEMORY_PATH, Setup
 from ._texts import Known
 from .backup import BackupInfo
 from .compaction import Compacting, CompactReport
@@ -57,10 +59,8 @@ if TYPE_CHECKING:
 
 __all__ = ["CloudSyncWarning", "Cluster", "open_cluster"]
 
-MEMORY_PATH = ":memory:"
 DATA_FILE = "data.sdb"
 NEW_DATA_FILE = "data.sdb.new"  # until the cluster is complete
-CONFIG_FILE = "senorita.toml"
 T = TypeVar("T")
 
 
@@ -104,6 +104,24 @@ def _may_become_a_cluster(directory: Path) -> bool:
     return all(name in known or name.partition(".")[0] in ("LOCK", "KEYS") for name in names)
 
 
+def _locked(directory: Path) -> str:
+    """Why ``directory`` cannot be opened now, and what helps."""
+    try:
+        owner = (directory / "LOCK.owner").read_text("utf-8").strip()
+    except OSError, ValueError:
+        owner = ""
+    if owner.startswith(f"pid {os.getpid()} "):
+        return (
+            f"this program has {directory} open already. Open it once and share it: all modules "
+            "and threads can use the same database, as they do with: from senorita import db"
+        )
+    return (
+        f"another program has {directory} open{f' ({owner})' if owner else ''}, and only one at a "
+        "time can. (A server with several worker processes is several programs, and so is one "
+        "that reloads itself.)"
+    )
+
+
 def open_cluster(
     path: str | os.PathLike[str] | None = None,
     *,
@@ -112,16 +130,18 @@ def open_cluster(
     encryption: Encryption | str | None = None,
     **overrides: Any,
 ) -> Cluster:
-    """Open a cluster.
+    """Open a cluster: a folder with any number of databases, where
+    ``senorita.open()`` gives just one.
 
-    * ``senorita.open()`` or ``senorita.open(":memory:")``: in memory, nothing
-      is saved.
-    * ``senorita.open("./data")``: the durable ``btree`` engine. With
+    * ``senorita.open_cluster()`` or ``senorita.open_cluster(":memory:")``: in
+      memory, nothing is saved.
+    * ``senorita.open_cluster("./data")``: the durable ``btree`` engine. With
       ``create=True`` a missing cluster is created; an existing one is opened.
 
     Configuration: ``config`` if given, otherwise ``<path>/senorita.toml`` (if
     present), environment variables (``SENORITA_<SECTION>__<KEY>``) and
-    defaults; keyword overrides win.
+    defaults; keyword overrides win. (What a setup file says about collections
+    is for ``senorita.open()`` and ``senorita.db``.)
 
     ``encryption`` is an :class:`~senorita.Encryption`, which opens an encrypted
     cluster and encrypts a new one, or a value of the setting of that name:
@@ -143,7 +163,7 @@ def open_cluster(
 
     if in_memory:
         if cfg.engine == "btree":
-            raise ConfigurationError("the btree engine needs a directory: senorita.open('./data')")
+            raise ConfigurationError("the btree engine needs a folder, such as './data'")
         if given is not None:
             raise ConfigurationError("a cluster in memory has no files to encrypt")
         return Cluster(MemoryEngine(), cfg)
@@ -179,18 +199,20 @@ def open_cluster(
             "database can corrupt it; keep clusters in a local folder and use backups to "
             "copy them to synced folders.",
             CloudSyncWarning,
-            stacklevel=2,
+            skip_file_prefixes=PACKAGE,
         )
     from ..storage.btree import BTreeEngine
 
     if new:
         if key is None and cfg.encryption == "auto":
             warnings.warn(
-                f"the new cluster at {directory} is not encrypted: whoever gets its files can "
-                "read them. Pass encryption=senorita.Encryption('keyring') to encrypt it, or "
-                "encryption='none' if that is fine",
+                f"the new folder {directory} is not encrypted: whoever gets its files can read "
+                'them. If that is fine, write encryption = "none" under [security] in '
+                'senorita.toml, or pass encryption="none". To have it encrypted for this Windows '
+                'account, delete the new folder, and write key_provider = "keyring" there, or '
+                'pass encryption=senorita.Encryption("keyring")',
                 UnencryptedClusterWarning,
-                stacklevel=2,
+                skip_file_prefixes=PACKAGE,
             )
         if not directory.exists():
             directory.parent.mkdir(parents=True, exist_ok=True)
@@ -200,6 +222,8 @@ def open_cluster(
     try:
         engine = BTreeEngine(directory, create=create, config=cfg, encryption=key)
         cluster = Cluster(engine, cfg, key)
+    except ClusterLockedError:
+        raise ClusterLockedError(_locked(directory)) from None
     except CorruptionError as exc:
         exc.add_note(
             "Restore a backup with senorita.restore(), or bring what can still be read into a "
@@ -225,7 +249,7 @@ def open_cluster(
                     "cluster.encryption.create_recovery_key() once, and keep the key it returns "
                     "somewhere else",
                     NoRecoveryKeyWarning,
-                    stacklevel=2,
+                    skip_file_prefixes=PACKAGE,
                 )
         except BaseException:  # the program turns warnings into errors
             cluster.close()
@@ -257,6 +281,8 @@ class Cluster:
         self._plans = Plans(config)
         #: The indexed fields for which it is noted that they held a text.
         self._texts: Known = {}
+        #: What the setup file says, if the cluster was opened with one.
+        self._setup: Setup | None = None
         self._health = Health(
             self._core,
             getattr(engine, "path", None),

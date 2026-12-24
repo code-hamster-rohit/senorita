@@ -37,6 +37,7 @@ from .encryption import (
     generate_key,
 )
 from .integrity import Problem, RepairReport, SalvageReport, salvage
+from .main import db, open_database
 from .migrations import AppliedMigration, Migration
 from .records import Record
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
@@ -82,10 +83,12 @@ __all__ = [
     "Transaction",
     "UnencryptedClusterWarning",
     "UpdateResult",
+    "db",
     "generate_key",
     "list_backups",
     "open_async",
     "open_cluster",
+    "open_database",
     "prune_backups",
     "restore",
     "salvage",

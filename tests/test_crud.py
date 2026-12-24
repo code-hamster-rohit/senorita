@@ -91,7 +91,7 @@ def test_record_must_be_dict(coll: senorita.Collection) -> None:
 
 
 def test_limits_come_from_config() -> None:
-    with senorita.open(config=senorita.Config(max_record_size=100)) as cluster:
+    with senorita.open_cluster(config=senorita.Config(max_record_size=100)) as cluster:
         coll = cluster["d"]["c"]
         coll.insert_one({"x": "a" * 10})
         with pytest.raises(senorita.ResourceLimitExceeded):

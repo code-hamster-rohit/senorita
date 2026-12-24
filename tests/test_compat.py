@@ -116,7 +116,7 @@ def encryption_of(
 
 
 def opened(path: Path, encryption: Encryption | None) -> senorita.Cluster:
-    return senorita.open(path, encryption=encryption if encryption is not None else "none")
+    return senorita.open_cluster(path, encryption=encryption if encryption is not None else "none")
 
 
 def assert_holds(cluster: senorita.Cluster, expected: Expected, fixture: str, state: str) -> None:
@@ -222,7 +222,7 @@ def test_a_backup_restores(
 @pytest.mark.parametrize(("release", "fixture"), cases(*FIXTURES))
 def test_an_export_imports(release: Path, fixture: str) -> None:
     _, expected = release_of(release)
-    with senorita.open() as cluster:
+    with senorita.open_cluster() as cluster:
         items = cluster["shop"]["items"]
         items.import_ndjson(release / "export" / f"{fixture}-items.ndjson")
         want = expected.records[fixture, "final", "shop.items"]
@@ -250,7 +250,7 @@ def set_layout_record(cluster: senorita.Cluster, record: dict[str, Any] | None) 
 
 
 def test_the_first_collection_says_how_the_cluster_is_laid_out() -> None:
-    with senorita.open() as cluster:
+    with senorita.open_cluster() as cluster:
         assert layout_record(cluster) is None
         cluster.create_database("empty")
         assert layout_record(cluster) is None, "only trees need it"
@@ -264,7 +264,7 @@ def test_a_cluster_laid_out_by_a_newer_build_is_refused_before_anything_is_writt
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "c"
-    with senorita.open(path, create=True, encryption="none") as cluster:
+    with senorita.open_cluster(path, create=True, encryption="none") as cluster:
         cluster["db"]["c"].insert_one({"_id": 1, "x": 1})
         cluster["db"]["c"].create_index("x")
 
@@ -281,11 +281,11 @@ def test_a_cluster_laid_out_by_a_newer_build_is_refused_before_anything_is_writt
         IncompatibleFormatError,
         match=r"newer Senorita \(layout version 2; this build reads up to 1\)",
     ):
-        senorita.open(path)
+        senorita.open_cluster(path)
     # A build that knows version 2 finds the index as it was: nothing was written.
     monkeypatch.setattr(_catalog, "LAYOUT_VERSION", 2)
     monkeypatch.setattr(senorita.Cluster, "_drop_unfinished_indexes", lambda self: None)
-    with senorita.open(path) as cluster:
+    with senorita.open_cluster(path) as cluster:
         with cluster._snapshot() as view:
             meta = _catalog.get_coll(view, "db", "c")
         assert meta is not None
@@ -294,10 +294,10 @@ def test_a_cluster_laid_out_by_a_newer_build_is_refused_before_anything_is_writt
 
 def test_a_cluster_without_the_record_is_of_the_first_version(tmp_path: Path) -> None:
     path = tmp_path / "c"
-    with senorita.open(path, create=True, encryption="none") as cluster:
+    with senorita.open_cluster(path, create=True, encryption="none") as cluster:
         cluster["db"]["c"].insert_one({"_id": 1})
         set_layout_record(cluster, None)
-    with senorita.open(path) as cluster:
+    with senorita.open_cluster(path) as cluster:
         assert layout_record(cluster) is None
         assert cluster["db"]["c"].find_one({"_id": 1}) == {"_id": 1}
         cluster["db"]["d"].insert_one({"_id": 2})
@@ -307,8 +307,8 @@ def test_a_cluster_without_the_record_is_of_the_first_version(tmp_path: Path) ->
 @pytest.mark.parametrize("version", ["1", 0, -1, None, True, 1.0])
 def test_a_damaged_layout_record_is_refused(tmp_path: Path, version: Any) -> None:
     path = tmp_path / "c"
-    with senorita.open(path, create=True, encryption="none") as cluster:
+    with senorita.open_cluster(path, create=True, encryption="none") as cluster:
         cluster["db"]["c"].insert_one({"_id": 1})
         set_layout_record(cluster, {"version": version})
     with pytest.raises(CorruptionError, match="format record is damaged"):
-        senorita.open(path)
+        senorita.open_cluster(path)

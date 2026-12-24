@@ -18,7 +18,7 @@ from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
 
 def open_disk(path: Path, *, create: bool = False, encrypted: bool = False) -> senorita.Cluster:
     config = ENCRYPTED_CONFIG if encrypted else DISK_CONFIG
-    return senorita.open(path, create=create, config=config)
+    return senorita.open_cluster(path, create=create, config=config)
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
@@ -56,12 +56,12 @@ def test_big_records_and_many_collections(tmp_path: Path) -> None:
 
 def test_create_and_open_rules(tmp_path: Path) -> None:
     with pytest.raises(senorita.ConfigurationError, match="create=True"):
-        senorita.open(tmp_path / "missing")
+        senorita.open_cluster(tmp_path / "missing")
     busy = tmp_path / "busy"
     busy.mkdir()
     (busy / "notes.txt").write_text("mine", encoding="utf-8")
     with pytest.raises(senorita.ConfigurationError, match="not an empty directory"):
-        senorita.open(busy, create=True)
+        senorita.open_cluster(busy, create=True)
     assert sorted(p.name for p in busy.iterdir()) == ["notes.txt"]  # untouched
 
     path = tmp_path / "c"
@@ -72,7 +72,8 @@ def test_create_and_open_rules(tmp_path: Path) -> None:
 
 def test_second_open_is_locked_out(tmp_path: Path) -> None:
     path = tmp_path / "c"
-    with open_disk(path, create=True), pytest.raises(senorita.ClusterLockedError, match="pid"):
+    again = pytest.raises(senorita.ClusterLockedError, match=r"this program has .* open already")
+    with open_disk(path, create=True), again:
         open_disk(path)
     open_disk(path).close()  # released on close
 
@@ -83,7 +84,7 @@ def test_config_file_in_the_cluster_directory(tmp_path: Path) -> None:
     (path / "senorita.toml").write_text(
         '[storage]\npage_size = "8KiB"\n[limits]\nmax_nesting_depth = 7\n', encoding="utf-8"
     )
-    with senorita.open(path, create=True, encryption="none") as cluster:
+    with senorita.open_cluster(path, create=True, encryption="none") as cluster:
         assert cluster.config.max_nesting_depth == 7
         assert cluster._engine.stats()["page_size"] == 8192  # type: ignore[attr-defined]
 
@@ -106,7 +107,7 @@ def test_closed_cluster(tmp_path: Path) -> None:
 
 def test_transaction_too_large_for_the_cache(tmp_path: Path) -> None:
     config = DISK_CONFIG.with_overrides(cache_size="256KiB")  # 64 pages
-    with senorita.open(tmp_path / "c", create=True, config=config) as cluster:
+    with senorita.open_cluster(tmp_path / "c", create=True, config=config) as cluster:
         coll = cluster["a"]["b"]
         with pytest.raises(senorita.ResourceLimitExceeded, match="cache"):
             coll.insert_many([{"blob": b"x" * 3000} for _ in range(500)])
@@ -299,7 +300,7 @@ def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes
 def test_relaxed_durability(tmp_path: Path) -> None:
     path = tmp_path / "c"
     config = DISK_CONFIG.with_overrides(durability="relaxed", sync_interval="20ms")
-    with senorita.open(path, create=True, config=config) as cluster:
+    with senorita.open_cluster(path, create=True, config=config) as cluster:
         coll = cluster["db"]["c"]
         before = cluster._engine.stats()  # type: ignore[attr-defined]
         for i in range(50):

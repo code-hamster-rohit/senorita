@@ -51,7 +51,7 @@ ENCRYPTION = senorita.Encryption("env")
 
 
 def open_at(folder: Path) -> senorita.Cluster:
-    return senorita.open(
+    return senorita.open_cluster(
         folder / "cluster",
         create=True,
         encryption=ENCRYPTION,
@@ -332,7 +332,7 @@ class Soak:
                 archive=None if moment is None else archive,
                 until=moment,
             )
-            with senorita.open(target, encryption=ENCRYPTION, page_size=4096) as cluster:
+            with senorita.open_cluster(target, encryption=ENCRYPTION, page_size=4096) as cluster:
                 self.accounts(cluster["soak"])
             shutil.rmtree(target)
             self.done["restores"] += 1

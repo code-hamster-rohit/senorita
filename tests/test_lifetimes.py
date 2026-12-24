@@ -28,8 +28,10 @@ def wait_for(condition: Callable[[], bool], timeout: float = 5.0) -> None:
 
 def open_with(engine: str, tmp_path: Path, **limits: str) -> senorita.Cluster:
     if engine == "memory":
-        return senorita.open(**limits)
-    return senorita.open(tmp_path / "c", create=True, config=DISK_CONFIG.with_overrides(**limits))
+        return senorita.open_cluster(**limits)
+    return senorita.open_cluster(
+        tmp_path / "c", create=True, config=DISK_CONFIG.with_overrides(**limits)
+    )
 
 
 @pytest.fixture(params=["memory", "btree"])
@@ -205,7 +207,7 @@ def test_stats_report_the_oldest_snapshot(cluster: senorita.Cluster) -> None:
 
 
 def test_vacuum_runs_in_the_background(tmp_path: Path) -> None:
-    with senorita.open(tmp_path / "c", create=True, config=DISK_CONFIG) as cluster:
+    with senorita.open_cluster(tmp_path / "c", create=True, config=DISK_CONFIG) as cluster:
         coll = cluster["db"]["c"]
         coll.insert_one({"_id": 1, "n": 0})
         for _ in range(50):
@@ -225,13 +227,13 @@ def test_vacuum_runs_in_the_background(tmp_path: Path) -> None:
 
 
 def test_closing_stops_the_maintenance_thread(tmp_path: Path) -> None:
-    cluster = senorita.open(tmp_path / "c", create=True, config=DISK_CONFIG)
+    cluster = senorita.open_cluster(tmp_path / "c", create=True, config=DISK_CONFIG)
     thread = cluster._maintenance
     assert thread.is_alive()
     cluster.close()
     assert not thread.is_alive()
     # An unclosed cluster that is garbage-collected stops its thread too.
-    other = senorita.open()
+    other = senorita.open_cluster()
     thread = other._maintenance
     del other
     gc.collect()

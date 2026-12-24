@@ -2,9 +2,18 @@
 
 ::
 
+    from senorita import db
+
+    db.products.add(name="Desk lamp", price=35)
+    for product in db.products.where(t"price < 200").sort("-price"):
+        print(product.name)
+
+The methods that are named as in pymongo work as well, and so do several databases
+in one folder::
+
     import senorita
 
-    with senorita.open("./data", create=True) as cluster:
+    with senorita.open_cluster("./data", create=True) as cluster:
         products = cluster["shop"]["products"]
         products.insert_one({"name": "Laptop", "price": 999.0})
         print(products.find_one(senorita.F.price < 1000))
@@ -50,16 +59,18 @@ from ._client import (
     Transaction,
     UnencryptedClusterWarning,
     UpdateResult,
+    db,
     generate_key,
     list_backups,
     open_async,
+    open_cluster,
     prune_backups,
     restore,
     salvage,
     verify_backup,
 )
 from ._client import (
-    open_cluster as open,  # one name: the function is open_cluster inside the package
+    open_database as open,  # inside the package, open() stays Python's own
 )
 from ._config import Config
 from ._ids import new_id, uuid7
@@ -112,6 +123,7 @@ __all__ = [
     "UnencryptedClusterWarning",
     "UpdateResult",
     "__version__",
+    "db",
     "ejson",
     "generate_key",
     "list_backups",
@@ -119,6 +131,7 @@ __all__ = [
     "new_id",
     "open",
     "open_async",
+    "open_cluster",
     "prune_backups",
     "request_id",
     "restore",

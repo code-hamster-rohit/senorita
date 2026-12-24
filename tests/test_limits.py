@@ -85,7 +85,7 @@ def test_invalid_timeouts(numbers: senorita.Collection, bad: Any) -> None:
 
 
 def test_the_default_time_limit_comes_from_the_configuration(tmp_path: Path) -> None:
-    with senorita.open(query_timeout=NO_TIME) as cluster:
+    with senorita.open_cluster(query_timeout=NO_TIME) as cluster:
         coll = cluster["db"]["c"]
         coll.insert_many([{"_id": i} for i in range(10)])  # an insert has no limit
         for call in (lambda: coll.find().to_list(), lambda: coll.find().explain()):
@@ -166,10 +166,10 @@ def test_a_long_count_can_be_stopped(
 def small(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[senorita.Collection]:
     """300 records of about 100 bytes, where a sort may hold 10 KiB."""
     if request.param == "memory":
-        cluster = senorita.open(sort_memory_limit="10KiB")
+        cluster = senorita.open_cluster(sort_memory_limit="10KiB")
     else:
         config = DISK_CONFIG.with_overrides(sort_memory_limit="10KiB")
-        cluster = senorita.open(tmp_path / "c", create=True, config=config)
+        cluster = senorita.open_cluster(tmp_path / "c", create=True, config=config)
     with cluster:
         coll = cluster["db"]["c"]
         coll.insert_many([{"_id": i, "g": i % 2, "n": -i, "pad": f"{i:080}"} for i in range(300)])
@@ -221,7 +221,7 @@ def test_what_need_not_be_held_is_not_limited(small: senorita.Collection) -> Non
 
 def test_big_records_are_read_a_few_at_a_time(tmp_path: Path) -> None:
     blob = b"x" * 2**20
-    with senorita.open(
+    with senorita.open_cluster(
         tmp_path / "c", create=True, cache_size="64MiB", encryption="none"
     ) as cluster:
         coll = cluster["db"]["c"]
@@ -283,7 +283,7 @@ def test_chunks_join_up_to_the_whole_scan(cluster: senorita.Cluster) -> None:
 
 def test_big_writes_stop_before_they_fill_the_memory(tmp_path: Path) -> None:
     config = DISK_CONFIG.with_overrides(cache_size="1MiB")
-    with senorita.open(tmp_path / "c", create=True, config=config) as cluster:
+    with senorita.open_cluster(tmp_path / "c", create=True, config=config) as cluster:
         coll = cluster["db"]["c"]
         for start in range(0, 600, 50):
             rows = [{"_id": i, "pad": "x" * 5_000} for i in range(start, start + 50)]
@@ -326,7 +326,7 @@ async def test_async_batches_of_big_records_end_early() -> None:
 
 
 def test_lengths_are_configurable() -> None:
-    with senorita.open(max_in_values=3, max_regex_length=5) as cluster:
+    with senorita.open_cluster(max_in_values=3, max_regex_length=5) as cluster:
         coll = cluster["db"]["c"]
         for op in ("$in", "$nin", "$all"):
             coll.find({"a": trusted({op: [1, 2, 3]})})

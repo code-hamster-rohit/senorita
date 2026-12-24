@@ -90,7 +90,7 @@ def test_regex_errors(
 
 def test_unsupported_python_flags() -> None:
     with pytest.raises(senorita.ValidationError, match="unsupported re flags"):
-        senorita.open()["a"]["b"].find({"n": re.compile("a", re.ASCII)})
+        senorita.open_cluster()["a"]["b"].find({"n": re.compile("a", re.ASCII)})
 
 
 def test_regex_cannot_freeze_a_query(names: senorita.Collection) -> None:

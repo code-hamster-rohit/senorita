@@ -23,7 +23,7 @@ tags = st.sampled_from(["x", "y", "z"])
 class CollectionMachine(RuleBasedStateMachine):
     def __init__(self) -> None:
         super().__init__()
-        self.cluster = senorita.open(config=senorita.Config())
+        self.cluster = senorita.open_cluster(config=senorita.Config())
         self.coll = self.cluster["db"]["c"]
         self.model: dict[int, dict[str, Any]] = {}
 

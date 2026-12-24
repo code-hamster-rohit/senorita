@@ -171,7 +171,7 @@ def test_every_method_that_takes_a_filter_or_an_update_is_covered(cls: type) -> 
 def test_the_attacks_work_when_strict_values_is_off(attack: dict[str, Any]) -> None:
     """The control: without strict mode each attack matches the unknown code, so
     the tests below would notice if strict mode let one through."""
-    with senorita.open(strict_values=False) as cluster:
+    with senorita.open_cluster(strict_values=False) as cluster:
         users = fill(cluster["shop"]["users"])
         for position, build in POSITIONS.items():
             if position != "$nor":  # there a match hides the record
@@ -312,7 +312,7 @@ def test_updates_refuse_operators_in_a_plain_dict(
 def test_a_literal_in_an_update_is_only_ever_an_element(strict: bool) -> None:
     """Before M4 ``literal()`` was unwrapped too early here: ``{"$ne": ""}`` in
     ``$pull`` emptied the array, and ``$each`` in ``$push`` was obeyed."""
-    with senorita.open(strict_values=strict) as cluster:
+    with senorita.open_cluster(strict_values=strict) as cluster:
         users = fill(cluster["shop"]["users"])
         before = users.find_one({"_id": 1})
         for attack in [*ATTACKS, *MALFORMED, EACH]:
@@ -493,7 +493,7 @@ def test_strict_values_setting(tmp_path: Path) -> None:
 
 def test_marked_code_works_in_both_modes() -> None:
     for strict in (True, False):
-        with senorita.open(strict_values=strict) as cluster:
+        with senorita.open_cluster(strict_values=strict) as cluster:
             coll = cluster["db"]["c"]
             coll.insert_many([{"_id": i, "n": Decimal(i), "l": [{"k": i}]} for i in range(6)])
             assert coll.count({"n": trusted({"$gt": 3})}) == 2

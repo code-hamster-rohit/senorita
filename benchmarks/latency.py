@@ -111,7 +111,7 @@ def quantiles(times: array[int] | list[int]) -> dict[str, float]:
 
 def load(path: Path, records: int, encryption: Any, seed: int) -> None:
     rng = random.Random(seed)
-    with senorita.open(path, create=True, encryption=encryption) as cluster:
+    with senorita.open_cluster(path, create=True, encryption=encryption) as cluster:
         coll = cluster["bench"]["people"]
         batch = 1_000
         for first in range(0, records, batch):
@@ -128,7 +128,7 @@ def measure(args: argparse.Namespace, path: Path, encryption: Any, seed: int) ->
     if args.checkpoint_interval is not None:
         settings["checkpoint_interval"] = args.checkpoint_interval
     try:
-        with senorita.open(path, **settings) as cluster:
+        with senorita.open_cluster(path, **settings) as cluster:
             coll = cluster["bench"]["people"]
             coll.count()  # brings the records' pages into the cache, as far as they fit
             logged = cluster.metrics()["log"]["written_bytes"]

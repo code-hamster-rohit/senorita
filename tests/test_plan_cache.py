@@ -236,7 +236,7 @@ def test_find_one_is_find_limit_one(cluster: senorita.Cluster) -> None:
 
 
 def test_find_one_on_a_closed_cluster() -> None:
-    cluster = senorita.open()
+    cluster = senorita.open_cluster()
     coll = cluster["db"]["c"]
     coll.insert_one({"_id": 1, "k": 1})
     cluster.close()

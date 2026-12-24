@@ -8,7 +8,7 @@
         Migration(2, "status of old orders", set_status, transaction=True),
     ]
 
-    with senorita.open("./data", create=True) as cluster:
+    with senorita.open_cluster("./data", create=True) as cluster:
         cluster["shop"].migrate(MIGRATIONS)
 
 Each one runs once per database, in the order of their versions, and the

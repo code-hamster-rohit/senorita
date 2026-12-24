@@ -33,7 +33,7 @@ The [queries guide](queries.md#operators-in-a-dict) has examples, and the [FastA
 ```python
 import senorita
 
-cluster = senorita.open("./data", create=True, encryption=senorita.Encryption("keyring"))
+cluster = senorita.open_cluster("./data", create=True, encryption=senorita.Encryption("keyring"))
 print(cluster.encryption.create_recovery_key())  # once: write it down, keep it elsewhere
 ```
 
@@ -53,7 +53,7 @@ Set the provider in code or in the environment (`SENORITA_SECURITY__KEY_PROVIDER
 
 ```python
 encryption = senorita.Encryption("keyring", recovery_key="...")
-cluster = senorita.open("./data", encryption=encryption)
+cluster = senorita.open_cluster("./data", encryption=encryption)
 ```
 
 From then on, the provider given with it opens the cluster, and the recovery key keeps working. **Without the recovery key and the provider, the data is gone.** Keep the key away from the server. Creating a new one replaces it.
@@ -61,7 +61,7 @@ From then on, the provider given with it opens the cluster, and the recovery key
 ### Encrypting an existing cluster
 
 ```python
-cluster = senorita.open("./data")
+cluster = senorita.open_cluster("./data")
 cluster.encryption.enable(senorita.Encryption("keyring"))
 ```
 

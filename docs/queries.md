@@ -21,7 +21,7 @@ The examples are one Python session, which the tests run. It begins with four pr
 >>> import senorita
 >>> from senorita import DESC, F, literal, trusted
 
->>> cluster = senorita.open()
+>>> cluster = senorita.open_cluster()
 >>> products = cluster["shop"]["products"]
 >>> inserted = products.insert_many([
 ...     {

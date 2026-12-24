@@ -419,7 +419,7 @@ def test_interrupted_build_is_cleaned_up(
 
 def test_crash_during_build_is_cleaned_up_on_open(tmp_path: Path) -> None:
     path = tmp_path / "c"
-    with senorita.open(path, create=True, config=DISK_CONFIG) as cluster:
+    with senorita.open_cluster(path, create=True, config=DISK_CONFIG) as cluster:
         coll = cluster["db"]["c"]
         coll.insert_many([{"n": i} for i in range(10)])
         coll.create_index("n")
@@ -434,7 +434,7 @@ def test_crash_during_build_is_cleaned_up_on_open(tmp_path: Path) -> None:
         batch.put(half.tree, b"stale", b"entry")
         _catalog.put_coll(batch, "db", "c", {**meta, "indexes": [*meta["indexes"], half.to_meta()]})
         cluster._engine.commit(batch, snap.ts)
-    with senorita.open(path, config=DISK_CONFIG) as cluster:
+    with senorita.open_cluster(path, config=DISK_CONFIG) as cluster:
         coll = cluster["db"]["c"]
         assert [i["name"] for i in coll.list_indexes()] == ["_id_", "n_1"]
         assert list(cluster._snapshot().scan(half.tree)) == []
@@ -446,12 +446,12 @@ def test_crash_during_build_is_cleaned_up_on_open(tmp_path: Path) -> None:
 
 def test_indexes_survive_rename_and_reopen(tmp_path: Path) -> None:
     path = tmp_path / "c"
-    with senorita.open(path, create=True, config=DISK_CONFIG) as cluster:
+    with senorita.open_cluster(path, create=True, config=DISK_CONFIG) as cluster:
         coll = cluster["db"]["old"]
         coll.create_index("email", unique=True)
         coll.insert_one({"email": "a"})
         coll = coll.rename("new")
-    with senorita.open(path, config=DISK_CONFIG) as cluster:
+    with senorita.open_cluster(path, config=DISK_CONFIG) as cluster:
         coll = cluster["db"]["new"]
         assert [i["name"] for i in coll.list_indexes()] == ["_id_", "email_1"]
         with pytest.raises(senorita.DuplicateKeyError):

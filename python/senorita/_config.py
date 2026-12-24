@@ -2,6 +2,9 @@
 
 Precedence, highest first: arguments in code, environment variables
 (``SENORITA_<SECTION>__<KEY>``), ``senorita.toml``, defaults.
+
+The file may also say where a program's database is and what its collections need
+(``SETUP_SECTIONS``): ``_client/_setup.py`` reads that.
 """
 
 from __future__ import annotations
@@ -18,8 +21,16 @@ from typing import Any, Literal
 
 from .errors import ConfigurationError
 
-__all__ = ["Config", "parse_duration", "parse_size"]
+__all__ = ["SETUP_SECTIONS", "Config", "parse_duration", "parse_size", "read_toml"]
 
+#: Sections of ``senorita.toml`` that are no settings of a cluster.
+SETUP_SECTIONS = ("database", "collections")
+#: What an environment variable can say of them.
+SETUP_NAMES = {("database", "folder"), ("database", "name"), ("database", "create")}
+
+#: For ``warnings.warn(skip_file_prefixes=...)``: a warning names the line of the
+#: program that led to it, however deep inside the package it comes from.
+PACKAGE = (str(Path(__file__).parent),)
 #: "auto" picks "memory" without a path and "btree" with one.
 ENGINES = ("auto", "memory", "btree")
 _SIZE_FIELDS = (
@@ -48,6 +59,8 @@ _POSITIVE_FIELDS = (
     "max_regex_length",
 )
 _DURABILITY_MODES = ("group", "relaxed")
+#: A relative one in a file starts at the folder of the file.
+_PATH_FIELDS = ("wal_archive",)
 CIPHERS = ("aes-256-gcm", "xchacha20-poly1305")
 KEY_PROVIDERS = ("keyring", "passphrase", "env")
 _NAIVE_POLICIES = ("reject", "utc")
@@ -325,9 +338,19 @@ class Config:
         """The settings of the file ``path`` (a ``senorita.toml``), of ``env`` (such as
         ``os.environ``) and of ``overrides``. The later ones win, and what none of
         them has gets its default."""
-        values: dict[str, Any] = {}
-        if path is not None:
-            values.update(_from_toml(Path(path)))
+        file = None if path is None else Path(path)
+        return cls._of({} if file is None else read_toml(file), file, env, overrides)
+
+    @classmethod
+    def _of(
+        cls,
+        sections: Mapping[str, Mapping[str, Any]],
+        file: Path | None,
+        env: Mapping[str, str] | None,
+        overrides: Mapping[str, Any],
+    ) -> Config:
+        """As :meth:`load`, with ``sections`` as ``read_toml(file)`` gave them."""
+        values = {} if file is None else _from_file(sections, file)
         if env is not None:
             values.update(_from_env(env))
         known = {f.name for f in fields(cls)}
@@ -354,20 +377,31 @@ def _sizes(values: dict[str, Any]) -> dict[str, Any]:
     return parsed
 
 
-def _from_toml(path: Path) -> dict[str, Any]:
+def read_toml(path: Path) -> dict[str, dict[str, Any]]:
+    """The sections of a ``senorita.toml``."""
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        # Some editors, and PowerShell, begin a file with a byte order mark.
+        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
     except OSError as exc:
         raise ConfigurationError(f"cannot read {path}: {exc}") from exc
     except tomllib.TOMLDecodeError as exc:
         raise ConfigurationError(f"invalid TOML in {path}: {exc}") from exc
-    # Not UTF-8 (a ValueError), or nested too deeply for the parser (M7 design, step 6).
+    except UnicodeDecodeError as exc:
+        raise ConfigurationError(f"{path} must be saved as UTF-8: {exc.reason}") from exc
+    # Nested too deeply for the parser, for example (M7 design, step 6).
     except (ValueError, RecursionError) as exc:
         raise ConfigurationError(f"invalid TOML in {path}: {type(exc).__name__}") from exc
-    values: dict[str, Any] = {}
     for section, table in data.items():
         if not isinstance(table, dict):
             raise ConfigurationError(f"{path}: top-level key {section!r} must be a [section]")
+    return data
+
+
+def _from_file(sections: Mapping[str, Mapping[str, Any]], path: Path) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    for section, table in sections.items():
+        if section in SETUP_SECTIONS:
+            continue
         for key, raw in table.items():
             entry = _SCHEMA.get((section, key))
             if entry is None:
@@ -375,11 +409,14 @@ def _from_toml(path: Path) -> dict[str, Any]:
                 # know is ignored, with a warning.
                 warnings.warn(
                     f"{path}: option [{section}].{key} is not supported in this version; ignored",
-                    stacklevel=3,
+                    skip_file_prefixes=PACKAGE,
                 )
                 continue
             name, parser = entry
-            values[name] = parser(raw)
+            value = parser(raw)
+            if name in _PATH_FIELDS and value is not None and not Path(value).is_absolute():
+                value = str(path.absolute().parent / value)
+            values[name] = value
     return values
 
 
@@ -389,10 +426,13 @@ def _from_env(env: Mapping[str, str]) -> dict[str, Any]:
         if not var.startswith("SENORITA_") or "__" not in var:
             continue  # e.g. SENORITA_ADMIN_PASSWORD is not configuration
         section, _, key = var.removeprefix("SENORITA_").lower().partition("__")
+        if (section, key) in SETUP_NAMES:
+            continue  # where a program's database is, not a setting of it
         entry = _SCHEMA.get((section, key))
         if entry is None:
             warnings.warn(
-                f"environment variable {var} is not a known option; ignored", stacklevel=3
+                f"environment variable {var} is not a known option; ignored",
+                skip_file_prefixes=PACKAGE,
             )
             continue
         name, parser = entry

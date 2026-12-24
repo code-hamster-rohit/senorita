@@ -864,7 +864,18 @@ class Collection(Records):
         must be the only one. They are hidden at once and deleted soon after. A
         record without a date there never expires.
         """
-        fields = _indexes.normalize_fields(keys)
+        return self._create_index(_indexes.normalize_fields(keys), unique, name, expire_after)
+
+    def _create_index(
+        self,
+        fields: _indexes.Fields,
+        unique: bool,
+        name: str | None,
+        expire_after: float | str | None,
+        *,
+        setup: bool = False,
+    ) -> str:
+        """``setup``: the setup file asks for it."""
         key = self._look()
         seconds = _expiry(fields, expire_after, key)
         if fields == ((key, 1),):
@@ -911,6 +922,7 @@ class Collection(Records):
                 tree=_catalog.allocate_tree(view, batch),
                 state="building",
                 expire_after=seconds,
+                setup=setup,
             )
             self._store_meta(batch, _indexes.with_specs(meta, [*specs, spec]))
             return spec, int(meta["tree"])
@@ -969,15 +981,21 @@ class Collection(Records):
         """Change when records expire by the index ``name``, or, with ``None``,
         that they do (see :meth:`create_index`)."""
         self._no_index_changes_in_transactions()
+        self._change_index(
+            name,
+            lambda spec: replace(spec, expire_after=_expiry(spec.fields, expire_after, self._key)),
+        )
 
+    def _change_index(
+        self, name: str, change: Callable[[_indexes.IndexSpec], _indexes.IndexSpec]
+    ) -> None:
         def op(view: Snapshot, batch: WriteBatch) -> None:
             meta = self._meta(view)
             specs = _indexes.specs_of(meta)
             old = next((s for s in specs if s.name == name), None)
             if meta is None or old is None:
                 raise NotFound(f"index {shown(name)} not found on {self.full_name}")
-            new = replace(old, expire_after=_expiry(old.fields, expire_after, self._key))
-            specs = [new if s is old else s for s in specs]
+            specs = [change(old) if s is old else s for s in specs]
             self._store_meta(batch, _indexes.with_specs(meta, specs))
 
         self._db.cluster._auto._write(op)
@@ -1090,7 +1108,7 @@ class Collection(Records):
     def exists(self) -> bool:
         """Whether the collection exists. Making a handle does not create it."""
         with self._ctx._read() as view:
-            return self._tree(view) is not None
+            return _catalog.coll_layout(view, self._catalog_key) is not None
 
     def stats(self) -> dict[str, Any]:
         """``records``: how many there are, and ``size_bytes``: how many bytes they
@@ -1170,7 +1188,11 @@ class Collection(Records):
         """The collection's tree, key and indexes as ``view`` sees them; ``None``
         if it does not exist there. Shared: change nothing in it."""
         layout = _catalog.coll_layout(view, self._catalog_key)
-        if layout is not None and layout.key != self._key:
+        if layout is None:
+            setup = self._db.cluster._setup
+            if setup is not None and setup.name == self._db.name:
+                setup.check_name(self._name)
+        elif layout.key != self._key:
             self._key = layout.key
         return layout
 

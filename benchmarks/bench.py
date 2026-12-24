@@ -532,7 +532,7 @@ def run_uncached_workloads(
     (and, if it is encrypted, a change of its data key)."""
     rng = random.Random(seed)
     ids = [rng.randrange(size) for _ in range(queries)]
-    with senorita.open(path, cache_size="1MiB", encryption=encryption) as cluster:
+    with senorita.open_cluster(path, cache_size="1MiB", encryption=encryption) as cluster:
         coll = cluster["bench"]["people"]
         reads = [lambda i=i: coll.find_one({"_id": i}) for i in ids]
         counts = [coll.count for _ in range(max(3, queries // 100))]
@@ -541,7 +541,7 @@ def run_uncached_workloads(
             measure(name, "uncached: count every record", counts),
         ]
     if encryption != "none":
-        with senorita.open(path, encryption=encryption) as cluster:
+        with senorita.open_cluster(path, encryption=encryption) as cluster:
             pages = cluster._engine.stats()["page_count"]  # type: ignore[attr-defined]
             rotate = cluster.encryption.rotate_data_key
             results.append(measure(name, "change the data key (pages)", [rotate], pages))
@@ -598,19 +598,19 @@ def main(argv: list[str] | None = None) -> Report:
             systems: list[Callable[[], System]] = [
                 lambda base=base: SenoritaSystem(
                     "senorita-btree",
-                    senorita.open(base / "senorita", create=True, encryption="none"),
+                    senorita.open_cluster(base / "senorita", create=True, encryption="none"),
                 ),
                 lambda base=base: SenoritaSystem(
                     "senorita-btree-encrypted",
-                    senorita.open(base / "encrypted", create=True, encryption=key),
+                    senorita.open_cluster(base / "encrypted", create=True, encryption=key),
                 ),
                 lambda base=base: SenoritaSystem(
                     "senorita-btree-relaxed",
-                    senorita.open(
+                    senorita.open_cluster(
                         base / "relaxed", create=True, durability="relaxed", encryption="none"
                     ),
                 ),
-                lambda: SenoritaSystem("senorita-memory", senorita.open()),
+                lambda: SenoritaSystem("senorita-memory", senorita.open_cluster()),
                 lambda base=base: SqliteSystem(base / "sqlite.db"),
                 lambda base=base: SqliteSystem(base / "sqlite-normal.db", "NORMAL"),
             ]

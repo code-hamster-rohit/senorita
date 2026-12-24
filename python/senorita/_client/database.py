@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, Self
 
 from .._codec import check_field_name
 from .._names import validate_collection_name, validate_database_name
@@ -11,6 +13,7 @@ from ..errors import (
     AlreadyExistsError,
     CollectionNotFound,
     DatabaseNotFound,
+    SenoritaError,
     ValidationError,
     shown,
 )
@@ -28,13 +31,17 @@ __all__ = ["Database"]
 
 
 class Database:
-    """A database: ``cluster["shop"]``. Its collection ``products`` is
-    ``database.products``, or ``database["products"]``, which works for every name,
-    also for one that this class uses itself, such as ``name`` or ``stats``.
+    """A database: ``senorita.db``, ``senorita.open("data")``, or ``cluster["shop"]``.
+    Its collection ``products`` is ``db.products``, or ``db["products"]``, which works
+    for every name, also for one that this class uses itself, such as ``name`` or
+    ``stats``.
 
-    It is only a handle, which holds nothing but the name. One that comes from
-    a transaction works in that transaction. One from the cluster commits every
-    operation on its own.
+    It is only a handle, and all threads can share it. One that comes from a
+    transaction works in that transaction. Any other commits every operation on
+    its own.
+
+    What concerns the files as a whole, such as backups, checks and
+    transactions, is in its :attr:`cluster`: ``db.cluster.backup("E:/backups")``.
     """
 
     def __init__(self, cluster: Cluster, name: str, context: Context | None = None) -> None:
@@ -71,6 +78,29 @@ class Database:
             raise AttributeError(str(error)) from None
         self.__dict__[name] = collection  # from now on, Python finds it by itself
         return collection
+
+    def __dir__(self) -> list[str]:
+        names: list[str] = []
+        with contextlib.suppress(SenoritaError):
+            names = [name for name in self.list_collections() if name.isidentifier()]
+        return [*{*super().__dir__(), *names}]
+
+    def close(self) -> None:
+        """Close the database, and with it the cluster that it belongs to. From then
+        on its operations raise ``InvalidOperation``. (``senorita.db`` opens again
+        instead.)"""
+        self._cluster.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     def exists(self) -> bool:
         """Whether the database exists. Making a handle does not create it."""

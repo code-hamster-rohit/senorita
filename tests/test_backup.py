@@ -232,7 +232,7 @@ def test_the_settings_file_comes_along(tmp_path: Path) -> None:
     path = tmp_path / "c"
     path.mkdir()
     (path / "senorita.toml").write_text('[security]\nencryption = "none"\n', encoding="utf-8")
-    with senorita.open(path, create=True) as cluster:
+    with senorita.open_cluster(path, create=True) as cluster:
         info = cluster.backup(tmp_path / "b")
     assert "senorita.toml" in info.files
     restore(tmp_path / "b", tmp_path / "r")
@@ -255,7 +255,7 @@ def test_the_copy_can_open_with_something_else(tmp_path: Path) -> None:
     assert not (tmp_path / "r").exists()
     restore(tmp_path / "b", tmp_path / "r", encryption=other)
     config = KINDS["plain"][0].with_overrides(encryption="auto")
-    with senorita.open(tmp_path / "r", config=config, encryption=other) as cluster:
+    with senorita.open_cluster(tmp_path / "r", config=config, encryption=other) as cluster:
         assert contents(cluster) == want
     # Its recovery key is still the original's.
     saved = Encryption("env", recovery_key=recovery)
@@ -285,7 +285,7 @@ def test_places_that_are_refused(tmp_path: Path) -> None:
         with pytest.raises(senorita.SenoritaError, match="not empty"):
             cluster.backup(tmp_path / "b")
         verify_backup(tmp_path / "b")
-    with senorita.open() as memory, pytest.raises(InvalidOperation, match="in memory"):
+    with senorita.open_cluster() as memory, pytest.raises(InvalidOperation, match="in memory"):
         memory.backup(tmp_path / "x")
     with pytest.raises(InvalidOperation, match="closed"):
         cluster.backup(tmp_path / "x")

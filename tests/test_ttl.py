@@ -247,7 +247,7 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("engine", ["memory", "btree"])
 def test_the_background_deletes_them(tmp_path: Path, engine: str, quick: None) -> None:
-    with senorita.open() if engine == "memory" else create(tmp_path / "c") as cluster:
+    with senorita.open_cluster() if engine == "memory" else create(tmp_path / "c") as cluster:
         for name in ("a", "b"):
             coll = cluster["web"][name]
             coll.create_index("at", expire_after=1)
@@ -309,7 +309,7 @@ def live(record: dict[str, Any]) -> bool:
 @settings(max_examples=60, suppress_health_check=[HealthCheck.too_slow])
 @given(actions=actions)
 def test_like_a_collection_without_the_expired_ones(actions: list[Any]) -> None:
-    with senorita.open() as cluster:
+    with senorita.open_cluster() as cluster:
         cluster._maintenance.stop()
         coll = cluster["db"]["c"]
         coll.create_index("at", expire_after="1h")

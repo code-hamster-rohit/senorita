@@ -353,7 +353,7 @@ def test_index_changes_are_refused_inside_transactions(cluster: senorita.Cluster
 
 
 def test_transaction_too_large(tmp_path: Path) -> None:
-    with senorita.open(max_write_set="4KiB") as cluster:
+    with senorita.open_cluster(max_write_set="4KiB") as cluster:
         with cluster.transaction() as txn:
             coll = txn["db"]["c"]
             coll.insert_one({"_id": 1, "blob": b"x" * 1000})
@@ -386,7 +386,7 @@ def test_a_transaction_belongs_to_one_thread(cluster: senorita.Cluster) -> None:
 
 
 def test_transactions_on_a_closed_cluster(tmp_path: Path) -> None:
-    cluster = senorita.open(tmp_path / "c", create=True, config=DISK_CONFIG)
+    cluster = senorita.open_cluster(tmp_path / "c", create=True, config=DISK_CONFIG)
     txn = cluster.transaction()
     txn["db"]["c"].insert_one({})
     cluster.close()

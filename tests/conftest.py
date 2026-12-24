@@ -65,10 +65,10 @@ def cluster(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[senorita
             yield bridged  # type: ignore[misc]
         return
     if engine == "memory":
-        c = senorita.open(config=senorita.Config())
+        c = senorita.open_cluster(config=senorita.Config())
     else:
         config = ENCRYPTED_CONFIG if engine == "encrypted" else DISK_CONFIG
-        c = senorita.open(tmp_path / "cluster", create=True, config=config)
+        c = senorita.open_cluster(tmp_path / "cluster", create=True, config=config)
     with c:
         yield c
 

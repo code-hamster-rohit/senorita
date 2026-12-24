@@ -150,7 +150,9 @@ def _name(name: str, obj: Any) -> list[str]:
     if inspect.ismodule(obj):
         return [f"module {name}"]
     if name == "__version__" or not isinstance(obj, (int, str, float)):
-        return [f"{name}: {type(obj).__name__}"]
+        kinds = [cls.__name__ for cls in type(obj).__mro__]
+        public = [kind for kind in kinds if kind in senorita.__all__]
+        return [f"{name}: {(public or kinds)[0]}"]
     return [f"{name} = {obj!r}"]
 
 

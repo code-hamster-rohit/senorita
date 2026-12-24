@@ -324,5 +324,5 @@ def test_the_shop_as_a_service(tmp_path: Path) -> None:
     assert any(line.get("request_id") == "the-first" and "201" in line["message"] for line in lines)
     assert "Application shutdown complete." in [line["message"] for line in lines]
     assert len(senorita.list_backups(backups)) == 1
-    with senorita.open(data, encryption=senorita.Encryption("keyring")) as cluster:
+    with senorita.open_cluster(data, encryption=senorita.Encryption("keyring")) as cluster:
         assert cluster["shop"]["products"].count() == 1

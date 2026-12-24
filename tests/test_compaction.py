@@ -150,7 +150,7 @@ async def test_async_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_when_it_is_not_possible(tmp_path: Path) -> None:
-    with senorita.open() as memory, pytest.raises(InvalidOperation, match="in memory"):
+    with senorita.open_cluster() as memory, pytest.raises(InvalidOperation, match="in memory"):
         memory.compact()
     with create(tmp_path / "c") as cluster:
         cluster._maintenance.stop()

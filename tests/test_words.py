@@ -392,7 +392,7 @@ def test_values_that_are_one_group(db: senorita.Database) -> None:
 
 
 def test_limits_on_what_an_answer_holds() -> None:
-    with senorita.open(sort_memory_limit="64KB") as cluster:
+    with senorita.open_cluster(sort_memory_limit="64KB") as cluster:
         c = cluster["main"].c
         c.add({"n": n, "text": f"{n:05}" * 20, "same": n % 2} for n in range(2_000))
         assert c.sum("n") == 1_999_000 and c.group("same").sum("n") == {0: 999_000, 1: 1_000_000}
@@ -404,7 +404,7 @@ def test_limits_on_what_an_answer_holds() -> None:
         ):
             with pytest.raises(ResourceLimitExceeded, match="sort_memory_limit"):
                 ask()
-    with senorita.open(query_timeout=1e-9) as cluster:
+    with senorita.open_cluster(query_timeout=1e-9) as cluster:
         c = cluster["main"].c
         c.add({"n": n} for n in range(100))
         for ask in (c.sum, c.min, c.distinct, c.group("n").sum, lambda _: c.first(), c.sort):
@@ -852,7 +852,7 @@ def test_words_against_the_methods_of_today(
     data: st.DataObject,
 ) -> None:
     texts, keywords, same = condition
-    with senorita.open() as cluster:
+    with senorita.open_cluster() as cluster:
         c = cluster["main"].c
         if data.draw(st.booleans()):
             c.create_index("n")

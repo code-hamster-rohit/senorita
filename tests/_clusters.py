@@ -25,7 +25,9 @@ KINDS: dict[str, tuple[senorita.Config, senorita.Encryption | None]] = {
 
 
 def create(path: Path, kind: str = "plain", **settings: Any) -> senorita.Cluster:
-    return senorita.open(path, create=True, config=KINDS[kind][0].with_overrides(**settings))
+    return senorita.open_cluster(
+        path, create=True, config=KINDS[kind][0].with_overrides(**settings)
+    )
 
 
 def contents(cluster: senorita.Cluster) -> Contents:
@@ -39,7 +41,7 @@ def contents(cluster: senorita.Cluster) -> Contents:
 
 def contents_of(path: Path, kind: str = "plain") -> Contents:
     """What is in a cluster that nobody has open, after a thorough check."""
-    with senorita.open(path, config=KINDS[kind][0]) as cluster:
+    with senorita.open_cluster(path, config=KINDS[kind][0]) as cluster:
         assert cluster.check(deep=True)["ok"]
         return contents(cluster)
 

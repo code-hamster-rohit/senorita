@@ -8,7 +8,7 @@ pipeline can hold is in [queries.md](queries.md), how to run a cluster in
 This file is written by [build_api.py](build_api.py) from the signatures and docstrings of the
 package: change those, then run `python docs/build_api.py`.
 
-- [Opening a cluster](#opening-a-cluster)
+- [Opening a database](#opening-a-database)
 - [Databases and collections](#databases-and-collections)
 - [Selections and records](#selections-and-records)
 - [What operations return](#what-operations-return)
@@ -23,6 +23,7 @@ package: change those, then run `python docs/build_api.py`.
 - [Identifiers](#identifiers)
 - [Warnings](#warnings)
 - [asyncio](#asyncio)
+- [The setup file](#the-setup-file)
 - [Settings](#settings)
 - [Errors](#errors)
 - [senorita.ejson](#senoritaejson)
@@ -40,15 +41,54 @@ Signatures use these short names:
 | `Doc` | `dict[str, Any]`: a record |
 | `StrPath` | a `str` or a `pathlib.Path` |
 
-## Opening a cluster
+## Opening a database
 
-A cluster is a folder that holds any number of databases, and one process at a time has it
-open. Its handles can be shared by all threads of that process.
+`from senorita import db` is all that a program needs. A database is in a folder, and one
+process at a time has it open. All threads of that process can share it. The folder is a
+cluster: it can hold several databases, and backups, checks and transactions are about all of
+them together.
+
+### senorita.db
+
+The [`Database`](#database) that the program's [setup file](#the-setup-file) describes: `from
+senorita import db`. Without a file, it is in the folder `data` next to the program. It opens
+at its first use, so importing it does nothing yet, and it is closed when the program ends. All
+modules and threads of the program can share it. After `db.close()`, the next use opens it
+again, as the setup file is then.
 
 ### senorita.open
 
 ```python
 senorita.open(
+    folder: StrPath,
+    *,
+    create: bool = True,
+    config: Config | None = None,
+    encryption: Encryption | str | None = None,
+    **settings: Any,
+) -> Database
+```
+
+Open the database in `folder`: `db = senorita.open("data")`. If the folder
+is not there, it is created, or with `create=False`, that is an error. The
+folder `":memory:"` is none: the database is in memory, and nothing is saved.
+
+A program needs one database, as a rule. Then `from senorita import db` is
+simpler: it opens itself, and all modules of the program can share it.
+
+Close it at the end, or use it in a `with` block. If it is left open, it is
+closed when the program ends. One process at a time can have a folder open.
+
+The settings come from `settings`, such as `cache_size="1GiB"`, from
+environment variables and from a `senorita.toml` in the folder, which can also
+say what the collections need. `config` takes the place of the last two.
+`encryption` is an [`Encryption`](#encryption), or `"none"` if a new database need
+not be encrypted.
+
+### senorita.open_cluster
+
+```python
+senorita.open_cluster(
     path: StrPath | None = None,
     *,
     create: bool = False,
@@ -58,16 +98,18 @@ senorita.open(
 ) -> Cluster
 ```
 
-Open a cluster.
+Open a cluster: a folder with any number of databases, where
+`senorita.open()` gives just one.
 
-* `senorita.open()` or `senorita.open(":memory:")`: in memory, nothing
-  is saved.
-* `senorita.open("./data")`: the durable `btree` engine. With
+* `senorita.open_cluster()` or `senorita.open_cluster(":memory:")`: in
+  memory, nothing is saved.
+* `senorita.open_cluster("./data")`: the durable `btree` engine. With
   `create=True` a missing cluster is created; an existing one is opened.
 
 Configuration: `config` if given, otherwise `<path>/senorita.toml` (if
 present), environment variables (`SENORITA_<SECTION>__<KEY>`) and
-defaults; keyword overrides win.
+defaults; keyword overrides win. (What a setup file says about collections
+is for `senorita.open()` and `senorita.db`.)
 
 `encryption` is an [`Encryption`](#encryption), which opens an encrypted
 cluster and encrypts a new one, or a value of the setting of that name:
@@ -325,13 +367,17 @@ missing.
 
 ### Database
 
-A database: `cluster["shop"]`. Its collection `products` is
-`database.products`, or `database["products"]`, which works for every name,
-also for one that this class uses itself, such as `name` or `stats`.
+A database: `senorita.db`, `senorita.open("data")`, or `cluster["shop"]`.
+Its collection `products` is `db.products`, or `db["products"]`, which works
+for every name, also for one that this class uses itself, such as `name` or
+`stats`.
 
-It is only a handle, which holds nothing but the name. One that comes from
-a transaction works in that transaction. One from the cluster commits every
-operation on its own.
+It is only a handle, and all threads can share it. One that comes from a
+transaction works in that transaction. Any other commits every operation on
+its own.
+
+What concerns the files as a whole, such as backups, checks and
+transactions, is in its [`cluster`](#databasecluster): `db.cluster.backup("E:/backups")`.
 
 #### Database.name
 
@@ -352,6 +398,16 @@ collection(name: str) -> Collection
 ```
 
 A handle to a collection. It is created on first write if it does not exist.
+
+#### Database.close
+
+```python
+close() -> None
+```
+
+Close the database, and with it the cluster that it belongs to. From then
+on its operations raise `InvalidOperation`. (`senorita.db` opens again
+instead.)
 
 #### Database.exists
 
@@ -1970,7 +2026,7 @@ senorita.open_async(
 ) -> Awaitable[AsyncCluster]
 ```
 
-Open a cluster for `asyncio`; the arguments are those of [`senorita.open()`](#senoritaopen).
+Open a cluster for `asyncio`; the arguments are those of [`senorita.open_cluster()`](#senoritaopen_cluster).
 
 Await it, or use it as an async context manager, which closes the cluster
 when the block ends:
@@ -2028,15 +2084,56 @@ was opened.
 The [`Cluster`](#cluster) underneath, for code that runs in threads, such as
 a web framework's plain functions.
 
+## The setup file
+
+The file `senorita.toml` says where the database of a program is, what its collections need,
+and any of the settings below:
+
+```toml
+[database]
+folder = "data"
+
+[collections.products]
+key = "name"
+index = ["price", "tags"]
+
+[collections.sessions]
+expire = { last_seen = "30m" }
+```
+
+`senorita.db` looks for it where the environment variable `SENORITA_CONFIG` says, then in the
+working directory, then next to the program. `senorita.open(folder)` takes the one in the folder.
+A word that does not belong in these two sections is an error.
+
+| In `[database]` | Meaning |
+|---|---|
+| `folder = "data"` | Where the records are kept. A relative path starts at the folder of the file, and `":memory:"` keeps them in memory, for tests. Without this line, it is `data` |
+| `name = "main"` | The name of the database in the folder. Without this line, it is `main` |
+| `create = false` | A missing folder is an error. Otherwise it is created |
+
+The environment variables `SENORITA_DATABASE__FOLDER`, `SENORITA_DATABASE__NAME` and
+`SENORITA_DATABASE__CREATE` go before the file.
+
+| In `[collections.<name>]` | Meaning |
+|---|---|
+| `key = "name"` | The field that identifies a record, so that `get("Desk lamp")` goes straight to it. It cannot change later. Without this line, a new collection gives each record an `id` |
+| `index = ["price", "tags"]` | Searching and sorting by these fields is fast. A list in the list, as in `[["city", "-age"]]`, is one index on several fields; `-` is for the highest first |
+| `unique = ["email"]` | No two records can have the same value there. Searching by it is fast as well |
+| `expire = { last_seen = "30m" }` | A record is deleted this long after the date and time in the field |
+
+What is missing is created when the database opens. An index that the file no longer names stays,
+because building one again can take long, and `doctor()` mentions it. But records no longer
+expire by it, and while it keeps a field unique, a warning says so.
+
 ## Settings
 
 A setting comes from the first of these that has it:
 
-1. an argument of `senorita.open()`: `senorita.open(path, cache_size="1GiB")`, by the name in
-   the column "In Python";
+1. an argument of `senorita.open()` or `senorita.open_cluster()`:
+   `senorita.open("data", cache_size="1GiB")`, by the name in the column "In Python";
 2. an environment variable: `SENORITA_<SECTION>__<KEY>`, with two underscores between them,
    such as `SENORITA_STORAGE__CACHE_SIZE=1GiB`;
-3. the file `senorita.toml`, in the cluster's folder or wherever `config=` says;
+3. the [setup file](#the-setup-file) `senorita.toml`;
 4. its default.
 
 Sizes are numbers of bytes, or text such as `"512KB"` or `"16MiB"`. Durations are numbers of
@@ -2252,7 +2349,7 @@ false` accepts that, too.
 
 | pymongo | Senorita |
 |---|---|
-| `MongoClient(uri)`, `AsyncMongoClient(uri)` | `senorita.open(path)`, `senorita.open_async(path)` |
+| `MongoClient(uri)`, `AsyncMongoClient(uri)` | `senorita.open_cluster(path)`, `senorita.open_async(path)` |
 | `client["shop"]["products"]`, `insert_one`, `insert_many`, `find`, `find_one`, `update_one`, `update_many`, `replace_one`, `delete_one`, `delete_many`, `find_one_and_update`, `find_one_and_replace`, `find_one_and_delete`, `distinct`, `aggregate`, `create_index`, `drop_index`, `drop_indexes` | the same |
 | `count_documents(filter)`, `estimated_document_count()` | `count(filter)`, `count()` |
 | `list_database_names()`, `list_collection_names()` | `list_databases()`, `list_collections()` |

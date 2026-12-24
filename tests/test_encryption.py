@@ -53,7 +53,9 @@ def warnings_are_errors() -> Any:
 
 
 def open_at(path: Path, encryption: Encryption | str | None = None, **more: Any) -> Any:
-    return senorita.open(path, config=more.pop("config", CONFIG), encryption=encryption, **more)
+    return senorita.open_cluster(
+        path, config=more.pop("config", CONFIG), encryption=encryption, **more
+    )
 
 
 def new(path: Path, encryption: Encryption | str | None = None, **more: Any) -> Any:
@@ -188,15 +190,15 @@ def test_the_settings_can_come_from_the_file_or_the_environment(
     path = tmp_path / "c"
     path.mkdir()
     (path / "senorita.toml").write_text('[security]\nkey_provider = "env"\n', encoding="utf-8")
-    with senorita.open(path, create=True) as cluster:
+    with senorita.open_cluster(path, create=True) as cluster:
         assert cluster.encryption.enabled
     (path / "senorita.toml").unlink()
     with pytest.raises(EncryptionKeyError):
-        senorita.open(path)
+        senorita.open_cluster(path)
     monkeypatch.setenv("SENORITA_SECURITY__KEY_PROVIDER", "env")
-    with senorita.open(path) as cluster:
+    with senorita.open_cluster(path) as cluster:
         assert cluster.encryption.enabled
-    with senorita.open() as cluster:  # nothing to encrypt in memory
+    with senorita.open_cluster() as cluster:  # nothing to encrypt in memory
         assert not cluster.encryption.enabled
 
 
@@ -546,8 +548,8 @@ def test_nothing_readable_reaches_the_disk(tmp_path: Path) -> None:
 
 def test_clusters_in_memory() -> None:
     with pytest.raises(ConfigurationError, match="in memory"):
-        senorita.open(config=Config(), encryption=ENV)
-    with senorita.open(config=Config()) as cluster:
+        senorita.open_cluster(config=Config(), encryption=ENV)
+    with senorita.open_cluster(config=Config()) as cluster:
         assert not cluster.encryption.enabled
         for call in (cluster.encryption.status, lambda: cluster.encryption.enable(ENV)):
             with pytest.raises(InvalidOperation, match="in memory"):

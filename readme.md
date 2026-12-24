@@ -6,7 +6,7 @@ A NoSQL database that runs inside your Python application. It keeps records that
 import senorita
 from senorita import F
 
-with senorita.open() as cluster:
+with senorita.open_cluster() as cluster:
     products = cluster["shop"]["products"]
     products.insert_one({"name": "Desk lamp", "price": 35, "tags": ["office", "light"]})
     print(products.find_one((F.price < 100) & (F.tags == "office"))["name"])  # Desk lamp
@@ -55,7 +55,7 @@ A cluster is a folder. It has databases, which have collections, which have reco
 import senorita
 from senorita import F
 
-cluster = senorita.open("data", create=True, encryption="none")
+cluster = senorita.open_cluster("data", create=True, encryption="none")
 products = cluster["shop"]["products"]
 
 products.insert_many(
@@ -111,7 +111,7 @@ async def dearest():
 asyncio.run(dearest())
 ```
 
-`senorita.open()` without a folder keeps everything in memory, which is handy for tests.
+`senorita.open_cluster()` without a folder keeps everything in memory, which is handy for tests.
 
 ## Limits
 
@@ -140,7 +140,7 @@ What goes beyond a limit raises an error that names it. The [queries guide](docs
 
 ## Configuration
 
-A setting is an argument of `senorita.open()`, an environment variable such as `SENORITA_STORAGE__CACHE_SIZE`, or a line in `senorita.toml` in the cluster's folder. The first of these that has it wins. These are all there are, with their defaults:
+A setting is an argument of `senorita.open_cluster()`, an environment variable such as `SENORITA_STORAGE__CACHE_SIZE`, or a line in `senorita.toml` in the cluster's folder. The first of these that has it wins. These are all there are, with their defaults:
 
 ```toml
 [storage]

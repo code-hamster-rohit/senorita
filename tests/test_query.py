@@ -195,5 +195,5 @@ def test_operator_injection_is_refused(coll: senorita.Collection) -> None:
 
 
 def test_count_follows_the_datetime_policy_on_a_missing_collection() -> None:
-    with senorita.open(naive_datetime="utc") as cluster:
+    with senorita.open_cluster(naive_datetime="utc") as cluster:
         assert cluster["db"]["none"].count({"t": dt.datetime(2026, 1, 1)}) == 0

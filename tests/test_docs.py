@@ -175,7 +175,9 @@ def test_the_excerpts_of_the_fastapi_guide_are_in_the_example() -> None:
 
 def test_the_metrics_that_the_guides_name_exist(tmp_path: Path) -> None:
     data, archive = tmp_path / "data", tmp_path / "archive"
-    with senorita.open(data, create=True, encryption="none", wal_archive=str(archive)) as cluster:
+    with senorita.open_cluster(
+        data, create=True, encryption="none", wal_archive=str(archive)
+    ) as cluster:
         cluster["shop"]["products"].insert_one({})
         deadline = time.monotonic() + 30
         while "archive" not in cluster.metrics():  # it starts in the background

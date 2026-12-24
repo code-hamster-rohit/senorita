@@ -145,7 +145,7 @@ def test_expressions(number: int) -> None:
 
 @pytest.mark.parametrize("number", range(len(RECORDS)))
 def test_records(number: int) -> None:
-    with senorita.open() as cluster:
+    with senorita.open_cluster() as cluster:
         check(lambda: cluster["db"]["c"].insert_one(RECORDS[number]))
 
 
@@ -205,7 +205,7 @@ def test_collections(coll: senorita.Collection, tmp_path: Path) -> None:
 
 
 def test_the_short_words() -> None:
-    products = senorita.open()["main"].products
+    products = senorita.open_cluster()["main"].products
     products.database.create_collection("products", key="name")
     lamp = products.add(name=MARKER, text=MARKER, tags=[MARKER], size={"a": MARKER})
     every = products.all()
@@ -285,7 +285,7 @@ def test_names_are_escaped_and_cut_short() -> None:
         lambda: compile_filter({"a": {"$ne\n[fake log line]": 1}}),
         lambda: encode_record({"$" + "y" * 5_000 + "\n": 1}),
         lambda: F["$" + "z" * 5_000],
-        lambda: senorita.open()["db"]["\n" * 500],
+        lambda: senorita.open_cluster()["db"]["\n" * 500],
     ):
         error, _ = logged(call)
         assert isinstance(error, senorita.ValidationError)

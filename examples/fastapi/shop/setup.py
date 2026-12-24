@@ -12,7 +12,7 @@ from .settings import Settings
 def main() -> None:
     settings = Settings.from_environment()
     key = senorita.Encryption("keyring")
-    with senorita.open(settings.data, create=True, encryption=key) as cluster:
+    with senorita.open_cluster(settings.data, create=True, encryption=key) as cluster:
         # A second recovery key would replace the first one.
         if cluster.encryption.status()["recovery_key"]:
             raise SystemExit(f"{settings.data} is set up already")

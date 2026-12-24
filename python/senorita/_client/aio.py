@@ -319,7 +319,7 @@ def open_async(
     encryption: Encryption | str | None = None,
     **overrides: Any,
 ) -> _Opening:
-    """Open a cluster for ``asyncio``; the arguments are those of :func:`senorita.open`.
+    """Open a cluster for ``asyncio``; the arguments are those of :func:`senorita.open_cluster`.
 
     Await it, or use it as an async context manager, which closes the cluster
     when the block ends::
@@ -634,6 +634,22 @@ class AsyncDatabase:
         collection = AsyncCollection(self, getattr(self._sync, name))
         self.__dict__[name] = collection  # from now on, Python finds it by itself
         return collection
+
+    async def close(self) -> None:
+        """Close the database, and with it the cluster (see
+        :meth:`Database.close`)."""
+        await self._cluster.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
 
     async def list_collections(self) -> list[str]:
         """The names of its collections, in order."""

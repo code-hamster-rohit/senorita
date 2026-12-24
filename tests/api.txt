@@ -99,8 +99,11 @@ class AsyncCursor(_Fetching)
     def sort(self, key_or_list: 'Any', direction: 'int | None' = None) -> 'Self'
     async def to_list(self, length: 'int | None' = None) -> 'list[Doc]'
 class AsyncDatabase()
+    async def __aenter__(self) -> 'Self'
+    async def __aexit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
     def __getattr__(self, name: 'str') -> 'AsyncCollection'
     def __getitem__(self, name: 'str') -> 'AsyncCollection'
+    async def close(self) -> 'None'
     property cluster
     def collection(self, name: 'str') -> 'AsyncCollection'
     async def create_collection(self, name: 'str', *, key: 'str | None' = None, exist_ok: 'bool' = False) -> 'AsyncCollection'
@@ -314,8 +317,11 @@ class Cursor(Results)
     def to_list(self, length: 'int | None' = None) -> 'list[dict[str, Any]]'
 DESC = -1
 class Database()
+    def __enter__(self) -> 'Self'
+    def __exit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
     def __getattr__(self, name: 'str') -> 'Collection'
     def __getitem__(self, name: 'str') -> 'Collection'
+    def close(self) -> 'None'
     property cluster
     def collection(self, name: 'str') -> 'Collection'
     def create_collection(self, name: 'str', *, key: 'str | None' = None, exist_ok: 'bool' = False) -> 'Collection'
@@ -512,13 +518,15 @@ class WriteConflict(TransactionError)
     retryable = True
     def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
 __version__: str
+db: Database
 module ejson
 def generate_key() -> 'str'
 def list_backups(folder: 'StrPath') -> 'list[BackupInfo]'
 def literal(value: 'Any') -> 'Literal'
 def new_id() -> 'str'
-def open(path: 'str | os.PathLike[str] | None' = None, *, create: 'bool' = False, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **overrides: 'Any') -> 'Cluster'
+def open(folder: 'str | os.PathLike[str]', *, create: 'bool' = True, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **settings: 'Any') -> 'Database'
 def open_async(path: 'str | os.PathLike[str] | None' = None, *, create: 'bool' = False, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **overrides: 'Any') -> '_Opening'
+def open_cluster(path: 'str | os.PathLike[str] | None' = None, *, create: 'bool' = False, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **overrides: 'Any') -> 'Cluster'
 def prune_backups(folder: 'StrPath', *, daily: 'int' = 7, weekly: 'int' = 4, monthly: 'int' = 12, archive: 'StrPath | None' = None, dry_run: 'bool' = False) -> 'list[Path]'
 request_id: ContextVar
 def restore(backup: 'StrPath', target: 'StrPath', *, until: 'Until' = None, archive: 'StrPath | None' = None, encryption: 'Encryption | None' = None, check: 'bool' = True) -> 'RestoreResult'

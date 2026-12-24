@@ -507,7 +507,7 @@ def test_repairs_are_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture) ->
 
 
 def test_memory_and_closed_clusters(tmp_path: Path) -> None:
-    with senorita.open() as memory:
+    with senorita.open_cluster() as memory:
         fill(memory)
         assert memory.check(deep=True)["ok"] and memory.repair().ok
         memory.resume_writes()

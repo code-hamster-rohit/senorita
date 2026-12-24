@@ -70,6 +70,8 @@ class IndexSpec:
     texts: bool = True
     #: Records expire this many seconds after the date in the field (see ``_ttl``).
     expire_after: float | None = None
+    #: A setup file asked for it (``_setup.py``).
+    setup: bool = False
 
     @property
     def ready(self) -> bool:
@@ -85,6 +87,7 @@ class IndexSpec:
             "multikey": self.multikey,
             "texts": self.texts,
             **self._expiry(),
+            **({"setup": True} if self.setup else {}),
         }
 
     def _expiry(self) -> dict[str, float]:
@@ -101,6 +104,7 @@ class IndexSpec:
             multikey=bool(meta.get("multikey", False)),
             texts=bool(meta.get("texts", False)),
             expire_after=meta.get("expire_after"),
+            setup=bool(meta.get("setup", False)),
         )
 
     def describe(self) -> dict[str, Any]:

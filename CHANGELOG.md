@@ -25,7 +25,8 @@ The first stable release: an embedded document database for Python on Windows, w
 ### Changed, for code written against development builds
 
 - The internal modules are private: `senorita.client`, `senorita.query`, `senorita.codec`, `senorita.keys`, `senorita.config`, `senorita.logs`, `senorita.names` and `senorita.ids` are now `senorita._client`, `senorita._query` and so on. Import from `senorita` instead; `senorita.ejson` and `senorita.errors` stay public, and `senorita.storage` is public and provisional.
-- `senorita.open_cluster` is no longer exported: use `senorita.open`, the same function.
+- `senorita.open("data")` gives a `Database`, and creates the folder if it is missing. What it was before is `senorita.open_cluster()`, for several databases in one folder.
+- A second `open` of a folder that the same program has open says so, and how to share the database.
 - `Transaction.read()`, `write()`, `now()` and `in_transaction` are private: they were how a transaction's collections reach it.
 - A collection's tree, and each index's tree, is created with the collection or the index, so the first writes of concurrent transactions into a new collection conflict only when they write the same key.
 - A cluster now records the layout version of its trees in its catalog, and a cluster that a newer release laid out is refused before anything is written. Clusters of development builds without that record open as before.
@@ -34,6 +35,9 @@ The first stable release: an embedded document database for Python on Windows, w
 
 ### Added, since the development builds
 
+- **`from senorita import db`:** the database of a program. It opens at its first use, and is closed when the program ends. All modules and threads share it.
+- **A setup file for the program:** `senorita.toml` says where the database is, the key of each collection, its indexes, and when its records expire. What is missing is created when the database opens, and a word that is not known there is an error that names the right one ([docs/api.md](docs/api.md#the-setup-file)). The mistyped name of a collection is an error, too, if the file has one like it.
+- `Database.close()`, and databases in `with` blocks.
 - **Short words for everyday work:** `db.products.add(name="Desk lamp", price=35)`, `get("Desk lamp")`, `where(t"price < 200").sort("-price").limit(10)`, `update(price=30)` and `delete()`; `count()`, `sum()`, `average()`, `min()`, `max()`, `distinct()` and `group()`, and `show()` for a table. What they give are `Record`s: dicts whose fields are attributes, too, as in `lamp.price`. Collections are attributes of their database: `db.products`. All of it is there for asyncio as well ([docs/api.md](docs/api.md#collection)).
 - **Conditions and changes as Python, in t-strings:** `find(t"price < {limit} and 'office' in tags")` and `update_many(t"stock == 0", t"price *= 0.9")`. Every method that takes a filter or an update takes them, too. What stands in braces arrives as a value and is only compared, so nothing from outside can become a part of a condition ([docs/queries.md](docs/queries.md#a-filter-as-python)).
 - The filter operators `$contains`, `$length` and `$truthy`: `in`, `len()` and truth as in Python.

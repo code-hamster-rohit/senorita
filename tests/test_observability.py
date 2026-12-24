@@ -317,7 +317,7 @@ def test_silent_by_default(capfd: pytest.CaptureFixture[str], tmp_path: Path) ->
     """A library does not write to the console of its application."""
     code = (
         "import senorita\n"
-        f"c = senorita.open({str(tmp_path / 'c')!r}, create=True, encryption='none',"
+        f"c = senorita.open_cluster({str(tmp_path / 'c')!r}, create=True, encryption='none',"
         " slow_query_threshold=1e-9)\n"
         "c['db']['c'].insert_one({'_id': 1})\n"
         "c.close()\n"
@@ -408,7 +408,7 @@ def test_what_could_be_better(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         assert first.topic in ("health", "folder") and first.level == "problem"
         assert cluster.health()["cause"] == "disk full"
         assert "read-only (disk full)" in found(cluster)["health"].message
-    with senorita.open() as memory:
+    with senorita.open_cluster() as memory:
         assert [f.topic for f in memory.doctor()] == ["storage"]
 
 

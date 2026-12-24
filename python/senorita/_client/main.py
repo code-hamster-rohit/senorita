@@ -1,0 +1,188 @@
+"""The database of a program: ``senorita.open("data")``, and ``senorita.db``, which
+opens itself as the setup file says (M7 design, step 7b)."""
+
+from __future__ import annotations
+
+import atexit
+import logging
+import os
+import threading
+import warnings
+import weakref
+from pathlib import Path
+from typing import Any
+
+from .. import _logs as logs
+from .._config import PACKAGE, Config
+from ..errors import ConfigurationError
+from . import _setup
+from ._setup import CONFIG_FILE, MEMORY_PATH, Setup
+from .cluster import DATA_FILE, Cluster, open_cluster
+from .collection import Collection
+from .database import Database
+from .encryption import Encryption
+
+__all__ = ["MainDatabase", "db", "open_database"]
+
+
+def open_database(
+    folder: str | os.PathLike[str],
+    *,
+    create: bool = True,
+    config: Config | None = None,
+    encryption: Encryption | str | None = None,
+    **settings: Any,
+) -> Database:
+    """Open the database in ``folder``: ``db = senorita.open("data")``. If the folder
+    is not there, it is created, or with ``create=False``, that is an error. The
+    folder ``":memory:"`` is none: the database is in memory, and nothing is saved.
+
+    A program needs one database, as a rule. Then ``from senorita import db`` is
+    simpler: it opens itself, and all modules of the program can share it.
+
+    Close it at the end, or use it in a ``with`` block. If it is left open, it is
+    closed when the program ends. One process at a time can have a folder open.
+
+    The settings come from ``settings``, such as ``cache_size="1GiB"``, from
+    environment variables and from a ``senorita.toml`` in the folder, which can also
+    say what the collections need. ``config`` takes the place of the last two.
+    ``encryption`` is an :class:`Encryption`, or ``"none"`` if a new database need
+    not be encrypted.
+    """
+    if config is not None:
+        setup = Setup()
+    else:
+        file = None if os.fspath(folder) == MEMORY_PATH else Path(folder) / CONFIG_FILE
+        setup, config = _setup.read(file if file and file.is_file() else None, main=False)
+        if setup.folder is not None and Path(setup.folder).resolve() != Path(folder).resolve():
+            raise ConfigurationError(f"{setup.file} is for another folder: {setup.folder}")
+    return _open(folder, create and setup.create, setup, config, encryption, settings)
+
+
+def _open(
+    folder: str | os.PathLike[str],
+    create: bool,
+    setup: Setup,
+    config: Config,
+    encryption: Encryption | str | None,
+    settings: dict[str, Any],
+) -> Database:
+    if not create and os.fspath(folder) != MEMORY_PATH and not Path(folder, DATA_FILE).exists():
+        raise ConfigurationError(
+            f"there is no database in {Path(folder).absolute()}, and create = false says not to "
+            "make one"
+        )
+    cluster = open_cluster(folder, create=create, config=config, encryption=encryption, **settings)
+    try:
+        _setup.apply(setup, cluster)
+    except BaseException:
+        cluster.close()
+        raise
+    cluster._setup = setup
+    with _lock:
+        _to_close.add(cluster)
+    return cluster[setup.name]
+
+
+_lock = threading.Lock()
+#: What ``open_database`` opened, to be closed when the program ends.
+_to_close: weakref.WeakSet[Cluster] = weakref.WeakSet()
+
+
+@atexit.register
+def _close_all() -> None:
+    with _lock:
+        clusters = list(_to_close)
+    for cluster in clusters:
+        try:
+            cluster.close()
+        except Exception as error:
+            logs.log(
+                logging.ERROR,
+                "close",
+                f"the database could not be closed at the end of the program: {error}",
+                exc_info=error,
+            )
+
+
+class MainDatabase(Database):
+    """``senorita.db``: the database that the setup file describes. It opens at its
+    first use, and is closed when the program ends."""
+
+    def __init__(self) -> None:
+        # What the others get when they are made (``_cluster``, ``_name`` and
+        # ``_ctx``) is missing until it opens: ``__getattr__`` sees to that.
+        self._opening = threading.RLock()
+        self._named: str | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in ("_cluster", "_name", "_ctx"):
+            return super().__getattr__(name)
+        with self._opening:
+            if name not in self.__dict__:  # another thread may have opened it meanwhile
+                self._open()
+            return self.__dict__[name]
+
+    def _open(self) -> None:
+        file = _setup.find()
+        setup, config = _setup.read(file, main=True)
+        folder = setup.folder or str(
+            (_setup.program_folder() if file is None else file.parent) / "data"
+        )
+        if folder != MEMORY_PATH:
+            inside = Path(folder) / CONFIG_FILE
+            if inside.is_file() and (file is None or not inside.samefile(file)):
+                if file is None:
+                    setup, config = _setup.read(inside, main=True)
+                else:
+                    warnings.warn(
+                        f"there are two setup files. {file} is used, and {inside} is not",
+                        skip_file_prefixes=PACKAGE,
+                    )
+        if self._named not in (None, setup.name):
+            # Collections that the program holds on to know the old name.
+            raise ConfigurationError(
+                "the name of the database cannot change while the program runs"
+            )
+        opened = _open(folder, setup.create, setup, config, None, {})
+        self._named = setup.name
+        self.__dict__.update(_name=opened._name, _ctx=opened._ctx, _cluster=opened._cluster)
+
+    def close(self) -> None:
+        """Close the database. The next use opens it again, as the setup file is
+        then. (So each test can have its own: set the environment variable
+        ``SENORITA_DATABASE__FOLDER`` to ``:memory:``, and close it at the end.)"""
+        with self._opening:
+            cluster = self.__dict__.get("_cluster")
+            if cluster is None:
+                return
+            for name, value in list(self.__dict__.items()):
+                if name in ("_cluster", "_name", "_ctx") or isinstance(value, Collection):
+                    del self.__dict__[name]
+            cluster.close()
+
+    def __dir__(self) -> list[str]:
+        if "_cluster" in self.__dict__:
+            return super().__dir__()
+        return list(object.__dir__(self))  # not worth opening it
+
+    # There is one of it, also for copy and pickle, and to ask for its name would open it.
+    def __reduce__(self) -> str:
+        return "db"
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+    def __hash__(self) -> int:
+        return object.__hash__(self)
+
+    def __repr__(self) -> str:
+        if "_cluster" in self.__dict__:
+            return super().__repr__()
+        return "<Database of the setup file, not open yet>"
+
+
+#: The database that the program's setup file, ``senorita.toml``, describes.
+#: Without a file, it is in the folder ``data`` next to the program. It opens at
+#: its first use, and is closed when the program ends.
+db: Database = MainDatabase()

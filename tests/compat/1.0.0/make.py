@@ -182,7 +182,9 @@ def build(fixture: str, tmp: Path) -> None:
     out: list[str] = []
 
     # The cluster up to its first backup.
-    with senorita.open(path, create=True, encryption=encryption, wal_archive=str(archive)) as c:
+    with senorita.open_cluster(
+        path, create=True, encryption=encryption, wal_archive=str(archive)
+    ) as c:
         shop, other = c["shop"], c["other"]
         items = shop["items"]
         items.insert_many([item(i) for i in range(120)])
@@ -255,7 +257,7 @@ def build(fixture: str, tmp: Path) -> None:
     # Opened again, without the archive: the last commits stay in the log. A
     # cursor keeps a snapshot from before them, so that vacuum keeps the
     # versions that they replace.
-    c = senorita.open(path, encryption=encryption)
+    c = senorita.open_cluster(path, encryption=encryption)
     items = c["shop"]["items"]
     held = iter(items.find())
     next(held)

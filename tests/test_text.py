@@ -640,7 +640,7 @@ def test_every_method_takes_them(coll: senorita.Collection, tmp_path: Any) -> No
 
 
 def test_the_log_of_slow_operations(caplog: pytest.LogCaptureFixture) -> None:
-    with senorita.open(slow_query_threshold=1e-9) as cluster:
+    with senorita.open_cluster(slow_query_threshold=1e-9) as cluster:
         coll = cluster["db"]["c"]
         coll.insert_one({"price": 5})
         with caplog.at_level(logging.WARNING, "senorita.slow"):

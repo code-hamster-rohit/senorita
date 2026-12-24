@@ -191,7 +191,7 @@ def test_a_false_number_of_entries_gets_no_answer() -> None:
 
 @given(st.lists(records, max_size=30), st.lists(filters(), min_size=1, max_size=4))
 def test_queries_return_what_the_predicate_says(docs: list[dict[str, Any]], specs: Any) -> None:
-    with senorita.open() as cluster:
+    with senorita.open_cluster() as cluster:
         coll = cluster["db"]["c"]
         if docs:
             coll.insert_many([{**doc, "_id": i} for i, doc in enumerate(docs)])

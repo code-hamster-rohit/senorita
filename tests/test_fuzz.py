@@ -33,6 +33,7 @@ from hypothesis import strategies as st
 
 import senorita
 from senorita import ejson, trusted
+from senorita._client import _setup
 from senorita._client import backup as backup_module
 from senorita._codec import decode_record, encode_record
 from senorita._config import Config, parse_duration, parse_size
@@ -334,7 +335,7 @@ def works_or_refuses(action: Callable[[], Any]) -> Any:
 
 
 def collection() -> Any:
-    cluster = senorita.open()
+    cluster = senorita.open_cluster()
     items = cluster["db"]["items"]
     items.insert_many(RECORDS)
     return items
@@ -575,7 +576,7 @@ def test_any_name(name: Any) -> None:
     works_or_refuses(lambda: validate_collection_name(name))
     works_or_refuses(lambda: encode_record({name: 1}) if isinstance(name, str) else None)
     if isinstance(name, str):
-        cluster = senorita.open()
+        cluster = senorita.open_cluster()
         works_or_refuses(lambda: cluster[name][name].insert_one({"x": 1}))
 
 
@@ -611,6 +612,65 @@ def test_any_settings_file(text: str | bytes) -> None:
         path = Path(folder) / "senorita.toml"
         path.write_bytes(data)
         works_or_refuses(lambda: Config.load(path))
+
+
+def as_toml(value: Any) -> str:
+    """A value as a file has it, with tables and lists inside."""
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{json.dumps(k)} = {as_toml(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(as_toml, value)) + "]"
+    return json.dumps(value)
+
+
+words = st.sampled_from(["key", "index", "unique", "expire", "indx", "folder", "name", "create"])
+field_names = st.one_of(
+    st.sampled_from(["id", "_id", "a", "-a", "a.b", "", "a..b", "$x"]), st.text()
+)
+of_a_word = st.recursive(
+    st.one_of(field_names, st.sampled_from(["30m", "main", True, False, 5, 0.5])),
+    lambda inner: st.one_of(
+        st.lists(inner, max_size=3), st.dictionaries(field_names, inner, max_size=3)
+    ),
+    max_leaves=6,
+)
+setups = st.one_of(
+    st.dictionaries(
+        st.sampled_from(["collections.a", "collections.b"]),
+        st.dictionaries(words, of_a_word, max_size=2),
+        max_size=2,
+    ),
+    st.dictionaries(
+        st.one_of(
+            st.sampled_from(["database", "collections", "collections.a", "limits"]), st.text()
+        ),
+        st.dictionaries(st.one_of(words, st.text()), of_a_word, max_size=4),
+        max_size=3,
+    ),
+)
+
+
+@given(setups, setups)
+@example({"collections.a": {"unique": ["b"]}}, {"collections.a": {"index": ["b"]}})
+@example({"collections.a": {"expire": {"b": "30m"}}}, {"collections.a": {}})
+def test_any_setup_file(first: dict[str, Any], second: dict[str, Any]) -> None:
+    """The second one is for a later start of the program."""
+    with tempfile.TemporaryDirectory() as folder, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        cluster = senorita.open_cluster()
+        for setup in (first, second):
+            path = Path(folder) / "senorita.toml"
+            lines = (
+                "\n".join([f"[{name}]", *(f"{json.dumps(k)} = {as_toml(v)}" for k, v in t.items())])
+                for name, t in setup.items()
+            )
+            path.write_bytes("\n".join(lines).encode("utf-8", "surrogatepass"))
+            read = works_or_refuses(lambda path=path: _setup.read(path, main=True))
+            if read is not None:
+                works_or_refuses(lambda setup=read[0]: _setup.apply(setup, cluster))
+                works_or_refuses(lambda setup=read[0]: setup.check_name("b"))
+                assert all(spec.setup for _, spec in _setup.leftovers(read[0], cluster))
+        assert cluster.check(deep=True)["ok"]
 
 
 @given(st.one_of(st.text(), st.integers(), st.floats(), st.booleans()))
