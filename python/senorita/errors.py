@@ -158,7 +158,7 @@ class ValidationError(SenoritaError):
 
 
 class DuplicateKeyError(SenoritaError):
-    """Another record has this ``_id``, or this value of a unique index. ``key``
+    """Another record has this key, or this value of a unique index. ``key``
     holds it."""
 
     code = 51

@@ -2421,7 +2421,7 @@ filter, because applications log them. A `DuplicateKeyError` has the value in `e
 | &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`CollectionNotFound` | 42 |  | The collection to rename does not exist, or it was dropped while an index was being created. |
 | &nbsp;&nbsp;&nbsp;&nbsp;`AlreadyExistsError` | 44 |  | What the call would create, or the name it would give, exists already. |
 | &nbsp;&nbsp;&nbsp;&nbsp;`ValidationError` | 50 |  | The filter, the update, the record or another argument is not valid. |
-| &nbsp;&nbsp;&nbsp;&nbsp;`DuplicateKeyError` | 51 |  | Another record has this `_id`, or this value of a unique index. `key` holds it. |
+| &nbsp;&nbsp;&nbsp;&nbsp;`DuplicateKeyError` | 51 |  | Another record has this key, or this value of a unique index. `key` holds it. |
 | &nbsp;&nbsp;&nbsp;&nbsp;`TransactionError` | 60 |  | Base class of what stops a transaction. |
 | &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`WriteConflict` | 61 | yes | Another commit was first to write something that the transaction wrote. Nothing of the transaction was written. Run it again, on the records as they are now: `run_transaction()` does that, and single operations do it by themselves. |
 | &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`TransactionTooLarge` | 62 |  | The transaction would write more than `max_write_set`. The operation that raised it wrote nothing. |

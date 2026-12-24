@@ -240,11 +240,13 @@ def _clock(last_commit: float) -> Iterator[Finding]:
 def _encryption(cluster: Cluster) -> Iterator[Finding]:
     status = cluster.encryption.status()
     if not status["enabled"]:
-        yield Finding(
-            "advice",
-            "encryption",
-            "off: whoever gets the files can read them. cluster.encryption.enable() turns it on",
+        advice = (
+            "off: whoever gets the files can read them. "
+            'cluster.encryption.enable(senorita.Encryption("keyring")) turns it on'
         )
+        if cluster.config.encryption == "none":  # which would refuse to open it then
+            advice += ', and key_provider = "keyring" has to take the place of encryption = "none"'
+        yield Finding("advice", "encryption", advice)
     elif not status["recovery_key"] and status["key_provider"] != "passphrase":
         yield Finding(
             "warning",

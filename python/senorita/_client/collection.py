@@ -1450,7 +1450,8 @@ class Collection(Records):
             if writer.expired(doc):
                 return doc
         raise DuplicateKeyError(
-            f"duplicate {next(iter(p.doc))} in {self.full_name}; the key attribute holds it",
+            f"duplicate {next(iter(p.doc))} in {self.full_name}: there is a record with this "
+            "one already (the attribute 'key' of this error says which)",
             key=p.record_id,
         )
 

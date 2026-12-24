@@ -305,9 +305,11 @@ class IndexWriter:
                     if holder is not None and holder != pk and not self._evict(holder):
                         assert new is not None
                         values = _display(spec, new)
+                        fields = ", ".join(shown(path) for path, _ in spec.fields)
                         raise DuplicateKeyError(
-                            f"duplicate key in unique index {shown(spec.name)} of "
-                            f"{self._collection}; the key attribute holds it",
+                            f"duplicate {fields} in {self._collection}: there is a record with "
+                            f"this one already, and the index {shown(spec.name)} is unique "
+                            "(the attribute 'key' of this error says which)",
                             key=values,
                         )
                 self._batch.put(spec.tree, key, pk)
