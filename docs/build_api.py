@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import senorita
+import senorita.asyncio
 import senorita.storage
 from senorita import _config, ejson, errors
 from senorita._client._planner import Explain
@@ -135,6 +136,28 @@ TOPICS: list[tuple[str, str, list[str]]] = [
     ),
 ]
 
+ASYNC_INTRO = """\
+`from senorita.asyncio import db` is all that a program needs. The words are the same, with
+`await` and `async for`:
+
+```python
+from senorita.asyncio import db
+
+
+@db.products.update
+async def sell(product, pieces):
+    product.stock -= pieces
+    await db.orders.add(product=product.name, pieces=pieces)
+
+
+async def main():
+    await db.products.add(name="Desk lamp", price=35, stock=12)
+    await sell("Desk lamp", 2)
+    async for product in db.products.where(t"price < 200").sort("-price"):
+        print(product.name, product.stock)
+```
+"""
+
 ASYNC = """\
 They have the methods of the others, under the same names and with the same arguments and
 results:
@@ -144,18 +167,26 @@ results:
 What differs:
 
 - A method that does something is a coroutine: `await products.insert_one({{...}})`. Those that
-  only prepare something are not:
+  only prepare something are not, and neither are the lines above a function:
 {plain}
 - It is `async with` in place of `with`, and `async for` in place of `for`.
 - `txn = await cluster.transaction()` starts a transaction without `async with`.
+- Below `@db.transaction` stands an `async def`, which awaits what it does with the database. A
+  transaction does one thing at a time: a task that is started in the function, as
+  `asyncio.gather()` does, cannot use the database until the function has returned.
+- Below `@db.products.update`, a plain `def` can stand as well, if it only works with its record.
+  It runs in a thread, which is faster. It is called with `await`, too.
+- A rule, below `@db.products.rule`, is a plain `def`, or an `async def` if it reads other
+  records. It can await the database, but nothing else.
 - [`AsyncCluster.sync`](#asyncclustersync) is the `Cluster` underneath.
 
 Every coroutine does its work in one of the cluster's threads, so nothing holds up the event
 loop. If it is cancelled, it ends once the thread is done: a commit that has started is
 completed, and nothing goes on behind the caller's back. (Only `rotate_data_key()` and
 `enable()` of its encryption do, in the background.) At most `max_concurrent_ops` operations are
-under way at once, and others wait their turn. A cluster belongs to the event loop in which it
-was opened.
+under way at once for each event loop, and others wait their turn. Several event loops can share
+a cluster, each in a thread of its own. A cursor and a transaction stay in the one that they
+began in.
 """
 
 SETUP = """\
@@ -332,10 +363,8 @@ FIRST = {"Collection": ["add", "get", *SHARED, "update", "rule", "delete"]}
 DECORATORS = {
     senorita.Collection.update: typing.get_overloads(senorita.Collection.update)[0],
 }
-#: Methods that refuse to do anything, also for asyncio.
-REFUSING = {"Collection.update", "Collection.delete"}
-#: Until part 6 of step 7b of the design for M7.
-LATER = {"transaction", "rule"}
+#: It refuses to do anything, also for asyncio.
+REFUSING = {"Collection.delete"}
 #: How signatures show types that only the package knows.
 TYPES = {
     "_dt.datetime": "datetime",
@@ -343,9 +372,11 @@ TYPES = {
     "Until": "datetime | str | int | None",
     "Passphrase": "str | bytes",
     "Cipher": "str",
-    "_Opening": "Awaitable[AsyncCluster]",
+    "_Opening": "Awaitable",
     "Callable[Concatenate[Any, P], R]": "Callable",
     "Callable[Concatenate[Any, P], Any]": "Callable",
+    "Callable[P, Coroutine[Any, Any, R]]": "Callable",
+    "Callable[Concatenate[Any, P], Coroutine[Any, Any, Any]]": "Callable",
     "Callable[P, R]": "Callable",
     "Rule": "Callable",
 }
@@ -603,6 +634,12 @@ VALUES = {
     "program. It opens at its first use, so importing it does nothing yet, and it is closed when "
     "the program ends. All modules and threads of the program can share it. After "
     "``db.close()``, the next use opens it again, as the setup file is then.",
+    "asyncio.db": "The same database as ``senorita.db``, for ``asyncio``: a program can use both. "
+    "A thread opens it at its first use, so the event loop goes on meanwhile. (Only ``db.name`` "
+    "and ``db.cluster`` cannot wait for that. If one of them comes first, it opens the database "
+    "at once.) ``async with db:`` opens it now, and closes it at the end of the block, as the "
+    "``lifespan`` of a web application may do. It works in several event loops, also one after "
+    "another.",
     "F": "``F.price`` stands for the field ``price`` in a filter: ``find(F.price < 1000)``. "
     '``F["size.width"]`` is a path as text. Each is a :class:`Field`.',
     "ASC": "``1``: in ascending order, in a sort or an index.",
@@ -624,11 +661,9 @@ def async_text() -> Iterator[str]:
         rows.append(f"| `{cls.__name__}` | [`{name}`](#{anchor(name)}) |")
         one, other = members(NAMES[name]), members(cls)
         extra = set(other) - set(one) - {"sync"}
-        differ = (extra | (set(one) - set(other))) - LATER
+        differ = extra | (set(one) - set(other))
         assert not differ, f"{name} and {cls.__name__} differ: {differ}"
         for attr, value in one.items():
-            if attr not in other:
-                continue
             twin = other[attr]
             if isinstance(value, property):
                 assert isinstance(twin, property), f"{name}.{attr}"
@@ -638,10 +673,16 @@ def async_text() -> Iterator[str]:
             described = name not in SHARED_BY or attr not in SHARED
             if not inspect.iscoroutinefunction(twin) and described and shown not in REFUSING:
                 plain.append(f"`{shown}()`")
-    code = signature("senorita.open_async", senorita.open_async)
     yield "## asyncio\n"
-    yield f"### senorita.open_async\n\n```python\n{code}\n```\n"
-    yield markdown(senorita.open_async.__doc__) + "\n"
+    yield ASYNC_INTRO
+    yield "### senorita.asyncio.db\n"
+    yield wrapped(markdown(VALUES["asyncio.db"])) + "\n"
+    for shown, function in (
+        ("senorita.asyncio.open", senorita.asyncio.open),
+        ("senorita.open_async", senorita.open_async),
+    ):
+        yield f"### {shown}\n\n```python\n{signature(shown, function)}\n```\n"
+        yield markdown(function.__doc__) + "\n"
     yield "### The classes for asyncio\n"
     listed = textwrap.fill(
         ", ".join(plain) + ".", WIDTH, initial_indent="  ", subsequent_indent="  "

@@ -72,6 +72,7 @@ class AsyncCollection(AsyncRecords)
     def only(self, /, *fields: 'str') -> 'AsyncSelection'
     async def rename(self, new_name: 'str') -> 'AsyncCollection'
     async def replace_one(self, filter: 'Filter', replacement: 'Mapping[str, Any]', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
+    def rule(self, function: 'Rule' = Ellipsis, /) -> 'Rule'
     async def set_expire_after(self, name: 'str', expire_after: 'float | str | None') -> 'None'
     async def show(self, count: 'int' = 20) -> 'None'
     def skip(self, count: 'int') -> 'AsyncSelection'
@@ -79,7 +80,7 @@ class AsyncCollection(AsyncRecords)
     async def stats(self) -> 'dict[str, Any]'
     async def sum(self, field: 'str') -> 'Any'
     async def truncate(self) -> 'int'
-    def update(self, /, *changes: 'Any', **values: 'Any') -> 'NoReturn'
+    def update(self, /, *changes: 'Any', **values: 'Any') -> 'Any'
     async def update_many(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, timeout: 'Timeout' = None) -> 'UpdateResult'
     async def update_one(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
     def where(self, /, *conditions: 'Template | Condition', **values: 'Any') -> 'AsyncSelection'
@@ -116,6 +117,7 @@ class AsyncDatabase()
     property name
     async def rename(self, new_name: 'str') -> 'AsyncDatabase'
     async def stats(self) -> 'dict[str, Any]'
+    def transaction(self, function: 'Callable[P, Coroutine[Any, Any, R]]' = Ellipsis, /) -> 'Callable[P, Coroutine[Any, Any, R]]'
 class AsyncSelection(AsyncRecords)
     def __aiter__(self) -> 'AsyncIterator[Record]'
     def __bool__(self) -> 'NoReturn'
@@ -527,7 +529,7 @@ def list_backups(folder: 'StrPath') -> 'list[BackupInfo]'
 def literal(value: 'Any') -> 'Literal'
 def new_id() -> 'str'
 def open(folder: 'str | os.PathLike[str]', *, create: 'bool' = True, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **settings: 'Any') -> 'Database'
-def open_async(path: 'str | os.PathLike[str] | None' = None, *, create: 'bool' = False, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **overrides: 'Any') -> '_Opening'
+def open_async(path: 'str | os.PathLike[str] | None' = None, *, create: 'bool' = False, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **overrides: 'Any') -> '_Opening[AsyncCluster]'
 def open_cluster(path: 'str | os.PathLike[str] | None' = None, *, create: 'bool' = False, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **overrides: 'Any') -> 'Cluster'
 def prune_backups(folder: 'StrPath', *, daily: 'int' = 7, weekly: 'int' = 4, monthly: 'int' = 12, archive: 'StrPath | None' = None, dry_run: 'bool' = False) -> 'list[Path]'
 request_id: ContextVar
@@ -607,6 +609,9 @@ class Groups()
     def max(self, field: 'str') -> 'dict[Any, Any]'
     def min(self, field: 'str') -> 'dict[Any, Any]'
     def sum(self, field: 'str') -> 'dict[Any, Any]'
+# senorita.asyncio
+db: AsyncDatabase
+def open(folder: 'str | os.PathLike[str]', *, create: 'bool' = True, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **settings: 'Any') -> '_Opening[AsyncDatabase]'
 # senorita.ejson
 def dumps(record: 'Mapping[str, Any]') -> 'str'
 def from_json(value: 'Any') -> 'Any'

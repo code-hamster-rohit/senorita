@@ -1,29 +1,41 @@
 """The database of a program: ``senorita.open("data")``, and ``senorita.db``, which
-opens itself as the setup file says (M7 design, step 7b)."""
+opens itself as the setup file says (M7 design, step 7b). Both are there for
+``asyncio``, too: ``senorita.asyncio.open()`` and ``senorita.asyncio.db``."""
 
 from __future__ import annotations
 
 import atexit
+import functools
 import logging
 import os
 import threading
 import warnings
 import weakref
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .. import _logs as logs
 from .._config import PACKAGE, Config
 from ..errors import ConfigurationError
 from . import _setup
 from ._functions import Rules
+from ._runner import Runner
 from ._setup import CONFIG_FILE, MEMORY_PATH, Setup
+from .aio import AsyncCluster, AsyncDatabase, Later, _Opening
 from .cluster import DATA_FILE, Cluster, open_cluster
 from .collection import Collection
 from .database import Database
 from .encryption import Encryption
 
-__all__ = ["MainDatabase", "db", "open_database"]
+__all__ = [
+    "AsyncMainDatabase",
+    "MainDatabase",
+    "async_db",
+    "db",
+    "open_async_database",
+    "open_database",
+]
 
 
 def open_database(
@@ -58,6 +70,36 @@ def open_database(
         if setup.folder is not None and Path(setup.folder).resolve() != Path(folder).resolve():
             raise ConfigurationError(f"{setup.file} is for another folder: {setup.folder}")
     return _open(folder, create and setup.create, setup, config, encryption, settings)
+
+
+def open_async_database(
+    folder: str | os.PathLike[str],
+    *,
+    create: bool = True,
+    config: Config | None = None,
+    encryption: Encryption | str | None = None,
+    **settings: Any,
+) -> _Opening[AsyncDatabase]:
+    """Open the database in ``folder`` for ``asyncio``. The arguments are those of
+    :func:`senorita.open`.
+
+    Use it in an ``async with`` block, which closes the database at its end, or
+    await it::
+
+        async with senorita.asyncio.open("data") as db:
+            await db.products.add(name="Desk lamp", price=35)
+
+    A program needs one database, as a rule. Then ``from senorita.asyncio import db``
+    is simpler.
+    """
+    opener = functools.partial(
+        open_database, folder, create=create, config=config, encryption=encryption, **settings
+    )
+    return _Opening(opener, _for_asyncio)
+
+
+def _for_asyncio(database: Database, runner: Runner) -> AsyncDatabase:
+    return AsyncDatabase(AsyncCluster(database.cluster, runner), database)
 
 
 def _open(
@@ -122,6 +164,10 @@ class MainDatabase(Database):
         # They are the program's, and stay when it closes and opens again.
         self._rules: dict[str, Rules] = {}
 
+    @property
+    def _is_open(self) -> bool:
+        return "_cluster" in self.__dict__
+
     def _all_rules(self) -> dict[str, Rules]:
         return self._rules
 
@@ -173,7 +219,7 @@ class MainDatabase(Database):
             cluster.close()
 
     def __dir__(self) -> list[str]:
-        if "_cluster" in self.__dict__:
+        if self._is_open:
             return super().__dir__()
         return list(object.__dir__(self))  # not worth opening it
 
@@ -188,12 +234,68 @@ class MainDatabase(Database):
         return object.__hash__(self)
 
     def __repr__(self) -> str:
-        if "_cluster" in self.__dict__:
+        if self._is_open:
             return super().__repr__()
         return "<Database of the setup file, not open yet>"
 
 
+class AsyncMainDatabase(AsyncDatabase):
+    """``senorita.asyncio.db``: the same database as ``senorita.db``, for ``asyncio``.
+    A thread opens it at its first use, so the event loop goes on meanwhile. (Only
+    ``db.cluster`` and ``db.name`` cannot wait for that. If one of them comes
+    first, it opens the database at once.)"""
+
+    _sync: MainDatabase
+
+    def __init__(self, database: MainDatabase) -> None:
+        self._sync = database
+        self._threads: Runner | None = None
+        self._facade: AsyncCluster | None = None
+        self._making = threading.Lock()
+
+    @property
+    def _runner(self) -> Runner:
+        runner = self._threads
+        if runner is None:
+            with self._making:  # there may be an event loop in another thread
+                runner = self._threads
+                if runner is None:
+                    runner = self._threads = Runner(start_all=True)
+        if not runner.limited and self._sync._is_open:
+            runner.limit(self._sync._cluster.config.max_concurrent_ops)
+        return runner
+
+    async def _ready(self) -> None:
+        if not self._sync._is_open:
+            await self._runner.run(getattr, self._sync, "_cluster")
+
+    def _cursor[C](self, make: Callable[[], C]) -> C:
+        return make() if self._sync._is_open else cast("C", Later(make))
+
+    @property
+    def cluster(self) -> AsyncCluster:
+        """The cluster that it belongs to."""
+        cluster = self._sync.cluster
+        facade = self._facade
+        if facade is None or facade.sync is not cluster:
+            facade = self._facade = AsyncCluster(cluster, self._runner)
+        return facade
+
+    async def close(self) -> None:
+        """Close the database. The next use opens it again, as the setup file is
+        then."""
+        runner, self._threads, self._facade = self._runner, None, None
+        await runner.run(self._sync.close)
+        runner.shutdown()
+
+    def __reduce__(self) -> str:
+        return "async_db"
+
+
+_main = MainDatabase()
 #: The database that the program's setup file, ``senorita.toml``, describes.
 #: Without a file, it is in the folder ``data`` next to the program. It opens at
 #: its first use, and is closed when the program ends.
-db: Database = MainDatabase()
+db: Database = _main
+#: The same for ``asyncio``: ``from senorita.asyncio import db``.
+async_db: AsyncDatabase = AsyncMainDatabase(_main)

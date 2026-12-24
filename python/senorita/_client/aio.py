@@ -16,47 +16,49 @@ engine releases the GIL for real work, so those threads run in parallel.
   running on the caller's behalf afterwards. A transaction whose
   ``async with`` block ends with an exception, cancellation included, rolls
   back.
-* **Backpressure:** at most ``max_concurrent_ops`` operations of one cluster
+* **Backpressure:** at most ``max_concurrent_ops`` operations of each event loop
   run or wait for a thread at once; more callers wait their turn.
-* An ``AsyncCluster`` belongs to the event loop it was opened in.
+* Several event loops can share a cluster, in threads of their own or one after
+  another: a call answers the loop that it came from.
+* Functions below ``@db.transaction`` and its relatives are in
+  ``_async_functions.py``, the threads in ``_runner.py``.
 """
 
 from __future__ import annotations
 
 import asyncio
-import atexit
 import contextlib
-import contextvars
 import functools
 import inspect
 import os
-import queue
-import threading
-import weakref
 from collections import deque
 from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Coroutine,
     Generator,
     Iterable,
     Mapping,
     Sequence,
 )
 from types import TracebackType
-from typing import Any, NoReturn, Self, TypeVar, cast, overload
+from typing import Any, Concatenate, NoReturn, ParamSpec, Self, TypeVar, cast, overload
 
 from .._config import Config
 from .._query import Condition
 from .._query.builder import Descending, Field
 from .._query.limits import size_of
 from .._query.text import Template
-from ..errors import InvalidOperation, ValidationError, WriteConflict
+from ..errors import InvalidOperation, ValidationError
 from ..storage import CHUNK_BYTES
 from . import migrations as _migrations
+from ._async_functions import again, changing, in_transaction, with_rule
+from ._functions import Owner, identity, on_behalf, running
 from ._ndjson import ImportResult
 from ._paging import Position
 from ._planner import Explain
+from ._runner import AT_ONCE, Runner, route, settle
 from .aggregation import AggregationCursor
 from .backup import BackupInfo
 from .cluster import Cluster, open_cluster
@@ -71,7 +73,7 @@ from .migrations import AppliedMigration, Migration
 from .records import Record
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
 from .selection import Groups, Selection, every_record
-from .transaction import Transaction, _backoff_delay
+from .transaction import Transaction
 
 __all__ = [
     "AsyncAggregationCursor",
@@ -87,6 +89,9 @@ __all__ = [
 ]
 
 T = TypeVar("T")
+P = ParamSpec("P")
+R = TypeVar("R")
+Rule = TypeVar("Rule", bound=Callable[..., Any])
 Doc = dict[str, Any]
 Row = tuple[Doc, Position | None]
 
@@ -96,219 +101,10 @@ _FIRST_BATCH = 64
 _MAX_BATCH = 1024
 
 
-def _threads() -> int:
-    """Threads per cluster: the standard library's default for a thread pool."""
-    return min(32, (os.cpu_count() or 1) + 4)
-
-
 def _async_repr(sync: object) -> str:
     """The sync object's repr, marked async: ``<Database 'shop'>`` becomes
     ``<AsyncDatabase 'shop'>``."""
     return f"<Async{repr(sync).removeprefix('<')}"
-
-
-async def _settle[R](future: asyncio.Future[R]) -> R:
-    """The result of work running elsewhere: a thread, or a task.
-
-    If the caller is cancelled meanwhile, the work cannot be stopped midway,
-    so wait until it has finished and only then let the cancellation through.
-    When ``CancelledError`` reaches the caller, nothing still runs on its
-    behalf: a commit has happened or failed, a cursor is not mid-fetch.
-    """
-    try:
-        return await asyncio.shield(future)
-    except asyncio.CancelledError:
-        while not future.done():
-            with contextlib.suppress(BaseException):  # cancelled again, or the work failed
-                await asyncio.shield(future)
-        if not future.cancelled():
-            future.exception()  # retrieved, so asyncio does not warn about it
-        raise
-
-
-class _Call:
-    """One call that a runner's thread makes for an event loop."""
-
-    __slots__ = ("after", "error", "finished", "fn", "future", "inbox", "result")
-
-    def __init__(self, fn: Callable[[], Any], inbox: _Inbox) -> None:
-        self.fn: Callable[[], Any] | None = fn
-        self.inbox = inbox
-        self.future: asyncio.Future[Any] = inbox.loop.create_future()
-        self.result: Any = None
-        self.error: BaseException | None = None
-        #: Set on the loop once the thread is done with the call.
-        self.finished = False
-        #: Waits for that, after the caller was cancelled.
-        self.after: asyncio.Future[None] | None = None
-
-
-class _Inbox:
-    """The calls finished for one event loop. The loop takes all of them
-    each time it is woken, so under load many calls share one wakeup."""
-
-    __slots__ = ("calls", "lock", "loop", "woken")
-
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        self.loop = loop
-        self.lock = threading.Lock()
-        self.calls: list[_Call] = []
-        self.woken = False  # the loop was asked to take the calls
-
-    def put(self, call: _Call) -> None:
-        """From a runner's thread: hand over a finished call."""
-        with self.lock:
-            self.calls.append(call)
-            if self.woken:
-                return
-            self.woken = True
-        with contextlib.suppress(RuntimeError):  # the loop is closed: nobody waits
-            self.loop.call_soon_threadsafe(self.take)
-
-    def take(self) -> None:
-        """On the loop: give the finished calls their outcome."""
-        with self.lock:
-            calls, self.calls = self.calls, []
-            self.woken = False
-        for call in calls:
-            call.finished = True
-            future = call.future
-            if not future.done():
-                error = call.error
-                if error is None:
-                    future.set_result(call.result)
-                elif isinstance(error, StopIteration):  # a future refuses it
-                    # As Python does for generators (PEP 479). Not its repr:
-                    # that would show the value it carries.
-                    wrapped = RuntimeError("the call raised StopIteration")
-                    wrapped.__cause__ = error
-                    future.set_exception(wrapped)
-                else:
-                    future.set_exception(error)
-            if call.after is not None and not call.after.done():
-                call.after.set_result(None)
-
-
-#: Runners whose threads may still run, for the end of the interpreter.
-_RUNNERS: weakref.WeakSet[_Runner] = weakref.WeakSet()
-
-
-@atexit.register
-def _stop_runners() -> None:
-    """At exit, let every runner finish the calls it was given, as a
-    ``ThreadPoolExecutor`` would: its threads are daemons, so nothing else
-    waits for them."""
-    for runner in list(_RUNNERS):
-        runner.shutdown()
-        runner.join()
-
-
-class _Runner:
-    """Runs one cluster's blocking calls off the event loop (M6 design, step 6).
-
-    Its threads take calls from a queue and hand each result straight to the
-    event loop's future: no ``concurrent.futures`` future, no chain of
-    callbacks, no ``asyncio.shield``. A call costs two thread wakeups at
-    most, and the results of calls that finish together share one.
-    """
-
-    def __init__(self) -> None:
-        self._size = _threads()
-        self._work: queue.SimpleQueue[_Call | None] = queue.SimpleQueue()
-        self._threads: list[threading.Thread] = []
-        self._inboxes: dict[asyncio.AbstractEventLoop, _Inbox] = {}
-        self._slots: asyncio.Semaphore | None = None
-        self._closed = False
-        self._start_thread()  # the first: it starts the others (start_threads)
-        _RUNNERS.add(self)
-
-    def limit(self, ops: int) -> None:
-        """At most ``ops`` operations run or wait for a thread at once."""
-        self._slots = asyncio.Semaphore(ops)
-
-    def _start_thread(self) -> None:
-        name = f"senorita_{len(self._threads)}"
-        thread = threading.Thread(target=self._serve, name=name, daemon=True)
-        thread.start()
-        self._threads.append(thread)
-
-    def start_threads(self) -> None:
-        """Start the rest of the threads. Call it once, from the first
-        thread, while it is the only one.
-
-        The caller of ``Thread.start()`` waits until the new thread runs.
-        From the event loop, on a busy machine, that wait has taken over
-        100 ms (a scheduler time slice), so every thread but the first
-        starts here, off the loop, at open.
-        """
-        while len(self._threads) < self._size:
-            self._start_thread()
-
-    def _serve(self) -> None:
-        """A thread: make calls until the runner shuts down."""
-        while (call := self._work.get()) is not None:
-            fn, call.fn = call.fn, None
-            assert fn is not None
-            try:
-                call.result = fn()
-            except BaseException as exc:
-                call.error = exc
-            del fn
-            call.inbox.put(call)
-
-    def _inbox(self, loop: asyncio.AbstractEventLoop) -> _Inbox:
-        inbox = self._inboxes.get(loop)
-        if inbox is None:
-            inbox = self._inboxes[loop] = _Inbox(loop)
-        return inbox
-
-    async def run(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
-        if self._closed:
-            raise InvalidOperation("cluster is closed")
-        # With the caller's context variables, such as senorita.request_id.
-        call = _Call(
-            functools.partial(contextvars.copy_context().run, fn, *args, **kwargs),
-            self._inbox(asyncio.get_running_loop()),
-        )
-        if self._slots is None:  # while the cluster opens
-            return await self._make(call)  # type: ignore[no-any-return]
-        async with self._slots:
-            return await self._make(call)  # type: ignore[no-any-return]
-
-    async def _make(self, call: _Call) -> Any:
-        """Have a thread make ``call``, and wait for it.
-
-        If the caller is cancelled meanwhile, the call cannot be stopped
-        midway, so wait until its thread is done with it and only then let
-        the cancellation through. When ``CancelledError`` reaches the caller,
-        nothing still runs on its behalf: a commit has happened or failed, a
-        cursor is not mid-fetch.
-        """
-        if self._closed:  # closed while the caller waited for a slot
-            raise InvalidOperation("cluster is closed")
-        self._work.put(call)
-        try:
-            return await call.future
-        except asyncio.CancelledError:
-            while not call.finished:
-                call.after = call.inbox.loop.create_future()
-                with contextlib.suppress(asyncio.CancelledError):  # cancelled again
-                    await call.after
-            raise
-
-    def shutdown(self) -> None:
-        """Take no more calls. Those given already are made first."""
-        if not self._closed:
-            self._closed = True
-            for _ in self._threads:
-                self._work.put(None)
-
-    def join(self) -> None:
-        """Wait until the threads have made every call given (after ``shutdown``)."""
-        current = threading.current_thread()
-        for thread in self._threads:
-            if thread is not current:
-                thread.join()
 
 
 def open_async(
@@ -318,7 +114,7 @@ def open_async(
     config: Config | None = None,
     encryption: Encryption | str | None = None,
     **overrides: Any,
-) -> _Opening:
+) -> _Opening[AsyncCluster]:
     """Open a cluster for ``asyncio``; the arguments are those of :func:`senorita.open_cluster`.
 
     Await it, or use it as an async context manager, which closes the cluster
@@ -333,41 +129,41 @@ def open_async(
     opener = functools.partial(
         open_cluster, path, create=create, config=config, encryption=encryption, **overrides
     )
-    return _Opening(opener)
+    return _Opening(opener, AsyncCluster)
 
 
-class _Opening:
+class _Opening[Opened: AsyncCluster | AsyncDatabase]:
     """What :func:`open_async` returns: awaitable, and an async context manager."""
 
-    def __init__(self, opener: Callable[[], Cluster]) -> None:
-        self._opener = opener
-        self._cluster: AsyncCluster | None = None
+    def __init__(self, opener: Callable[[], Any], made: Callable[[Any, Runner], Opened]) -> None:
+        self._opener = opener  # gives a cluster or a database, in a thread
+        self._made = made
+        self._opened: Opened | None = None
 
-    async def _open(self) -> AsyncCluster:
-        runner = _Runner()
+    async def _open(self) -> Opened:
+        runner = Runner()
         try:
-            cluster = await runner.run(self._open_in_pool, runner)
+            opened = await runner.run(self._open_in_pool, runner)
         except BaseException:
             runner.shutdown()
             raise
-        runner.limit(cluster.config.max_concurrent_ops)
-        return AsyncCluster(cluster, runner)
+        return self._made(opened, runner)
 
-    def _open_in_pool(self, runner: _Runner) -> Cluster:
-        cluster = self._opener()
+    def _open_in_pool(self, runner: Runner) -> Any:
+        opened = self._opener()
         try:
             runner.start_threads()
         except BaseException:
-            cluster.close()
+            opened.close()
             raise
-        return cluster
+        return opened
 
-    def __await__(self) -> Generator[Any, None, AsyncCluster]:
+    def __await__(self) -> Generator[Any, None, Opened]:
         return self._open().__await__()
 
-    async def __aenter__(self) -> AsyncCluster:
-        self._cluster = await self._open()
-        return self._cluster
+    async def __aenter__(self) -> Opened:
+        self._opened = await self._open()
+        return self._opened
 
     async def __aexit__(
         self,
@@ -375,21 +171,22 @@ class _Opening:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        if self._cluster is not None:
-            await self._cluster.close()
+        if self._opened is not None:
+            await self._opened.close()
 
 
 class AsyncCluster:
     """A cluster for ``asyncio``: the async counterpart of :class:`Cluster`.
 
-    Open one with :func:`open_async`. Share it between tasks; it belongs to
-    the event loop it was opened in. ``sync`` is the underlying
-    :class:`Cluster`, for code that runs in threads.
+    Open one with :func:`open_async`. Share it between tasks, also of several
+    event loops. ``sync`` is the underlying :class:`Cluster`, for code that runs
+    in threads.
     """
 
-    def __init__(self, cluster: Cluster, runner: _Runner) -> None:
+    def __init__(self, cluster: Cluster, runner: Runner) -> None:
         self._sync = cluster
         self._runner = runner
+        runner.limit(cluster.config.max_concurrent_ops)
 
     @property
     def sync(self) -> Cluster:
@@ -448,21 +245,18 @@ class AsyncCluster:
 
         On ``WriteConflict`` the whole function runs again, in a new
         transaction, at most ``max_retries`` more times (with a jittered
-        backoff); then the conflict is raised. Any other exception rolls back
-        and propagates at once.
+        backoff); then the conflict is raised. While its last attempts run, no
+        other write is committed (for 5 seconds at most), so that they succeed.
+        Any other exception rolls back and propagates at once.
         """
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise ValidationError("max_retries must be a non-negative int")
-        attempt = 0
-        while True:
-            try:
-                async with self.transaction() as txn:
-                    return await fn(txn, *args, **kwargs)
-            except WriteConflict:
-                if attempt >= max_retries:
-                    raise
-            attempt += 1
-            await asyncio.sleep(_backoff_delay(attempt))
+
+        async def once() -> T:
+            async with self.transaction() as txn:
+                return await fn(txn, *args, **kwargs)
+
+        return await again(self._runner, self._sync, once, max_retries + 1)
 
     async def stats(self) -> dict[str, Any]:
         """The numbers of databases, collections and records (see
@@ -612,6 +406,17 @@ class AsyncDatabase:
         self._sync = database
 
     @property
+    def _runner(self) -> Runner:
+        return self._cluster._runner
+
+    async def _ready(self) -> None:
+        """Open it, if it is one that opens itself."""
+
+    def _cursor[C](self, make: Callable[[], C]) -> C:
+        """``make()``: the cursor behind an async one."""
+        return make()
+
+    @property
     def name(self) -> str:
         """The database's name."""
         return self._sync.name
@@ -641,6 +446,7 @@ class AsyncDatabase:
         await self._cluster.close()
 
     async def __aenter__(self) -> Self:
+        await self._ready()
         return self
 
     async def __aexit__(
@@ -676,7 +482,30 @@ class AsyncDatabase:
 
     async def rename(self, new_name: str) -> AsyncDatabase:
         """Rename this database. Returns a handle with the new name."""
-        return AsyncDatabase(self._cluster, await self._run(self._sync.rename, new_name))
+        renamed = await self._run(self._sync.rename, new_name)
+        return AsyncDatabase(self.cluster, renamed)
+
+    def transaction(
+        self,
+        function: Callable[P, Coroutine[Any, Any, R]] = ...,  # type: ignore[assignment]
+        /,
+    ) -> Callable[P, Coroutine[Any, Any, R]]:
+        """For the line above an ``async def`` whose changes belong together (see
+        :meth:`Database.transaction`)::
+
+            @db.transaction
+            async def transfer(sender, receiver, amount):
+                await db.accounts.where(name=sender).update(t"balance -= {amount}")
+                await db.accounts.where(name=receiver).update(t"balance += {amount}")
+
+
+            await transfer("Asha", "Ravi", 200)
+
+        A transaction does one thing at a time. A task that is started in the
+        function, as ``asyncio.gather()`` does, cannot use the database until the
+        function has returned.
+        """
+        return in_transaction(self, function)
 
     async def migrate(self, migrations: Sequence[Migration]) -> list[AppliedMigration]:
         """Apply the ``migrations`` that this database has not had yet (see
@@ -687,17 +516,18 @@ class AsyncDatabase:
         share a list.
         """
         loop = asyncio.get_running_loop()
+        owner = identity()
 
         def call(up: Callable[[Any], Any], database: Database) -> Any:
             if not inspect.iscoroutinefunction(up):
                 return up(database)
-            work = up(AsyncDatabase(self._cluster, database))
+            work = up(AsyncDatabase(self.cluster, database))
             return asyncio.run_coroutine_threadsafe(work, loop).result()
 
         # Not in the cluster's threads: the operations of an async ``up`` need
         # those, while this one only waits.
-        run = asyncio.to_thread(_migrations.migrate, self._sync, migrations, call)
-        return await _settle(asyncio.ensure_future(run))
+        run = asyncio.to_thread(on_behalf, owner, _migrations.migrate, self._sync, migrations, call)
+        return await settle(asyncio.ensure_future(run))
 
     async def migrations(self) -> list[AppliedMigration]:
         """The migrations that were applied, by version."""
@@ -717,7 +547,7 @@ class AsyncDatabase:
         return _async_repr(self._sync)
 
     async def _run(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
-        return await self._cluster._runner.run(fn, *args, **kwargs)
+        return await self._runner.run(fn, *args, **kwargs)
 
 
 class AsyncRecords:
@@ -730,45 +560,47 @@ class AsyncRecords:
         raise NotImplementedError
 
     @property
-    def _runner(self) -> _Runner:
+    def _home(self) -> AsyncDatabase:
+        """Their database, which has the threads. (Not the threads themselves: a
+        program can keep a selection longer than ``db`` is open.)"""
         raise NotImplementedError
 
     async def _run(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
-        return await self._runner.run(fn, *args, **kwargs)
+        return await self._home._runner.run(fn, *args, **kwargs)
 
     # --- which records ----------------------------------------------------------------
 
     def where(self, /, *conditions: Template | Condition, **values: Any) -> AsyncSelection:
         """The records that match (see :meth:`Collection.where`)."""
-        return AsyncSelection(self._runner, self._selected().where(*conditions, **values))
+        return AsyncSelection(self._home, self._selected().where(*conditions, **values))
 
     def all(self) -> AsyncSelection:
         """Every record. Only ``update()`` and ``delete()`` need it (see
         :meth:`Collection.all`)."""
-        return AsyncSelection(self._runner, self._selected().all())
+        return AsyncSelection(self._home, self._selected().all())
 
     def sort(self, /, *fields: str | Field | Descending) -> AsyncSelection:
         """In the order of a field: ``sort("price")``, or ``sort("-price")`` for the
         highest first."""
-        return AsyncSelection(self._runner, self._selected().sort(*fields))
+        return AsyncSelection(self._home, self._selected().sort(*fields))
 
     def limit(self, count: int) -> AsyncSelection:
         """At most ``count`` records."""
-        return AsyncSelection(self._runner, self._selected().limit(count))
+        return AsyncSelection(self._home, self._selected().limit(count))
 
     def skip(self, count: int) -> AsyncSelection:
         """Without the first ``count`` records."""
-        return AsyncSelection(self._runner, self._selected().skip(count))
+        return AsyncSelection(self._home, self._selected().skip(count))
 
     def only(self, /, *fields: str) -> AsyncSelection:
         """Records with nothing but these fields: ``only("name", "price")``."""
-        return AsyncSelection(self._runner, self._selected().only(*fields))
+        return AsyncSelection(self._home, self._selected().only(*fields))
 
     # --- the records ------------------------------------------------------------------
 
     def __aiter__(self) -> AsyncIterator[Record]:
-        cursor = AsyncCursor(self._runner, self._selected()._cursor())
-        return cast("AsyncIterator[Record]", cursor)
+        cursor = self._home._cursor(self._selected()._cursor)
+        return cast("AsyncIterator[Record]", AsyncCursor(self._home, cursor))
 
     def __bool__(self) -> NoReturn:
         # It would always be true, because the answer has to be awaited.
@@ -814,7 +646,7 @@ class AsyncRecords:
         """The records by the value of a field:
         ``await db.orders.group("product").sum("pieces")`` (see
         :meth:`Selection.group`)."""
-        return AsyncGroups(self._runner, self._selected().group(*fields))
+        return AsyncGroups(self._home, self._selected().group(*fields))
 
 
 class AsyncSelection(AsyncRecords):
@@ -825,18 +657,18 @@ class AsyncSelection(AsyncRecords):
     await db.products.where(name="Mug").update(price=9)
     """
 
-    __slots__ = ("_pool", "_sync")
+    __slots__ = ("_db", "_sync")
 
-    def __init__(self, runner: _Runner, selection: Selection) -> None:
-        self._pool = runner
+    def __init__(self, database: AsyncDatabase, selection: Selection) -> None:
+        self._db = database
         self._sync = selection
 
     def _selected(self) -> Selection:
         return self._sync
 
     @property
-    def _runner(self) -> _Runner:
-        return self._pool
+    def _home(self) -> AsyncDatabase:
+        return self._db
 
     async def update(self, /, *changes: Template, **values: Any) -> int:
         """Change these records, and return how many they are (see
@@ -855,36 +687,36 @@ class AsyncSelection(AsyncRecords):
 class AsyncGroups:
     """The async counterpart of :class:`Groups`."""
 
-    __slots__ = ("_pool", "_sync")
+    __slots__ = ("_db", "_sync")
 
-    def __init__(self, runner: _Runner, groups: Groups) -> None:
-        self._pool = runner
+    def __init__(self, database: AsyncDatabase, groups: Groups) -> None:
+        self._db = database
         self._sync = groups
 
     async def count(self) -> dict[Any, int]:
         """How many records each group has."""
-        return await self._pool.run(self._sync.count)
+        return await self._db._run(self._sync.count)
 
     async def sum(self, field: str) -> dict[Any, Any]:
         """The sum of the numbers in ``field`` (see :meth:`Selection.sum`)."""
-        return await self._pool.run(self._sync.sum, field)
+        return await self._db._run(self._sync.sum, field)
 
     async def average(self, field: str) -> dict[Any, Any]:
         """The average of the numbers in ``field`` (see
         :meth:`Selection.average`)."""
-        return await self._pool.run(self._sync.average, field)
+        return await self._db._run(self._sync.average, field)
 
     async def min(self, field: str) -> dict[Any, Any]:
         """The least value of ``field`` (see :meth:`Selection.min`)."""
-        return await self._pool.run(self._sync.min, field)
+        return await self._db._run(self._sync.min, field)
 
     async def max(self, field: str) -> dict[Any, Any]:
         """The greatest value of ``field`` (see :meth:`Selection.max`)."""
-        return await self._pool.run(self._sync.max, field)
+        return await self._db._run(self._sync.max, field)
 
     async def distinct(self, field: str) -> dict[Any, list[Any]]:
         """The different values of ``field`` (see :meth:`Selection.distinct`)."""
-        return await self._pool.run(self._sync.distinct, field)
+        return await self._db._run(self._sync.distinct, field)
 
     def __repr__(self) -> str:
         return _async_repr(self._sync)
@@ -903,6 +735,10 @@ class AsyncCollection(AsyncRecords):
 
     def _selected(self) -> Selection:
         return self._sync._selected()
+
+    @property
+    def _home(self) -> AsyncDatabase:
+        return self._db
 
     @property
     def name(self) -> str:
@@ -935,10 +771,37 @@ class AsyncCollection(AsyncRecords):
         :meth:`Collection.get`)."""
         return await self._run(self._sync.get, key, **values)
 
-    def update(self, /, *changes: Any, **values: Any) -> NoReturn:
-        """Refused, so that a forgotten ``where()`` cannot change everything (see
-        :meth:`Collection.update`)."""
+    @overload
+    def update(
+        self, function: Callable[Concatenate[Any, P], Any], /
+    ) -> Callable[Concatenate[Any, P], Coroutine[Any, Any, Any]]: ...
+    @overload
+    def update(self, /, *changes: Any, **values: Any) -> NoReturn: ...
+    def update(self, /, *changes: Any, **values: Any) -> Any:
+        """For the line above a function that changes records (see
+        :meth:`Collection.update`)::
+
+            @db.products.update
+            async def sell(product, pieces):
+                product.stock -= pieces
+                await db.orders.add(product=product.name, pieces=pieces)
+
+
+            await sell("Desk lamp", 2)
+
+        A plain ``def`` is for a function that only works with its record. It runs in
+        a thread, and is faster. It is called with ``await``, too.
+        """
+        if len(changes) == 1 and not values and callable(changes[0]):
+            return changing(self, changes[0])
         raise every_record(self._sync, "change", "update(...)")
+
+    def rule(self, function: Rule = ..., /) -> Rule:  # type: ignore[assignment]
+        """For the line above a function that says whether a record may be stored (see
+        :meth:`Collection.rule`). It is a plain ``def`` that runs in a thread, or an
+        ``async def`` if it reads other records. That one can await the database, but
+        nothing else."""
+        return with_rule(self, function)
 
     def delete(self, /, *what: Any, **values: Any) -> NoReturn:
         """Refused, so that a forgotten ``where()`` cannot delete everything (see
@@ -960,7 +823,8 @@ class AsyncCollection(AsyncRecords):
         timeout: Timeout = None,
     ) -> AsyncCursor:
         """An async cursor over matching records: ``async for record in coll.find(...)``."""
-        cursor = self._sync.find(
+        make = functools.partial(
+            self._sync.find,
             filter,
             projection,
             sort=sort,
@@ -970,7 +834,7 @@ class AsyncCollection(AsyncRecords):
             after=after,
             timeout=timeout,
         )
-        return AsyncCursor(self._runner, cursor)
+        return AsyncCursor(self._db, self._db._cursor(make))
 
     async def find_one(
         self,
@@ -1003,8 +867,8 @@ class AsyncCollection(AsyncRecords):
     ) -> AsyncAggregationCursor:
         """Run an aggregation pipeline (see :meth:`Collection.aggregate`):
         ``async for record in coll.aggregate([...])``."""
-        cursor = self._sync.aggregate(pipeline, hint=hint, timeout=timeout)
-        return AsyncAggregationCursor(self._runner, cursor)
+        make = functools.partial(self._sync.aggregate, pipeline, hint=hint, timeout=timeout)
+        return AsyncAggregationCursor(self._db, self._db._cursor(make))
 
     async def count(self, filter: Filter = None, *, timeout: Timeout = None) -> int:
         """How many records match (see :meth:`Collection.count`)."""
@@ -1225,19 +1089,50 @@ class AsyncCollection(AsyncRecords):
     def __repr__(self) -> str:
         return _async_repr(self._sync)
 
-    @property
-    def _runner(self) -> _Runner:
-        return self._db.cluster._runner
+
+class Later:
+    """Stands for the cursor of a database that is not open yet. To open it can take a
+    while, which would hold up the event loop. So what is asked of the cursor is
+    noted, and done in a thread when the first record is read."""
+
+    def __init__(self, make: Callable[[], Any]) -> None:
+        self._make = make
+        self._calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    def made(self) -> Any:
+        """The cursor. Call it in a thread."""
+        cursor = self._make()
+        for name, args in self._calls:
+            getattr(cursor, name)(*args)
+        return cursor
+
+    def __getattr__(self, name: str) -> Callable[..., None]:  # sort(), limit() and so on
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return lambda *args: self._calls.append((name, args))
+
+    def explain(self) -> Any:
+        return self.made().explain()
+
+    def close(self) -> None:
+        pass
+
+    def _token_for(self, position: Position | None) -> None:
+        pass
+
+    def __repr__(self) -> str:
+        return "<Cursor of a database that is not open yet>"
 
 
 class _Fetching:
     """What the async cursors share: records come from a sync iterator in
     batches fetched in the thread pool. While the caller works through one
     batch, the next is fetched; at most those two batches are held, and a
-    batch of big records ends early (``CHUNK_BYTES``)."""
+    batch of big records ends early (``CHUNK_BYTES``). In a decorated function,
+    nothing is fetched ahead: its transaction does one thing at a time."""
 
-    def __init__(self, runner: _Runner) -> None:
-        self._runner = runner
+    def __init__(self, database: AsyncDatabase) -> None:
+        self._db = database
         self._buffer: deque[Row] = deque()  # the batch being returned
         self._ahead: asyncio.Task[list[Row]] | None = None  # the next one
         self._size = _FIRST_BATCH
@@ -1262,28 +1157,36 @@ class _Fetching:
         self._size = count
         self._grow = False
 
-    async def _fetch(self, n: int) -> list[Row]:
-        rows, last = await self._runner.run(self._rows, n)
+    async def _fetch(self, n: int, owner: Owner) -> list[Row]:
+        rows, last = await self._db._runner.run(on_behalf, owner, self._rows, n)
         if last:
             self._done = True
-        return rows
+        return rows  # type: ignore[no-any-return]
 
-    def _start_fetch(self) -> asyncio.Task[list[Row]]:
+    def _next_fetch(self) -> Coroutine[Any, Any, list[Row]]:
+        """The next batch, for whoever asks now."""
         self._started = True
         n = self._size
         if self._grow:
             self._size = min(n * 2, _MAX_BATCH)
-        return asyncio.ensure_future(self._fetch(n))
+        return self._fetch(n, identity())
+
+    def _start_fetch(self) -> asyncio.Task[list[Row]]:
+        # In a task, so that a caller who is cancelled does not lose records.
+        return asyncio.ensure_future(self._next_fetch())
 
     async def _next_row(self) -> Doc:
         if not self._buffer:
             if self._ahead is None:
                 if self._done:
                     raise StopAsyncIteration
+                if route.get() is AT_ONCE:  # in a rule: there is no event loop for tasks
+                    self._buffer.extend(await self._next_fetch())
+                    return await self._next_row()
                 self._ahead = self._start_fetch()
             task = self._ahead
             try:
-                rows = await _settle(task)
+                rows = await settle(task)
             except asyncio.CancelledError:
                 raise  # the finished fetch keeps its records for the next call
             except BaseException:
@@ -1292,7 +1195,7 @@ class _Fetching:
                 raise
             self._ahead = None
             self._buffer.extend(rows)
-            if not self._done:
+            if not self._done and running.get() is None:
                 self._ahead = self._start_fetch()  # the next batch, while the caller works
             if not self._buffer:
                 raise StopAsyncIteration
@@ -1306,7 +1209,7 @@ class _Fetching:
         try:
             if task is not None:
                 with contextlib.suppress(Exception):
-                    await _settle(task)
+                    await settle(task)
         finally:
             self._buffer.clear()
             self._done = True
@@ -1346,9 +1249,9 @@ class AsyncCursor(_Fetching):
     current one. ``last_token`` marks the last record *returned*.
     """
 
-    def __init__(self, runner: _Runner, cursor: Cursor) -> None:
-        super().__init__(runner)
-        self._sync = cursor
+    def __init__(self, database: AsyncDatabase, cursor: Cursor) -> None:
+        super().__init__(database)
+        self._sync: Cursor = cursor
 
     def sort(self, key_or_list: Any, direction: int | None = None) -> Self:
         """Set the order (see :meth:`Cursor.sort`)."""
@@ -1389,7 +1292,7 @@ class AsyncCursor(_Fetching):
 
     async def explain(self) -> Explain:
         """Run the query and report the plan and the work it did. Does not consume this cursor."""
-        return await self._runner.run(self._sync.explain)
+        return await self._db._run(lambda: self._sync.explain())
 
     async def to_list(self, length: int | None = None) -> list[Doc]:
         """The records not read yet. With ``length``, at most that many, and
@@ -1407,6 +1310,8 @@ class AsyncCursor(_Fetching):
 
     def _rows(self, n: int) -> tuple[list[Row], bool]:
         cursor = self._sync
+        if isinstance(cursor, Later):
+            cursor = self._sync = cursor.made()
         rows: list[Row] = []
         size = 0
         for doc in cursor._resume():
@@ -1425,8 +1330,8 @@ class AsyncAggregationCursor(_Fetching):
     """Iterates over a pipeline's output: the async counterpart of
     :class:`AggregationCursor`, fetching in batches like :class:`AsyncCursor`."""
 
-    def __init__(self, runner: _Runner, cursor: AggregationCursor) -> None:
-        super().__init__(runner)
+    def __init__(self, database: AsyncDatabase, cursor: AggregationCursor) -> None:
+        super().__init__(database)
         self._sync = cursor
 
     def batch_size(self, count: int) -> Self:
@@ -1438,7 +1343,7 @@ class AsyncAggregationCursor(_Fetching):
 
     async def explain(self) -> dict[str, Any]:
         """The plan of the pushed-down find() and the stages that follow it."""
-        return await self._runner.run(self._sync.explain)
+        return await self._db._run(lambda: self._sync.explain())
 
     async def to_list(self, length: int | None = None) -> list[Doc]:
         """The records not read yet. With ``length``, at most that many, and
@@ -1452,6 +1357,8 @@ class AsyncAggregationCursor(_Fetching):
         return await self._next_row()
 
     def _rows(self, n: int) -> tuple[list[Row], bool]:
+        if isinstance(self._sync, Later):
+            self._sync = self._sync.made()
         rows: list[Row] = []
         size = 0
         for doc in self._sync._resume():

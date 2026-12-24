@@ -1,8 +1,8 @@
 """The public API, pinned (M7 design, step 4; docs/versioning.md).
 
 The listing covers every name in ``senorita.__all__``, the public types that
-they return, and the modules ``senorita.ejson``, ``senorita.errors`` and
-``senorita.storage`` (provisional): classes and their bases, public methods
+they return, and the modules ``senorita.asyncio``, ``senorita.ejson``,
+``senorita.errors`` and ``senorita.storage`` (provisional): classes and their bases, public methods
 and properties with their signatures, the fields of dataclasses, the members
 of enums, and the codes of the errors. It must equal ``tests/api.txt``.
 
@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import senorita
+import senorita.asyncio
 import senorita.storage
 from senorita._client._planner import Explain
 from senorita._client.aggregation import AggregationCursor
@@ -163,7 +164,7 @@ def listing() -> str:
     lines.append("# returned by the above")
     for name, cls in sorted(RETURNED.items()):
         lines += _class(name, cls)
-    for module in (senorita.ejson, senorita.errors, senorita.storage):
+    for module in (senorita.asyncio, senorita.ejson, senorita.errors, senorita.storage):
         provisional = " (provisional)" if module is senorita.storage else ""
         lines.append(f"# {module.__name__}{provisional}")
         for name in sorted(module.__all__):

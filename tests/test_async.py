@@ -10,7 +10,7 @@ import contextlib
 import inspect
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +34,7 @@ from senorita._client.cursor import Cursor
 from senorita._client.encryption import ClusterEncryption
 from senorita._client.selection import Groups
 
-from ._async_bridge import blocked, run_in_debug_loop
+from ._async_bridge import blocked, gather_gradually, run_in_debug_loop
 from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
 
 Opener = Callable[..., _Opening]
@@ -53,19 +53,6 @@ def open_cluster(request: pytest.FixtureRequest, tmp_path: Path) -> Opener:
         return senorita.open_async(tmp_path / "c", create=True, config=config)
 
     return opener
-
-
-async def gather_gradually[T](coros: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
-    """``asyncio.gather(*coros)``, starting at most 10 tasks per step of the
-    event loop. In debug mode, creating a task records where it was created,
-    about 1 ms each: a test step starting 200 at once would exceed the
-    slow-callback limit by itself, through no fault of the API under test."""
-    tasks: list[asyncio.Task[T]] = []
-    for coro in coros:
-        tasks.append(asyncio.ensure_future(coro))
-        if len(tasks) % 10 == 0:
-            await asyncio.sleep(0)
-    return await asyncio.gather(*tasks)
 
 
 # --- the API surface ----------------------------------------------------------------
@@ -92,10 +79,11 @@ DUNDERS = {
 SYNCHRONOUS = {"database", "collection", "__getitem__", "find", "aggregate", "transaction"}
 SYNCHRONOUS |= {"sort", "skip", "limit", "hint", "after", "batch_size", "__iter__"}
 SYNCHRONOUS |= {"where", "all", "only", "group"}
-#: A collection refuses these two at once: there is nothing to wait for.
+#: So do the lines above a function (the third one is ``Collection.update()``).
+SYNCHRONOUS |= {"rule"}
+#: A collection refuses these two at once, unless ``update`` stands above a function:
+#: there is nothing to wait for.
 REFUSED = {"update", "delete"}
-#: Until part 6 of step 7b of the design for M7.
-LATER = {"Database.transaction", "Collection.rule"}
 
 
 def public_members(cls: type) -> dict[str, Any]:
@@ -113,8 +101,6 @@ def parameters(fn: Callable[..., Any]) -> list[tuple[str, Any, Any]]:
 @pytest.mark.parametrize(("sync_cls", "async_cls"), PAIRS)
 def test_every_sync_method_has_an_async_twin(sync_cls: type, async_cls: type) -> None:
     for name, member in public_members(sync_cls).items():
-        if f"{sync_cls.__name__}.{name}" in LATER:
-            continue
         twin_name = DUNDERS.get(name, name)
         assert hasattr(async_cls, twin_name), f"{async_cls.__name__} lacks {twin_name}"
         twin = getattr(async_cls, twin_name)

@@ -46,6 +46,11 @@ class Budget:
         self.began = monotonic()
         self.deadline = self.began + self.timeout
 
+    def pause(self, seconds: float) -> None:
+        """This much time does not count: somebody else took it."""
+        self.deadline += seconds
+        self.began += seconds
+
     def check(self) -> None:
         """Raise if the time is up."""
         if monotonic() > self.deadline:

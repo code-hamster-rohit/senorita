@@ -2093,6 +2093,59 @@ can corrupt it.
 
 ## asyncio
 
+`from senorita.asyncio import db` is all that a program needs. The words are the same, with
+`await` and `async for`:
+
+```python
+from senorita.asyncio import db
+
+@db.products.update
+async def sell(product, pieces):
+    product.stock -= pieces
+    await db.orders.add(product=product.name, pieces=pieces)
+
+async def main():
+    await db.products.add(name="Desk lamp", price=35, stock=12)
+    await sell("Desk lamp", 2)
+    async for product in db.products.where(t"price < 200").sort("-price"):
+        print(product.name, product.stock)
+```
+
+### senorita.asyncio.db
+
+The same database as `senorita.db`, for `asyncio`: a program can use both. A thread opens it at
+its first use, so the event loop goes on meanwhile. (Only `db.name` and `db.cluster` cannot
+wait for that. If one of them comes first, it opens the database at once.) `async with db:`
+opens it now, and closes it at the end of the block, as the `lifespan` of a web application may
+do. It works in several event loops, also one after another.
+
+### senorita.asyncio.open
+
+```python
+senorita.asyncio.open(
+    folder: StrPath,
+    *,
+    create: bool = True,
+    config: Config | None = None,
+    encryption: Encryption | str | None = None,
+    **settings: Any,
+) -> Awaitable[AsyncDatabase]
+```
+
+Open the database in `folder` for `asyncio`. The arguments are those of
+[`senorita.open()`](#senoritaopen).
+
+Use it in an `async with` block, which closes the database at its end, or
+await it:
+
+```python
+async with senorita.asyncio.open("data") as db:
+    await db.products.add(name="Desk lamp", price=35)
+```
+
+A program needs one database, as a rule. Then `from senorita.asyncio import db`
+is simpler.
+
 ### senorita.open_async
 
 ```python
@@ -2139,23 +2192,32 @@ results:
 What differs:
 
 - A method that does something is a coroutine: `await products.insert_one({...})`. Those that
-  only prepare something are not:
+  only prepare something are not, and neither are the lines above a function:
   `Cluster.database()`, `Cluster.transaction()`, `Database.collection()`,
-  `Collection.where()`, `Collection.all()`, `Collection.sort()`, `Collection.limit()`,
-  `Collection.skip()`, `Collection.only()`, `Collection.group()`, `Collection.find()`,
+  `Database.transaction()`, `Collection.where()`, `Collection.all()`,
+  `Collection.sort()`, `Collection.limit()`, `Collection.skip()`, `Collection.only()`,
+  `Collection.group()`, `Collection.update()`, `Collection.rule()`, `Collection.find()`,
   `Collection.aggregate()`, `Cursor.sort()`, `Cursor.skip()`, `Cursor.limit()`,
   `Cursor.hint()`, `Cursor.after()`, `Cursor.batch_size()`,
   `AggregationCursor.batch_size()`, `Transaction.database()`.
 - It is `async with` in place of `with`, and `async for` in place of `for`.
 - `txn = await cluster.transaction()` starts a transaction without `async with`.
+- Below `@db.transaction` stands an `async def`, which awaits what it does with the database. A
+  transaction does one thing at a time: a task that is started in the function, as
+  `asyncio.gather()` does, cannot use the database until the function has returned.
+- Below `@db.products.update`, a plain `def` can stand as well, if it only works with its record.
+  It runs in a thread, which is faster. It is called with `await`, too.
+- A rule, below `@db.products.rule`, is a plain `def`, or an `async def` if it reads other
+  records. It can await the database, but nothing else.
 - [`AsyncCluster.sync`](#asyncclustersync) is the `Cluster` underneath.
 
 Every coroutine does its work in one of the cluster's threads, so nothing holds up the event
 loop. If it is cancelled, it ends once the thread is done: a commit that has started is
 completed, and nothing goes on behind the caller's back. (Only `rotate_data_key()` and
 `enable()` of its encryption do, in the background.) At most `max_concurrent_ops` operations are
-under way at once, and others wait their turn. A cluster belongs to the event loop in which it
-was opened.
+under way at once for each event loop, and others wait their turn. Several event loops can share
+a cluster, each in a thread of its own. A cursor and a transaction stay in the one that they
+began in.
 
 #### AsyncCluster.sync
 
@@ -2254,7 +2316,7 @@ this version does not know is ignored with a warning.
 | `max_record_size` | `max_record_size` | `"16MiB"` | The size of the biggest record, as it is stored. |
 | `max_nesting_depth` | `max_nesting_depth` | `100` | How deeply dicts and lists may be nested in a record. |
 | `cursor_idle_timeout` | `cursor_idle_timeout` | `"10m"` | Seconds a cursor may go unread: then it expires (`TransactionExpired`) and stops pinning old versions. A cursor that keeps being read stays open. |
-| `max_concurrent_ops` | `max_concurrent_ops` | `1024` | Operations one async cluster runs, or queues for its threads, at once; more callers wait their turn (backpressure). |
+| `max_concurrent_ops` | `max_concurrent_ops` | `1024` | `asyncio`: how many operations of one event loop run, or wait for a thread, at once. More callers wait their turn (backpressure). |
 | `query_timeout` | `query_timeout` | `"30s"` | Seconds one operation may run before it is stopped, without counting the time a cursor waits for its reader. Covers every method with a filter or a pipeline except `export_ndjson`; `timeout=` sets it for one call. `inf`: no limit. |
 | `sort_memory_limit` | `sort_memory_limit` | `"100MiB"` | Bytes that one sort, `$group`, `distinct` or `$lookup` result may hold in memory, counted as the size of the records or values in storage. |
 | `max_in_values` | `max_in_values` | `100000` | Values one `$in`, `$nin` or `$all` may list. |

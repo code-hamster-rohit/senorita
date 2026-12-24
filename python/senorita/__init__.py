@@ -8,6 +8,12 @@
     for product in db.products.where(t"price < 200").sort("-price"):
         print(product.name)
 
+The same from ``asyncio``::
+
+    from senorita.asyncio import db
+
+    await db.products.add(name="Desk lamp", price=35)
+
 The methods that are named as in pymongo work as well, and so do several databases
 in one folder::
 
@@ -17,14 +23,11 @@ in one folder::
         products = cluster["shop"]["products"]
         products.insert_one({"name": "Laptop", "price": 999.0})
         print(products.find_one(senorita.F.price < 1000))
-
-The same from ``asyncio``::
-
-    async with senorita.open_async("./data", create=True) as cluster:
-        products = cluster["shop"]["products"]
-        await products.insert_one({"name": "Laptop", "price": 999.0})
 """
 
+from . import (
+    asyncio as asyncio,  # not in __all__: a star import would hide Python's own
+)
 from . import ejson
 from ._client import (
     AppliedMigration,

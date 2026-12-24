@@ -24,6 +24,7 @@ from hypothesis import event, given
 from hypothesis import strategies as st
 
 import senorita
+import senorita.asyncio
 from senorita import (
     DuplicateKeyError,
     F,
@@ -35,10 +36,12 @@ from senorita import (
     WriteConflict,
     trusted,
 )
+from senorita._client import _async_functions as async_module
 from senorita._client import cluster as cluster_module
 from senorita._client.main import MainDatabase
 from senorita._client.records import Draft, plain
 
+from ._async_bridge import Bridge, SyncCluster, SyncDatabase, assert_loop_never_blocked
 from .conftest import DISK_CONFIG
 
 PRODUCTS = [
@@ -49,17 +52,33 @@ PRODUCTS = [
 ]
 
 
-@pytest.fixture(params=["memory", "btree"])
+@pytest.fixture(params=["memory", "btree", "memory-async", "btree-async"])
 def db(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[senorita.Database]:
-    """Products by their name, and accounts."""
-    folder: Path | str = ":memory:" if request.param == "memory" else tmp_path / "data"
-    with senorita.open(folder, config=DISK_CONFIG) as db:
+    """Products by their name, and accounts. The functions of a test also run as
+    async functions, in threads (see ``Bridge.asynchronous()``)."""
+    engine, _, api = request.param.partition("-")
+    if api and request.node.get_closest_marker("sync_only"):
+        pytest.skip("tests the sync API only")
+    folder: Path | str = ":memory:" if engine == "memory" else tmp_path / "data"
+    with _for_asyncio(folder) if api else senorita.open(folder, config=DISK_CONFIG) as db:
         db.create_collection("products", key="name")
         db.products.add(PRODUCTS)
         db.create_collection("accounts", key="name")
         db.accounts.add([{"name": "Asha", "balance": 500}, {"name": "Ravi", "balance": 100}])
         yield db
         assert db.cluster.check(deep=True)["ok"]
+
+
+@contextlib.contextmanager
+def _for_asyncio(folder: Path | str) -> Iterator[Any]:
+    bridge = Bridge()
+    try:
+        opened = bridge.run(senorita.asyncio.open(folder, config=DISK_CONFIG))
+        yield SyncDatabase(SyncCluster(bridge, opened.cluster), opened)
+        bridge.run(opened.close())
+    finally:
+        bridge.close()
+    assert_loop_never_blocked(bridge.slow)
 
 
 def stored(db: senorita.Database, name: str = "Desk lamp") -> dict[str, Any]:
@@ -129,12 +148,9 @@ def test_everything_that_a_function_does_takes_part(db: senorita.Database, tmp_p
             database.accounts.truncate(),
         ]
 
-    handles = [
-        lambda: db,
-        lambda: db.cluster["main"],
-        lambda: db.cluster.database("main"),
-        lambda: senorita.Database(db.cluster, "main"),
-    ]
+    handles = [lambda: db, lambda: db.cluster["main"], lambda: db.cluster.database("main")]
+    if isinstance(db, senorita.Database):
+        handles.append(lambda: senorita.Database(db.cluster, "main"))
     before = {name: list(db[name]) for name in db.list_collections()}
     answers = []
     for handle in handles:
@@ -142,7 +158,8 @@ def test_everything_that_a_function_does_takes_part(db: senorita.Database, tmp_p
         @db.transaction
         def work(handle: Callable[[], senorita.Database] = handle) -> None:
             answers.append(everything(handle()))
-            assert "in a transaction" in repr(handle())
+            if isinstance(db, senorita.Database):  # the others are asked in another thread
+                assert "in a transaction" in repr(handle())
             raise KeyError("enough")
 
         with pytest.raises(KeyError):
@@ -325,6 +342,7 @@ def test_nested_functions_against_a_model(program: list[Step]) -> None:
     assert db.cluster.check(deep=True)["ok"]
 
 
+@pytest.mark.sync_only
 def test_threads_that_a_function_starts_do_not_take_part(db: senorita.Database) -> None:
     seen: list[Any] = []
 
@@ -364,32 +382,33 @@ def test_a_function_that_has_returned_is_over(db: senorita.Database) -> None:
     assert db.products.get("Ink") is not None
 
 
-def test_tasks_do_not_take_part(db: senorita.Database) -> None:
+@pytest.mark.sync_only
+def test_tasks_that_a_function_starts_do_not_take_part(db: senorita.Database) -> None:
     async def in_a_task() -> Any:
         return db.products.get("Pen")
 
     @db.transaction
-    def work() -> Any:
+    def work() -> None:
         db.products.add(name="Pen")
-        return asyncio.run(in_a_task()), db.products.get("Pen")
+        with pytest.raises(InvalidOperation, match="this task was started in 'work', which is a"):
+            asyncio.run(in_a_task())
+        assert db.products.get("Pen") is not None
+        with db.cluster.transaction() as txn:  # one of its own
+            assert asyncio.run(in_another(txn["main"])) is None
 
-    async def main() -> Any:
-        return work()  # the task that began it does
-
-    theirs, own = work()
-    assert theirs is None
-    assert own.name == "Pen"
-    db.products.where(name="Pen").delete()
+    async def in_another(database: senorita.Database) -> Any:
+        return database.products.get("Pen")
 
     @db.transaction
-    def again() -> Any:
-        db.products.add(name="Pen")
-        return db.products.get("Pen")
+    def ink() -> Any:
+        db.products.add(name="Ink")
+        return db.products.get("Ink")
 
     async def in_a_loop() -> Any:
-        return again()
+        return ink()  # the task that began it takes part
 
-    assert asyncio.run(in_a_loop()).name == "Pen"
+    work()
+    assert asyncio.run(in_a_loop()).name == "Ink"
 
 
 def test_transactions_begun_by_hand_stay_separate(db: senorita.Database) -> None:
@@ -496,6 +515,7 @@ def test_what_a_function_returns_can_be_used_later(db: senorita.Database) -> Non
         list(started)
 
 
+@pytest.mark.sync_only
 def test_what_can_stand_below_the_line(db: senorita.Database) -> None:
     async def asynchronous() -> None: ...
 
@@ -589,6 +609,7 @@ def test_an_endless_conflict_is_an_error_in_the_end(
 ) -> None:
     monkeypatch.setattr(cluster_module, "FUNCTION_ALONE", 0.02)
     monkeypatch.setattr(cluster_module, "_backoff", lambda attempt: None)
+    monkeypatch.setattr(async_module, "FUNCTION_ALONE", 0.02)
     runs = 0
 
     @db.products.update
@@ -679,6 +700,7 @@ def test_running_alone_ends_after_a_while(
 ) -> None:
     """A function that waits for another thread's write does not wait for ever."""
     monkeypatch.setattr(cluster_module, "FUNCTION_ALONE", 0.2)
+    monkeypatch.setattr(async_module, "FUNCTION_ALONE", 0.2)
     runs = 0
 
     @db.products.update
@@ -1276,6 +1298,7 @@ def test_what_a_rule_can_answer(db: senorita.Database) -> None:
     assert db.items.count() == 5
 
 
+@pytest.mark.sync_only  # those for asyncio are in test_async_functions.py
 def test_a_rule_can_read_but_not_change(db: senorita.Database) -> None:
     @db.orders.rule
     def the_product_must_exist(order: Any) -> bool:

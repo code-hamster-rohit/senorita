@@ -13,6 +13,8 @@ Such a function runs in a transaction, which is committed when it returns. While
 it runs, every operation of its thread on this cluster belongs to the transaction,
 whichever handle it uses: ``Database._ctx`` asks here for the context. After a
 conflict the function runs again.
+
+``_async_functions.py`` does the same for ``asyncio``, with what is here.
 """
 
 from __future__ import annotations
@@ -21,7 +23,8 @@ import asyncio
 import datetime as _dt
 import functools
 import inspect
-from collections.abc import Callable, Iterable, Iterator, Mapping
+import threading
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import get_ident
@@ -48,11 +51,26 @@ if TYPE_CHECKING:
     from .transaction import Context, Operation, Transaction
 
 __all__ = [
+    "ATTEMPTS",
+    "Changes",
+    "Found",
+    "Joined",
+    "Owner",
+    "ReadOnly",
     "Rules",
+    "Running",
+    "advance",
     "changing",
+    "check_function",
     "context_of",
+    "done",
+    "first_by_name",
+    "going_through",
+    "identity",
     "in_transaction",
+    "name_of",
     "obey",
+    "on_behalf",
     "rules_of",
     "running",
     "with_rule",
@@ -62,9 +80,12 @@ T = TypeVar("T")
 
 #: How often a function runs, conflict after conflict: at first together with
 #: others, then alone.
-_ATTEMPTS = 10
-#: Changed records that are stored together. Big ones end a group early.
+ATTEMPTS = 10
+#: Records that are read together, and changed ones that are stored together. Big
+#: ones end a group early.
 _GROUP = 64
+#: To compare and encode a record of this many bytes takes a while.
+_BIG = 64 * 1024
 
 #: What ``@db.<collection>.rule`` checks in one collection.
 Rules = list[Callable[[Record], Any]]
@@ -73,25 +94,20 @@ Rules = list[Callable[[Record], Any]]
 # --- the transaction that a function runs in ----------------------------------------------
 
 
-class _Running:
-    """A function that runs now, for the operations it makes."""
-
-    __slots__ = ("cluster", "context", "outer", "over", "task", "thread")
-
-    def __init__(self, cluster: Cluster, context: _Joined | _ReadOnly) -> None:
-        self.cluster = cluster
-        self.context = context
-        # Whoever began it. Tasks get a copy of the context variable below, and
-        # so do new threads on free-threaded Python: neither takes part.
-        self.thread = get_ident()
-        self.task = _task()
-        #: The function that called it.
-        self.outer = running.get()
-        #: It has returned. A copy of the context variable may still have it.
-        self.over = False
+#: A thread, and the task that runs in it, if one does.
+Owner = tuple[int, object | None]
 
 
-running: ContextVar[_Running | None] = ContextVar("senorita_running", default=None)
+class _Acting(threading.local):
+    owner: Owner | None = None
+
+
+_acting = _Acting()
+
+
+def identity() -> Owner:
+    """Who makes a call now."""
+    return _acting.owner or (get_ident(), _task())
 
 
 def _task() -> object | None:
@@ -99,25 +115,62 @@ def _task() -> object | None:
     return None if loop is None else asyncio.current_task(loop)
 
 
+def on_behalf[T](owner: Owner, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """``fn()`` in a thread that works for ``owner``, a task on an event loop: what
+    it does belongs to the function that runs in that task."""
+    before, _acting.owner = _acting.owner, owner
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _acting.owner = before
+
+
+class Running:
+    """A function that runs now, for the operations it makes."""
+
+    __slots__ = ("cluster", "context", "name", "outer", "owner")
+
+    def __init__(
+        self, cluster: Cluster, context: Joined | ReadOnly, name: str, owner: Owner | None = None
+    ) -> None:
+        self.cluster = cluster
+        #: ``None`` when it has returned: a copy of the variable below may still
+        #: have it then.
+        self.context: Joined | ReadOnly | None = context
+        self.name = name
+        # Whoever began it. Tasks get a copy of the variable, and so do new
+        # threads on free-threaded Python: neither takes part.
+        self.owner = owner or identity()
+        #: The function that called it.
+        self.outer = running.get()
+
+
+running: ContextVar[Running | None] = ContextVar("senorita_running", default=None)
+
+
 def context_of(cluster: Cluster, own: Context) -> Context:
-    """Where an operation goes that this thread makes now, on a handle whose
-    context is ``own``."""
+    """Where an operation goes that is made now, on a handle whose context is
+    ``own``."""
+    me = identity()
     found = running.get()
     while found is not None:
-        if (
-            found.cluster is cluster
-            and not found.over
-            and found.thread == get_ident()
-            and found.task is _task()
-        ):
-            context = found.context
-            # Handles of a transaction that somebody began by hand stay in it.
-            return context if own is cluster._auto or own is context.own else own
+        context = found.context
+        if context is not None and found.cluster is cluster:
+            if found.owner == me:
+                # Handles of a transaction that somebody began by hand stay in it.
+                return context if own is cluster._auto or own is context.own else own
+            if found.owner[0] == me[0] and own is cluster._auto:
+                raise InvalidOperation(
+                    f"this task was started in {shown(found.name)}, which is a transaction and "
+                    "still runs, but a transaction belongs to one task. Let the function await "
+                    "its operations one after another (not with gather() or a TaskGroup), or "
+                    "start the task after it"
+                )
         found = found.outer
     return own
 
 
-class _Joined:
+class Joined:
     """The transaction of a function, for the operations that it makes."""
 
     __slots__ = ("changes", "own")
@@ -127,7 +180,7 @@ class _Joined:
         self.own = own
         #: Records that the function has changed and that are not stored yet: the
         #: next operation has to find them stored.
-        self.changes: _Changes | None = None
+        self.changes: Changes | None = None
 
     def store(self) -> None:
         if self.changes is not None:
@@ -148,7 +201,7 @@ class _Joined:
         return self.own._committed(view)
 
 
-class _ReadOnly:
+class ReadOnly:
     """For a rule: it may read, and sees what the operation sees that it checks."""
 
     __slots__ = ("own",)
@@ -175,38 +228,43 @@ class _ReadOnly:
         return self.own._committed(view)
 
 
-def _run_in[T](cluster: Cluster, context: _Joined | _ReadOnly, work: Callable[[], T]) -> T:
+def _run_in[T](cluster: Cluster, context: Joined | ReadOnly, name: str, work: Callable[[], T]) -> T:
     """``work()``, whose operations go to ``context``."""
-    entry = _Running(cluster, context)
+    entry = Running(cluster, context, name)
     token = running.set(entry)
     try:
         return work()
     finally:
-        entry.over = True
+        entry.context = None
         running.reset(token)
 
 
-def transact[T](database: Database, work: Callable[[_Joined], T]) -> T:
+def transact[T](database: Database, name: str, work: Callable[[Joined], T]) -> T:
     """``work`` in the transaction that this thread is in already. An error then
     undoes what ``work`` has written, and nothing else. Without one, ``work``
-    gets a transaction, which is committed, and runs again after a conflict."""
+    gets a transaction, which is committed, and runs again after a conflict.
+    ``name`` is that of the function, for messages."""
     cluster = database._cluster
     own = database._own
     context = database._ctx
-    if isinstance(context, _Joined):
+    if isinstance(context, Joined):
         context.store()
         return _part_of(context.own, lambda: _with_changes(context, work))
-    if isinstance(context, _ReadOnly):
-        raise InvalidOperation("a rule only looks at a record, and this function may change some")
+    if isinstance(context, ReadOnly):
+        raise only_looks()
     if own is not cluster._auto:  # a transaction that somebody began by hand
-        by_hand = _Joined(own)  # type: ignore[arg-type]
-        return _part_of(by_hand.own, lambda: _run_in(cluster, by_hand, lambda: work(by_hand)))
+        by_hand = Joined(own)  # type: ignore[arg-type]
+        return _part_of(by_hand.own, lambda: _run_in(cluster, by_hand, name, lambda: work(by_hand)))
 
     def begin(txn: Transaction) -> T:
-        joined = _Joined(txn)
-        return _run_in(cluster, joined, lambda: work(joined))
+        joined = Joined(txn)
+        return _run_in(cluster, joined, name, lambda: work(joined))
 
-    return cluster._transact(begin, _ATTEMPTS)
+    return cluster._transact(begin, ATTEMPTS)
+
+
+def only_looks() -> InvalidOperation:
+    return InvalidOperation("a rule only looks at a record, and this function may change some")
 
 
 def _part_of[T](txn: Transaction, work: Callable[[], T]) -> T:
@@ -219,7 +277,7 @@ def _part_of[T](txn: Transaction, work: Callable[[], T]) -> T:
         raise
 
 
-def _with_changes[T](context: _Joined, work: Callable[[_Joined], T]) -> T:
+def _with_changes[T](context: Joined, work: Callable[[Joined], T]) -> T:
     """``work``, called by a function that goes on changing records after it."""
     outer = context.changes
     try:
@@ -235,45 +293,49 @@ _TRANSACTION = "@db.transaction"
 
 
 def in_transaction[**P, R](database: Database, function: Callable[P, R]) -> Callable[P, R]:
-    _check(function, _TRANSACTION)
+    check_function(function, _TRANSACTION)
+    name = name_of(function)
 
     @functools.wraps(function)
     def run(*args: P.args, **kwargs: P.kwargs) -> R:
-        return transact(database, lambda _: _done(function(*args, **kwargs), function))
+        return transact(database, name, lambda _: done(function(*args, **kwargs), function))
 
     return run
 
 
-def _name_of(function: Callable[..., Any]) -> str:
+def name_of(function: Callable[..., Any]) -> str:
     return getattr(function, "__name__", type(function).__name__)
 
 
-def _check(function: object, line: str) -> None:
-    """Whether ``function`` can stand below ``line``."""
+def check_function(function: object, line: str, *, asynchronous: bool = False) -> None:
+    """Whether ``function`` can stand below ``line``. ``asynchronous``: on the
+    asyncio side."""
     if not callable(function) or isinstance(function, type):
         block = ". (For a with block, use db.cluster.transaction().)"
         raise ValidationError(
             f"{line} stands in the line above a function, without brackets behind it"
             f"{block if line == _TRANSACTION else ''}"
         )
-    if inspect.iscoroutinefunction(function) or inspect.isasyncgenfunction(function):
+    if not asynchronous and (
+        inspect.iscoroutinefunction(function) or inspect.isasyncgenfunction(function)
+    ):
         raise ValidationError(
-            f"{shown(_name_of(function))} is an async function. For these, begin with: "
+            f"{shown(name_of(function))} is an async function. For these, begin with: "
             "from senorita.asyncio import db"
         )
-    if inspect.isgeneratorfunction(function):
+    if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
         raise ValidationError(
-            f"{shown(_name_of(function))} is a generator, which goes on after the transaction is "
+            f"{shown(name_of(function))} is a generator, which goes on after the transaction is "
             "over. Return a list instead"
         )
 
 
-def _done[T](result: T, function: Callable[..., Any]) -> T:
+def done[T](result: T, function: Callable[..., Any]) -> T:
     """``result`` of a function, unless it has yet to do its work."""
     if isinstance(result, CoroutineType):
         result.close()
         raise InvalidOperation(
-            f"{shown(_name_of(function))} gave back a coroutine, whose work would come after the "
+            f"{shown(name_of(function))} gave back a coroutine, whose work would come after the "
             "transaction. For async functions, begin with: from senorita.asyncio import db"
         )
     return result
@@ -283,7 +345,7 @@ def _done[T](result: T, function: Callable[..., Any]) -> T:
 
 
 @dataclass(frozen=True, slots=True)
-class _Found:
+class Found:
     """The records that a function was called for."""
 
     selection: Selection | None
@@ -291,7 +353,7 @@ class _Found:
     key: Any = None
 
     @classmethod
-    def of(cls, coll: Collection, what: Any, function: Callable[..., Any]) -> _Found:
+    def of(cls, coll: Collection, what: Any, function: Callable[..., Any]) -> Found:
         """``what``: a condition, a selection, a key, or a record that has one."""
         if isinstance(what, (Template, Condition)):
             what = coll.where(what)
@@ -301,7 +363,7 @@ class _Found:
         other = found._collection
         if other.database.cluster is not coll.database.cluster or other.full_name != coll.full_name:
             raise ValidationError(
-                f"{shown(_name_of(function))} changes records of {coll.name}, and got a selection "
+                f"{shown(name_of(function))} changes records of {coll.name}, and got a selection "
                 f"of {other.name}"
             )
         if not found._changeable:
@@ -348,102 +410,158 @@ def _missing(coll: Collection, key: object) -> NotFound:
 
 
 def changing(collection: Collection, function: Callable[..., Any]) -> Callable[..., Any]:
-    _check(function, f"@db.{collection.name}.update")
+    check_function(function, f"@db.{collection.name}.update")
+    name = name_of(function)
     nothing = object()
 
     @functools.wraps(function)
     def run(what: Any = nothing, /, *args: Any, **kwargs: Any) -> Any:
         if what is nothing:
-            what = _first_by_name(function, kwargs)
-        found = _Found.of(collection, what, function)
+            what = first_by_name(function, kwargs)
+        found = Found.of(collection, what, function)
         budget = collection._budget(None)
         budget.start()
         error: Exception | None = None
         try:
             return transact(
                 collection._db,
+                name,
                 lambda context: _through(
-                    collection, found, context, budget, function, args, kwargs
+                    going_through(collection, found, context, budget),
+                    budget,
+                    lambda draft: done(function(draft, *args, **kwargs), function),
                 ),
             )
         except Exception as exc:
-            error = exc if isinstance(exc, SenoritaError) else None  # the function's own
+            error = exc
             raise
         finally:
-            took = int((monotonic() - budget.began) * 1e9)
-            details = {**found.details(collection), "function": _name_of(function)}
-            metrics = collection._db.cluster._metrics
-            metrics.finish("update", took, error, collection, budget, details)
+            finished(collection, found, budget, name, error)
 
     return run
 
 
-def _first_by_name(function: Callable[..., Any], values: dict[str, Any]) -> Any:
+def finished(
+    coll: Collection, found: Found, budget: Budget, name: str, error: Exception | None
+) -> None:
+    """Measure a call of a function that changes records."""
+    took = int((monotonic() - budget.began) * 1e9)
+    if not isinstance(error, SenoritaError):
+        error = None  # the function's own
+    details = {**found.details(coll), "function": name}
+    coll._db.cluster._metrics.finish("update", took, error, coll, budget, details)
+
+
+def first_by_name(function: Callable[..., Any], values: dict[str, Any]) -> Any:
     """The record of ``sell(product="Desk lamp", pieces=2)``."""
     name = next(iter(inspect.signature(function).parameters), None)
     if name in values:
         return values.pop(name)
     raise ValidationError(
-        f"{_name_of(function)}() needs a record first: its key, or a condition for several. "
+        f"{name_of(function)}() needs a record first: its key, or a condition for several. "
         "What the function itself takes comes after it"
     )
 
 
-def _through(
-    coll: Collection,
-    found: _Found,
-    context: _Joined,
-    budget: Budget,
-    function: Callable[..., Any],
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> Any:
-    """Call ``function`` with every record of ``found``, and store its changes."""
+#: What :func:`going_through` gives: a record for the function, or ``None``.
+Steps = Generator[Draft | None, Any, Any]
+
+
+def going_through(coll: Collection, found: Found, context: Joined, budget: Budget) -> Steps:
+    """Give every record of ``found`` to the caller, who sends back what the function
+    returned for it, and store what the function has changed. Returns what the
+    whole call gives back.
+
+    It gives ``None`` before everything that may have to wait for the disk or may
+    take long: for ``asyncio``, a thread goes on there."""
     txn = context.own
+    one = found.selection is None
     count = 0
     result: Any = None
     with txn._read() as view:  # later changes are not in it, and nothing is found twice
         layout = coll._layout(view)
-        changes = context.changes = _Changes(coll, context, layout)
-        for pk, raw, doc in found.matches(coll, view, budget):
+        changes = context.changes = Changes(coll, context, layout)
+        matches = found.matches(coll, view, budget)
+        while batch := _some(matches):
             assert layout is not None
-            # As it is by now: the function may have changed it for one before.
-            now = txn._newest(layout.tree, pk, raw)
-            if now is None:
-                continue
-            if now is not raw:
-                raw, doc = now, decode_record(now)
-            draft = Draft(doc)
-            began = monotonic()
-            result = _done(function(draft, *args, **kwargs), function)
-            took = monotonic() - began  # which does not count
-            budget.deadline += took
-            budget.began += took
-            stored = changes.take(pk, raw, doc, draft)
-            count += 1
-            if found.selection is None:
-                if stored is raw:
-                    # The function has decided something by this record.
-                    txn._depend_on(layout.tree, pk)
-                if result is draft:  # a change to it would come too late
-                    result = Record(plain(draft) if stored is None else decode_record(stored))
+            for pk, raw, doc in batch:
+                # As it is by now: the function may have changed it for one before.
+                now = txn._newest(layout.tree, pk, raw)
+                if now is None:
+                    continue
+                if now is not raw:
+                    raw, doc = now, decode_record(now)
+                draft = Draft(doc)
+                result = yield draft
+                if one or changes.slow(raw):
+                    yield None
+                stored = changes.take(pk, raw, doc, draft)
+                count += 1
+                if changes.full:
+                    yield None
+                    changes.store()
+                if one:
+                    if stored is raw:
+                        # The function has decided something by this record.
+                        txn._depend_on(layout.tree, pk)
+                    if result is draft:  # a change to it would come too late
+                        result = Record(plain(draft) if stored is None else decode_record(stored))
+            yield None
         changes.store()
     context.changes = None
-    if found.selection is not None:
+    if not one:
         return count
     if not count:
         raise _missing(coll, found.key)
     return result
 
 
-class _Changes:
+def _some(matches: Iterator[Match]) -> list[Match]:
+    """The next records: a group, or fewer if they are big."""
+    group: list[Match] = []
+    size = 0
+    for match in matches:
+        group.append(match)
+        size += len(match[1])
+        if len(group) == _GROUP or size >= CHUNK_BYTES:
+            break
+    return group
+
+
+def advance(steps: Steps, answer: Any = None) -> tuple[Draft | None, Any]:
+    """The next record for the function, which returned ``answer`` for the last one.
+    Or ``None``, and what the whole call gives back."""
+    try:
+        draft = steps.send(answer)
+        while draft is None:
+            draft = next(steps)
+    except StopIteration as end:
+        return None, end.value
+    return draft, None
+
+
+def _through(steps: Steps, budget: Budget, function: Callable[[Draft], Any]) -> Any:
+    """Call ``function`` with every record."""
+    try:
+        draft, result = advance(steps)
+        while draft is not None:
+            began = monotonic()
+            answer = function(draft)
+            budget.pause(monotonic() - began)  # the function's time does not count
+            draft, result = advance(steps, answer)
+        return result
+    finally:
+        steps.close()
+
+
+class Changes:
     """The records of one collection that a function has changed. They are stored
     in groups, which is faster, but before the function's next operation, which
     has to see them."""
 
     __slots__ = ("_coll", "_context", "_key", "_records", "_rules", "_size", "_tree")
 
-    def __init__(self, coll: Collection, context: _Joined, layout: Any) -> None:
+    def __init__(self, coll: Collection, context: Joined, layout: Any) -> None:
         self._coll = coll
         self._context = context
         if layout is not None:
@@ -452,6 +570,15 @@ class _Changes:
         self._rules = rules_of(coll)
         self._records: list[tuple[bytes, bytes, bytes, dict[str, Any]]] = []
         self._size = 0
+
+    def slow(self, raw: bytes) -> bool:
+        """Whether ``take()`` may take long. (Rules can read other records.)"""
+        return bool(self._rules) or len(raw) > _BIG
+
+    @property
+    def full(self) -> bool:
+        """Whether it is time to store what was taken."""
+        return len(self._records) >= _GROUP or self._size >= CHUNK_BYTES
 
     def take(self, pk: bytes, raw: bytes, doc: dict[str, Any], draft: Draft) -> bytes | None:
         """What to store after a call of the function, which got ``draft`` of ``doc``:
@@ -479,8 +606,6 @@ class _Changes:
             obey(coll, self._rules, (new_raw,))
         self._records.append((pk, raw, new_raw, new))
         self._size += len(new_raw)
-        if len(self._records) >= _GROUP or self._size >= CHUNK_BYTES:
-            self.store()
         return new_raw
 
     def store(self) -> None:
@@ -507,8 +632,8 @@ class _Changes:
 
 
 def with_rule[R: Callable[..., Any]](collection: Collection, function: R) -> R:
-    _check(function, f"@db.{collection.name}.rule")
-    name = _name_of(function)
+    check_function(function, f"@db.{collection.name}.rule")
+    name = name_of(function)
     if not name.isidentifier():  # a lambda
         raise ValidationError(
             "a rule needs a name, because that is what an error says: "
@@ -525,7 +650,8 @@ def _defined_again(old: object, new: object) -> bool:
     names = ("__module__", "__qualname__")
     if any(getattr(old, name, None) != getattr(new, name, None) for name in names):
         return False
-    return getattr(old, "__code__", None) is not getattr(new, "__code__", None)
+    codes = [getattr(inspect.unwrap(rule), "__code__", None) for rule in (old, new)]  # type: ignore[arg-type]
+    return codes[0] is not codes[1]
 
 
 def rules_of(coll: Collection) -> Rules | None:
@@ -544,13 +670,13 @@ def obey(coll: Collection, rules: Rules, raws: Iterable[bytes]) -> None:
             for rule in tuple(rules):
                 _ask(rule, record, coll)
 
-    _run_in(coll._db._cluster, _ReadOnly(coll._ctx), check)
+    _run_in(coll._db._cluster, ReadOnly(coll._ctx), "a rule", check)
 
 
 def _ask(rule: Callable[[Record], Any], record: Record, coll: Collection) -> None:
-    refused = f"{coll.name}: {_name_of(rule).replace('_', ' ').strip()}"
+    refused = f"{coll.name}: {name_of(rule).replace('_', ' ').strip()}"
     try:
-        answer = _done(rule(record), rule)
+        answer = done(rule(record), rule)
         if answer is None or answer:
             return
     except AttributeError as error:

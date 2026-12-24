@@ -232,8 +232,8 @@ class Config:
     #: Seconds a cursor may go unread: then it expires (``TransactionExpired``)
     #: and stops pinning old versions. A cursor that keeps being read stays open.
     cursor_idle_timeout: float = 600.0
-    #: Operations one async cluster runs, or queues for its threads, at once;
-    #: more callers wait their turn (backpressure).
+    #: ``asyncio``: how many operations of one event loop run, or wait for a
+    #: thread, at once. More callers wait their turn (backpressure).
     max_concurrent_ops: int = 1024
     #: Seconds one operation may run before it is stopped, without counting
     #: the time a cursor waits for its reader. Covers every method with a
