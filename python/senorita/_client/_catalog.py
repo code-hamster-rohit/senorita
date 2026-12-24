@@ -10,6 +10,8 @@ Keys (tuple encodings, so they sort like tuples)::
     ("meta", "format")        -> {"version"}: how the cluster is laid out
     ("meta", "next_tree")     -> {"value"}
     ("meta", "backup")        -> {"time", "history", "to", "ids"}: the last backup
+    ("texts", <tree of an index>, <field>, <uuid>)
+                              -> {"tree", "field"}: see ``_texts.py``
     ("migration", <db>, <n>)  -> {"version", "name", "applied"}
 
 All of it is specified in ``docs/format.md``.
@@ -23,12 +25,18 @@ from dataclasses import dataclass
 from typing import Any
 
 from .._codec import decode_record, encode_record
+from .._ids import uuid7
 from .._keys import tuple_key
 from ..errors import CorruptionError, IncompatibleFormatError
 from ..storage import Snapshot, TreeId, WriteBatch
 from ._indexes import IndexSpec, specs_of
 
 CATALOG_TREE: TreeId = 0
+#: The field that identifies a record, in a collection that names no other.
+DEFAULT_KEY = "_id"
+#: The one in collections made with the simple syntax. Records that come
+#: without it get one (``_ids.new_id``), as with ``_id``.
+SIMPLE_KEY = "id"
 #: The version of what Senorita lays out in the engine's trees: the key
 #: encoding, the trees of a collection and the catalog's records (M7 design,
 #: step 3). A cluster without the record is of version 1.
@@ -87,6 +95,8 @@ class Layout:
     #: The indexes that make records expire (``expire_after``), also while
     #: they are being built.
     expiring: tuple[IndexSpec, ...]
+    #: The collection's key: the field that identifies a record.
+    key: str
 
 
 def coll_layout(view: Snapshot, key: bytes) -> Layout | None:
@@ -103,7 +113,12 @@ def _layout_of(raw: bytes) -> Layout:
     meta = decode_record(raw)
     specs = tuple(specs_of(meta))
     expiring = tuple(spec for spec in specs if spec.expire_after is not None)
-    return Layout(meta, int(meta["tree"]), specs, expiring)
+    return Layout(meta, int(meta["tree"]), specs, expiring, key_of(meta))
+
+
+def key_of(meta: dict[str, Any]) -> str:
+    """The name of a collection's key."""
+    return str(meta.get("options", {}).get("key", DEFAULT_KEY))
 
 
 def list_colls(view: Snapshot, db: str) -> list[dict[str, Any]]:
@@ -127,6 +142,39 @@ def delete_coll(batch: WriteBatch, db: str, coll: str) -> None:
     batch.delete(CATALOG_TREE, coll_key(db, coll))
 
 
+def drop_coll(view: Snapshot, batch: WriteBatch, db: str, meta: dict[str, Any]) -> None:
+    """Drop the collection with the catalog record ``meta``, and its indexes."""
+    batch.drop_tree(int(meta["tree"]))
+    for index in meta.get("indexes", []):
+        drop_index(view, batch, int(index["tree"]))
+    delete_coll(batch, db, meta["name"])
+
+
+def drop_index(view: Snapshot, batch: WriteBatch, tree: TreeId) -> None:
+    """Drop the tree of an index, and the notes about it."""
+    batch.drop_tree(tree)
+    lo = tuple_key("texts", tree)
+    for key, _ in view.scan(CATALOG_TREE, lo, lo + _PREFIX_END):
+        batch.delete(CATALOG_TREE, key)
+
+
+@functools.lru_cache(maxsize=1024)
+def _texts_range(tree: TreeId, field: str) -> tuple[bytes, bytes]:
+    lo = tuple_key("texts", tree, field)
+    return lo, lo + _PREFIX_END
+
+
+def has_texts(view: Snapshot, tree: TreeId, field: str) -> bool:
+    """Whether there is a note that ``field`` of the index in ``tree`` held a
+    text (``_texts.py``)."""
+    return next(view.scan(CATALOG_TREE, *_texts_range(tree, field), limit=1), None) is not None
+
+
+def put_texts(batch: WriteBatch, tree: TreeId, field: str) -> None:
+    key = tuple_key("texts", tree, field, uuid7())
+    batch.put(CATALOG_TREE, key, _encode({"tree": tree, "field": field}))
+
+
 def check_coll(batch: WriteBatch, db: str, coll: str, key: bytes | None = None) -> None:
     """Make ``batch`` conflict with any change to the collection's metadata
     since its snapshot (an index added, dropped or finished, a rename...), so
@@ -140,10 +188,7 @@ def drop_db(view: Snapshot, batch: WriteBatch, db: str) -> bool:
     if get_db(view, db) is None:
         return False
     for meta in list_colls(view, db):
-        batch.drop_tree(meta["tree"])
-        for index in meta.get("indexes", []):
-            batch.drop_tree(index["tree"])
-        delete_coll(batch, db, meta["name"])
+        drop_coll(view, batch, db, meta)
     for migration in list_migrations(view, db):
         delete_migration(batch, db, migration["version"])
     delete_db(batch, db)
@@ -213,5 +258,6 @@ def check_layout(view: Snapshot) -> None:
         )
 
 
-def new_collection_meta(tree: TreeId) -> dict[str, Any]:
-    return {"tree": tree, "created": _now(), "options": {}, "indexes": []}
+def new_collection_meta(tree: TreeId, key: str = DEFAULT_KEY) -> dict[str, Any]:
+    options = {} if key == DEFAULT_KEY else {"key": key}
+    return {"tree": tree, "created": _now(), "options": options, "indexes": []}

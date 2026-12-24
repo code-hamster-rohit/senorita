@@ -13,8 +13,9 @@ from hypothesis import strategies as st
 
 import senorita
 from senorita import ASC, DESC, F
-from senorita._client import _catalog, _indexes
+from senorita._client import _catalog, _indexes, _texts
 from senorita._codec import decode_record, encode_record
+from senorita._keys import tuple_key
 
 from .conftest import DISK_CONFIG
 
@@ -132,8 +133,11 @@ def test_multikey_indexes_each_element(coll: senorita.Collection) -> None:
 
 
 def texts_of(coll: senorita.Collection, name: str) -> set[str]:
+    """The fields of an index that have held a text, as far as a query knows."""
     [spec] = [spec for spec in coll._specs() if spec.name == name]
-    return set(spec.texts)
+    fields = {field for field, _ in spec.fields}
+    with coll.database.cluster._snapshot() as view:
+        return fields - {field for _, field in _texts.only_lists(view, [spec], fields)}
 
 
 def test_an_index_notes_which_fields_held_a_text(coll: senorita.Collection) -> None:
@@ -159,6 +163,76 @@ def test_an_index_notes_which_fields_held_a_text(coll: senorita.Collection) -> N
     coll.create_index("kind")
     assert texts_of(coll, "kind_1") == {"kind"}
     assert coll.database.cluster.check(deep=True)["ok"]
+
+
+def notes(cluster: senorita.Cluster) -> list[tuple[int, str]]:
+    lo = tuple_key("texts")
+    with cluster._snapshot() as view:
+        found = [
+            decode_record(raw) for _, raw in view.scan(_catalog.CATALOG_TREE, lo, lo + b"\xff")
+        ]
+    return sorted((note["tree"], note["field"]) for note in found)
+
+
+def test_two_transactions_can_store_the_first_text(cluster: senorita.Cluster) -> None:
+    coll = cluster["app"]["posts"]
+    coll.create_index("tags")
+    coll.insert_one({"_id": 1, "tags": ["ab"]})
+    query = "tags", {"$contains": "a"}
+    find = {query[0]: senorita.trusted(query[1])}
+    assert coll.find(find).explain().winning_index == "tags_1"
+    one, two = cluster.transaction(), cluster.transaction()
+    before = cluster.transaction()
+    one["app"]["posts"].insert_one({"_id": 2, "tags": "a one"})
+    two["app"]["posts"].insert_one({"_id": 3, "tags": "a two"})
+    # Each sees its own text, and nobody else does.
+    assert [d["_id"] for d in one["app"]["posts"].find(find)] == [2]
+    assert [d["_id"] for d in two["app"]["posts"].find(find)] == [3]
+    assert coll.count(find) == 0
+    assert coll.find(find).explain().winning_index == "tags_1"
+    one["app"]["posts"].insert_one({"_id": 4, "tags": "a one more"})
+    one.commit()
+    assert sorted(d["_id"] for d in coll.find(find)) == [2, 4]
+    two.commit()
+    assert sorted(d["_id"] for d in coll.find(find)) == [2, 3, 4]
+    assert coll.find(find).explain().winning_index is None
+    # An older snapshot still has no text, and its index knows every answer.
+    assert before["app"]["posts"].count(find) == 0
+    assert before["app"]["posts"].find(find).explain().winning_index == "tags_1"
+    before.rollback()
+    [(tree, _), _] = notes(cluster)
+    assert notes(cluster) == [(tree, "tags")] * 2  # one from each, and one is enough
+    # From now on, nobody looks for it, and nobody leaves another one.
+    for number in range(10, 14):
+        coll.insert_one({"_id": number, "tags": "text"})
+    with cluster.transaction() as txn:
+        txn["app"]["posts"].insert_one({"tags": "text"})
+    assert len(notes(cluster)) == 2
+    assert cluster.check(deep=True)["ok"]
+
+
+def test_a_note_goes_with_its_index(cluster: senorita.Cluster) -> None:
+    coll = cluster["app"]["posts"]
+    for name in ("a", "b", "c"):
+        coll.create_index(name)
+    coll.insert_one({"a": "text", "b": "text", "c": "text"})
+    assert [field for _, field in notes(cluster)] == ["a", "b", "c"]
+    coll.drop_index("a_1")
+    assert [field for _, field in notes(cluster)] == ["b", "c"]
+    old = dict(notes(cluster))
+    coll._rebuild_index("b_1")
+    new = dict(notes(cluster))
+    assert sorted(new.values()) == ["b", "c"]
+    assert len(old.keys() & new.keys()) == 1  # the index has a new tree
+    coll.rename("articles")
+    assert dict(notes(cluster)) == new
+    other = cluster["app"]["other"]
+    other.create_index("a")
+    other.insert_one({"a": "text"})
+    cluster["app"].drop_collection("articles")
+    assert [field for _, field in notes(cluster)] == ["a"]
+    cluster.drop_database("app")
+    assert notes(cluster) == []
 
 
 def test_an_index_without_the_note_may_have_held_texts(coll: senorita.Collection) -> None:

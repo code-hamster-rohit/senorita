@@ -83,7 +83,7 @@ class AsyncDatabase()
     def __getitem__(self, name: 'str') -> 'AsyncCollection'
     property cluster
     def collection(self, name: 'str') -> 'AsyncCollection'
-    async def create_collection(self, name: 'str', *, exist_ok: 'bool' = False) -> 'AsyncCollection'
+    async def create_collection(self, name: 'str', *, key: 'str | None' = None, exist_ok: 'bool' = False) -> 'AsyncCollection'
     async def drop(self) -> 'bool'
     async def drop_collection(self, name: 'str') -> 'bool'
     async def exists(self) -> 'bool'
@@ -256,7 +256,7 @@ class Database()
     def __getitem__(self, name: 'str') -> 'Collection'
     property cluster
     def collection(self, name: 'str') -> 'Collection'
-    def create_collection(self, name: 'str', *, exist_ok: 'bool' = False) -> 'Collection'
+    def create_collection(self, name: 'str', *, key: 'str | None' = None, exist_ok: 'bool' = False) -> 'Collection'
     def drop(self) -> 'bool'
     def drop_collection(self, name: 'str') -> 'bool'
     def exists(self) -> 'bool'
@@ -425,6 +425,7 @@ module ejson
 def generate_key() -> 'str'
 def list_backups(folder: 'StrPath') -> 'list[BackupInfo]'
 def literal(value: 'Any') -> 'Literal'
+def new_id() -> 'str'
 def open(path: 'str | os.PathLike[str] | None' = None, *, create: 'bool' = False, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **overrides: 'Any') -> 'Cluster'
 def open_async(path: 'str | os.PathLike[str] | None' = None, *, create: 'bool' = False, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **overrides: 'Any') -> '_Opening'
 def prune_backups(folder: 'StrPath', *, daily: 'int' = 7, weekly: 'int' = 4, monthly: 'int' = 12, archive: 'StrPath | None' = None, dry_run: 'bool' = False) -> 'list[Path]'

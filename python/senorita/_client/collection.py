@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as _dt
 import math
@@ -10,12 +11,13 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from decimal import Decimal
-from functools import cached_property
+from functools import cached_property, partial
 from time import monotonic
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from .._codec import decode_record, encode_record
 from .._config import parse_duration
+from .._core import new_id
 from .._ids import uuid7
 from .._keys import encode_key
 from .._query import (
@@ -31,7 +33,7 @@ from .._query.operators import operators_in, unwrap
 from .._query.paths import resolve, split_path
 from .._query.shape import compiled_projection
 from .._query.text import Template
-from .._query.update import _set
+from .._query.update import _set, key_stays
 from ..errors import (
     AlreadyExistsError,
     CollectionNotFound,
@@ -40,6 +42,7 @@ from ..errors import (
     InvalidOperation,
     NotFound,
     ResourceLimitExceeded,
+    SenoritaError,
     ValidationError,
     shown,
 )
@@ -47,6 +50,7 @@ from ..storage import CHUNK_BYTES, Snapshot, TreeId, WriteBatch
 from . import _catalog, _indexes, _ndjson, _planner, _plans, _ttl
 from ._metrics import Timer
 from ._ndjson import ImportResult
+from ._texts import TextNotes
 from .aggregation import AggregationCursor
 from .cursor import Cursor, _count_arg
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
@@ -61,10 +65,11 @@ Filter = Mapping[str, Any] | Condition | Template | None
 Update = Mapping[str, Any] | Template
 Projection = Mapping[str, Any] | Sequence[str] | None
 Timeout = float | str | None
+T = TypeVar("T")
 _ID_TYPES = (str, int, float, Decimal, bytes, uuid.UUID, _dt.date)
 
-
-_NO_ID = object()
+#: What an update makes of a record: ``change(record, is_insert)``.
+Change = Callable[[dict[str, Any], bool], dict[str, Any]]
 
 
 def _plain_id(value: Any) -> bool:
@@ -111,6 +116,11 @@ class Collection:
     def __init__(self, database: Database, name: str) -> None:
         self._db = database
         self._name = name
+        #: The collection's key, the field that identifies a record, as this
+        #: handle saw it last. It is a guess, because the collection may have
+        #: been dropped and made again: every operation that goes by it asks
+        #: the ``Layout`` that it finds.
+        self._key = _catalog.DEFAULT_KEY
 
     @cached_property
     def _catalog_key(self) -> bytes:
@@ -146,33 +156,35 @@ class Collection:
 
     def insert_one(self, record: Mapping[str, Any]) -> InsertOneResult:
         """Insert one record. ``_id`` is generated (UUIDv7) when missing.
+        (A collection can have another key: see ``Database.create_collection()``.)
 
         The caller's dict is not modified.
         """
-        return InsertOneResult(self._insert([record])[0])
+        return InsertOneResult(self._insert([record])[0].record_id)
 
     def insert_many(self, records: Iterable[Mapping[str, Any]]) -> InsertManyResult:
         """Insert records atomically: if any one fails, none is inserted."""
         if isinstance(records, (Mapping, str, bytes)):
             raise ValidationError("insert_many needs an iterable of records, not a single record")
-        return InsertManyResult(self._insert(list(records)))
+        return InsertManyResult([p.record_id for p in self._insert(list(records))])
 
-    def _insert(self, records: list[Mapping[str, Any]]) -> list[Any]:
-        prepared = [self._prepare(r) for r in records]  # encode outside the lock
-        seen: dict[bytes, int] = {}
-        for i, p in enumerate(prepared):
-            first = seen.setdefault(p.key, i)
-            if first != i:
-                raise DuplicateKeyError(
-                    f"duplicate _id in the batch: records {first} and {i} (counted from 0)",
-                    key=p.record_id,
-                )
-        if not prepared:
+    def _insert(self, records: list[Any]) -> list[_Prepared]:
+        """Insert ``records``, all or none of them."""
+        for record in records:
+            if not isinstance(record, Mapping):
+                raise ValidationError(f"a record must be a dict, got {type(record).__name__}")
+        if not records:
             return []
+        # Encode outside the lock.
+        key, prepared = self._for_key(partial(self._prepare_all, records))
         cluster = self._db.cluster
 
-        def op(view: Snapshot, batch: WriteBatch) -> list[Any]:
+        def op(view: Snapshot, batch: WriteBatch) -> None:
+            nonlocal key, prepared
             layout = self._layout(view)
+            now = _catalog.DEFAULT_KEY if layout is None else layout.key
+            if now != key:  # the collection was made again, or is another one
+                key, prepared = now, self._prepare_all(records, now)
             if layout is None:
                 tree = cluster._ensure_collection(view, batch, self._db.name, self._name)
             else:
@@ -183,10 +195,25 @@ class Collection:
                 batch.put(tree, p.key, p.raw)
                 writer.change(p.key, expired, p.doc)
             self._store_meta(batch, finished_meta())
-            return [p.record_id for p in prepared]
 
-        with Timer(self, "insert", records=len(prepared)):
-            return self._ctx._write(op)
+        with Timer(self, "insert", records=len(records)):
+            self._ctx._write(op)
+        return prepared
+
+    def _prepare_all(self, records: list[Any], key: str) -> list[_Prepared]:
+        """Check and encode ``records``."""
+        if len(records) == 1:
+            return [self._prepare(records[0], key)]
+        prepared = [self._prepare(record, key) for record in records]
+        seen: dict[bytes, int] = {}
+        for i, p in enumerate(prepared):
+            other = seen.setdefault(p.key, i)
+            if other != i:
+                raise DuplicateKeyError(
+                    f"duplicate {key} in the batch: records {other} and {i} (counted from 0)",
+                    key=p.record_id,
+                )
+        return prepared
 
     # --- read -----------------------------------------------------------------------
 
@@ -243,9 +270,11 @@ class Collection:
             and type(filter) is dict
             and len(filter) == 1
         ):
-            pk = filter.get("_id", _NO_ID)
-            if _plain_id(pk):
-                return self._find_by_id(filter, pk, projection, timeout)
+            [(name, value)] = filter.items()
+            if name == self._key and _plain_id(value):
+                is_key, found = self._find_by_key(filter, name, value, projection, timeout)
+                if is_key:
+                    return found
         return self._find_first(filter, projection, sort, skip, hint, timeout)
 
     def _find_first(
@@ -263,7 +292,7 @@ class Collection:
         budget = self._budget(timeout)
         spec = None if filter is None else filter_spec(filter)
         query = self._compiled(spec)
-        project, projected = compiled_projection(projection)
+        key, (project, projected) = self._projection(projection)
         skip = _count_arg("skip", skip)
         order = None if sort is None else normalize_sort(sort)
         self._db.cluster._check_open()  # as a cursor does, before its clock starts
@@ -274,10 +303,12 @@ class Collection:
                 layout = self._layout(view)
                 if layout is None:
                     return None
+                if layout.key != key:
+                    project, projected = compiled_projection(projection, layout.key)
                 found = _planner.execute(
                     view,
                     layout.tree,
-                    query.plan(layout, order, hint),
+                    query.plan(view, layout, order, hint),
                     query.pred,
                     order,
                     skip,
@@ -304,28 +335,42 @@ class Collection:
             details = {"filter": spec, "sort": shown_sort}
             self._db.cluster._metrics.finish("find", took, error, self, budget, details)
 
-    def _find_by_id(
-        self, filter: dict[str, Any], pk: Any, projection: Projection, timeout: Timeout
-    ) -> dict[str, Any] | None:
-        """``find_one({"_id": pk})`` without a planner or a cursor (M6 design,
+    def _find_by_key(
+        self,
+        filter: dict[str, Any],
+        name: str,
+        value: Any,
+        projection: Projection,
+        timeout: Timeout,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """``find_one({name: value})`` without a planner or a cursor (M6 design,
         step 2): the record by its key. It is counted, timed and logged as the
-        find that it is, and its plan is the one the planner would choose."""
+        find that it is, and its plan is the one the planner would choose.
+
+        ``(False, None)``, and nothing is counted, if ``name`` is not the
+        collection's key."""
         budget = self._budget(timeout)
-        project, projected = compiled_projection(projection)
-        key = encode_key(pk, self._naive)
-        plan = _planner.Plan(kind="IDHACK", keys=[key], bounds={"_id": pk})
+        key, (project, projected) = self._projection(projection)
+        if key != name:
+            return False, None
+        pk = encode_key(value, self._naive)
+        plan = _planner.Plan(kind="IDHACK", keys=[pk], bounds={name: value})
         budget.stats = stats = _planner.explain_of(plan)
         budget.start()
         error: Exception | None = None
+        is_key = True
         try:
             with self._ctx._read() as view:
                 if monotonic() > budget.deadline:
                     raise budget.out_of_time()
                 layout = self._layout(view)
-                raw = None if layout is None else view.get(layout.tree, key)
+                if layout is not None and layout.key != name:
+                    is_key = False
+                    return False, None
+                raw = None if layout is None else view.get(layout.tree, pk)
                 stats.keys_examined = int(layout is not None)
                 if layout is None or raw is None:
-                    return None
+                    return True, None
                 stats.records_examined = 1
                 ttl = layout.expiring
                 fields = (
@@ -335,16 +380,17 @@ class Collection:
                 if doc is None:
                     doc = decode_record(raw)
                 if ttl and _ttl.is_expired(ttl, doc, self._ctx._now()):
-                    return None
+                    return True, None
                 stats.returned = 1
-                return doc if project is None else project(doc)
+                return True, doc if project is None else project(doc)
         except Exception as exc:
             error = exc
             raise
         finally:
-            took = int((monotonic() - budget.began) * 1e9)
-            details = {"filter": filter, "sort": None}
-            self._db.cluster._metrics.finish("find", took, error, self, budget, details)
+            if is_key:
+                took = int((monotonic() - budget.began) * 1e9)
+                details = {"filter": filter, "sort": None}
+                self._db.cluster._metrics.finish("find", took, error, self, budget, details)
 
     def aggregate(
         self,
@@ -493,14 +539,12 @@ class Collection:
     ) -> dict[str, Any] | None:
         """Atomically replace one record, keeping its ``_id``, and return it as
         :meth:`find_one_and_update` does."""
-        project = compiled_projection(projection)[0]
+        self._projection(projection)  # an error must not come after the change
         out = self._replace(
             filter, replacement, upsert=upsert, sort=sort, timeout=timeout, returning=True
         )
         doc = out.after if return_document is ReturnDocument.AFTER else out.before
-        if doc is None:
-            return None
-        return project(doc) if project is not None else doc
+        return self._projected(doc, projection)
 
     def _replace(
         self,
@@ -518,26 +562,25 @@ class Collection:
             raise ValidationError("replacement must not contain operators; use update_one()")
         naive = self._naive
 
-        def transform(doc: dict[str, Any]) -> dict[str, Any]:
-            if "_id" in replacement and encode_key(replacement["_id"], naive) != encode_key(
-                doc["_id"], "utc"
-            ):
-                raise ValidationError("_id is immutable and cannot be replaced")
-            return {"_id": doc["_id"], **{k: v for k, v in replacement.items() if k != "_id"}}
+        def replaces(key: str) -> Change:
+            def change(doc: dict[str, Any], is_insert: bool) -> dict[str, Any]:
+                if is_insert:  # doc: what the filter compares with
+                    given = {key: doc[key]} if key in doc else {}
+                    return given | dict(replacement)
+                if key in replacement and encode_key(replacement[key], naive) != encode_key(
+                    doc[key], "utc"
+                ):
+                    raise ValidationError(key_stays(key))
+                return {key: doc[key], **{k: v for k, v in replacement.items() if k != key}}
 
-        def build() -> dict[str, Any]:
-            new = dict(replacement)
-            seed = _upsert_seed(filter)
-            if "_id" not in new and "_id" in seed:
-                new["_id"] = seed["_id"]
-            return new
+            return change
 
         return self._modify(
             filter,
-            transform,
+            replaces,
             many=False,
             sort=sort,
-            build=build if upsert else None,
+            upsert=upsert,
             timeout=timeout,
             returning=returning,
         )
@@ -559,14 +602,12 @@ class Collection:
         Returns ``None`` if there is no such record: none matched, or an upsert
         inserted one, which did not exist before.
         """
-        project = compiled_projection(projection)[0]
+        self._projection(projection)  # an error must not come after the change
         out = self._update(
             filter, update, many=False, upsert=upsert, sort=sort, timeout=timeout, returning=True
         )
         doc = out.after if return_document is ReturnDocument.AFTER else out.before
-        if doc is None:
-            return None
-        return project(doc) if project is not None else doc
+        return self._projected(doc, projection)
 
     def _update(
         self,
@@ -579,23 +620,23 @@ class Collection:
         timeout: Timeout,
         returning: bool,
     ) -> _Outcome:
-        updater = compile_update(update, self._db.cluster.config)
+        config = self._db.cluster.config
 
-        def transform(doc: dict[str, Any]) -> dict[str, Any]:
-            updater(doc, False)
-            return doc
+        def updates(key: str) -> Change:
+            updater = compile_update(update, config, key)
 
-        def build() -> dict[str, Any]:
-            seed = _upsert_seed(filter)
-            updater(seed, True)
-            return seed
+            def change(doc: dict[str, Any], is_insert: bool) -> dict[str, Any]:
+                updater(doc, is_insert)
+                return doc
+
+            return change
 
         return self._modify(
             filter,
-            transform,
+            updates,
             many=many,
             sort=sort,
-            build=build if upsert else None,
+            upsert=upsert,
             timeout=timeout,
             update=update,
             returning=returning,
@@ -625,11 +666,9 @@ class Collection:
     ) -> dict[str, Any] | None:
         """Atomically delete one record and return it, or ``None`` if none
         matches."""
-        project = compiled_projection(projection)[0]
+        self._projection(projection)  # an error must not come after the change
         _, deleted = self._delete(filter, many=False, sort=sort, timeout=timeout)
-        if deleted is None:
-            return None
-        return project(deleted) if project is not None else deleted
+        return self._projected(deleted, projection)
 
     def _delete(
         self, filter: Filter, *, many: bool, sort: Any, timeout: Timeout
@@ -713,8 +752,9 @@ class Collection:
         record without a date there never expires.
         """
         fields = _indexes.normalize_fields(keys)
-        seconds = _expiry(fields, expire_after)
-        if fields == (("_id", 1),):
+        key = self._look()
+        seconds = _expiry(fields, expire_after, key)
+        if fields == ((key, 1),):
             return _indexes.ID_INDEX  # the primary tree already is this index
         name = _indexes.validate_name(name or _indexes.default_name(fields))
         if name == _indexes.ID_INDEX:
@@ -777,9 +817,9 @@ class Collection:
             old = next((s for s in specs if s.name == name), None)
             if meta is None or old is None:
                 raise NotFound(f"index {shown(name)} not found on {self.full_name}")
-            batch.drop_tree(old.tree)
+            _catalog.drop_index(view, batch, old.tree)
             tree = _catalog.allocate_tree(view, batch)
-            new = replace(old, tree=tree, state="building", multikey=False, texts=frozenset())
+            new = replace(old, tree=tree, state="building", multikey=False, texts=True)
             specs = [new if s is old else s for s in specs]
             self._store_meta(batch, _indexes.with_specs(meta, specs))
             return new, int(meta["tree"])
@@ -803,12 +843,7 @@ class Collection:
             if meta is None or not any(s.tree == spec.tree for s in current):
                 raise InvalidOperation(f"index {shown(name)} was dropped while it was being built")
             done = [
-                replace(
-                    s,
-                    state="ready",
-                    multikey=s.multikey or built.multikey,
-                    texts=s.texts | built.texts,
-                )
+                replace(s, state="ready", multikey=s.multikey or built.multikey)
                 if s.tree == spec.tree
                 else s
                 for s in current
@@ -828,7 +863,7 @@ class Collection:
             old = next((s for s in specs if s.name == name), None)
             if meta is None or old is None:
                 raise NotFound(f"index {shown(name)} not found on {self.full_name}")
-            new = replace(old, expire_after=_expiry(old.fields, expire_after))
+            new = replace(old, expire_after=_expiry(old.fields, expire_after, self._key))
             specs = [new if s is old else s for s in specs]
             self._store_meta(batch, _indexes.with_specs(meta, specs))
 
@@ -836,7 +871,7 @@ class Collection:
 
     def _build_index(self, spec: _indexes.IndexSpec, tree: TreeId) -> _indexes.IndexSpec:
         """Fill ``spec`` from the existing records; returns it with what they
-        say about it (``multikey``, ``texts``).
+        say about it (``multikey``).
 
         Runs in chunks, each its own transaction, while other writes go on.
         Writers maintain the index too: they index every record they write.
@@ -860,6 +895,7 @@ class Collection:
             _catalog.check_coll(batch, self._db.name, self._name)
             rows, resume = view.chunk(tree, lo, None, limit=_BUILD_CHUNK)
             writer = _indexes.IndexWriter(self.full_name, view, batch, [spec])
+            writer.texts = TextNotes(view, view, batch, self._db.cluster._texts)
             for key, raw in rows:
                 writer.change(key, None, decode_record(raw))
                 # The entries come from this version of the record: conflict
@@ -881,7 +917,7 @@ class Collection:
             gone = [s for s in specs if s.name == name]
             if meta is None or not gone:
                 return False
-            batch.drop_tree(gone[0].tree)
+            _catalog.drop_index(view, batch, gone[0].tree)
             self._store_meta(batch, _indexes.with_specs(meta, [s for s in specs if s.name != name]))
             return True
 
@@ -890,25 +926,26 @@ class Collection:
     def drop_index(self, name: str) -> None:
         """Drop the index called ``name``."""
         if name == _indexes.ID_INDEX:
-            raise ValidationError("the _id index cannot be dropped")
+            raise ValidationError("the index on the key cannot be dropped")
         self._no_index_changes_in_transactions()
         if not self._remove_index(name):
             raise NotFound(f"index {shown(name)} not found on {self.full_name}")
 
     def drop_indexes(self) -> None:
-        """Drop every index except the one on ``_id``."""
+        """Drop every index except the one on the key (``_id``)."""
         self._no_index_changes_in_transactions()
         for spec in self._specs():
             self._remove_index(spec.name)
 
     def list_indexes(self) -> list[dict[str, Any]]:
-        """Every index that is complete, the built-in one on ``_id`` first. Each has
-        a ``name``, its ``key`` (pairs of a field and a direction), ``unique``,
-        ``multikey`` (whether a field held an array) and, if it was given,
-        ``expire_after`` in seconds."""
+        """Every index that is complete, the built-in one on the collection's key
+        (``_id``) first. Each has a ``name``, its ``key`` (pairs of a field and a
+        direction), ``unique``, ``multikey`` (whether a field held an array) and,
+        if it was given, ``expire_after`` in seconds."""
         specs = self._specs()
+        on_key = [(self._key, 1)]
         return [
-            {"name": _indexes.ID_INDEX, "key": [("_id", 1)], "unique": True, "multikey": False},
+            {"name": _indexes.ID_INDEX, "key": on_key, "unique": True, "multikey": False},
             *(s.describe() for s in specs if s.ready),
         ]
 
@@ -923,13 +960,13 @@ class Collection:
         """Delete every record but keep the collection. Returns how many were removed."""
 
         def op(view: Snapshot, batch: WriteBatch) -> int:
-            tree = self._tree(view)
-            if tree is None:
+            layout = self._layout(view)
+            if layout is None:
                 return 0
-            batch.drop_tree(tree)
-            for spec in _indexes.specs_of(self._meta(view)):
+            batch.drop_tree(layout.tree)
+            for spec in layout.specs:
                 batch.drop_tree(spec.tree)
-            return view.count(tree)
+            return view.count(layout.tree)
 
         return self._ctx._write(op)
 
@@ -1017,9 +1054,43 @@ class Collection:
             return [] if layout is None else list(layout.specs)
 
     def _layout(self, view: Snapshot) -> _catalog.Layout | None:
-        """The collection's tree and indexes as ``view`` sees them; ``None`` if
-        it does not exist there. Shared: change nothing in it."""
-        return _catalog.coll_layout(view, self._catalog_key)
+        """The collection's tree, key and indexes as ``view`` sees them; ``None``
+        if it does not exist there. Shared: change nothing in it."""
+        layout = _catalog.coll_layout(view, self._catalog_key)
+        if layout is not None and layout.key != self._key:
+            self._key = layout.key
+        return layout
+
+    def _look(self) -> str:
+        """The collection's key now."""
+        with contextlib.suppress(SenoritaError), self._ctx._read() as view:
+            if self._layout(view) is None:
+                self._key = _catalog.DEFAULT_KEY
+        return self._key
+
+    def _for_key(self, make: Callable[[str], T]) -> tuple[str, T]:
+        """``make(key)``, for something to be checked before an operation runs,
+        and the key it was made for: the one that this handle saw last. The
+        operation has to ask whether that is still the one."""
+        key = self._key
+        try:
+            return key, make(key)
+        except ValidationError:
+            now = self._look()
+            if now == key:
+                raise
+        return now, make(now)  # it was checked for another key
+
+    def _projection(self, spec: Projection) -> tuple[str, tuple[Any, Any]]:
+        """``compiled_projection(spec)`` for the collection's key (see ``_for_key``)."""
+        if spec is None:
+            return self._key, (None, None)
+        return self._for_key(partial(compiled_projection, spec))
+
+    def _projected(self, doc: dict[str, Any] | None, spec: Projection) -> dict[str, Any] | None:
+        """``doc``, which an operation has just found, with what ``spec`` keeps."""
+        project = compiled_projection(spec, self._key)[0]
+        return doc if doc is None or project is None else project(doc)
 
     def _meta(self, view: Snapshot) -> dict[str, Any] | None:
         """The collection's catalog record. Shared (see ``_layout``): new
@@ -1037,9 +1108,14 @@ class Collection:
         """Validate the query of a write. The function returned runs it on a
         view, with the planner, and yields the matching records one by one."""
         if sort is None and type(filter) is dict and len(filter) == 1:
-            pk = filter.get("_id", _NO_ID)
-            if _plain_id(pk):
-                return self._by_id(pk)
+            [(name, value)] = filter.items()
+            if name == self._key and _plain_id(value):
+                return self._by_key(filter, name, value, limit)
+        return self._planned(filter, sort, limit)
+
+    def _planned(
+        self, filter: Filter, sort: Any, limit: int | None
+    ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
         query = self._compiled(None if filter is None else filter_spec(filter))
         sort_fields = normalize_sort(sort) if sort is not None else None
 
@@ -1050,7 +1126,7 @@ class Collection:
             found = _planner.execute(
                 view,
                 layout.tree,
-                query.plan(layout, sort_fields),
+                query.plan(view, layout, sort_fields),
                 query.pred,
                 sort_fields,
                 0,
@@ -1063,23 +1139,27 @@ class Collection:
 
         return run
 
-    def _by_id(self, pk: Any) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
-        """The query of a write to ``{"_id": pk}`` (M6 design, step 2): the
-        record by its key, as the planner's IDHACK plan reads it, without
-        planning (see ``_plain_id``)."""
-        key = encode_key(pk, self._naive)
-        plan = _planner.Plan(kind="IDHACK", keys=[key], bounds={"_id": pk})
+    def _by_key(
+        self, filter: dict[str, Any], name: str, value: Any, limit: int | None
+    ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
+        """The query of a write to ``{name: value}``, where ``name`` is the key
+        (M6 design, step 2): the record by its key, as the planner's IDHACK
+        plan reads it, without planning (see ``_plain_id``)."""
+        pk = encode_key(value, self._naive)
+        plan = _planner.Plan(kind="IDHACK", keys=[pk], bounds={name: value})
 
         def run(view: Snapshot, budget: Budget) -> Iterator[_planner.Match]:
+            layout = self._layout(view)
+            if layout is not None and layout.key != name:  # it has another key by now
+                return self._planned(filter, None, limit)(view, budget)
             stats = _planner.explain_of(plan)
             if budget.stats is None:  # the first attempt is the one logged
                 budget.stats = stats
-            layout = self._layout(view)
             if layout is None:
                 return iter(())
             if monotonic() > budget.deadline:
                 raise budget.out_of_time()
-            raw = view.get(layout.tree, key)
+            raw = view.get(layout.tree, pk)
             stats.keys_examined += 1
             if raw is None:
                 return iter(())
@@ -1089,17 +1169,15 @@ class Collection:
             if ttl and _ttl.is_expired(ttl, doc, self._ctx._now()):
                 return iter(())
             stats.returned += 1
-            return iter([(key, raw, doc)])
+            return iter([(pk, raw, doc)])
 
         return run
 
     def _index_writer(
-        self, view: Snapshot, batch: WriteBatch, layout: _catalog.Layout | None = None
+        self, view: Snapshot, batch: WriteBatch, layout: _catalog.Layout | None
     ) -> tuple[_indexes.IndexWriter, Callable[[], dict[str, Any] | None]]:
-        """``layout``: the collection's, from ``view``, if the caller has it."""
-        if layout is None:
-            layout = self._layout(view)
-        if layout is None:
+        """``layout``: the collection's, from ``view``."""
+        if layout is None:  # a new collection
             return _indexes.maintain(self.full_name, view, batch, None, ())
         # The writes depend on the collection's indexes: conflict with any
         # change to them since the snapshot (an index build starting...).
@@ -1107,6 +1185,9 @@ class Collection:
         writer, finished_meta = _indexes.maintain(
             self.full_name, view, batch, layout.meta, layout.specs
         )
+        if layout.specs:
+            known = self._db.cluster._texts
+            writer.texts = TextNotes(view, self._ctx._committed(view), batch, known)
         ttl = layout.expiring
         if ttl:
             now = self._ctx._now()
@@ -1126,19 +1207,28 @@ class Collection:
             naive=cfg.naive_datetime,
         )
 
-    def _prepare(self, record: Mapping[str, Any]) -> _Prepared:
-        if not isinstance(record, Mapping):
-            raise ValidationError(f"a record must be a dict, got {type(record).__name__}")
-        record_id = record["_id"] if "_id" in record else uuid7()
-        _check_id(record_id)
-        doc = {"_id": record_id, **{k: v for k, v in record.items() if k != "_id"}}
+    def _prepare(self, record: Mapping[str, Any], key: str = _catalog.DEFAULT_KEY) -> _Prepared:
+        """Check and encode a new record. If it comes without its key, an
+        ``id`` or ``_id`` is made for it."""
+        if key in record:
+            record_id = record[key]
+            _check_id(record_id, key)
+        elif key == _catalog.SIMPLE_KEY:
+            record_id = new_id()
+        elif key == _catalog.DEFAULT_KEY:
+            record_id = uuid7()
+        else:
+            raise ValidationError(
+                f"a record of {self.full_name} needs its key, the field {shown(key)}"
+            )
+        doc = {key: record_id, **{k: v for k, v in record.items() if k != key}}
         return _Prepared(record_id, encode_key(record_id, self._naive), self._encode(doc), doc)
 
     def _check_unique(
         self, view: Snapshot, tree: TreeId, p: _Prepared, writer: _indexes.IndexWriter
     ) -> dict[str, Any] | None:
-        """Raise if the ``_id`` is taken. By an expired record it is not: that
-        one is returned, and the new one takes its place."""
+        """Raise if the key is taken. By an expired record it is not: that one
+        is returned, and the new one takes its place."""
         raw = view.get(tree, p.key)
         if raw is None:
             return None
@@ -1147,28 +1237,32 @@ class Collection:
             if writer.expired(doc):
                 return doc
         raise DuplicateKeyError(
-            f"duplicate _id in {self.full_name}; the key attribute holds it", key=p.record_id
+            f"duplicate {next(iter(p.doc))} in {self.full_name}; the key attribute holds it",
+            key=p.record_id,
         )
 
     def _modify(
         self,
         filter: Filter,
-        transform: Callable[[dict[str, Any]], dict[str, Any]],
+        make: Callable[[str], Change],
         *,
         many: bool,
         sort: Any,
-        build: Callable[[], dict[str, Any]] | None,
+        upsert: bool,
         timeout: Timeout,
         update: Update | None = None,
         returning: bool,
     ) -> _Outcome:
-        """Select, transform and write back atomically; insert ``build()`` when nothing matched.
+        """Select, change and write back atomically. With ``upsert``, a record
+        is inserted if nothing matched: what the filter compares with, changed.
 
-        ``returning``: the outcome holds the record before and after (one
-        record only); otherwise it holds neither, and the record is decoded
-        only as often as the indexes need."""
+        ``make`` gives the change for a collection with this key. ``returning``:
+        the outcome holds the record before and after (one record only);
+        otherwise it holds neither, and the record is decoded only as often as
+        the indexes need."""
         if filter is None:
             raise ValidationError("update needs a filter; use {} to match every record")
+        key, change = self._for_key(make)
         query = self._query(filter, sort, None if many else 1)
         budget = self._budget(timeout)
         cluster = self._db.cluster
@@ -1176,30 +1270,37 @@ class Collection:
         returns = returning and not many
 
         def op(view: Snapshot, batch: WriteBatch) -> _Outcome:
+            nonlocal key, change
             layout = self._layout(view)
             tree = None if layout is None else layout.tree
+            if layout is not None and layout.key != key:  # the collection was made again
+                key, change = layout.key, make(layout.key)
             writer, finished_meta = self._index_writer(view, batch, layout)
             matched = modified = 0
             before = after = None
             upserted_id = None
             # As they are found: the matches may not all fit in memory.
-            for key, raw, doc in query(view, budget):
+            for pk, raw, doc in query(view, budget):
                 matched += 1
-                # transform() changes doc: the indexes need the record as it was.
+                # change() changes doc: the indexes need the record as it was.
                 old = decode_record(raw) if (writer.active or returns) else None
                 if returns:
                     before = old  # an independent copy
-                new_doc = transform(doc)
+                new_doc = change(doc, False)
                 new_raw = self._encode(new_doc)
                 if new_raw != raw:
-                    batch.put(tree, key, new_raw)  # type: ignore[arg-type]
-                    writer.change(key, old, new_doc)
+                    batch.put(tree, pk, new_raw)  # type: ignore[arg-type]
+                    writer.change(pk, old, new_doc)
                     modified += 1
                 if returns:
                     after = decode_record(new_raw)
-            if not matched and build is not None:
-                p = self._prepare(build())
-                tree = cluster._ensure_collection(view, batch, self._db.name, self._name)
+            if not matched and upsert:
+                if layout is None:
+                    tree = cluster._ensure_collection(view, batch, self._db.name, self._name)
+                    if key != _catalog.DEFAULT_KEY:
+                        key, change = _catalog.DEFAULT_KEY, make(_catalog.DEFAULT_KEY)
+                p = self._prepare(change(_upsert_seed(filter), True), key)
+                assert tree is not None
                 expired = self._check_unique(view, tree, p, writer)
                 batch.put(tree, p.key, p.raw)
                 writer.change(p.key, expired, p.doc)
@@ -1217,12 +1318,12 @@ class Collection:
 _BUILD_CHUNK = 500  # records per batch while building an index
 
 
-def _expiry(fields: _indexes.Fields, expire_after: float | str | None) -> float | None:
+def _expiry(fields: _indexes.Fields, expire_after: float | str | None, key: str) -> float | None:
     """Check ``expire_after`` for an index on ``fields``; in seconds."""
     if expire_after is None:
         return None
-    if len(fields) != 1 or fields[0][0] == "_id":
-        raise ValidationError("expire_after needs an index on one field, which is not _id")
+    if len(fields) != 1 or fields[0][0] == key:
+        raise ValidationError(f"expire_after needs an index on one field, which is not {key}")
     try:
         seconds = parse_duration(expire_after)
     except ConfigurationError:
@@ -1249,16 +1350,16 @@ def _several_at_a_time(found: Iterator[_planner.Match]) -> Iterator[_planner.Mat
     yield from group
 
 
-def _check_id(record_id: Any) -> None:
+def _check_id(record_id: Any, key: str) -> None:
     if isinstance(record_id, bool) or not isinstance(record_id, _ID_TYPES):
         raise ValidationError(
-            f"_id must be a str, int, float, Decimal, bytes, UUID, datetime or date; "
+            f"{key} must be a str, int, float, Decimal, bytes, UUID, datetime or date; "
             f"got {type(record_id).__name__}"
         )
     if (isinstance(record_id, float) and record_id != record_id) or (
         isinstance(record_id, Decimal) and record_id.is_nan()
     ):
-        raise ValidationError("_id must not be NaN")
+        raise ValidationError(f"{key} must not be NaN")
 
 
 def _upsert_seed(filter: Filter) -> dict[str, Any]:

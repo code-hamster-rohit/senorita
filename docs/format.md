@@ -242,16 +242,18 @@ Keys are encoded so that comparing their bytes compares the values. Two encoding
 | `0x70` | `datetime` | `be64(microseconds since 1970-01-01 UTC + 2^63)` |
 | `0x71` | `date` | `be32(ordinal)` |
 
-`escape` is that of section 2.6. All numbers, `int`, `float` and `Decimal` alike, share one encoding by their exact value, so `1`, `1.0` and `Decimal("1")` are one key, and `2**53 + 1` is above `2.0**53`. A descending part of a key has its bytes inverted. Keys are never decoded: a record's `_id` comes from the record.
+`escape` is that of section 2.6. All numbers, `int`, `float` and `Decimal` alike, share one encoding by their exact value, so `1`, `1.0` and `Decimal("1")` are one key, and `2**53 + 1` is above `2.0**53`. A descending part of a key has its bytes inverted. Keys are never decoded: the value of a record's key comes from the record.
 
 ### 3.3 The trees of a collection
 
-A collection has a primary tree: key `encode(_id)`, value the record. Each index has a tree of its own:
+One field identifies a record of a collection, its key: `_id`, unless the collection's options name another one (section 3.4). Every record has it, and it is the record's first field. Below, `key` is `encode(value)` of this field.
+
+A collection has a primary tree: key `key`, value the record. Each index has a tree of its own:
 
 | Index | Key | Value |
 |---|---|---|
-| not unique | `fields + encode(_id)` | `encode(_id)` |
-| unique | `fields` | `encode(_id)` |
+| not unique | `fields + key` | `key` |
+| unique | `fields` | `key` |
 
 `fields` is the concatenation of `encode(value)` for each indexed field, inverted for a descending one. A missing field is indexed as `None`. An array is indexed once per element (a multikey index); an empty array is indexed as itself. A compound index holds at most one array field per record. Entries are written in the same commit as their record.
 
@@ -266,9 +268,14 @@ Tree 0 is the catalog. Its keys are tuples of strings and numbers in the key enc
 | `("meta", "backup")` | `{"time", "history", "to", "ids"}`: the last backup, and the ids of the last 100 |
 | `("db", <database>)` | `{"name", "created"}` |
 | `("coll", <database>, <collection>)` | `{"name", "tree", "created", "options", "indexes"}` |
+| `("texts", <tree of an index>, <field>, <UUID>)` | `{"tree", "field"}`: the field held a text (see below) |
 | `("migration", <database>, <version>)` | `{"version", "name", "applied"}` |
 
-Each index in `"indexes"` is `{"name", "fields": [[path, 1 or -1], ...], "unique", "tree", "state", "multikey", "texts"}`, and `"expire_after"` (seconds) for an index that makes records expire. `"multikey"` is true once a field has held an array. `"texts"` names the fields that have held a text, bytes or a dict directly, not in an array: such a value can contain something that has no entry of its own. `"state"` is `"building"` while an index is being filled, and `"ready"` after. An index still building when a cluster opens was interrupted, and is dropped. A reader takes a missing `"indexes"` as none, a missing `"state"` as `"ready"`, a missing `"multikey"` as false, and a missing `"texts"` as all fields of the index: older clusters lack them.
+A collection's `"options"` hold `"key"`, the name of the field that identifies its records, if it is not `_id`.
+
+Each index in `"indexes"` is `{"name", "fields": [[path, 1 or -1], ...], "unique", "tree", "state", "multikey", "texts"}`, and `"expire_after"` (seconds) for an index that makes records expire. `"multikey"` is true once a field has held an array. `"state"` is `"building"` while an index is being filled, and `"ready"` after. An index still building when a cluster opens was interrupted, and is dropped. A reader takes a missing `"indexes"` as none, a missing `"state"` as `"ready"`, and a missing `"multikey"` as false: older clusters lack them.
+
+A field of an index that holds a text, bytes or a dict directly, not in an array, can contain something that has no entry of its own. If `"texts"` is true, the catalog has a `("texts", ...)` entry for the index's tree and the field if a record has, or had, such a value there. The entry is written in the same commit as the first such record. Writers that do not see it write one each, with a new UUID, so there can be several. They go with the index. If `"texts"` is missing, as in older clusters, every field may hold such values.
 
 ### 3.5 The layout version
 

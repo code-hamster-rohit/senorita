@@ -625,9 +625,11 @@ class AsyncDatabase:
         """The names of its collections, in order."""
         return await self._run(self._sync.list_collections)
 
-    async def create_collection(self, name: str, *, exist_ok: bool = False) -> AsyncCollection:
+    async def create_collection(
+        self, name: str, *, key: str | None = None, exist_ok: bool = False
+    ) -> AsyncCollection:
         """Create an empty collection (see :meth:`Database.create_collection`)."""
-        collection = await self._run(self._sync.create_collection, name, exist_ok=exist_ok)
+        collection = await self._run(self._sync.create_collection, name, key=key, exist_ok=exist_ok)
         return AsyncCollection(self, collection)
 
     async def drop_collection(self, name: str) -> bool:

@@ -168,6 +168,8 @@ struct Walk {
 pub struct Salvage {
     pages: Pages,
     leaves: BTreeMap<TreeId, Vec<Sorted>>,
+    /// Trees with a leaf that cannot be read, as far as those beside it say.
+    torn: HashSet<TreeId>,
     found: Found,
     walk: Option<Walk>,
     _lock: Box<dyn VfsLock>,
@@ -230,6 +232,7 @@ impl Salvage {
                 count: 0,
             },
             leaves: BTreeMap::new(),
+            torn: HashSet::new(),
             found: Found::default(),
             walk: None,
             _lock: lock,
@@ -265,6 +268,13 @@ impl Salvage {
     #[must_use]
     pub fn trees(&self) -> Vec<TreeId> {
         self.leaves.keys().copied().collect()
+    }
+
+    /// Whether a leaf of `tree` is missing, and with it what was in it. The
+    /// leaves beside it say so: nothing tells of the only leaf of a tree.
+    #[must_use]
+    pub fn is_torn(&self, tree: TreeId) -> bool {
+        self.torn.contains(&tree)
     }
 
     /// Take the newest image of every page from the log.
@@ -440,15 +450,17 @@ impl Salvage {
         if let Some(root) = directory {
             reach(root, DIRECTORY_OWNER, &mut owners);
         }
-        // A key's newer versions come before its older ones, so those of the
-        // first key of a leaf may be on the leaf before it. They are lost if
-        // that one is damaged, or now belongs to another tree.
-        let cut_off = |leaf: &Leaf, owner: u64| {
-            leaf.prev != 0
+        // A leaf beside one that names `owner` is damaged, or now belongs to
+        // another tree.
+        let missing = |near: PageId, owner: u64| {
+            near != 0
                 && readable
-                    .get(&leaf.prev)
-                    .is_none_or(|&before| before != 0 && owner != 0 && before != owner)
+                    .get(&near)
+                    .is_none_or(|&other| other != 0 && owner != 0 && other != owner)
         };
+        // A key's newer versions come before its older ones, so those of the
+        // first key of a leaf may be on the leaf before it.
+        let cut_off = |leaf: &Leaf, owner: u64| missing(leaf.prev, owner);
         let mut dropped = HashSet::new();
         let mut newest: BTreeMap<TreeId, (mvcc::Ts, bool)> = BTreeMap::new();
         let of_directory: Vec<PageId> = owners
@@ -503,6 +515,9 @@ impl Salvage {
                     let tree = owner - owner_of(0);
                     if !dropped.contains(&tree) {
                         let cut = cut_off(&leaf, readable[&id]);
+                        if cut || missing(leaf.next, readable[&id]) {
+                            self.torn.insert(tree);
+                        }
                         let of_tree = self.leaves.entry(tree).or_default();
                         of_tree.push((leaf.first, id, cut));
                     }

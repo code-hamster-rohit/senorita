@@ -116,7 +116,7 @@ TOPICS: list[tuple[str, str, list[str]]] = [
         ["Encryption", "generate_key", "ClusterEncryption"],
     ),
     ("Logs", "", ["request_id", "JsonFormatter"]),
-    ("Identifiers", "", ["uuid7"]),
+    ("Identifiers", "", ["new_id", "uuid7"]),
     (
         "Warnings",
         "`senorita.open()` gives these where something endangers the data. Each is a "

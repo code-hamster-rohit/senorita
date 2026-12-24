@@ -18,7 +18,7 @@ from .._query import (
     normalize_sort,
 )
 from .._query.limits import MOST_RECORDS, Budget
-from ..errors import InvalidOperation, TransactionExpired, ValidationError, types_of
+from ..errors import InvalidOperation, TransactionExpired, ValidationError, shown, types_of
 from . import _paging
 from ._indexes import IndexSpec
 from ._planner import Explain, Plan, SortFields, decoded_fields, execute, explain_of
@@ -210,7 +210,9 @@ class Cursor(Results):
         spec = None if filter is None else filter_spec(filter)
         self._filter = spec
         self._query = collection._compiled(spec)
-        self._project, self._projected = compiled_projection(projection)
+        # For the collection's key as far as it is known: ``_plan`` asks.
+        self._key, (self._project, self._projected) = collection._projection(projection)
+        self._projection = None if projection is None else copy.copy(projection)
         self._hint = hint
         self._after = after
         self._last: _paging.Position | None = None
@@ -228,7 +230,8 @@ class Cursor(Results):
 
     def sort(self, key_or_list: Any, direction: int | None = None) -> Self:
         """Set the order: ``"price"``, ``("price", DESC)``, a list of such pairs, or
-        ``-F.price``. Records with equal values come in the order of ``_id``."""
+        ``-F.price``. Records with equal values come in the order of their key,
+        the ``_id``."""
         self._check_not_started()
         self._sort = normalize_sort(key_or_list, direction)
         return self
@@ -275,17 +278,20 @@ class Cursor(Results):
         """The pagination token for ``position`` (``None``: nothing returned yet)."""
         order = self._order()
         if order is None:
-            raise InvalidOperation("pagination needs a defined order: pass sort=..., e.g. '_id'")
+            raise InvalidOperation(
+                f"pagination needs a defined order: pass sort=..., e.g. {shown(self._key)}"
+            )
         if position is None:
             return None
         return _paging.make_token(order, position)
 
     def _order(self) -> SortFields | None:
-        """The effective sort: pages without an explicit sort go in ``_id`` order."""
+        """The effective sort: pages without an explicit sort go in the order of
+        the key (``_id``)."""
         if self._sort is not None:
             return self._sort
         if self._after is not None:
-            return [(("_id",), 1)]
+            return [((self._key,), 1)]
         return None
 
     def _position(self) -> _paging.Position | None:
@@ -332,7 +338,11 @@ class Cursor(Results):
         layout = self._collection._layout(snapshot)
         if layout is None:
             return None
-        plan = self._query.plan(layout, self._order(), self._hint)
+        if layout.key != self._key:
+            self._key = layout.key
+            compiled = compiled_projection(self._projection, layout.key)
+            self._project, self._projected = compiled
+        plan = self._query.plan(snapshot, layout, self._order(), self._hint)
         alive = self._collection._alive(layout.expiring) if layout.expiring else None
         return plan, layout.tree, alive, layout.expiring
 
@@ -383,8 +393,8 @@ class Cursor(Results):
             # (inside a transaction, the transaction's own limit applies).
             cluster = self._collection.database.cluster
             lease = None if ctx._in_transaction else cluster._cursor_lease(snapshot)
-            position = self._position()  # validate the token before reading anything
             planned = self._plan(snapshot)
+            position = self._position()  # validate the token before reading anything
             if planned is None:
                 return
             plan, tree, alive, expiring = planned

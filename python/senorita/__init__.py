@@ -59,7 +59,7 @@ from ._client import (
     open_cluster as open,  # one name: the function is open_cluster inside the package
 )
 from ._config import Config
-from ._ids import uuid7
+from ._ids import new_id, uuid7
 from ._logs import JsonFormatter, request_id
 from ._query import ASC, DESC, Condition, F, Literal, Trusted, literal, trusted
 from .errors import *  # noqa: F403
@@ -110,6 +110,7 @@ __all__ = [
     "generate_key",
     "list_backups",
     "literal",
+    "new_id",
     "open",
     "open_async",
     "prune_backups",

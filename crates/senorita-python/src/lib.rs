@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 mod codec;
+mod ids;
 mod keys;
 mod matcher;
 
@@ -1066,6 +1067,11 @@ impl PySalvage {
         self.with(|s| s.trees())
     }
 
+    /// Whether a leaf of the tree is missing, as far as those beside it say.
+    fn is_torn(&self, tree: u64) -> PyResult<bool> {
+        self.with(|s| s.is_torn(tree))
+    }
+
     /// Start to read a tree: call `rows` until it is done.
     fn start(&self, tree: u64) -> PyResult<()> {
         self.with(|s| s.start(tree))
@@ -1133,6 +1139,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codec::decode_record, m)?)?;
     m.add_class::<codec::Fields>()?;
     m.add_function(wrap_pyfunction!(keys::encode_key, m)?)?;
+    m.add_function(wrap_pyfunction!(ids::new_id, m)?)?;
     m.add_class::<matcher::Matcher>()?;
     m.add_function(wrap_pyfunction!(restore, m)?)?;
     m.add_class::<PyEngine>()?;

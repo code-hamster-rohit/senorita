@@ -31,37 +31,40 @@ SortKey = Callable[[Mapping[str, Any]], tuple[bytes, ...]]
 # --- projection ---------------------------------------------------------------
 
 
-def compile_projection(spec: Mapping[str, Any] | Sequence[str] | None) -> Projector | None:
+def compile_projection(
+    spec: Mapping[str, Any] | Sequence[str] | None, key: str = "_id"
+) -> Projector | None:
     """``{"name": 1, "price": 1}`` keeps fields; ``{"secret": 0}`` drops them.
 
-    ``_id`` is kept unless ``{"_id": 0}``, and ``{"_id": 1}`` keeps only that.
-    A list of names means inclusion, also an empty one. Inclusion and exclusion
-    cannot be mixed (except for ``_id``).
+    ``key``, the field that identifies a record of the collection, is kept
+    unless ``{"_id": 0}``, and ``{"_id": 1}`` keeps only that. A list of names
+    means inclusion, also an empty one. Inclusion and exclusion cannot be mixed
+    (except for ``key``).
     """
-    parsed = _parse_projection(spec)
+    parsed = _parse_projection(spec, key)
     if parsed is None:
         return None
-    keep_id, flags = parsed
+    keep_key, flags = parsed
     modes = set(flags.values())
     tree = _path_tree(flags)
     if not flags:
-        if keep_id:
-            return lambda doc: {k: v for k, v in doc.items() if k == "_id"}
-        return lambda doc: {k: v for k, v in doc.items() if k != "_id"}
+        if keep_key:
+            return lambda doc: {k: v for k, v in doc.items() if k == key}
+        return lambda doc: {k: v for k, v in doc.items() if k != key}
     if modes == {True}:
 
         def include(doc: dict[str, Any]) -> dict[str, Any]:
             out: dict[str, Any] = _include(doc, tree)
-            if keep_id and "_id" in doc:
-                out = {"_id": doc["_id"], **out}
+            if keep_key and key in doc:
+                out = {key: doc[key], **out}
             return out
 
         return include
 
     def exclude(doc: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = _exclude(doc, tree)
-        if not keep_id:
-            out.pop("_id", None)
+        if not keep_key:
+            out.pop(key, None)
         return out
 
     return exclude
@@ -75,70 +78,70 @@ _KEPT = 256
 
 
 def compiled_projection(
-    spec: Mapping[str, Any] | Sequence[str] | None,
+    spec: Mapping[str, Any] | Sequence[str] | None, key: str = "_id"
 ) -> tuple[Projector | None, tuple[frozenset[str], bool] | None]:
-    """``compile_projection(spec)`` and ``projection_fields(spec)``, kept for
-    the next call with the same spec (M6 design, step 8). Both are shared:
-    the projector only reads what it was made from."""
+    """``compile_projection(spec, key)`` and ``projection_fields(spec, key)``,
+    kept for the next call with the same spec (M6 design, step 8). Both are
+    shared: the projector only reads what it was made from."""
     if spec is None:
         return None, None
-    key = _projection_key(spec)
-    if key is not None:
-        kept = _compiled.get(key)
+    same = _projection_key(spec, key)
+    if same is not None:
+        kept = _compiled.get(same)
         if kept is not None:
             return kept
-    compiled = compile_projection(spec), projection_fields(spec)
-    if key is not None:
+    compiled = compile_projection(spec, key), projection_fields(spec, key)
+    if same is not None:
         if len(_compiled) >= _KEPT:
             _compiled.clear()
-        _compiled[key] = compiled
+        _compiled[same] = compiled
     return compiled
 
 
-def _projection_key(spec: Any) -> tuple[Any, ...] | None:
-    """The spec as a key, if it is one of the usual kinds: a dict of names
-    and ints or bools, or a list or tuple of names. ``1`` and ``True`` share a
-    key, as they do the same. ``None``: not kept."""
+def _projection_key(spec: Any, key: str) -> tuple[Any, ...] | None:
+    """The spec (for ``key``) as a key of ``_compiled``, if it is one of the
+    usual kinds: a dict of names and ints or bools, or a list or tuple of names.
+    ``1`` and ``True`` share one, as they do the same. ``None``: not kept."""
     if type(spec) is dict:
         items = tuple(spec.items())
         if all(type(name) is str and type(flag) in (int, bool) for name, flag in items):
-            return ("dict", *items)
+            return (key, "dict", *items)
     elif type(spec) in (list, tuple) and all(type(name) is str for name in spec):
-        return ("list", *spec)
+        return (key, "list", *spec)
     return None
 
 
 def projection_fields(
-    spec: Mapping[str, Any] | Sequence[str] | None,
+    spec: Mapping[str, Any] | Sequence[str] | None, key: str = "_id"
 ) -> tuple[frozenset[str], bool] | None:
-    """The top-level fields that ``compile_projection(spec)`` looks at (M6
+    """The top-level fields that ``compile_projection(spec, key)`` looks at (M6
     design, step 8): ``(names, True)`` when it keeps only those, ``(names,
     False)`` when it keeps all but those; ``None`` without a projection. A
     record decoded with only those fields projects as the whole record does.
     For a valid ``spec``: ``compile_projection`` checks it."""
-    parsed = _parse_projection(spec)
+    parsed = _parse_projection(spec, key)
     if parsed is None:
         return None
-    keep_id, flags = parsed
+    keep_key, flags = parsed
     if not flags:  # {"_id": 1} keeps only _id, {"_id": 0} all the rest
-        return frozenset({"_id"}), keep_id
+        return frozenset({key}), keep_key
     if all(flags.values()):
         names = {parts[0] for parts in flags}
-        if keep_id:
-            names.add("_id")
+        if keep_key:
+            names.add(key)
         return frozenset(names), True
     # Only a field excluded whole can be left out: of one excluded in part,
     # the rest is kept.
     names = {parts[0] for parts in flags if len(parts) == 1}
-    if not keep_id:
-        names.add("_id")
+    if not keep_key:
+        names.add(key)
     return frozenset(names), False
 
 
 def _parse_projection(
-    spec: Mapping[str, Any] | Sequence[str] | None,
+    spec: Mapping[str, Any] | Sequence[str] | None, key: str
 ) -> tuple[bool, dict[tuple[str, ...], bool]] | None:
-    """Whether ``spec`` keeps ``_id``, and its other paths, each with whether
+    """Whether ``spec`` keeps ``key``, and its other paths, each with whether
     it is kept; ``None`` without a projection."""
     if spec is None or spec == {}:
         return None
@@ -148,18 +151,20 @@ def _parse_projection(
         spec = dict.fromkeys(spec, 1)
     if not isinstance(spec, Mapping):
         raise ValidationError("projection must be a dict such as {'name': 1} or a list of names")
-    keep_id = True
+    keep_key = True
     flags: dict[tuple[str, ...], bool] = {}
     for path, flag in spec.items():
         if flag not in (0, 1) or not isinstance(flag, (bool, int)):
             raise ValidationError("projection values must be 0/1 or True/False")
-        if path == "_id":
-            keep_id = bool(flag)
+        if path == key:
+            keep_key = bool(flag)
             continue
         flags[split_path(path)] = bool(flag)
     if len(set(flags.values())) > 1:
-        raise ValidationError("projection cannot mix inclusion and exclusion (except for _id)")
-    return keep_id, flags
+        raise ValidationError(
+            f"projection cannot mix inclusion and exclusion (except for {shown(key)}, the key)"
+        )
+    return keep_key, flags
 
 
 def _path_tree(flags: Mapping[tuple[str, ...], bool]) -> dict[str, Any]:

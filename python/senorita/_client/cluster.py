@@ -36,6 +36,7 @@ from ._health import Health
 from ._maintenance import Lease, LeaseKind, Maintenance, archive
 from ._metrics import Metrics, prometheus
 from ._plans import Plans
+from ._texts import Known
 from .backup import BackupInfo
 from .compaction import Compacting, CompactReport
 from .database import Database
@@ -254,6 +255,8 @@ class Cluster:
         self._metrics = Metrics(config.slow_query_threshold, config.redact_literals)
         #: Compiled filters and their plans (M6 design, step 4).
         self._plans = Plans(config)
+        #: The indexed fields for which it is noted that they held a text.
+        self._texts: Known = {}
         self._health = Health(
             self._core,
             getattr(engine, "path", None),
@@ -690,13 +693,21 @@ class Cluster:
             items = list(self._snapshots.items())
         return [(s, lease) for s, lease in items if not s.released]
 
-    def _ensure_collection(self, view: Snapshot, batch: WriteBatch, db: str, coll: str) -> TreeId:
-        """Tree of ``db.coll``; adds catalog entries to ``batch`` when it does not exist yet."""
+    def _ensure_collection(
+        self,
+        view: Snapshot,
+        batch: WriteBatch,
+        db: str,
+        coll: str,
+        key: str = _catalog.DEFAULT_KEY,
+    ) -> TreeId:
+        """Tree of ``db.coll``; adds catalog entries to ``batch`` when it does not
+        exist yet, with ``key`` as the field that identifies a record."""
         meta = _catalog.get_coll(view, db, coll)
         if meta is not None:
             return int(meta["tree"])
         if _catalog.get_db(view, db) is None:
             _catalog.put_db(batch, db)
         tree = _catalog.allocate_tree(view, batch)
-        _catalog.put_coll(batch, db, coll, _catalog.new_collection_meta(tree))
+        _catalog.put_coll(batch, db, coll, _catalog.new_collection_meta(tree, key))
         return tree

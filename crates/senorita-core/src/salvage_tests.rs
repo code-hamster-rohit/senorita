@@ -269,6 +269,35 @@ fn a_damaged_page_costs_only_what_it_held() {
 }
 
 #[test]
+fn a_tree_without_one_of_its_leaves_is_torn() {
+    for closed in [true, false] {
+        let (files, _) = cluster(None, closed);
+        let whole = Salvage::open(&disk(&files), dir(), "test", None).unwrap();
+        assert!(whole.torn.is_empty(), "closed: {closed}: {:?}", whole.torn);
+    }
+    let (files, _) = without_log(cluster(None, true));
+    let intact = Salvage::open(&disk(&files), dir(), "test", None).unwrap();
+    assert!(intact.torn.is_empty());
+    let mut several = 0;
+    for (&tree, leaves) in &intact.leaves {
+        for &(_, id, _) in leaves {
+            let mut files = files.clone();
+            data(&mut files)[usize::try_from(id).unwrap() * PS + 777] ^= 1;
+            let salvage = Salvage::open(&disk(&files), dir(), "test", None).unwrap();
+            let torn: Vec<TreeId> = salvage.torn.iter().copied().collect();
+            if leaves.len() > 1 {
+                assert_eq!(torn, [tree], "page {id}");
+                assert!(salvage.is_torn(tree) && !salvage.is_torn(tree + 1));
+                several += 1;
+            } else {
+                assert!(torn.is_empty(), "nothing is left that could tell");
+            }
+        }
+    }
+    assert!(several > 5);
+}
+
+#[test]
 fn inner_pages_are_not_needed() {
     let (files, model) = without_log(cluster(None, true));
     let intact = Salvage::open(&disk(&files), dir(), "test", None).unwrap();

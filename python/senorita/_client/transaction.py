@@ -110,6 +110,10 @@ class Context(Protocol):
         """Run ``op`` (see the module docstring) and return its result."""
         ...
 
+    def _committed(self, view: Snapshot) -> Snapshot:
+        """What ``view``, given to an operation, shows of what is committed."""
+        ...
+
 
 class _Gate:
     """Keeps single operations from starving under contention.
@@ -190,6 +194,9 @@ class AutoCommit:
 
     def _read(self) -> Snapshot:
         return self._cluster._snapshot()
+
+    def _committed(self, view: Snapshot) -> Snapshot:
+        return view
 
     def _write(self, op: Operation[T]) -> T:
         gate = self._cluster._gate
@@ -509,6 +516,9 @@ class Transaction:
             return _TxnView(self, self._snapshot, dict(self._writes))
         finally:
             self._exit()
+
+    def _committed(self, view: Snapshot) -> Snapshot:
+        return self._snapshot
 
     def _write(self, op: Operation[T]) -> T:
         self._enter()

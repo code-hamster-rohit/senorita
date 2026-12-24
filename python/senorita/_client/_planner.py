@@ -30,7 +30,7 @@ import itertools
 import re
 import string
 import sys
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from itertools import batched, islice
@@ -132,6 +132,11 @@ def _class_range(key: bytes) -> tuple[int, int]:
     return key[0], key[0]
 
 
+#: Fields that never held a text, each with the tree of an index that has it
+#: (``_texts.only_lists``).
+Lists = Set[tuple[TreeId, str]]
+
+
 @dataclass(slots=True)
 class Bounds:
     """Index-usable conditions on one field.
@@ -144,7 +149,7 @@ class Bounds:
     points: dict[bytes, Any] | None = None  # encoded equality values -> display values
     fewest: dict[bytes, Any] | None = None  # the shortest of the lists that made ``points``
     #: The key of an element that the field must have, if it holds an array.
-    #: For an index that knows that it holds no text (``IndexSpec.texts``).
+    #: For an index on a field that never held a text (``_texts.py``).
     element: bytes | None = None
     lower: tuple[bytes, bool] | None = None  # (encoded bound, inclusive)
     upper: tuple[bytes, bool] | None = None
@@ -164,14 +169,14 @@ class Bounds:
         if len(values) < len(self.fewest):
             self.fewest = values
 
-    def keys(self, spec: IndexSpec, path: str) -> list[bytes] | None:
+    def keys(self, spec: IndexSpec, path: str, lists: Lists) -> list[bytes] | None:
         """The keys to look for in ``spec``, sorted; ``None`` if there are none
         that all matches have."""
         if self.points is not None:
             if spec.multikey:
                 return sorted(self.fewest or ())
             return sorted(k for k in self.points if not self.has_range or self.in_range(k))
-        if self.element is not None and path not in spec.texts:
+        if self.element is not None and (spec.tree, path) in lists:
             return [self.element]
         return None
 
@@ -335,12 +340,13 @@ def _visit(node: Mapping[str, Any], out: dict[str, Bounds], naive: NaivePolicy) 
                     on.display[op.lstrip("$")] = value
 
 
-def id_keys(found: dict[str, Bounds]) -> list[bytes] | None:
-    """Sorted primary keys when the filter pins ``_id`` to points, else ``None``."""
-    on_id = found.get("_id")
-    if on_id is None or on_id.points is None:
+def id_keys(found: dict[str, Bounds], key: str) -> list[bytes] | None:
+    """Sorted primary keys when the filter pins ``key``, the field that
+    identifies a record, to points, else ``None``."""
+    on_key = found.get(key)
+    if on_key is None or on_key.points is None:
         return None
-    return sorted(k for k in on_id.points if not on_id.has_range or on_id.in_range(k))
+    return sorted(k for k in on_key.points if not on_key.has_range or on_key.in_range(k))
 
 
 # --- plans ------------------------------------------------------------------------------
@@ -432,14 +438,14 @@ def _covers_index(spec: IndexSpec, constant: set[str], sort_fields: SortFields) 
 
 
 def _index_plan(
-    spec: IndexSpec, found: dict[str, Bounds], sort_fields: SortFields | None
+    spec: IndexSpec, found: dict[str, Bounds], sort_fields: SortFields | None, lists: Lists
 ) -> tuple[tuple[Any, ...], Plan] | None:
     eq: list[tuple[str, int, list[bytes]]] = []
     range_field: tuple[str, int, Bounds] | None = None
     combos = 1
     for path, direction in spec.fields:
         b = found.get(path)
-        points = None if b is None else b.keys(spec, path)
+        points = None if b is None else b.keys(spec, path, lists)
         if points is not None:
             if combos * max(len(points), 1) > _MAX_POINT_COMBOS:
                 break
@@ -496,21 +502,24 @@ def plan_query(
     indexes: Iterable[IndexSpec],
     sort_fields: SortFields | None,
     hint: str | None = None,
+    key: str = "_id",
+    lists: Lists = frozenset(),
 ) -> Plan:
     """Choose a plan for the bounds of a filter (``extract_bounds``), an
-    optional sort and an optional hint."""
+    optional sort and an optional hint. ``key`` is the field that identifies a
+    record of the collection."""
     ready = [s for s in indexes if s.ready]
-    id_sort = sort_fields is not None and [p for p, _ in sort_fields] == [("_id",)]
+    id_sort = sort_fields is not None and [p for p, _ in sort_fields] == [(key,)]
 
     def collscan(use_bounds: bool = True) -> Plan:
         reverse = bool(id_sort and sort_fields and sort_fields[0][1] < 0)
         ranges: list[tuple[bytes | None, bytes | None]] = [(None, None)]
         bounds: dict[str, Any] = {}
-        on_id = found.get("_id")
-        if use_bounds and on_id is not None and on_id.points is None and on_id.has_range:
-            # A range on _id scans only that slice of the primary tree.
-            ranges = [] if on_id.contradiction else [_range_bytes(b"", on_id, 1, False)]
-            bounds = {"_id": on_id.display}
+        on_key = found.get(key)
+        if use_bounds and on_key is not None and on_key.points is None and on_key.has_range:
+            # A range on the key scans only that slice of the primary tree.
+            ranges = [] if on_key.contradiction else [_range_bytes(b"", on_key, 1, False)]
+            bounds = {key: on_key.display}
         return Plan(
             kind="COLLSCAN",
             ranges=ranges,
@@ -523,23 +532,23 @@ def plan_query(
         if hint == HINT_NATURAL:
             return collscan(use_bounds=False)  # a plain full scan
         if hint == ID_INDEX:
-            keys = id_keys(found)
+            keys = id_keys(found, key)
             return Plan(kind="IDHACK", keys=keys) if keys is not None else collscan()
         chosen = next((s for s in ready if s.name == hint), None)
         if chosen is None:
             raise ValidationError(f"hint {shown(hint)} does not name an index of this collection")
-        planned = _index_plan(chosen, found, sort_fields)
+        planned = _index_plan(chosen, found, sort_fields, lists)
         if planned is not None:
             return planned[1]
         return Plan(kind="IXSCAN", index=chosen, ranges=[(None, None)])
 
-    keys = id_keys(found)
+    keys = id_keys(found, key)
     if keys is not None:
-        return Plan(kind="IDHACK", keys=keys, bounds={"_id": found["_id"].display})
+        return Plan(kind="IDHACK", keys=keys, bounds={key: found[key].display})
 
     scored: list[tuple[tuple[Any, ...], str, Plan]] = []
     for index in ready:
-        planned = _index_plan(index, found, sort_fields)
+        planned = _index_plan(index, found, sort_fields, lists)
         if planned is not None:
             scored.append((planned[0], index.name, planned[1]))
     candidates = [{"index": name, "score": list(score)} for score, name, _ in scored]
@@ -547,7 +556,7 @@ def plan_query(
         plan = collscan()
     else:
         best = max(scored, key=lambda item: (item[0], item[1]))
-        # An index that only delivers the sort loses to the primary order for _id.
+        # An index that only delivers the sort loses to the primary order for the key.
         plan = collscan() if id_sort and not best[0][1] and not best[0][2] else best[2]
     plan.candidates = candidates
     return plan

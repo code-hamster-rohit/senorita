@@ -232,7 +232,7 @@ Damage comes from a failing disk, a bad cable or memory, or a program that wrote
    print(report.records, report.lost, report.unsure, report.damaged_pages, report.notes)
    ```
 
-   This makes a new cluster and leaves the damaged one as it is. Compare the number of records, read the notes, and keep the old folder until you are sure. `unsure` counts records that came back but may be older than they were, because their newest version may have been on a damaged page; the notes give their `_id`s, so you can check them against another source.
+   This makes a new cluster and leaves the damaged one as it is. Compare the number of records, read the notes, and keep the old folder until you are sure. `unsure` counts records that came back but may be older than they were, because their newest version may have been on a damaged page; the notes give their keys, so you can check them against another source. The notes also name the collections that lost a page with records, and say if the list of applied migrations may be incomplete.
 
 Whatever helped: find out why it happened before you trust the disk again.
 

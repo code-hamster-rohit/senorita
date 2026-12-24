@@ -369,13 +369,23 @@ The names of its collections, in order.
 #### Database.create_collection
 
 ```python
-create_collection(name: str, *, exist_ok: bool = False) -> Collection
+create_collection(
+    name: str,
+    *,
+    key: str | None = None,
+    exist_ok: bool = False,
+) -> Collection
 ```
 
 Create an empty collection. The first write to it would do so, too.
 
+`key` is the field that identifies a record, `_id` if nothing is
+said. No two records can have the same value there, and it never
+changes. A record without it is refused, with two exceptions: `_id`
+gets a UUID, and `id` a short text (see `senorita.new_id()`).
+
 Raises `AlreadyExistsError` if the collection exists, unless
-`exist_ok`.
+`exist_ok`, or if it has another `key`, which cannot be changed.
 
 #### Database.drop_collection
 
@@ -470,6 +480,7 @@ insert_one(record: Mapping[str, Any]) -> InsertOneResult
 ```
 
 Insert one record. `_id` is generated (UUIDv7) when missing.
+(A collection can have another key: see `Database.create_collection()`.)
 
 The caller's dict is not modified.
 
@@ -763,7 +774,7 @@ Drop the index called `name`.
 drop_indexes() -> None
 ```
 
-Drop every index except the one on `_id`.
+Drop every index except the one on the key (`_id`).
 
 #### Collection.list_indexes
 
@@ -771,10 +782,10 @@ Drop every index except the one on `_id`.
 list_indexes() -> list[dict[str, Any]]
 ```
 
-Every index that is complete, the built-in one on `_id` first. Each has
-a `name`, its `key` (pairs of a field and a direction), `unique`,
-`multikey` (whether a field held an array) and, if it was given,
-`expire_after` in seconds.
+Every index that is complete, the built-in one on the collection's key
+(`_id`) first. Each has a `name`, its `key` (pairs of a field and a
+direction), `unique`, `multikey` (whether a field held an array) and,
+if it was given, `expire_after` in seconds.
 
 #### Collection.drop
 
@@ -883,7 +894,8 @@ sort(key_or_list: Any, direction: int | None = None) -> Self
 ```
 
 Set the order: `"price"`, `("price", DESC)`, a list of such pairs, or
-`-F.price`. Records with equal values come in the order of `_id`.
+`-F.price`. Records with equal values come in the order of their key,
+the `_id`.
 
 #### Cursor.skip
 
@@ -1582,6 +1594,18 @@ logging.getLogger("senorita").addHandler(handler)
 ```
 
 ## Identifiers
+
+### senorita.new_id
+
+```python
+senorita.new_id() -> str
+```
+
+Return a new id, as records get it that are added without one: 16 letters
+and digits, such as `"CotS5hxPSXeng4EH"`.
+
+An id starts with the time at which it was made, and ends at random. So
+records sort by age, and nobody can guess the next id.
 
 ### senorita.uuid7
 

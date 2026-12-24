@@ -16,6 +16,7 @@ import logging
 import re
 import shutil
 import warnings
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -28,7 +29,7 @@ from .._config import Config
 from .._keys import encode_key, tuple_key
 from ..errors import ConfigurationError, CorruptionError, DuplicateKeyError, SenoritaError
 from ..storage import CHUNK_BYTES, Snapshot, TreeId, WriteBatch
-from . import _catalog, _indexes
+from . import _catalog, _indexes, _texts
 from .backup import SETTINGS, StrPath, owner
 from .encryption import Encryption
 
@@ -158,6 +159,8 @@ def _compare(
 ) -> Iterator[Problem]:
     """Compare the indexes of ``coll`` with its records."""
     specs = [s for s in _indexes.specs_of(meta) if s.ready and s.tree not in damaged]
+    lists = {(s.tree, field) for s in specs for field, _ in s.fields}
+    lists &= _texts.only_lists(view, specs, {field for _, field in lists})
     entries = dict.fromkeys((s.name for s in specs), 0)
     wrong: dict[str, str] = {}
     unreadable = 0
@@ -177,7 +180,7 @@ def _compare(
                 wanted |= dict.fromkeys(keys, pk)
                 if multikey and not spec.multikey:
                     wrong[spec.name] = "it does not know that it has arrays"
-                elif not texts <= spec.texts:
+                elif any((spec.tree, field) in lists for field in texts):
                     wrong[spec.name] = "it does not know that it has texts"
             entries[spec.name] += len(wanted)
             names = sorted(wanted)
@@ -385,9 +388,10 @@ class _Salvage:
         self._cluster._auto._write(self._put_migrations)
         indexes: set[TreeId] = set()
         for (db, name), meta in collections.items():
-            coll = self._cluster.database(db).create_collection(name, exist_ok=True)
+            key = _catalog.key_of(meta)
+            coll = self._cluster.database(db).create_collection(name, key=key, exist_ok=True)
             tree = int(meta["tree"])
-            self._fill(coll, tree)
+            self._fill(coll, tree, key)
             trees.discard(tree)
             for spec in _indexes.specs_of(meta):
                 indexes.add(spec.tree)
@@ -406,7 +410,9 @@ class _Salvage:
                 names = _names(key)
                 try:
                     meta = decode_record(raw)
-                    if key == tuple_key("db", *names[1:]):
+                    if names[0] == "texts":
+                        pass  # the new indexes make their own
+                    elif key == tuple_key("db", *names[1:]):
                         databases.add(names[1])
                     elif key == tuple_key("coll", *names[1:]):
                         int(meta["tree"])
@@ -418,9 +424,11 @@ class _Salvage:
                 except SenoritaError, KeyError, IndexError, TypeError, ValueError:
                     bad += 1
         bad += self._report.lost
-        if bad:
+        gone = _catalog.CATALOG_TREE not in self._damaged.trees()
+        if bad or gone or self._damaged.is_torn(_catalog.CATALOG_TREE):
+            what = "all" if gone else f"{bad} entries" if bad else "a part"
             self._report.notes.append(
-                f"{bad} entries of the catalog cannot be read. If Database.migrations() is not "
+                f"{what} of the catalog cannot be read. If Database.migrations() is not "
                 "what you expect, do not run your program before it is"
             )
         if unsure:
@@ -436,22 +444,27 @@ class _Salvage:
         for db, meta in self._migrations:
             _catalog.put_migration(batch, db, meta["version"], meta["name"], meta["applied"])
 
-    def _fill(self, coll: Collection, tree: TreeId) -> None:
+    def _fill(self, coll: Collection, tree: TreeId, key: str) -> None:
+        """Copy the records in ``tree``, whose key is ``key``."""
         count = 0
         unsure: list[Any] = []
         for rows, older in self._rows(tree):
-            good = [(pk, raw) for pk, raw in rows if _is_record(pk, raw)]
+            good = [(pk, raw) for pk, raw in rows if _is_record(pk, raw, key)]
             self._report.lost += len(rows) - len(good)
             if good:
                 _put_raw(coll, good)
                 count += len(good)
-            unsure += [decode_record(raw)["_id"] for pk, raw in good if pk in older]
+            unsure += [decode_record(raw)[key] for pk, raw in good if pk in older]
         self._report.records[coll.full_name] = count
+        if self._damaged.is_torn(tree):
+            self._report.notes.append(
+                f"records of {coll.full_name} may be missing: a page that held some cannot be read"
+            )
         if unsure:
             self._report.unsure += len(unsure)
             self._report.notes.append(
                 f"{len(unsure)} records of {coll.full_name} may be older than they were, or "
-                "deleted since: their newest version may have been on a damaged page. _id: "
+                f"deleted since: their newest version may have been on a damaged page. {key}: "
                 + ", ".join(map(repr, unsure))
             )
 
@@ -472,17 +485,30 @@ class _Salvage:
         what is in it are records."""
         self._damaged.start(tree)
         rows, _, _, _ = self._damaged.rows(20, CHUNK_BYTES)
-        if any(_is_record(pk, raw) for pk, raw in rows):
+        # The field that is the key in most of them. Another one can have the
+        # same value in some.
+        keys = Counter(key for pk, raw in rows for key in _keys_of(pk, raw))
+        if keys:
+            [(key, _)] = keys.most_common(1)
             name = f"tree_{tree}"
-            self._fill(self._cluster.database("salvaged").create_collection(name), tree)
+            coll = self._cluster.database("salvaged").create_collection(name, key=key)
+            self._fill(coll, tree, key)
             self._report.notes.append(f"the name of collection salvaged.{name} is lost")
 
 
-def _is_record(pk: bytes, raw: bytes) -> bool:
+def _is_record(pk: bytes, raw: bytes, key: str) -> bool:
     try:
-        return encode_key(decode_record(raw)["_id"], "utc") == pk
+        return encode_key(decode_record(raw)[key], "utc") == pk
     except SenoritaError, KeyError, TypeError, ValueError:
         return False
+
+
+def _keys_of(pk: bytes, raw: bytes) -> list[str]:
+    """The fields of a record that can be its key: none if it is no record."""
+    try:
+        return [name for name in decode_record(raw) if _is_record(pk, raw, name)]
+    except SenoritaError, TypeError, ValueError:
+        return []
 
 
 def _put_raw(coll: Collection, rows: list[tuple[bytes, bytes]]) -> None:

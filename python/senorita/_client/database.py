@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from .._codec import check_field_name
 from .._names import validate_collection_name, validate_database_name
 from ..errors import AlreadyExistsError, CollectionNotFound, DatabaseNotFound, shown
 from ..storage import Snapshot, WriteBatch
@@ -61,20 +62,38 @@ class Database:
         with self._ctx._read() as view:
             return [m["name"] for m in _catalog.list_colls(view, self._name)]
 
-    def create_collection(self, name: str, *, exist_ok: bool = False) -> Collection:
+    def create_collection(
+        self, name: str, *, key: str | None = None, exist_ok: bool = False
+    ) -> Collection:
         """Create an empty collection. The first write to it would do so, too.
 
+        ``key`` is the field that identifies a record, ``_id`` if nothing is
+        said. No two records can have the same value there, and it never
+        changes. A record without it is refused, with two exceptions: ``_id``
+        gets a UUID, and ``id`` a short text (see ``senorita.new_id()``).
+
         Raises ``AlreadyExistsError`` if the collection exists, unless
-        ``exist_ok``.
+        ``exist_ok``, or if it has another ``key``, which cannot be changed.
         """
         coll = self.collection(name)
+        if key is not None:
+            check_field_name(key)
 
         def op(view: Snapshot, batch: WriteBatch) -> None:
-            if _catalog.get_coll(view, self._name, name) is not None:
-                if exist_ok:
-                    return
+            meta = _catalog.get_coll(view, self._name, name)
+            if meta is None:
+                self._cluster._ensure_collection(
+                    view, batch, self._name, name, key or _catalog.DEFAULT_KEY
+                )
+                return
+            if not exist_ok:
                 raise AlreadyExistsError(f"collection {self._name}.{name} already exists")
-            self._cluster._ensure_collection(view, batch, self._name, name)
+            has = _catalog.key_of(meta)
+            if key is not None and has != key:
+                raise AlreadyExistsError(
+                    f"collection {self._name}.{name} exists with the key {shown(has)}, "
+                    f"not {shown(key)}"
+                )
 
         self._ctx._write(op)
         return coll
@@ -87,10 +106,7 @@ class Database:
             meta = _catalog.get_coll(view, self._name, name)
             if meta is None:
                 return False
-            batch.drop_tree(meta["tree"])
-            for index in meta.get("indexes", []):
-                batch.drop_tree(index["tree"])
-            _catalog.delete_coll(batch, self._name, name)
+            _catalog.drop_coll(view, batch, self._name, meta)
             return True
 
         return self._ctx._write(op)

@@ -551,7 +551,7 @@ def test_mistakes_in_conditions(coll: senorita.Collection, wrong: Template, answ
         (t"price: int = 5", "is no change"),
         (t"class = 5", "record['class'] = ..."),
         (t"{name} = 5", "{name} is a value, not a field"),
-        (t"_id = 5", "_id is immutable"),
+        (t"_id = 5", "'_id' is the key of a record and cannot change"),
         (t"", "there is no change in it"),
         (t"\n    \n", "there is no change in it"),
     ],

@@ -14,10 +14,8 @@ prefix-free, so the concatenation sorts like a tuple.
 * An array is indexed once per element ("multikey"); an empty array is
   indexed as itself. A compound index may hold at most one array field per
   record, otherwise the number of entries would explode.
-* An index notes which of its fields have held a text, bytes or a dict itself,
-  not in an array (``texts``). ``"office" in tags`` finds an element, which has
-  an entry, but also a part of a text, which has none: only for a field that
-  never held a text does the index know every answer.
+* ``"office" in tags`` is answered by the entries of the elements, as long as no
+  record holds a text in the field (``_texts.py``).
 * Index entries are written in the same atomic batch as the record, so an
   index can never disagree with its collection, even after a crash.
 """
@@ -30,7 +28,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .._codec import decode_record
 from .._keys import encode_key, invert
@@ -38,6 +36,9 @@ from .._query.paths import resolve, split_path
 from .._query.shape import normalize_sort
 from ..errors import DuplicateKeyError, ValidationError, shown
 from ..storage import Snapshot, TreeId, WriteBatch
+
+if TYPE_CHECKING:
+    from ._texts import TextNotes
 
 __all__ = [
     "ID_INDEX",
@@ -64,8 +65,9 @@ class IndexSpec:
     tree: TreeId
     state: str = "ready"  # "building" while the index is filled from existing records
     multikey: bool = False
-    #: The fields that have held a text, bytes or a dict (see above).
-    texts: frozenset[str] = frozenset()
+    #: Whether the texts in its fields are noted (``_texts.py``). In a cluster
+    #: from before 1.0 they are not, so any field may have held one.
+    texts: bool = True
     #: Records expire this many seconds after the date in the field (see ``_ttl``).
     expire_after: float | None = None
 
@@ -81,7 +83,7 @@ class IndexSpec:
             "tree": self.tree,
             "state": self.state,
             "multikey": self.multikey,
-            "texts": sorted(self.texts),
+            "texts": self.texts,
             **self._expiry(),
         }
 
@@ -97,8 +99,7 @@ class IndexSpec:
             tree=int(meta["tree"]),
             state=str(meta.get("state", "ready")),
             multikey=bool(meta.get("multikey", False)),
-            # Without the note, any of its fields may have held one.
-            texts=frozenset(meta.get("texts", [path for path, _ in meta["fields"]])),
+            texts=bool(meta.get("texts", False)),
             expire_after=meta.get("expire_after"),
         )
 
@@ -147,8 +148,8 @@ def validate_name(name: object) -> str:
     return name
 
 
-#: Values without parts. Of any other kind, but for arrays, ``IndexSpec.texts``
-#: takes note: a text, bytes, a dict, and to be safe whatever else there is.
+#: Values without parts. Any other, but for arrays, counts as a text
+#: (``_texts.py``): a text, bytes, a dict, and to be safe whatever else there is.
 _WHOLE = frozenset(
     {type(None), bool, int, float, Decimal, uuid.UUID, _dt.datetime, _dt.date},
 )
@@ -156,7 +157,7 @@ _WHOLE = frozenset(
 
 def _field_values(doc: Mapping[str, Any], path: str) -> tuple[list[Any], bool, bool]:
     """Values to index for one field, whether it held an array, and whether it
-    held a text (as ``IndexSpec.texts`` has it)."""
+    held a text (as ``_texts.py`` has it)."""
     found = resolve(doc, split_path(path))
     if not found:
         return [None], False, False
@@ -176,7 +177,7 @@ def index_keys(
     spec: IndexSpec, doc: Mapping[str, Any], pk: bytes
 ) -> tuple[set[bytes], bool, set[str]]:
     """The entry keys ``doc`` contributes to ``spec``, whether it is multikey,
-    and the fields in which it holds a text (``IndexSpec.texts``)."""
+    and the fields in which it holds a text (``_texts.py``)."""
     per_field: list[list[bytes]] = []
     multikey_fields: list[str] = []
     texts: set[str] = set()
@@ -213,6 +214,9 @@ class IndexWriter:
 
     Changes are applied record by record against the committed index plus
     everything earlier in the batch, so uniqueness holds inside a batch too.
+
+    ``texts``, if there are indexes, hears of the texts in their fields
+    (``_texts.py``).
     """
 
     def __init__(
@@ -228,9 +232,9 @@ class IndexWriter:
         self._specs = specs
         self._overlay: dict[TreeId, dict[bytes, bytes | None]] = {}
         self._became_multikey: set[str] = set()
-        self._new_texts: dict[str, set[str]] = {}
         self._primary: TreeId | None = None
         self._expired: Callable[[Mapping[str, Any]], bool] | None = None
+        self.texts: TextNotes | None = None
 
     @property
     def active(self) -> bool:
@@ -282,8 +286,9 @@ class IndexWriter:
                 new_keys, multikey, texts = index_keys(spec, new, pk)
                 if multikey and not spec.multikey:
                     self._became_multikey.add(spec.name)
-                if not texts <= spec.texts:
-                    self._new_texts.setdefault(spec.name, set()).update(texts)
+                if texts and spec.texts:
+                    assert self.texts is not None
+                    self.texts.saw(spec.tree, texts)
             else:
                 new_keys = set()
             overlay = self._overlay.setdefault(spec.tree, {})
@@ -305,18 +310,11 @@ class IndexWriter:
                 overlay[key] = pk
 
     def updated_specs(self, specs: Sequence[IndexSpec]) -> list[IndexSpec] | None:
-        """``specs`` with what the records written say about them (``multikey``,
-        ``texts``), or ``None`` if nothing changed."""
-        if not self._became_multikey and not self._new_texts:
+        """``specs`` with what the records written say about them (``multikey``),
+        or ``None`` if nothing changed."""
+        if not self._became_multikey:
             return None
-        return [
-            replace(
-                s,
-                multikey=s.multikey or s.name in self._became_multikey,
-                texts=s.texts.union(self._new_texts.get(s.name, ())),
-            )
-            for s in specs
-        ]
+        return [replace(s, multikey=s.multikey or s.name in self._became_multikey) for s in specs]
 
 
 def maintain(

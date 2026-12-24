@@ -27,6 +27,7 @@ from senorita import (
     salvage,
 )
 from senorita._client import _catalog, _indexes
+from senorita._keys import tuple_key
 from senorita.storage import Snapshot, WriteBatch
 
 from ._clusters import (
@@ -114,13 +115,9 @@ def test_an_index_that_disagrees_with_the_records(cluster: senorita.Cluster) -> 
         _catalog.put_coll(batch, "app", "people", meta)
 
     def without_texts(view: Snapshot, batch: WriteBatch) -> None:
-        meta = _catalog.get_coll(view, "app", "people")
-        assert meta is not None
-        for index in meta["indexes"]:
-            if index["name"] == "email_1":
-                assert index["texts"] == ["email"]
-                index["texts"] = []
-        _catalog.put_coll(batch, "app", "people", meta)
+        lo = tuple_key("texts", email)
+        [(note, _)] = view.scan(_catalog.CATALOG_TREE, lo, lo + b"\xff")
+        batch.delete(_catalog.CATALOG_TREE, note)
 
     def one_lost(view: Snapshot, batch: WriteBatch) -> None:
         key, _ = next(iter(view.scan(email)))
@@ -338,10 +335,14 @@ def test_any_damaged_page_can_be_dealt_with(tmp_path: Path) -> None:
             kind, tree = layout[page]
             report = salvage(path, target)
             salvaged += 1
-            if tree == CATALOG:
-                assert report.notes  # names are lost, so nothing compares
+            if tree == CATALOG and kind == LEAF:
+                # Names may be lost, and which migrations were applied.
+                assert any("do not run your program" in note for note in report.notes)
+                assert sum(report.records.values()) == 208
             else:
                 lost = lost_records(contents_of(target), want)
+                told = any("app.people may be missing" in note for note in report.notes)
+                assert told == (tree == RECORDS and kind == LEAF)
                 assert sum(report.records.values()) == 208 - lost
                 # What the page held: the records of a leaf of a collection, or
                 # the one record that an overflow page is a part of.
@@ -430,7 +431,7 @@ def test_collections_without_a_name(tmp_path: Path) -> None:
     assert sorted(len(records) for records in got.values()) == [8, 400]
     assert list(want["app.people"].values()) in [list(records.values()) for records in got.values()]
     assert sum("the name of collection" in note for note in report.notes) == 2
-    assert any("do not run your program" in note for note in report.notes) or report.damaged_pages
+    assert any("do not run your program" in note for note in report.notes)
 
 
 def test_salvage_refuses(tmp_path: Path) -> None:

@@ -102,7 +102,7 @@ def import_ndjson(
     mode: str = "insert",
     start_line: int = 1,
 ) -> ImportResult:
-    """Insert records from NDJSON. ``mode="replace"`` overwrites by ``_id``."""
+    """Insert records from NDJSON. ``mode="replace"`` overwrites by the key (``_id``)."""
     if mode not in ("insert", "replace"):
         raise ValidationError("mode must be 'insert' or 'replace'")
     for name, value in (("batch_size", batch_size), ("start_line", start_line)):
@@ -130,11 +130,10 @@ def import_ndjson(
             counts["inserted"] += len(batch)
         else:
             for line, record in batch:
+                key = coll._key  # as the last write saw it
                 try:
-                    if "_id" in record:
-                        result = coll.replace_one(
-                            {"_id": literal(record["_id"])}, record, upsert=True
-                        )
+                    if key in record:
+                        result = coll.replace_one({key: literal(record[key])}, record, upsert=True)
                         counts["replaced" if result.upserted_id is None else "inserted"] += 1
                     else:
                         coll.insert_one(record)
@@ -145,6 +144,7 @@ def import_ndjson(
         batch.clear()
 
     line_no = start_line - 1
+    coll._look()
     with _reader(source) as lines:
         for line_no, text in enumerate(lines, 1):
             if line_no < start_line or not text.strip():

@@ -169,6 +169,9 @@ def decode_record(data: object) -> dict[str, Any] | None:
     """The record in ``data``, or ``None`` to leave it to the Python codec,
     also when it is malformed."""
 
+def new_id() -> str:
+    """See ``senorita.new_id``."""
+
 def encode_key(value: object) -> bytes | None:
     """``senorita._keys.encode_key`` in Rust: the key of a usual value, or
     ``None`` to leave it to the Python code."""
@@ -179,6 +182,10 @@ class Salvage:
     def __init__(self, path: Path, owner: str, encryption: RawKey | None = None) -> None: ...
     def found(self) -> dict[str, int]: ...
     def trees(self) -> list[int]: ...
+    def is_torn(self, tree: int) -> bool:
+        """Whether a page with entries of the tree is missing. The pages beside
+        it say so: nothing tells of the only one."""
+
     def start(self, tree: int) -> None: ...
     def rows(
         self, limit: int, max_bytes: int

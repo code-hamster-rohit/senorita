@@ -5,7 +5,9 @@ compiled filter and bounds are kept by the filter's exact key
 (``filter_key``), and its plans together with the layout of the collection
 that they were made for. A plan is made again when the layout changes: an
 index created, dropped or finished, the collection dropped and made again.
-A new layout is a new object, and a changed filter has a new key.
+A new layout is a new object, and a changed filter has a new key. Whether an
+index can answer ``in`` can change without that (``_texts.py``): such a query
+asks each time, and there is a plan for each answer.
 
 The cache belongs to a cluster, because what a filter compiles to depends on
 the cluster's settings. It holds the filters it has seen, values included, in
@@ -21,8 +23,10 @@ from .._config import Config
 from .._core import Matcher
 from .._query import Node, Predicate, compile_query, filter_key, knows_something
 from ..errors import ValidationError, types_of
+from ..storage import Snapshot
 from ._catalog import Layout
-from ._planner import Bounds, Plan, SortFields, extract_bounds, plan_query
+from ._planner import Bounds, Lists, Plan, SortFields, extract_bounds, plan_query
+from ._texts import only_lists
 
 __all__ = ["Compiled", "Plans"]
 
@@ -31,6 +35,7 @@ __all__ = ["Compiled", "Plans"]
 _ENTRIES = 1024
 #: Plans kept for one query, one for each sort and hint it is used with.
 _PLANS = 8
+_NONE: Lists = frozenset()
 
 
 class Compiled:
@@ -44,7 +49,7 @@ class Compiled:
     scan first needs it (two threads may both make it; either will do).
     """
 
-    __slots__ = ("_matcher", "_plans", "bounds", "fields", "pred", "program")
+    __slots__ = ("_elements", "_matcher", "_plans", "bounds", "fields", "pred", "program")
 
     def __init__(
         self,
@@ -57,6 +62,8 @@ class Compiled:
         self.bounds = bounds
         self.program = program
         self.fields = fields
+        #: The fields in which the filter looks for an element.
+        self._elements = {path for path, b in bounds.items() if b.element is not None}
         self._plans: dict[Hashable, tuple[Layout, Plan]] = {}
         self._matcher: Matcher | Literal[False] | None = None  # False: none
 
@@ -70,15 +77,19 @@ class Compiled:
             )
         return None if matcher is False else matcher
 
-    def plan(self, layout: Layout, order: SortFields | None, hint: str | None = None) -> Plan:
-        """The plan for this filter on ``layout``, with ``order`` and ``hint``."""
+    def plan(
+        self, view: Snapshot, layout: Layout, order: SortFields | None, hint: str | None = None
+    ) -> Plan:
+        """The plan for this filter on the collection with ``layout`` in
+        ``view``, with ``order`` and ``hint``."""
         if hint is not None and not isinstance(hint, str):
             raise ValidationError(f"hint must be the name of an index, got {types_of(hint)}")
-        key = (None if order is None else tuple(order), hint)
+        lists = only_lists(view, layout.specs, self._elements) if self._elements else _NONE
+        key = (None if order is None else tuple(order), hint, lists)
         kept = self._plans.get(key)
         if kept is not None and kept[0] is layout:
             return kept[1]
-        plan = plan_query(self.bounds, layout.specs, order, hint)
+        plan = plan_query(self.bounds, layout.specs, order, hint, layout.key, lists)
         if len(self._plans) >= _PLANS:
             self._plans.clear()
         self._plans[key] = (layout, plan)

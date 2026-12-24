@@ -379,10 +379,9 @@ class SyncDatabase(_Bridged):
     def __getitem__(self, name: str) -> SyncCollection:
         return self.collection(name)
 
-    def create_collection(self, name: str, *, exist_ok: bool = False) -> SyncCollection:
-        return SyncCollection(
-            self, self._bridge.run(self._async.create_collection(name, exist_ok=exist_ok))
-        )
+    def create_collection(self, name: str, **options: Any) -> SyncCollection:
+        made = self._bridge.run(self._async.create_collection(name, **options))
+        return SyncCollection(self, made)
 
     def rename(self, new_name: str) -> SyncDatabase:
         return SyncDatabase(self._cluster, self._bridge.run(self._async.rename(new_name)))

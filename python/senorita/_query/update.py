@@ -29,7 +29,7 @@ from .operators import Trusted, operators_in, unwrap
 from .paths import position, split_path
 from .text import Template, changes, refuse_text
 
-__all__ = ["Updater", "compile_update", "own_copy"]
+__all__ = ["Updater", "compile_update", "key_stays", "own_copy"]
 
 Updater = Callable[[dict[str, Any], bool], None]
 """``updater(doc, is_insert)`` mutates ``doc`` in place."""
@@ -58,6 +58,14 @@ MAX_PADDING = 1_000
 
 def _shown(parts: tuple[str, ...]) -> str:
     return shown(".".join(parts))
+
+
+def key_stays(key: str) -> str:
+    """What the error says when something would change the key of a record."""
+    return (
+        f"{shown(key)} is the key of a record and cannot change: add a new record and delete the "
+        "old one"
+    )
 
 
 def _is_number(value: Any) -> bool:
@@ -99,14 +107,16 @@ def _as_it_is(value: Any) -> Any:
     return value
 
 
-def compile_update(spec: Any, config: Config = _DEFAULTS) -> Updater:
+def compile_update(spec: Any, config: Config = _DEFAULTS, key: str = "_id") -> Updater:
+    """``key``: the field that identifies a record of the collection. No update
+    can change it."""
     if isinstance(spec, Template):
         steps = changes(spec)
         if len(steps) == 1:
-            return _compile(steps[0], config)
+            return _compile(steps[0], config, key)
         # A later step may change what an earlier one put into the record, and
         # that value is also the next record's, and the next call's.
-        updaters = [_compile(step, config, own_copy) for step in steps]
+        updaters = [_compile(step, config, key, own_copy) for step in steps]
 
         def apply(doc: dict[str, Any], is_insert: bool) -> None:
             for updater in updaters:
@@ -115,10 +125,10 @@ def compile_update(spec: Any, config: Config = _DEFAULTS) -> Updater:
         return apply
     if isinstance(spec, str):
         raise refuse_text("a change", 't"price *= {factor}"')
-    return _compile(spec, config)
+    return _compile(spec, config, key)
 
 
-def _compile(spec: Any, config: Config, own: Callable[[Any], Any] = _as_it_is) -> Updater:
+def _compile(spec: Any, config: Config, key: str, own: Callable[[Any], Any] = _as_it_is) -> Updater:
     """``own`` makes what the record gets out of a value of the update."""
     if not isinstance(spec, Mapping) or not spec:
         raise ValidationError(
@@ -138,8 +148,8 @@ def _compile(spec: Any, config: Config, own: Callable[[Any], Any] = _as_it_is) -
 
     def claim(path: Any) -> tuple[str, ...]:
         parts = split_path(path)
-        if parts[0] == "_id":
-            raise ValidationError("_id is immutable and cannot be updated")
+        if parts[0] == key:
+            raise ValidationError(key_stays(key))
         for other in seen:
             shorter = min(len(other), len(parts))
             if other[:shorter] == parts[:shorter]:
