@@ -13,10 +13,10 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any, NoReturn
 
 from .._core import Decoder, FieldsAsAttributes, use_classes
-from .._query.update import own_copy
+from .._query.update import check_depth, own_copy
 from ..errors import shown
 
-__all__ = ["Draft", "Record", "RecordList", "RecordPart", "plain", "read_draft", "read_record"]
+__all__ = ["Draft", "Record", "RecordList", "RecordPart", "read_draft", "read_record"]
 
 _BY_FUNCTION = "a function with @db.<collection>.update above it"
 
@@ -173,27 +173,17 @@ class RecordList(list[Any]):
 _METHODS = frozenset(dir(dict))
 
 
-def _open(value: Any) -> Any:
+def _open(value: Any, depth: int = 1) -> Any:
     """``value`` as a part of a Draft."""
     kind = type(value)
     if kind is dict:
-        return Draft(value)
+        check_depth(depth)
+        draft = Draft.__new__(Draft)  # its __init__ would go through the parts again
+        dict.update(draft, {name: _open(item, depth + 1) for name, item in value.items()})
+        return draft
     if kind is list and any(type(item) in (dict, list) for item in value):
-        return [_open(item) for item in value]
-    return value
-
-
-def plain(value: Any) -> Any:
-    """``value`` without the Drafts in it, as the encoder likes it best."""
-    kind = type(value)
-    if kind is Draft:
-        made = dict(value)
-        for name, item in made.items():
-            if type(item) in (Draft, list):
-                made[name] = plain(item)
-        return made
-    if kind is list and any(type(item) in (Draft, list) for item in value):
-        return [plain(item) for item in value]
+        check_depth(depth)
+        return [_open(item, depth + 1) for item in value]
     return value
 
 

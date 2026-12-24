@@ -384,6 +384,20 @@ def test_a_decimal_times_a_float() -> None:
     assert doc == {"price": Decimal("31.500"), "tax": Decimal("0.3")}
 
 
+def test_a_minus_keeps_every_digit() -> None:
+    """Python's own ``-value`` rounds a Decimal to 28 digits."""
+    long = Decimal("1.234567890123456789012345678901234567")
+    assert compile_filter(t"n == -{long}")({"n": long.copy_negate()})
+    assert compile_filter(t"n == -{long.copy_negate()}")({"n": long})
+    assert not compile_filter(t"n == -{long}")({"n": -long})
+    doc: dict[str, Any] = {}
+    compile_update(t"n = -{Decimal('0.0')}")(doc, False)
+    assert str(doc["n"]) == "0.0"  # as in Python, not -0.0
+    with pytest.raises(ValidationError, match="out of range"):
+        compile_update(t"n -= {Decimal('sNaN')}")({"n": 1}, False)
+    assert compile_filter(t"n == -{Decimal('sNaN')}")({"n": 1}) is False
+
+
 def test_every_line_applies_to_what_the_last_one_left() -> None:
     doc: dict[str, Any] = {"n": 1}
     compile_update(t"n += 1; n *= 10; n = min(n, 15); n -= 1")(doc, False)

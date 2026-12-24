@@ -15,6 +15,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use memchr::memmem::Finder;
 use pyo3::exceptions::PyValueError;
@@ -142,7 +143,7 @@ enum Node {
     /// The pattern matches a text at `path`.
     Regex {
         path: usize,
-        regex: regex::Regex,
+        regex: Arc<regex::Regex>,
     },
     /// What the matcher does not know: the Python predicate decides.
     Unknown,
@@ -893,7 +894,7 @@ fn node_of(spec: &Bound<'_, PyAny>, paths: &mut Paths) -> PyResult<Node> {
         },
         "regex" => Node::Regex {
             path: paths.index(&spec.get_item(1)?)?,
-            regex: spec.get_item(2)?.cast::<PyRegex>()?.get().inner.clone(),
+            regex: Arc::clone(&spec.get_item(2)?.cast::<PyRegex>()?.get().inner),
         },
         "unknown" => Node::Unknown,
         other => {

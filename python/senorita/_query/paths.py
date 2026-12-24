@@ -30,6 +30,13 @@ def _split(path: object) -> tuple[str, ...]:
     for part in parts:
         if not part or part.startswith("$"):
             raise ValidationError(f"invalid field path {shown(path)}")
+    try:
+        path.encode()
+    except UnicodeEncodeError:  # no record can have it, and JSON can bring it
+        raise ValidationError(
+            f"invalid field path {shown(path)}: it holds half of a surrogate pair, which is not "
+            "valid Unicode"
+        ) from None
     return parts
 
 

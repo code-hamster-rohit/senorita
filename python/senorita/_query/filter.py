@@ -694,14 +694,18 @@ def compile_regex(pattern: Any, options: Any, max_length: int) -> Any:
             raise ValidationError(
                 "unsupported re flags in the pattern; use IGNORECASE, MULTILINE, DOTALL, VERBOSE"
             )
-        source = pattern.pattern
-        if not isinstance(source, str):
+        pattern, options = pattern.pattern, letters
+        if not isinstance(pattern, str):
             raise ValidationError("bytes patterns are not supported; use a str pattern")
-        return Regex(source, letters, max_length)
     if not isinstance(pattern, str):
         raise ValidationError(f"$regex needs a string pattern, got {types_of(pattern)}")
     if options is None:
         options = ""
     if not isinstance(options, str):
         raise ValidationError(f"$options must be a string such as 'i', got {types_of(options)}")
-    return Regex(pattern, options, max_length)
+    try:
+        return Regex(pattern, options, max_length)
+    except UnicodeEncodeError:  # its message and attributes hold the text
+        raise ValidationError(
+            "a pattern holds half of a surrogate pair, which is not valid Unicode"
+        ) from None

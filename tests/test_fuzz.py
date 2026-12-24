@@ -129,10 +129,14 @@ OPERATORS = [
     "$$ROOT",
 ]
 
+#: Halves of surrogate pairs. JSON can bring them, but they are not valid Unicode, and
+#: no record can hold them. (``st.text()`` makes none.)
+halves = st.sampled_from(["\ud800", "a\udfff"])
 names = st.one_of(
     st.text(max_size=6),
     st.sampled_from(OPERATORS),
-    st.sampled_from(["_id", "a", "a.b", "b", "", ".", "a..b", "$x", "\x00", " "]),
+    st.sampled_from(["_id", "a", "a.b", "b", "", ".", "a..b", "$x", "\x00", " ", "a.\ud800"]),
+    halves,
 )
 scalars = st.one_of(
     st.none(),
@@ -142,6 +146,7 @@ scalars = st.one_of(
     st.floats(),
     st.text(max_size=8),
     st.binary(max_size=4),
+    halves,
 )
 
 
@@ -165,7 +170,7 @@ values = st.recursive(
 
 #: JSON-like values, as a request brings them.
 json_values = st.recursive(
-    st.one_of(st.none(), st.booleans(), st.integers(), st.floats(), st.text(max_size=8)),
+    st.one_of(st.none(), st.booleans(), st.integers(), st.floats(), st.text(max_size=8), halves),
     lambda children: st.one_of(
         st.lists(children, max_size=4), st.dictionaries(names, children, max_size=4)
     ),
@@ -447,7 +452,7 @@ pieces = st.lists(
                     "x in",
                     "\u00b5",
                 ],
-                *["\ufb01", "\ufdd0", "__given_0__", "__given_7__"],
+                *["\ufb01", "\ufdd0", "__given_0__", "__given_7__", "\ud800", "'\ud800'"],
             ]
         ),
         st.text(max_size=3),
@@ -688,8 +693,9 @@ def test_any_size_or_duration(value: Any) -> None:
     st.one_of(
         st.text(max_size=40),
         st.sampled_from(["(a+)+$", "[", "\\", "(?P<", "a{1000000}", "(?=x)", "\\p{L}", "\x00"]),
+        halves,
     ),
-    st.one_of(st.text(alphabet="imsxuUl", max_size=4), st.text(max_size=4), st.integers()),
+    st.one_of(st.text(alphabet="imsxuUl", max_size=4), st.text(max_size=4), st.integers(), halves),
 )
 def test_any_regex(pattern: str, options: Any) -> None:
     items = collection()

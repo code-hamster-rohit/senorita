@@ -40,7 +40,7 @@ from .._query.text import Template
 from .._query.update import key_stays
 from ..errors import InvalidOperation, NotFound, SenoritaError, ValidationError, shown
 from ..storage import CHUNK_BYTES, Snapshot, WriteBatch
-from .records import Draft, Record, plain, read_draft, read_record
+from .records import Draft, Record, read_draft, read_record
 from .selection import Records, Selection
 
 if TYPE_CHECKING:
@@ -507,7 +507,7 @@ def going_through(coll: Collection, found: Found, context: Joined, budget: Budge
                         # The function has decided something by this record.
                         txn._depend_on(layout.tree, pk)
                     if result is draft:  # a change to it would come too late
-                        result = Record(plain(draft)) if stored is None else read_record(stored)
+                        result = Record(draft.copy()) if stored is None else read_record(stored)
             yield None
         changes.store()
     context.changes = None

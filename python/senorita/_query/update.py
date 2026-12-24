@@ -93,18 +93,28 @@ class Steps(list[dict[str, Any]]):
     __slots__ = ()
 
 
-#: How deep ``own_copy`` goes. No record is nested as deeply as that.
-_MAX_COPY = 500
+#: The deepest that a record can be nested (the most that ``max_nesting_depth``
+#: can be).
+DEEPEST = 500
+
+
+def check_depth(depth: int) -> None:
+    """For what goes through a value before it is stored. A list can hold itself,
+    and then going on would never end."""
+    if depth > DEEPEST:
+        raise ResourceLimitExceeded(f"a value is nested more than {DEEPEST} levels deep")
 
 
 def own_copy(value: Any, depth: int = 0) -> Any:
     """``value`` as a record has it once it is stored: its lists and dicts are
     its own, and a tuple is a list."""
-    if isinstance(value, (str, bytes, int, float)) or value is None or depth > _MAX_COPY:
+    if isinstance(value, (str, bytes, int, float)) or value is None:
         return value
     if isinstance(value, (list, tuple)):
+        check_depth(depth)
         return [own_copy(item, depth + 1) for item in value]
     if isinstance(value, Mapping):
+        check_depth(depth)
         return {name: own_copy(item, depth + 1) for name, item in value.items()}
     return value
 

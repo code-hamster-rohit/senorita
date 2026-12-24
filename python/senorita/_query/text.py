@@ -137,7 +137,10 @@ def _shown(template: Template) -> str:
 
 def _short(text: str) -> str:
     text = " ".join(text.split())
-    return text if len(text) <= _SHOWN else f"{text[:_SHOWN]}..."
+    if len(text) > _SHOWN:
+        text = f"{text[:_SHOWN]}..."
+    # A message must be printable, also with half of a surrogate pair in the text.
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 # --- from the text to Python's syntax tree ----------------------------------------------------
@@ -265,6 +268,8 @@ def _now(given: _Given) -> _dt.datetime:
 def _negative(value: Any) -> Any:
     if isinstance(value, bool) or not isinstance(value, _NUMBERS):
         raise ValidationError(f"a minus needs a number after it, got {types_of(value)}")
+    if isinstance(value, Decimal):  # -value would round it to 28 digits, and refuse sNaN
+        return value.copy_negate() if value else value.copy_abs()
     return -value
 
 

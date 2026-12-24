@@ -31,6 +31,7 @@ from senorita import (
     InvalidOperation,
     NotFound,
     Record,
+    ResourceLimitExceeded,
     TransactionExpired,
     ValidationError,
     WriteConflict,
@@ -39,7 +40,7 @@ from senorita import (
 from senorita._client import _async_functions as async_module
 from senorita._client import cluster as cluster_module
 from senorita._client.main import MainDatabase
-from senorita._client.records import Draft, plain
+from senorita._client.records import Draft
 
 from ._async_bridge import Bridge, SyncCluster, SyncDatabase, assert_loop_never_blocked
 from .conftest import DISK_CONFIG
@@ -940,13 +941,71 @@ def test_a_draft_is_a_dict(start: dict[str, Any], edits: list[tuple[list[str], A
     @db.items.update
     def edit(item: Any) -> Any:
         change(item, True)
-        assert plain(item) == item
+        assert item.copy() == item and type(item.copy()) is dict
         return item
 
     model = {"id": "x", **deepcopy(start)}
     change(model, False)
     assert edit("x") == model
     assert db.items.get("x") == model
+
+
+@pytest.mark.parametrize("depth", [99, 101, 600, 5000])
+@pytest.mark.parametrize("make", [lambda inner: [inner], lambda inner: {"a": inner}])
+def test_a_value_that_is_nested_too_deeply(
+    db: senorita.Database, make: Callable[[Any], Any], depth: int
+) -> None:
+    deep: Any = 1
+    for _ in range(depth):
+        deep = make(deep)
+
+    @db.products.update
+    def assign(product: Any) -> None:
+        product.deep = deep
+
+    @db.products.update
+    def append(product: Any) -> None:
+        product.deep = []
+        product.deep.append(deep)
+
+    if depth < 100:  # the record itself is a level, and so is the list
+        assign("Desk lamp")
+        assert db.products.get("Desk lamp").deep == deep
+    else:
+        with pytest.raises(ResourceLimitExceeded, match="nest"):
+            assign("Desk lamp")
+        assert "deep" not in db.products.get("Desk lamp")
+    with pytest.raises(ResourceLimitExceeded, match="nest"):
+        append("Desk lamp")
+
+
+def test_a_list_that_holds_itself(db: senorita.Database) -> None:
+    """Twice, so that following every way down would take forever."""
+    circle: list[Any] = []
+    circle += [circle, circle]
+
+    @db.products.update
+    def assign(product: Any) -> None:
+        product.circle = circle
+
+    @db.products.update
+    def append(product: Any) -> None:
+        product.circle = [1]
+        product.circle.append(circle)
+
+    @db.products.update
+    def give_back(product: Any) -> Any:
+        product.circle = [1]
+        product.circle.append(circle)
+        db.products.where(name=product.name).delete()
+        return product
+
+    for function in (assign, append, give_back):
+        with pytest.raises(ResourceLimitExceeded, match="nest"):
+            function("Desk lamp")
+    with pytest.raises(ResourceLimitExceeded, match="nest"):
+        db.products.where(name="Desk lamp").update(t"circle = {circle}; stock = 1")
+    assert "circle" not in db.products.get("Desk lamp")
 
 
 def test_nothing_is_written_if_nothing_changes(db: senorita.Database) -> None:

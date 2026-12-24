@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import io
+import json
 from collections.abc import Callable, Iterator, Mapping
 from decimal import Decimal
 from pathlib import Path
@@ -394,6 +395,69 @@ def test_each_record_gets_its_own_literal(users: senorita.Collection) -> None:
 def test_filter_marks_do_not_belong_in_expressions(users: senorita.Collection, value: Any) -> None:
     with pytest.raises(ValidationError, match="are for filters"):
         users.aggregate([{"$addFields": {"x": value}}])
+
+
+# --- half of a surrogate pair ----------------------------------------------------------
+
+
+def test_text_that_is_no_unicode(tmp_path: Path) -> None:
+    """JSON can bring halves of surrogate pairs. No record can hold them, and no
+    door may let them through to where they raise an error of another kind."""
+    bad = json.loads(r'"a\ud800"')
+    db = senorita.open(":memory:")
+    db.create_collection("items", key="name")
+    items = db.items
+    items.add([{"name": "x", "price": 1, "tags": ["a"], "note": "abc"}])
+    calls: list[Callable[[], Any]] = [
+        lambda: items.find({bad: 1}).to_list(),
+        lambda: items.find({"note": bad}).to_list(),
+        lambda: items.find({f"d.{bad}": 1}).to_list(),
+        lambda: items.find(F[bad] == 1).to_list(),
+        lambda: items.find({"note": trusted({"$regex": bad})}).to_list(),
+        lambda: items.find({"note": trusted({"$regex": "a", "$options": bad})}).to_list(),
+        lambda: items.find(F.note.matches(bad)).to_list(),
+        lambda: items.find(F.note.contains(bad)).to_list(),
+        lambda: items.find({}, [bad]).to_list(),
+        lambda: items.find({}, {bad: 1}).to_list(),
+        lambda: items.find({}, {bad: 0}).to_list(),
+        lambda: items.find({}, [f"d.{bad}"]).to_list(),
+        lambda: items.find_one({}, [bad]),
+        lambda: items.find_one({"name": "x"}, [bad]),
+        lambda: items.find({}, sort=bad).to_list(),
+        lambda: items.distinct(bad),
+        lambda: items.create_index(bad),
+        lambda: items.update_one({}, {"$set": {bad: 1}}),
+        lambda: items.update_one({}, {"$set": {"note": bad}}),
+        lambda: items.update_one({}, {"$unset": {bad: 1}}),
+        lambda: items.insert_one({"name": "y", bad: 1}),
+        lambda: items.insert_one({"name": bad}),
+        lambda: items.get(bad),
+        lambda: items.get(note=bad),
+        lambda: items.get(**{bad: 1}),
+        lambda: list(items.where(**{bad: 1})),
+        lambda: list(items.where(t"note == {bad}")),
+        lambda: list(items.where(t"note.startswith({bad})")),
+        lambda: list(items.where(t"note.matches({bad})")),
+        lambda: list(items.where(t"note == '\ud800'")),
+        lambda: list(items.where(t"{bad} in tags")),
+        lambda: list(items.sort(bad)),
+        lambda: list(items.only(bad)),
+        lambda: items.sum(bad),
+        lambda: items.group(bad).count(),
+        lambda: items.group("note").sum(bad),
+        lambda: items.where(name="x").update(note=bad),
+        lambda: items.where(name="x").update(**{bad: 1}),
+        lambda: items.where(name="x").update(t"tags.append({bad})"),
+        lambda: items.add({"name": "y", bad: 1}),
+        lambda: items.add({"name": "y", "note": bad}),
+        lambda: db.create_collection("other", key=bad),
+        lambda: db.collection(bad),
+    ]
+    for number, call in enumerate(calls):
+        with pytest.raises(ValidationError) as caught:
+            call()
+        assert str(caught.value).encode(), number  # it can be printed
+    assert list(items) == [{"name": "x", "price": 1, "tags": ["a"], "note": "abc"}]
 
 
 # --- any JSON at all ------------------------------------------------------------------

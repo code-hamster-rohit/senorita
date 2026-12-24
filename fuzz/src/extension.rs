@@ -12,6 +12,7 @@ use std::ffi::CStr;
 use std::sync::OnceLock;
 
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple, PyType};
 
 use crate::codec::{Decoder, encode_record};
@@ -355,9 +356,7 @@ fn program<'py>(py: Python<'py>, input: &mut Input<'_>, depth: usize) -> Bound<'
         }
         11 => {
             let at = path(py, input);
-            let pattern = PATTERNS[usize::from(input.byte()) % PATTERNS.len()];
-            let regex = py.get_type::<PyRegex>().call1((pattern, "", 1000));
-            tuple(vec![text("regex"), at, regex.expect("a pattern")])
+            tuple(vec![text("regex"), at, pattern(py, input.byte())])
         }
         _ => {
             let at = path(py, input);
@@ -366,9 +365,21 @@ fn program<'py>(py: Python<'py>, input: &mut Input<'_>, depth: usize) -> Bound<'
     }
 }
 
-/// Regular expressions for the matcher. They are fixed: the `regex` crate is
-/// fuzzed by its own project.
-const PATTERNS: [&str; 6] = ["", "a", "^a", "b$", "[^a]", r"(?i)\w+é"];
+/// One of a few regular expressions for the matcher, compiled once, as a query
+/// does it: compiling one takes longer than everything else in a run. They are
+/// fixed, because the `regex` crate is fuzzed by its own project.
+fn pattern<'py>(py: Python<'py>, which: u8) -> Bound<'py, PyAny> {
+    static COMPILED: PyOnceLock<[Py<PyAny>; 6]> = PyOnceLock::new();
+    let compiled = COMPILED.get_or_init(py, || {
+        ["", "a", "^a", "b$", "[^a]", r"(?i)\w+é"].map(|source| {
+            let regex = py.get_type::<PyRegex>().call1((source, "", 1000));
+            regex.expect("a pattern").unbind()
+        })
+    });
+    compiled[usize::from(which) % compiled.len()]
+        .bind(py)
+        .clone()
+}
 
 /// Target 14: the matcher, with a program and a record from the input. It
 /// answers, or leaves the record to Python; it answers only for a record that

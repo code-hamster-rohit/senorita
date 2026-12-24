@@ -1,5 +1,7 @@
 //! Regular expressions for filters, in linear time.
 
+use std::sync::Arc;
+
 use pyo3::prelude::*;
 
 use crate::errors::senorita_error;
@@ -14,7 +16,9 @@ const REGEX_SIZE_LIMIT: usize = 1 << 20;
 /// `s` (dot matches newline), `x` (ignore whitespace and allow comments).
 #[pyclass(frozen, name = "Regex", module = "senorita._core")]
 pub struct PyRegex {
-    pub(crate) inner: regex::Regex,
+    /// Shared with the matcher of the filter: a clone of the `Regex` would start
+    /// with an empty cache and fill it again.
+    pub(crate) inner: Arc<regex::Regex>,
     pattern: String,
     flags: String,
 }
@@ -66,7 +70,7 @@ impl PyRegex {
             )
         })?;
         Ok(Self {
-            inner,
+            inner: Arc::new(inner),
             pattern: pattern.to_owned(),
             flags: flags.to_owned(),
         })
