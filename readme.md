@@ -1,18 +1,17 @@
 # Senorita
 
-A NoSQL database that runs inside your Python application. It keeps records that look like dicts in a folder on the disk, with the queries, indexes and transactions of a database, and without a server to install.
+A NoSQL database that runs inside your Python program. It keeps records that look like dicts in a folder on the disk, with the queries, indexes and transactions of a database, and without a server to install.
 
 ```python
-import senorita
-from senorita import F
+from senorita import db
 
-with senorita.open_cluster() as cluster:
-    products = cluster["shop"]["products"]
-    products.insert_one({"name": "Desk lamp", "price": 35, "tags": ["office", "light"]})
-    print(products.find_one((F.price < 100) & (F.tags == "office"))["name"])  # Desk lamp
+db.products.add(name="Desk lamp", price=35, tags=["office", "light"])
+
+for product in db.products.where(t"price < 100 and 'office' in tags"):
+    print(product.name)  # Desk lamp
 ```
 
-It needs Windows and Python 3.15 or later. Those who know pymongo will find [most names unchanged](docs/api.md#coming-from-pymongo).
+It needs Windows and Python 3.15 or later. New to databases? The [first steps](docs/first-steps.md) begin at the very beginning. Coming from pymongo? You will find [most names unchanged](docs/api.md#coming-from-pymongo).
 
 - [What it has](#what-it-has) · [What it is not for](#what-it-is-not-for) · [Installing](#installing) · [Quick start](#quick-start) · [Limits](#limits)
 - [Guides](#guides) · [Configuration](#configuration) · [Errors](#errors) · [Supported platforms](#supported-platforms)
@@ -20,12 +19,15 @@ It needs Windows and Python 3.15 or later. Those who know pymongo will find [mos
 
 ## What it has
 
-- **Queries** like those of MongoDB, as Python expressions or as dicts: filters, updates, projections, sorting, pages and aggregation.
-- **Indexes** on one field or several, unique ones, on the elements of arrays, and ones that let records expire. `explain()` shows what a query used.
+- **Five words** for nearly everything: `add`, `get`, `where`, `update` and `delete`. Conditions and changes are written in Python, and what a user typed can never become a part of them.
+- **Your own logic,** in functions with one line above them. What such a function changes is stored as a whole or not at all, and it runs again if somebody else was faster.
+- **A setup file** that says where the records are and what they need, so that the code holds only logic.
+- **The language of MongoDB,** too: filters and updates as dicts, projections, pages and aggregation.
+- **Indexes** on one field or several, unique ones, on the elements of arrays, and ones that let records expire. If one is missing, the log and `doctor()` name the line that adds it.
 - **Transactions** over any records of any collections. Each sees the data as it was when it began, and readers and writers never wait for each other.
 - **Durability.** When a write returns, it is on the disk. After a crash or a power cut, the cluster opens with every commit that had returned. Checksums find damage, and damaged data is never returned as if it were good.
 - **Encryption** of everything on the disk, with a key from the Windows account, a passphrase or a secret store.
-- **Backups** while it is in use, full or incremental, and a restore to any moment. Checks, repair, and salvage for the worst case.
+- **Backups** while it is in use, by themselves if you name a folder, full or incremental, and a restore to any moment. Checks, repair, and salvage for the worst case.
 - **asyncio.** The whole API also as coroutines, which never hold up the event loop.
 - **What operation needs:** health, metrics, a log of slow queries, migrations, and `doctor()`, which looks at how it is deployed.
 - **Types.** Records hold text, integers of any size, floats, `Decimal`, booleans, `None`, bytes, `datetime`, `date`, `UUID`, lists and dicts. The package has full type hints, and no dependencies.
@@ -49,69 +51,97 @@ pip install senorita-1.0.0-cp315-cp315-win_amd64.whl
 
 ## Quick start
 
-A cluster is a folder. It has databases, which have collections, which have records. Nothing but the cluster has to be created first:
+`python -m senorita init` writes a setup file, `senorita.toml`, into the folder of your program. This one is for a small shop:
 
-```python
-import senorita
-from senorita import F
+```toml
+[database]
+folder = "data"
 
-cluster = senorita.open_cluster("data", create=True, encryption="none")
-products = cluster["shop"]["products"]
+[collections.products]
+key = "name"                   # what get() finds a record by
+index = ["price", "tags"]      # searching and sorting by these is fast
 
-products.insert_many(
-    [
-        {"name": "Office chair", "price": 120, "stock": 3, "tags": ["office", "steel"]},
-        {"name": "Desk lamp", "price": 35, "stock": 12, "tags": ["office", "light"]},
-        {"name": "Mug", "price": 7.5, "stock": 0, "tags": []},
-    ]
-)
-for product in products.find((F.price < 100) & (F.stock > 0)):
-    print(product["name"])  # Desk lamp
+[backup]
+folder = "E:/backups"          # one a day, while the program runs
 
-products.create_index("price")
-products.update_one({"name": "Mug"}, {"$inc": {"stock": 20}, "$set": {"price": 8}})
-print(products.find_one({"name": "Mug"}, ["price", "stock", "tags"])["stock"])  # 20
-print(products.count(F.tags == "office"))  # 2
+[security]
+encryption = "none"            # or key_provider = "keyring": only opens for this Windows account
 ```
 
-(`encryption="none"` says that this cluster need not be encrypted. Without a word on it, a new one warns you. The [security guide](docs/security.md#turning-it-on) shows how to encrypt it.)
-
-What belongs together goes into a transaction. Here, no chair is sold twice, and none leaves the stock without an order:
+Nothing has to be created, opened or closed:
 
 ```python
-def sell(txn, name, pieces):
-    shop = txn["shop"]
-    product = shop["products"].find_one_and_update(
-        (F.name == name) & (F.stock >= pieces), {"$inc": {"stock": -pieces}}
-    )
-    if product is None:
+from senorita import db
+
+db.products.add(name="Desk lamp", price=35, stock=12, tags=["office", "light"])
+db.products.add([
+    {"name": "Office chair", "price": 120, "stock": 3, "tags": ["office", "steel"]},
+    {"name": "Mug", "price": 7.5, "stock": 0},
+])
+print(db.products.get("Desk lamp").price)  # 35
+
+limit = 100
+for product in db.products.where(t"price < {limit} and stock > 0").sort("-price"):
+    print(product.name)  # Desk lamp
+
+db.products.where(name="Mug").update(price=8, stock=20)
+print(db.products.where(t"'office' in tags").update(t"price *= 0.9"))  # 2
+print(db.products.where(t"stock == 0").count())  # 0
+```
+
+A name in a condition is a field, and a value from the program stands in braces. `show()` in place of `count()` prints the records as a table.
+
+What needs logic of its own goes into a function. Here, no chair is sold twice, and none leaves the stock without an order:
+
+```python
+@db.products.update
+def sell(product, pieces, customer):
+    if product.stock < pieces:
         raise ValueError("there are not so many")
-    shop["orders"].insert_one({"product": product["_id"], "pieces": pieces})
+    product.stock -= pieces
+    db.orders.add(product=product.name, pieces=pieces, customer=customer)
 
 
-cluster.run_transaction(sell, "Office chair", 2)
-print(products.find_one({"name": "Office chair"})["stock"])  # 1
-cluster.close()
+@db.products.rule
+def price_must_be_positive(product):
+    return product.price > 0
+
+
+sell("Office chair", 2, "Asha")
+print(db.products.get("Office chair").stock)  # 1
+print(db.orders.group("customer").sum("pieces"))  # {'Asha': 2}
 ```
 
-`run_transaction()` commits at the end. If something raises, nothing of it happens, and if somebody else changed the same record first, it runs again.
+`sell()` gets the record with this key, and stores what the function did when it ends. If something raises, nothing of it happens, and if somebody else changed the same record first, it runs again. A rule looks at every record before it is stored, wherever it comes from. `@db.transaction` is for functions that have no single record at their centre.
 
 With `asyncio`, the names are the same:
 
 ```python
 import asyncio
 
+from senorita.asyncio import db
+
 
 async def dearest():
-    async with senorita.open_async("data") as cluster:
-        async for product in cluster["shop"]["products"].find(sort=-F.price, limit=1):
-            print(product["name"])  # Office chair
+    async for product in db.products.sort("-price").limit(1):
+        print(product.name)  # Office chair
 
 
 asyncio.run(dearest())
 ```
 
-`senorita.open_cluster()` without a folder keeps everything in memory, which is handy for tests.
+Those who know MongoDB can also write what they are used to. A cluster is a folder with any number of databases, and without a folder, it keeps everything in memory, which is handy for tests:
+
+```python
+import senorita
+from senorita import F
+
+with senorita.open_cluster() as cluster:
+    products = cluster["shop"]["products"]
+    products.insert_one({"name": "Desk lamp", "price": 35, "tags": ["office", "light"]})
+    products.update_one({"name": "Desk lamp"}, {"$inc": {"price": 5}})
+    print(products.find_one((F.price < 100) & (F.tags == "office"))["price"])  # 40
+```
 
 ## Limits
 
@@ -128,6 +158,7 @@ What goes beyond a limit raises an error that names it. The [queries guide](docs
 
 | | |
 |---|---|
+| [First steps](docs/first-steps.md) | A class for beginners: from the first record to a small shop, with a look at what happens inside |
 | [Queries](docs/queries.md) | What filters, updates, sorts and pipelines can hold, and what an index can serve |
 | [API reference](docs/api.md) | Every class, method, setting and error, and what is called differently in pymongo |
 | [FastAPI](docs/fastapi.md) | A web application, from the first endpoint to the Windows service, with an [example](examples/fastapi/readme.md) |
@@ -140,7 +171,7 @@ What goes beyond a limit raises an error that names it. The [queries guide](docs
 
 ## Configuration
 
-A setting is an argument of `senorita.open_cluster()`, an environment variable such as `SENORITA_STORAGE__CACHE_SIZE`, or a line in `senorita.toml` in the cluster's folder. The first of these that has it wins. These are all there are, with their defaults:
+A setting is an argument of `senorita.open_cluster()`, an environment variable such as `SENORITA_STORAGE__CACHE_SIZE`, or a line in `senorita.toml`. The first of these that has it wins. For `db`, the file is next to the program, and it has [two more sections](docs/api.md#the-setup-file), `[database]` and `[collections]`. For `open_cluster()`, it is in the cluster's folder. These are all settings there are, with their defaults:
 
 ```toml
 [storage]
@@ -211,7 +242,7 @@ SenoritaError
 |   `-- CollectionNotFound
 |-- AlreadyExistsError              the name is taken
 |-- ValidationError                 the filter, the update or the record is not valid
-|-- DuplicateKeyError               another record has this value of a unique index
+|-- DuplicateKeyError               another record has this key, or this value of a unique index
 |-- TransactionError
 |   |-- WriteConflict               another transaction was first; try again
 |   |-- TransactionTooLarge

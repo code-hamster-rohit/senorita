@@ -4,7 +4,10 @@ their links lead somewhere (M7, step 7)."""
 import ast
 import doctest
 import importlib.util
+import os
 import re
+import subprocess
+import sys
 import textwrap
 import time
 from collections.abc import Iterator
@@ -52,23 +55,40 @@ def prose(path: Path) -> str:
 README = ROOT / "readme.md"
 
 
-def test_the_quick_start_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    names: dict[str, object] = {}
-    code = [block for _, block in blocks(README, "python")]
-    assert len(code) == 4
-    for block in code:
-        exec(compile(block, "readme.md", "exec"), names)
-    # Each print says in a comment what it writes.
-    expected = re.findall(r"^ *print\(.*\)  # (.+)$", "\n".join(code), re.M)
-    assert capsys.readouterr().out.splitlines() == expected
-    assert len(expected) == 6
+def printed_by(program: str, folder: Path) -> list[str]:
+    """What the program prints when it is run in this folder."""
+    (folder / "program.py").write_text(program, encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, "program.py"],
+        cwd=folder,
+        env={name: value for name, value in os.environ.items() if "SENORITA_" not in name},
+        capture_output=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout.splitlines()
+
+
+def test_the_quick_start_runs(tmp_path: Path) -> None:
+    first, *others = [block for _, block in blocks(README, "python")]
+    setup, _ = [block for _, block in blocks(README, "toml")]
+    assert len(others) == 4
+    for name, program in {"first": first, "others": "\n\n".join(others)}.items():
+        folder = tmp_path / name
+        folder.mkdir()
+        if name == "others":
+            setup = setup.replace("E:/backups", (tmp_path / "backups").as_posix())
+            (folder / "senorita.toml").write_text(setup, encoding="utf-8")
+        # Each print says in a comment what it writes.
+        expected = re.findall(r"^ *print\(.*\)  # (.+)$", program, re.M)
+        assert len(expected) == program.count("print(")
+        assert printed_by(program, folder) == expected
+    assert len(senorita.list_backups(tmp_path / "backups")) == 1
 
 
 def test_the_configuration_in_the_readme_is_complete(tmp_path: Path) -> None:
-    [(_, code)] = blocks(README, "toml")
+    *_, (_, code) = blocks(README, "toml")
     file = tmp_path / "senorita.toml"
     file.write_text(code, encoding="utf-8")
     assert senorita.Config.load(file) == senorita.Config(), "these are the defaults"
