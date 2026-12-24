@@ -34,6 +34,7 @@ The first stable release: an embedded document database for Python on Windows, w
 - Leaving a `with cluster.transaction()` block after `rollback()` or `commit()` in it is no error.
 - `Cursor.last_size` is private.
 - A backup manifest of another format raises `IncompatibleFormatError`, not `ConfigurationError`.
+- **A unique index compares only values that are there.** Any number of records can be without one: the field is missing, `None` or an empty list. Before, as in MongoDB, a missing field counted as `None`, and only one record could be without it. If a cluster of a development build has a unique index, run `repair()` once. The entry of a record without a value has a new form, and with the old one, this record could come twice in a sorted result.
 
 ### Added, since the development builds
 

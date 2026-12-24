@@ -232,8 +232,8 @@ straight to it. It cannot change later. Without this line, a new collection give
 an `id` |
 | `index = ["price", "tags"]` | Searching and sorting by these fields is fast. A list in the \
 list, as in `[["city", "-age"]]`, is one index on several fields; `-` is for the highest first |
-| `unique = ["email"]` | No two records can have the same value there. Searching by it is fast \
-as well |
+| `unique = ["email"]` | No two records can have the same value there. Any number of them can have \
+none. Searching by it is fast as well |
 | `expire = { last_seen = "30m" }` | A record is deleted this long after the date and time in \
 the field |
 

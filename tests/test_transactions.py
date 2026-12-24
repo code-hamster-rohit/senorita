@@ -219,6 +219,13 @@ def test_unique_values_conflict_across_transactions(cluster: senorita.Cluster) -
     with pytest.raises(DuplicateKeyError), cluster.transaction() as txn:
         txn["app"]["users"].insert_one({"email": "a@x"})
     assert users.count() == 1
+    # Those without a value are in nobody's way.
+    one, two = cluster.transaction(), cluster.transaction()
+    one["app"]["users"].insert_one({"name": "Ravi"})
+    two["app"]["users"].insert_one({"name": "Meera"})
+    one.commit()
+    two.commit()
+    assert users.count({"email": None}) == 2
 
 
 def test_first_writes_into_a_new_collection_conflict_only_on_their_keys(

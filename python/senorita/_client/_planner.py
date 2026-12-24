@@ -40,7 +40,7 @@ from typing import Any, Literal
 
 from .._codec import NaivePolicy, decode_record
 from .._core import Decoder, Matcher, as_record
-from .._keys import K_LIST, K_NAN, K_POS_INF, encode_key, invert
+from .._keys import K_LIST, K_NAN, K_NULL, K_POS_INF, encode_key, invert
 from .._query import Predicate, compile_sort, filter_spec
 from .._query.limits import Budget
 from .._query.operators import Literal as LiteralValue
@@ -49,7 +49,7 @@ from .._query.paths import split_path
 from .._query.shape import Projection, SortKey
 from ..errors import ValidationError, shown
 from ..storage import Snapshot, TreeId
-from ._indexes import ID_INDEX, IndexSpec
+from ._indexes import ID_INDEX, NOTHING, IndexSpec
 
 __all__ = [
     "HINT_NATURAL",
@@ -363,11 +363,16 @@ def id_keys(found: dict[str, Bounds], key: str) -> list[bytes] | None:
 # --- plans ------------------------------------------------------------------------------
 
 
+Range = tuple[bytes | None, bytes | None, bool]
+"""What to read of a tree: the first key, the key to stop before (``None``: no
+limit there), and whether to read it backwards."""
+
+
 @dataclass
 class Plan:
     kind: str  # "IDHACK" | "IXSCAN" | "COLLSCAN"
     index: IndexSpec | None = None
-    ranges: list[tuple[bytes | None, bytes | None]] = field(default_factory=lambda: [(None, None)])
+    ranges: list[Range] = field(default_factory=lambda: [(None, None, False)])  # in this order
     keys: list[bytes] | None = None  # IDHACK
     provides_sort: bool = False
     reverse: bool = False
@@ -448,6 +453,21 @@ def _covers_index(spec: IndexSpec, constant: set[str], sort_fields: SortFields) 
     return all(path in constant or path in sorted_paths for path, _ in spec.fields)
 
 
+def _backwards(lo: bytes | None, hi: bytes | None, prefix: bytes, last: int) -> list[Range]:
+    """The keys from ``lo`` to ``hi``, which begin with ``prefix``, for a read
+    that goes backwards: in the order of the keys, so the caller turns the list
+    round. But those with equal values are read forwards, so that their records
+    come in primary-key order. They are all of them, if the prefix has a value for
+    each field (``last`` is 0). Or else, they are those without a value for the
+    last field, at one end; ``last`` is its direction."""
+    if not last:
+        return [(lo, hi, False)]
+    first, stop = lo or b"", hi or _TOP
+    border = prefix + bytes([K_NULL + 1 if last > 0 else 255 - K_NULL])
+    parts = (first, min(stop, border), last < 0), (max(first, border), stop, last > 0)
+    return [part for part in parts if part[0] < part[1]]
+
+
 def _index_plan(
     spec: IndexSpec, found: dict[str, Bounds], sort_fields: SortFields | None, lists: Lists
 ) -> tuple[tuple[Any, ...], Plan] | None:
@@ -475,22 +495,38 @@ def _index_plan(
     if not eq and range_field is None and order is None:
         return None
 
-    ranges: list[tuple[bytes | None, bytes | None]] = []
     points_of = [sorted(pts) if len(pts) > 1 else pts for _, _, pts in eq]
+    # In a unique index, records without one of the values are the only ones
+    # that share an entry's values (``_indexes.py``).
+    single = spec.unique and all(NOTHING.isdisjoint(pts) for pts in points_of)
+    in_pk_order = (
+        order is not None and sort_fields is not None and _covers_index(spec, constant, sort_fields)
+    )
+    free = len(spec.fields) - len(eq)
+    if order and in_pk_order:
+        # Read backwards, records with equal values come in the wrong order, but
+        # not if all of them can be read forwards.
+        in_pk_order = free == 0 or (free == 1 and single)
+
+    ranges: list[Range] = []
     combos_of = itertools.product(*points_of)
     prefixes = points_of[0] if len(points_of) == 1 else map(b"".join, combos_of)
     for prefix in prefixes:
+        lo: bytes | None = None
+        hi: bytes | None = None  # without a prefix and a range, the whole index
         if range_field is not None:
             _, direction, b = range_field
-            ranges.append(_range_bytes(prefix, b, direction, spec.multikey))
+            lo, hi = _range_bytes(prefix, b, direction, spec.multikey)
         elif prefix:
-            ranges.append((prefix, prefix + _TOP))
+            lo, hi = prefix, prefix + _TOP
+        if order and in_pk_order:
+            ranges += _backwards(lo, hi, prefix, spec.fields[-1][1] if free else 0)
         else:
-            ranges.append((None, None))
-    if not eq and range_field is None:
-        ranges = [(None, None)]  # sort only: scan the whole index
+            ranges.append((lo, hi, bool(order)))
+    if order:
+        ranges.reverse()
 
-    full_point = spec.unique and len(eq) == len(spec.fields) and combos == 1
+    full_point = single and free == 0 and combos == 1
     score = (full_point, len(eq), range_field is not None, order is not None, -len(spec.fields))
     bounds = {path: found[path].display for path, _, _ in eq if path in found}
     if range_field is not None:
@@ -501,10 +537,7 @@ def _index_plan(
         ranges=ranges,
         provides_sort=order is not None,
         reverse=bool(order),
-        ties_in_pk_order=order is not None
-        and sort_fields is not None
-        and _covers_index(spec, constant, sort_fields)
-        and (not order or spec.unique),
+        ties_in_pk_order=in_pk_order,
         bounds=bounds,
     )
 
@@ -525,12 +558,14 @@ def plan_query(
 
     def collscan(use_bounds: bool = True) -> Plan:
         reverse = bool(id_sort and sort_fields and sort_fields[0][1] < 0)
-        ranges: list[tuple[bytes | None, bytes | None]] = [(None, None)]
+        ranges: list[Range] = [(None, None, reverse)]
         bounds: dict[str, Any] = {}
         on_key = found.get(key)
         if use_bounds and on_key is not None and on_key.points is None and on_key.has_range:
             # A range on the key scans only that slice of the primary tree.
-            ranges = [] if on_key.contradiction else [_range_bytes(b"", on_key, 1, False)]
+            ranges = (
+                [] if on_key.contradiction else [(*_range_bytes(b"", on_key, 1, False), reverse)]
+            )
             bounds = {key: on_key.display}
         return Plan(
             kind="COLLSCAN",
@@ -552,7 +587,7 @@ def plan_query(
         planned = _index_plan(chosen, found, sort_fields, lists)
         if planned is not None:
             return planned[1]
-        return Plan(kind="IXSCAN", index=chosen, ranges=[(None, None)])
+        return Plan(kind="IXSCAN", index=chosen)
 
     keys = id_keys(found, key)
     if keys is not None:
@@ -653,8 +688,8 @@ def _source(
                     yield pk, raw, doc
         return
     if plan.kind == "COLLSCAN":
-        for lo, hi in plan.ranges:
-            for rows in _scan_chunks(view, tree, lo, hi, plan.reverse, batch):
+        for lo, hi, reverse in plan.ranges:
+            for rows in _scan_chunks(view, tree, lo, hi, reverse, batch):
                 matcher = matcher_of() if matcher_of and len(rows) > _FEW else None
                 if matcher is not None:
                     yield from _selected(rows, matcher, accept, rest, stats, budget, docs, decode)
@@ -671,9 +706,8 @@ def _source(
     index = plan.index
     assert index is not None
     seen: set[bytes] | None = set() if index.multikey else None
-    ranges = reversed(plan.ranges) if plan.reverse else plan.ranges
-    for lo, hi in ranges:
-        for entries in _scan_chunks(view, index.tree, lo, hi, plan.reverse, batch):
+    for lo, hi, reverse in plan.ranges:
+        for entries in _scan_chunks(view, index.tree, lo, hi, reverse, batch):
             pks = [pk for _, pk in entries]
             # A multikey index can list a record several times: fetch it once.
             fresh = pks if seen is None else [pk for pk in dict.fromkeys(pks) if pk not in seen]
@@ -821,15 +855,15 @@ def _seek(plan: Plan, sort_fields: SortFields | None, pk: bytes) -> Plan:
     (O(log n)) instead of reading and discarding earlier records."""
     if plan.kind != "COLLSCAN" or not plan.provides_sort or not sort_fields:
         return plan
-    ranges: list[tuple[bytes | None, bytes | None]] = []
-    for lo, hi in plan.ranges:
-        if plan.reverse:
+    ranges: list[Range] = []
+    for lo, hi, reverse in plan.ranges:
+        if reverse:
             hi = pk if hi is None else min(hi, pk)
         else:
             start = pk + b"\x00"  # the smallest key after pk
             lo = start if lo is None else max(lo, start)
         if lo is None or hi is None or lo < hi:
-            ranges.append((lo, hi))
+            ranges.append((lo, hi, reverse))
     return replace(plan, ranges=ranges)
 
 

@@ -255,14 +255,32 @@ Often a record has a name of its own: a product number, an e-mail address. Then 
 | UUIDs | Need a setting | Stored |
 | Regular expressions | Can be stored | Only for searching |
 
-As in MongoDB, a record has at most 16 MiB, a missing field is found by `{"field": None}`, a condition on an array asks its elements, and a unique index counts a missing field as `None`.
+As in MongoDB, a record has at most 16 MiB, a missing field is found by `{"field": None}`, and a condition on an array asks its elements.
+
+### A unique index compares only what is there
+
+In MongoDB, a unique index on `email` accepts one document without an `email`, because the missing field counts as `null`, and a second `null` is a duplicate. The way out there is `sparse` or a `partialFilterExpression`, if you know about it before your second user without an address comes. In Senorita, you need neither. Any number of records can be without a value: the field is missing, `None` or an empty list. Those that have one have to differ.
+
+```python
+>>> shop.users.create_index("email", unique=True)
+'email_1'
+>>> made = shop.users.insert_many([{"name": "Asha", "email": "asha@example.com"}, {"name": "Ravi"}, {"name": "Meera"}])
+>>> shop.users.insert_one({"name": "Another Asha", "email": "asha@example.com"})
+Traceback (most recent call last):
+senorita.errors.DuplicateKeyError: duplicate 'email' in shop.users: ...
+>>> shop.users.count({"email": None})
+2
+
+```
+
+The index knows those without a value as well, so this last question does not read all users. In an index on several fields, records are compared if they have a value in each of them. That every user must have an address is a matter of its own: a [rule](first-steps.md#7-your-own-logic-three-magic-lines) says it.
 
 ### What there is none of
 
 - **Several servers:** replica sets, sharding, change streams. [Backups](operations.md#3-backups) and a copy of the log on another disk protect from losing data. They don't take over by themselves.
 - **Users and roles.** Whoever can open the folder can read everything, unless it is [encrypted](security.md#encryption-at-rest). Who may do what is up to your program.
 - **`bulk_write()`.** A list for `insert_many()` or `add()`, and a transaction around the rest, do the same.
-- **Indexes** on texts and places, and with `sparse` or `partialFilterExpression`. Records can expire: `create_index("last_seen", expire_after="30m")`. They are gone at that moment, not up to a minute later.
+- **Indexes** on texts and places, and with `sparse` or `partialFilterExpression` ([unique ones](#a-unique-index-compares-only-what-is-there) do without). Records can expire: `create_index("last_seen", expire_after="30m")`. They are gone at that moment, not up to a minute later.
 - **GridFS.** Leave big files in a folder, and their names in the database.
 - **Views and capped collections.**
 - Some operators and stages: the queries guide has [the list](queries.md#what-is-not-there). None of them is passed over silently: you get an error that names it.

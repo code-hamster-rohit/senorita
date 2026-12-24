@@ -933,8 +933,9 @@ class Collection(Records):
 
         With ``unique=True``, no two records can have the same values. A write
         that would change that raises ``DuplicateKeyError``, and so does this
-        call if there are such records already. A record without the field
-        counts as one with ``None``.
+        call if there are such records already. Only values that are there are
+        compared: any number of records can be without one (the field is missing,
+        ``None`` or an empty list), also without one of several.
 
         Reads and writes go on while the index is built, and queries use it once
         it is complete. Creating an identical index again does nothing. Not

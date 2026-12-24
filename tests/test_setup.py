@@ -497,6 +497,7 @@ def test_an_index_becomes_unique_and_back(program: Program) -> None:
     assert program.indexes()["code_1"]["unique"]
     with pytest.raises(DuplicateKeyError):
         program.db.products.add(name="Poster", code=1)
+    program.db.products.add([{"name": "Chalk"}, {"name": "Sponge"}])  # they have none
     program.says("[collections.products]\nindex = ['code']\n")
     assert not program.indexes()["code_1"]["unique"]
     program.db.products.add(name="Poster", code=1)

@@ -253,9 +253,9 @@ A collection has a primary tree: key `key`, value the record. Each index has a t
 | Index | Key | Value |
 |---|---|---|
 | not unique | `fields + key` | `key` |
-| unique | `fields` | `key` |
+| unique | `fields`; and `fields + key` if one of the values is `None` or an empty array | `key` |
 
-`fields` is the concatenation of `encode(value)` for each indexed field, inverted for a descending one. A missing field is indexed as `None`. An array is indexed once per element (a multikey index); an empty array is indexed as itself. A compound index holds at most one array field per record. Entries are written in the same commit as their record.
+`fields` is the concatenation of `encode(value)` for each indexed field, inverted for a descending one. A missing field is indexed as `None`. An array is indexed once per element (a multikey index); an empty array is indexed as itself. So in a unique index, records without a value never have the same key. A compound index holds at most one array field per record. Entries are written in the same commit as their record.
 
 ### 3.4 The catalog
 

@@ -1069,8 +1069,9 @@ field that holds an array is indexed by each of its elements.
 
 With `unique=True`, no two records can have the same values. A write
 that would change that raises `DuplicateKeyError`, and so does this
-call if there are such records already. A record without the field
-counts as one with `None`.
+call if there are such records already. Only values that are there are
+compared: any number of records can be without one (the field is missing,
+`None` or an empty list), also without one of several.
 
 Reads and writes go on while the index is built, and queries use it once
 it is complete. Creating an identical index again does nothing. Not
@@ -2266,7 +2267,7 @@ The environment variables `SENORITA_DATABASE__FOLDER`, `SENORITA_DATABASE__NAME`
 |---|---|
 | `key = "name"` | The field that identifies a record, so that `get("Desk lamp")` goes straight to it. It cannot change later. Without this line, a new collection gives each record an `id` |
 | `index = ["price", "tags"]` | Searching and sorting by these fields is fast. A list in the list, as in `[["city", "-age"]]`, is one index on several fields; `-` is for the highest first |
-| `unique = ["email"]` | No two records can have the same value there. Searching by it is fast as well |
+| `unique = ["email"]` | No two records can have the same value there. Any number of them can have none. Searching by it is fast as well |
 | `expire = { last_seen = "30m" }` | A record is deleted this long after the date and time in the field |
 
 What is missing is created when the database opens. An index that the file no longer names stays,

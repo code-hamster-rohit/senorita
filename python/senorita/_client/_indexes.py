@@ -9,8 +9,12 @@ An index is an ordered tree next to the collection's primary tree:
 field's value (bytes inverted for descending fields). Encodings are
 prefix-free, so the concatenation sorts like a tuple.
 
-* A missing field is indexed as ``null`` (as in MongoDB), so a unique index
-  allows one record without the field. Sparse and partial indexes come later.
+* A missing field is indexed as ``null``, so that an index has entries of every
+  record. Sparse and partial indexes come later.
+* What is not there cannot be there twice: where one of the values is ``null``
+  (or an empty array), a unique index has the key of one that is not unique, and
+  any number of records can be without the field. (That is SQL's rule. MongoDB
+  allows one.)
 * An array is indexed once per element ("multikey"); an empty array is
   indexed as itself. A compound index may hold at most one array field per
   record, otherwise the number of entries would explode.
@@ -43,6 +47,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ID_INDEX",
     "MAX_INDEXES",
+    "NOTHING",
     "IndexSpec",
     "IndexWriter",
     "default_name",
@@ -152,6 +157,11 @@ def validate_name(name: object) -> str:
     return name
 
 
+_NULL, _EMPTY = encode_key(None), encode_key([])
+#: The keys of what counts as no value at all, for either direction. (No other
+#: value has one of them: the first byte says the type and the direction.)
+NOTHING = frozenset({_NULL, _EMPTY, invert(_NULL), invert(_EMPTY)})
+
 #: Values without parts. Any other, but for arrays, counts as a text
 #: (``_texts.py``): a text, bytes, a dict, and to be safe whatever else there is.
 _WHOLE = frozenset(
@@ -199,9 +209,11 @@ def index_keys(
             f"{shown(spec.name)}: "
             "a compound index may hold at most one array field per record"
         )
-    keys = {b"".join(combo) for combo in itertools.product(*per_field)}
-    if not spec.unique:
-        keys = {k + pk for k in keys}
+    combos = itertools.product(*per_field)
+    if spec.unique:
+        keys = {b"".join(c if NOTHING.isdisjoint(c) else (*c, pk)) for c in combos}
+    else:
+        keys = {b"".join((*c, pk)) for c in combos}
     return keys, bool(multikey_fields), texts
 
 

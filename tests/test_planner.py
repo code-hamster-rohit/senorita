@@ -273,6 +273,36 @@ def test_the_first_text_after_a_beginning() -> None:
     assert _after("\U0010ffff") is None
 
 
+def test_a_unique_index_is_read_backwards_at_once(coll: senorita.Collection) -> None:
+    """Only records without a value can tie in a unique index, and those are read
+    forwards. So nothing has to be put in order, and no more is read than asked for."""
+    records = [{"_id": i, "n": i if i % 3 else None, "user": i % 2} for i in range(30)]
+    coll.insert_many(random.Random(1).sample(records, 30))
+    coll.create_index("n", unique=True)
+    coll.create_index([("user", ASC), ("n", DESC)], unique=True)
+    values = [i for i in range(29, -1, -1) if i % 3]
+    nothing = [i for i in range(30) if i % 3 == 0]
+    for limit in (1, 5, 20, 24, 30):
+        newest = coll.find({}, sort=[("n", DESC)], limit=limit)
+        assert [d["_id"] for d in newest] == (values + nothing)[:limit]
+        stats = coll.find({}, sort=[("n", DESC)], limit=limit).explain()
+        assert (stats.winning_index, stats.reverse, stats.records_examined) == ("n_1", True, limit)
+    of_one = coll.find({"user": 1}, sort=[("n", ASC)], limit=7)  # nothing comes first
+    assert [d["_id"] for d in of_one] == [3, 9, 15, 21, 27, 1, 5]
+    stats = coll.find({"user": 1}, sort=[("n", ASC)], limit=7).explain()
+    assert (stats.winning_index, stats.reverse, stats.records_examined) == ("user_1_n_-1", True, 7)
+
+
+def test_many_values_in_descending_order(coll: senorita.Collection) -> None:
+    """Records with the same value are together, and are read forwards."""
+    coll.insert_many([{"_id": i, "city": ["Goa", "Pune", "Delhi"][i % 3]} for i in range(30)])
+    coll.create_index("city")
+    found = coll.find(F.city.in_(["Pune", "Goa"]), sort=[("city", DESC)], limit=12)
+    assert [d["_id"] for d in found] == [*range(1, 30, 3), 0, 3]
+    stats = coll.find(F.city.in_(["Pune", "Goa"]), sort=[("city", DESC)], limit=12).explain()
+    assert (stats.reverse, stats.records_examined) == (True, 12)
+
+
 # --- differential: indexes must never change results ---------------------------------------
 
 VALUES: list[Any] = [
@@ -355,6 +385,77 @@ def _sort(rng: random.Random) -> list[tuple[str, int]] | None:
     if rng.random() < 0.3:
         return None
     return [(f, rng.choice([1, -1])) for f in rng.sample(["a", "b", "c", "_id"], rng.randint(1, 2))]
+
+
+def _pages(
+    coll: senorita.Collection, spec: Any, sort: Any, size: int, hint: str | None
+) -> list[Any]:
+    """The whole result, page by page."""
+    found: list[Any] = []
+    token = None
+    while True:
+        page = coll.find(spec, sort=sort, limit=size, after=token, hint=hint)
+        ids = [d["_id"] for d in page]
+        found += ids
+        token = page.last_token
+        if len(ids) < size:
+            return found
+
+
+# Through asyncio, it is the same planner, but takes twenty times as long.
+@pytest.mark.sync_only
+@pytest.mark.parametrize("seed", range(int(os.environ.get("SENORITA_TEST_SEEDS", "3"))))
+def test_every_plan_of_unique_indexes_returns_the_same_results(
+    cluster: senorita.Cluster, seed: int
+) -> None:
+    """Many records have no value for a unique field, so they tie."""
+    rng = random.Random(seed)
+    coll = cluster["db"]["diff"]
+    numbers, texts = iter(rng.sample(range(100), 50)), iter(rng.sample(range(100, 200), 50))
+    records: list[dict[str, Any]] = []
+    for i in rng.sample(range(50), 50):
+        record: dict[str, Any] = {"_id": i, "a": rng.choice([1, 2, "x", None])}
+        for name, value in (("u", next(numbers)), ("v", str(next(texts)))):
+            if rng.random() < 0.7:
+                record[name] = value if rng.random() < 0.6 else None
+        records.append(record)
+    coll.insert_many(records[:25])
+    names = [
+        coll.create_index("u", unique=True),
+        coll.create_index([("v", DESC)], unique=True),
+        coll.create_index([("a", ASC), ("u", DESC)], unique=True),
+        coll.create_index([("a", DESC), ("v", DESC), ("u", ASC)], unique=True),
+        coll.create_index([("u", ASC), ("v", ASC)], unique=True),
+    ]
+    coll.insert_many(records[25:])
+    for _ in range(60):
+        spec: dict[str, Any] = {}
+        for name, some in (
+            ("a", [1, 2, "x", None]),
+            ("u", [None, 20, 50, 80]),
+            ("v", [None, "150"]),
+        ):
+            if rng.random() < 0.4:
+                value = rng.choice(some)
+                spec[name] = rng.choice(
+                    [
+                        value,
+                        {"$in": rng.sample(some, 2)},
+                        {rng.choice(["$gt", "$gte", "$lt", "$lte"]): value},
+                    ]
+                )
+        spec = mark(spec)
+        sort = [(f, rng.choice([1, -1])) for f in rng.sample(["a", "u", "v"], rng.randint(1, 3))]
+        skip, limit = rng.choice([0, 0, 2]), rng.choice([0, 1, 3, 9])
+        size = rng.choice([1, 4, 10])
+        expected = [d["_id"] for d in coll.find(spec, sort=sort, hint="$natural")]
+        for hint in [None, *names]:
+            where = f"filter={spec} sort={sort} skip={skip} limit={limit} hint={hint}"
+            got = coll.find(spec, sort=sort, skip=skip, limit=limit, hint=hint)
+            assert [d["_id"] for d in got] == expected[skip:][: limit or None], where
+        hint = rng.choice([None, *names])
+        assert _pages(coll, spec, sort, size, hint) == expected, f"{spec} {sort} {size} {hint}"
+    assert cluster.check(deep=True)["ok"]
 
 
 # SENORITA_TEST_SEEDS=40 searches much longer.

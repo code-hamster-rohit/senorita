@@ -1756,6 +1756,21 @@ senorita.errors.DuplicateKeyError: duplicate 'email' in main.customers: there is
 
 You could check this yourself: first look whether the address is there, then add the customer. But think of chapter 8. What if two people do that at the same moment? The index can't be fooled.
 
+And what about customers who don't have an address? Are they not all "the same", too?
+
+```python
+ravi, meera = db.customers.add([{"name": "Ravi"}, {"name": "Meera"}])
+db.customers.where(email=None).count()
+```
+
+```text
+2
+```
+
+No problem at all. An address that isn't there can't be there twice! `unique` compares only what there is. (This is a famous trap in other databases. In MongoDB, a missing address counts as a value called "nothing", and only *one* customer can have it. Imagine finding that out on the day on which your second customer without an address wants to buy a lamp.)
+
+If you want that *everybody* has an address, that's another wish. You know from chapter 7 how to make sure of something: with a rule.
+
 ### Homework
 
 Which of these questions does `index = ["weight"]` make fast? Decide first, and then time them with a stopwatch like the one in `race.py`.

@@ -110,11 +110,17 @@ KEY_IDS: list[Any] = [
 #: Questions for each index, with `filter`, `sort` and `hint`.
 QUERIES: list[tuple[str, dict[str, Any], list[list[Any]] | None, str]] = [
     ("shop.items", {"sku": "SKU-00042"}, None, "by_sku"),
+    # Any number of records can be without a value in a unique index.
+    ("shop.items", {"sku": None}, [["_id", 1]], "by_sku"),
+    ("shop.items", {}, [["sku", -1]], "by_sku"),
     ("shop.items", {"category": "tech"}, [["category", 1], ["price", -1]], "by_category_price"),
     ("shop.items", {"tags": "b"}, [["_id", 1]], "by_tags"),
     ("shop.items", {"tags": "sale"}, [["_id", 1]], "by_tags"),
     ("shop.items", {"name": "Desk 7"}, None, "by_name"),
     ("shop.sessions", {"seen": dt.datetime(2100, 1, 1, 0, 12, tzinfo=UTC)}, None, "by_seen"),
+    ("shop.sessions", {"user": 5}, [["_id", 1]], "by_user_device"),
+    ("shop.sessions", {"user": 6, "device": None}, [["_id", -1]], "by_user_device"),
+    ("shop.sessions", {"user": 8, "device": "phone"}, None, "by_user_device"),
     # Two collections with a key of their own. The index on tags notes that a
     # field held a text: then it cannot answer "in" by itself.
     ("shop.products", {"name": "Lamp 3"}, None, "_id_"),
@@ -168,6 +174,19 @@ def item(i: int) -> dict[str, Any]:
     }
 
 
+def session(n: int) -> dict[str, Any]:
+    """Two for each user. Those of users 5 and 6 have no ``device``, in three ways."""
+    seen = dt.datetime(2000 if n < 10 else 2100, 1, 1, tzinfo=UTC) + dt.timedelta(minutes=n)
+    record = {"_id": f"s{n:02d}", "user": n // 2, "seen": seen}
+    if n // 2 == 5:
+        record["device"] = []
+    elif n == 12:
+        record["device"] = None
+    elif n != 13:
+        record["device"] = ["phone", "tablet"] if n % 2 else "desk"
+    return record
+
+
 def product(i: int) -> dict[str, Any]:
     """A record of the collection whose key is ``name``."""
     tags: Any = ["office", "light"][: i % 3]
@@ -217,24 +236,16 @@ def build(fixture: str, tmp: Path) -> None:
         shop, other = c["shop"], c["other"]
         items = shop["items"]
         items.insert_many([item(i) for i in range(120)])
+        items.insert_many([{"_id": 200, "name": "a gift"}, {"_id": 201, "sku": None}])
         items.create_index("sku", unique=True, name="by_sku")
+        items.insert_many([{"_id": 202, "name": "a sample"}, {"_id": 203, "sku": None}])
         items.create_index([("category", 1), ("price", -1)], name="by_category_price")
         items.create_index("tags", name="by_tags")
         shop["keys"].insert_many([{"_id": v, "n": n} for n, v in enumerate(KEY_IDS)])
         sessions = shop["sessions"]
         sessions.create_index("seen", expire_after=3600, name="by_seen")
-        start = {
-            "old": dt.datetime(2000, 1, 1, tzinfo=UTC),
-            "new": dt.datetime(2100, 1, 1, tzinfo=UTC),
-        }
-        sessions.insert_many(
-            {
-                "_id": f"s{n:02d}",
-                "user": n,
-                "seen": start["old" if n < 10 else "new"] + dt.timedelta(minutes=n),
-            }
-            for n in range(20)
-        )
+        sessions.create_index([("user", 1), ("device", -1)], unique=True, name="by_user_device")
+        sessions.insert_many(session(n) for n in range(20))
         shop["old"].insert_many({"_id": n, "v": n} for n in range(10))
         products = shop.create_collection("products", key="name")
         products.create_index("tags", name="by_tags")
@@ -279,6 +290,8 @@ def build(fixture: str, tmp: Path) -> None:
                 },
             )
         items.insert_many([item(i) for i in range(120, 130)])
+        items.update_one({"_id": 201}, {"$set": {"sku": "SKU-00201"}})
+        items.update_one({"_id": 9}, {"$unset": {"sku": ""}})
         products.where(t"price < {20}").delete()
         products.where(name="Lamp 5").update(t"price += 1; tags.append('office')")
         visits.add(page=3, n=100)

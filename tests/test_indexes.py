@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import random
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ import senorita
 from senorita import ASC, DESC, F
 from senorita._client import _catalog, _indexes, _texts
 from senorita._codec import decode_record, encode_record
-from senorita._keys import tuple_key
+from senorita._keys import encode_key, tuple_key
 
 from .conftest import DISK_CONFIG
 
@@ -362,21 +363,106 @@ def test_uniqueness_is_checked_in_record_order_within_a_batch(
     assert_consistent(coll)
 
 
-def test_unique_compound_and_missing_fields(coll: senorita.Collection) -> None:
-    coll.create_index([("a", 1), ("b", 1)], unique=True)
-    coll.insert_many([{"a": 1, "b": 1}, {"a": 1, "b": 2}, {"a": 2, "b": 1}])
+#: What a record without an e-mail address can look like.
+WITHOUT: list[dict[str, Any]] = [{}, {"email": None}, {"email": []}, {"email": ()}]
+
+
+@pytest.mark.parametrize("direction", [ASC, DESC])
+@pytest.mark.parametrize("before", [True, False], ids=["index first", "records first"])
+def test_only_values_that_are_there_have_to_differ(
+    coll: senorita.Collection, direction: int, before: bool
+) -> None:
+    def index() -> None:
+        name = coll.create_index([("email", direction)], unique=True)
+        assert name == f"email_{direction}"
+
+    if before:
+        index()
+    coll.insert_many([{"_id": n, **record} for n, record in enumerate(WITHOUT * 2)])
+    coll.insert_many([{"_id": 10, "email": "a@x"}, {"_id": 11, "email": ""}])
+    if not before:
+        index()
+    assert_consistent(coll)
+    for taken in ("a@x", ""):  # an empty text is a value
+        with pytest.raises(senorita.DuplicateKeyError):
+            coll.insert_one({"_id": 12, "email": taken})
+        with pytest.raises(senorita.DuplicateKeyError):
+            coll.update_one({"_id": 0}, {"$set": {"email": taken}})
+    nobody = coll.find({"email": None})
+    assert nobody.explain().winning_index == f"email_{direction}"
+    assert [d["_id"] for d in nobody] == [0, 1, 4, 5]
+
+    # A record gets a value, loses it, and another one takes it.
+    coll.update_one({"_id": 0}, {"$set": {"email": "b@x"}})
     with pytest.raises(senorita.DuplicateKeyError):
-        coll.insert_one({"a": 1, "b": 1})
-    coll.insert_one({"a": 3})
+        coll.update_one({"_id": 1}, {"$set": {"email": "b@x"}})
+    coll.update_one({"_id": 0}, {"$unset": {"email": ""}})
+    coll.update_one({"_id": 1}, {"$set": {"email": "b@x"}})
+    coll.replace_one({"_id": 2}, {"name": "Ravi"})
+    coll.update_one({"_id": 20}, {"$set": {"name": "Meera"}}, upsert=True)
+    coll.delete_one({"_id": 4})
+    assert_consistent(coll)
+    coll.update_many({}, {"$set": {"email": None}})  # all of them, and nobody is in the way
+    assert coll.count({"email": None}) == coll.count() == 10
+    assert_consistent(coll)
+    assert coll.database.cluster.check(deep=True)["ok"]
+
+
+def test_a_unique_index_on_several_fields(coll: senorita.Collection) -> None:
+    """Records collide only if every field has a value, and all are the same."""
+    coll.create_index([("user", ASC), ("day", DESC)], unique=True)
+    full = {"user": 1, "day": 1}
+    coll.insert_many([full, {"user": 1, "day": 2}, {"user": 2, "day": 1}])
+    with pytest.raises(senorita.DuplicateKeyError) as caught:
+        coll.insert_one(dict(full))
+    assert caught.value.key == full
+    for some in ({"user": 1}, {"user": 1, "day": None}, {"day": 1}, {"user": [], "day": 1}, {}):
+        coll.insert_many([dict(some), dict(some)])
+    assert coll.count({"user": 1, "day": None}) == 4
     with pytest.raises(senorita.DuplicateKeyError):
-        coll.insert_one({"a": 3, "b": None})  # missing and null are the same key
+        coll.update_many({"user": 1, "day": None}, {"$set": {"day": 3}})
+    assert_consistent(coll)
 
 
 def test_unique_multikey(coll: senorita.Collection) -> None:
     coll.create_index("codes", unique=True)
-    coll.insert_one({"_id": 1, "codes": ["a", "b", "a"]})
+    coll.insert_one({"_id": 1, "codes": ["a", "b", "a", None]})
     with pytest.raises(senorita.DuplicateKeyError):
         coll.insert_one({"_id": 2, "codes": ["c", "b"]})
+    coll.insert_one({"_id": 2, "codes": ["c", None, []]})  # what is no value cannot collide
+    coll.insert_one({"_id": 3, "codes": [None, []]})
+    with pytest.raises(senorita.DuplicateKeyError):
+        coll.update_one({"_id": 3}, {"$push": {"codes": "a"}})
+    assert_consistent(coll)
+
+
+_one = st.sampled_from([None, False, 0, 1, 1.0, math.nan, "", "a", b"", {}, {"a": None}])
+_array = st.lists(_one | st.just([]), max_size=3)
+_pair = st.tuples(_one, _one) | st.tuples(_array, _one) | st.tuples(_one, _array)
+_direction = st.sampled_from([1, -1])
+
+
+@given(_pair, _pair, _direction, _direction)
+def test_the_keys_of_a_unique_index(
+    one: tuple[Any, Any], two: tuple[Any, Any], first: int, second: int
+) -> None:
+    """Two records collide exactly if, in every field, they share a value that is there."""
+
+    def values(field: Any) -> list[Any]:
+        return field if isinstance(field, list) and field else [field]
+
+    def there(field: Any) -> set[bytes]:
+        return {encode_key(v) for v in values(field) if v is not None and v != []}
+
+    spec = _indexes.IndexSpec(name="x", fields=(("a", first), ("b", second)), unique=True, tree=5)
+    keys = [
+        _indexes.index_keys(spec, {"a": record[0], "b": record[1]}, encode_key(pk))[0]
+        for pk, record in enumerate((one, two))
+    ]
+    collide = all(there(a) & there(b) for a, b in zip(one, two, strict=True))
+    assert bool(keys[0] & keys[1]) == collide
+    combinations = math.prod(len({encode_key(v) for v in values(field)}) for field in one)
+    assert len(keys[0]) == combinations, "each one can be found"
 
 
 # --- building over existing data ----------------------------------------------------
