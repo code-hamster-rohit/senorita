@@ -161,7 +161,7 @@ What goes beyond a limit raises an error that names it. The [queries guide](docs
 | [First steps](docs/first-steps.md) | A class for beginners: from the first record to a small shop, with a look at what happens inside |
 | [Queries](docs/queries.md) | What filters, updates, sorts and pipelines can hold, and what an index can serve |
 | [API reference](docs/api.md) | Every class, method, setting and error, and what is called differently in pymongo |
-| [FastAPI](docs/fastapi.md) | A web application, from the first endpoint to the Windows service, with an [example](examples/fastapi/readme.md) |
+| [FastAPI](docs/fastapi.md) | How to connect Senorita to a FastAPI application and use it there, step by step, up to the Windows service, with an [example](examples/fastapi/readme.md) |
 | [Security](docs/security.md) | Input from users, encryption, keys, and what Senorita does not protect from |
 | [Operations](docs/operations.md) | Backups, restoring, monitoring, and what to do when something is wrong |
 | [Releases](docs/releases.md) and [upgrading](docs/upgrading.md) | Getting a release, checking it, and going from one to the next |

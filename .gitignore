@@ -12,3 +12,5 @@ dist/
 htmlcov/
 target/
 *.pyd
+# where the example keeps its data
+examples/fastapi/data/

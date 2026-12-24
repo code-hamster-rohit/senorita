@@ -68,7 +68,7 @@ slow_query_threshold = "100ms"
 
 ### In a web application
 
-The [FastAPI guide](fastapi.md) explains a complete one: how it opens and closes the cluster, puts the id of each request into the log, answers questions about its health, makes its own backups, and runs as a Windows service.
+The [FastAPI guide](fastapi.md) shows a complete one: how it opens and closes the database, answers questions about its health, puts the id of each request into the log, and runs as a Windows service.
 
 ## 3. Backups
 

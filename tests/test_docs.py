@@ -171,23 +171,10 @@ def test_the_query_guide_names_every_operator_and_no_others() -> None:
 # -- docs/fastapi.md
 
 
-def test_the_excerpts_of_the_fastapi_guide_are_in_the_example() -> None:
-    """Each is in the file that the text named last."""
-    path = ROOT / "docs" / "fastapi.md"
-    lines = text_of(path).splitlines()
-    count = 0
-    for language in ("python", "xml"):
-        for line, code in blocks(path, language):
-            before = " ".join(lines[: line - 1])
-            named = re.findall(r"\(\.\./(examples/[\w/.]+\.(?:py|xml))\)", before)[-1]
-            source, size = text_of(ROOT / named).splitlines(), len(code.splitlines())
-            parts = (source[at : at + size] for at in range(len(source) - size + 1))
-            wanted = code.strip()
-            assert any(textwrap.dedent("\n".join(part)).strip() == wanted for part in parts), (
-                f"line {line} is not in {named}"
-            )
-            count += 1
-    assert count > 10
+def test_the_service_in_the_fastapi_guide_is_that_of_the_example() -> None:
+    """Its Python and its requests are in test_fastapi_guide.py."""
+    [(_, code)] = blocks(ROOT / "docs" / "fastapi.md", "xml")
+    assert code in text_of(ROOT / "examples" / "fastapi" / "service.xml")
 
 
 # -- docs/operations.md

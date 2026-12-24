@@ -22,7 +22,7 @@ A dict from outside is never read as query operators, so `{"$ne": ""}` in place 
 - **Field names, sort keys, whole filters and whole updates:** never take them from a client.
 - **Types:** check them, for example with Pydantic. `None` matches records that do not have the field.
 
-The [queries guide](queries.md#operators-in-a-dict) has examples, and the [FastAPI guide](fastapi.md#input-from-requests) shows it in an application.
+The [queries guide](queries.md#operators-in-a-dict) has examples, and the [FastAPI guide](fastapi.md#step-4-lists-and-searches) shows it in an application.
 
 **Limits** stop one request from taking the server for itself: 30 seconds per operation, 100 MiB per sort, and more in the [`[limits]`](api.md#limits-limits) of the configuration. Lower `query_timeout` for an application with many users, and pass `timeout=` to the few queries that need longer.
 
