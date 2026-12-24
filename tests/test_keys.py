@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import decimal
 import uuid
 from decimal import Decimal
 from typing import Any
@@ -10,6 +11,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from senorita import _core
+from senorita._client.records import Draft, Record
 from senorita._keys import encode_key, invert, python_encode_key, tuple_key
 from senorita.errors import SenoritaError, ValidationError
 
@@ -191,10 +193,14 @@ usual_keys = st.recursive(
         st.text().filter(lambda s: not any("\ud800" <= c <= "\udfff" for c in s)),
         st.binary(),
         st.datetimes(timezones=st.just(dt.UTC)),
+        st.datetimes(dt.datetime(2, 1, 1), dt.datetime(9998, 1, 1), timezones=offsets),
         st.dates(),
+        st.decimals(),
+        st.uuids(),
     ),
     lambda children: (
         st.lists(children, max_size=4)
+        | st.lists(children, max_size=4).map(tuple)
         | st.dictionaries(
             st.text(max_size=4).filter(lambda s: not any("\ud800" <= c <= "\udfff" for c in s)),
             children,
@@ -234,9 +240,34 @@ def test_the_limits_of_numbers() -> None:
         dt.datetime.max.replace(tzinfo=dt.UTC),
         dt.date.min,
         dt.date.max,
+        *map(
+            Decimal,
+            [
+                *["0", "-0", "0.000", "0E+9", "1", "-1.50", "1200", "0.00012", "1E+3", "1.23E-7"],
+                *["NaN", "-NaN", "sNaN", "NaN123", "Infinity", "-Infinity"],
+                *["9E+999999999999999999", "-1E-1999999999999999997"],
+                "1234567890" * 20,
+            ],
+        ),
     ]:
         got = _core.encode_key(value)
         assert got is not None and got == python_encode_key(value), value
+
+
+def test_the_context_of_decimals_does_not_matter() -> None:
+    with decimal.localcontext() as context:
+        context.capitals = 0
+        context.prec = 3
+        value = Decimal("1.23456E+20")
+        assert str(value) == "1.23456e+20"
+        assert _core.encode_key(value) == python_encode_key(value) == encode_key(123456 * 10**15)
+
+
+@given(usual_keys)
+def test_records_have_the_keys_of_their_dicts(value: Any) -> None:
+    key = python_encode_key({"v": value})
+    assert _core.encode_key(Record({"v": value})) == key
+    assert _core.encode_key(Draft({"v": value})) == key
 
 
 @settings(max_examples=300)

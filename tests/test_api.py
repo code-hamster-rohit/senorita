@@ -30,6 +30,7 @@ from senorita._client.aggregation import AggregationCursor
 from senorita._client.aio import AsyncAggregationCursor, AsyncClusterEncryption, AsyncGroups
 from senorita._client.encryption import ClusterEncryption
 from senorita._client.selection import Groups
+from senorita._core import FieldsAsAttributes
 from senorita._query.builder import Field
 
 PINNED = Path(__file__).with_name("api.txt")
@@ -100,16 +101,35 @@ def _ours(cls: type) -> bool:
     return cls.__module__.startswith("senorita")
 
 
+def _bases(cls: type) -> list[type]:
+    """The bases of the class, as users know them. The one that is written in Rust
+    is a dict that finds its fields as attributes, too."""
+    return [
+        known
+        for base in cls.__bases__
+        for known in (base.__bases__ if base is FieldsAsAttributes else [base])
+        if known is not object
+    ]
+
+
+class _Finding:
+    """What ``FieldsAsAttributes`` adds to a dict."""
+
+    def __getattr__(self, name: str) -> Any: ...
+
+
 def _members(cls: type) -> dict[str, Any]:
     """Public members, with those inherited from Senorita's own bases."""
     found: dict[str, Any] = {}
+    if issubclass(cls, FieldsAsAttributes):
+        found["__getattr__"] = _Finding.__getattr__
     for base in reversed([c for c in cls.__mro__ if c is not object and _ours(c)]):
         found.update(vars(base))
     return found
 
 
 def _class(name: str, cls: type) -> list[str]:
-    bases = ", ".join(base.__qualname__ for base in cls.__bases__ if base is not object)
+    bases = ", ".join(base.__qualname__ for base in _bases(cls))
     lines = [f"class {name}({bases})"]
     if issubclass(cls, senorita.SenoritaError):
         lines.append(f"    code = {cls.code!r}")

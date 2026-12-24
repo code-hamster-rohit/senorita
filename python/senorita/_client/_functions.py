@@ -40,7 +40,7 @@ from .._query.text import Template
 from .._query.update import key_stays
 from ..errors import InvalidOperation, NotFound, SenoritaError, ValidationError, shown
 from ..storage import CHUNK_BYTES, Snapshot, WriteBatch
-from .records import Draft, Record, plain
+from .records import Draft, Record, plain, read_draft, read_record
 from .selection import Records, Selection
 
 if TYPE_CHECKING:
@@ -383,11 +383,12 @@ class Found:
         return {"filter": self.selection._spec(), "sort": sort}
 
     def matches(self, coll: Collection, view: Snapshot, budget: Budget) -> Iterator[Match]:
+        """The records, each as a :class:`Draft`."""
         found = self.selection
         if found is not None:
             if found._limit == 0:
                 return iter(())
-            query = coll._query(found._spec(), found._order, found._limit, found._skip)
+            query = coll._query(found._spec(), found._order, found._limit, found._skip, read_draft)
             return query(view, budget)
         layout = coll._layout(view)
         if layout is None:
@@ -399,7 +400,7 @@ class Found:
                     f"this record has no field {shown(name)}, which is the key of {coll.name}"
                 )
             key = key[name]
-        return coll._with_key(key, name)(view, budget)
+        return coll._with_key(key, name, read_draft)(view, budget)
 
 
 def _missing(coll: Collection, key: object) -> NotFound:
@@ -477,6 +478,7 @@ def going_through(coll: Collection, found: Found, context: Joined, budget: Budge
     txn = context.own
     one = found.selection is None
     count = 0
+    draft: Any
     result: Any = None
     with txn._read() as view:  # later changes are not in it, and nothing is found twice
         layout = coll._layout(view)
@@ -484,18 +486,18 @@ def going_through(coll: Collection, found: Found, context: Joined, budget: Budge
         matches = found.matches(coll, view, budget)
         while batch := _some(matches):
             assert layout is not None
-            for pk, raw, doc in batch:
+            for pk, raw, draft in batch:
                 # As it is by now: the function may have changed it for one before.
                 now = txn._newest(layout.tree, pk, raw)
                 if now is None:
                     continue
                 if now is not raw:
-                    raw, doc = now, decode_record(now)
-                draft = Draft(doc)
+                    raw, draft = now, read_draft(now)
+                key = draft[layout.key]
                 result = yield draft
                 if one or changes.slow(raw):
                     yield None
-                stored = changes.take(pk, raw, doc, draft)
+                stored = changes.take(pk, raw, key, draft)
                 count += 1
                 if changes.full:
                     yield None
@@ -505,7 +507,7 @@ def going_through(coll: Collection, found: Found, context: Joined, budget: Budge
                         # The function has decided something by this record.
                         txn._depend_on(layout.tree, pk)
                     if result is draft:  # a change to it would come too late
-                        result = Record(plain(draft) if stored is None else decode_record(stored))
+                        result = Record(plain(draft)) if stored is None else read_record(stored)
             yield None
         changes.store()
     context.changes = None
@@ -568,7 +570,7 @@ class Changes:
             self._tree = layout.tree
             self._key = layout.key
         self._rules = rules_of(coll)
-        self._records: list[tuple[bytes, bytes, bytes, dict[str, Any]]] = []
+        self._records: list[tuple[bytes, bytes, bytes]] = []
         self._size = 0
 
     def slow(self, raw: bytes) -> bool:
@@ -580,20 +582,20 @@ class Changes:
         """Whether it is time to store what was taken."""
         return len(self._records) >= _GROUP or self._size >= CHUNK_BYTES
 
-    def take(self, pk: bytes, raw: bytes, doc: dict[str, Any], draft: Draft) -> bytes | None:
-        """What to store after a call of the function, which got ``draft`` of ``doc``:
-        ``raw`` itself if it changed nothing, and ``None`` if it has deleted the
-        record."""
+    def take(self, pk: bytes, raw: bytes, value: Any, draft: dict[str, Any]) -> bytes | None:
+        """What to store after a call of the function, which got ``draft``, with the
+        key ``value``: ``raw`` itself if it changed nothing, and ``None`` if it has
+        deleted the record."""
         now = self._context.own._newest(self._tree, pk, raw)
         if now is None:
             return None  # it stays deleted
         coll, key = self._coll, self._key
-        new = plain(draft)
-        if key not in new or new[key] is not doc[key]:
-            if key not in new or encode_key(new[key], coll._naive) != pk:
+        if next(iter(draft), None) != key or draft[key] is not value:
+            if key not in draft or encode_key(draft[key], coll._naive) != pk:
                 raise ValidationError(key_stays(key))
-            new[key] = doc[key]  # 1.0 is the key 1
-        new_raw = coll._encode(new)
+            # The key stays the first field, and as it was: 1.0 is the key 1.
+            draft = {key: value, **{name: draft[name] for name in draft if name != key}}
+        new_raw = coll._encode(draft)
         if new_raw == raw:
             return raw if now is raw else now
         if now != raw:
@@ -604,7 +606,7 @@ class Changes:
             )
         if self._rules:
             obey(coll, self._rules, (new_raw,))
-        self._records.append((pk, raw, new_raw, new))
+        self._records.append((pk, raw, new_raw))
         self._size += len(new_raw)
         return new_raw
 
@@ -619,10 +621,10 @@ class Changes:
             layout = coll._layout(view)
             assert layout is not None
             writer, finished_meta = coll._index_writer(view, batch, layout)
-            for pk, raw, new_raw, new in records:
+            for pk, raw, new_raw in records:
                 batch.put(layout.tree, pk, new_raw)
                 if writer.active:
-                    writer.change(pk, decode_record(raw), new)
+                    writer.change(pk, decode_record(raw), decode_record(new_raw))
             coll._store_meta(batch, finished_meta())
 
         self._context.own._write(op)
@@ -666,7 +668,7 @@ def obey(coll: Collection, rules: Rules, raws: Iterable[bytes]) -> None:
 
     def check() -> None:
         for raw in raws:
-            record = Record(decode_record(raw))
+            record = read_record(raw)
             for rule in tuple(rules):
                 _ask(rule, record, coll)
 

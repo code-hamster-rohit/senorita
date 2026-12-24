@@ -5,11 +5,12 @@ from __future__ import annotations
 import contextlib
 import copy
 import itertools
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from time import monotonic
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
+from .._codec import decode_record
 from .._query import (
     Predicate,
     compile_sort,
@@ -18,10 +19,11 @@ from .._query import (
     normalize_sort,
 )
 from .._query.limits import MOST_RECORDS, Budget
+from .._query.shape import Projection
 from ..errors import InvalidOperation, TransactionExpired, ValidationError, shown, types_of
 from . import _paging
 from ._indexes import IndexSpec
-from ._planner import Explain, Plan, SortFields, decoded_fields, execute, explain_of
+from ._planner import Explain, Match, Plan, Shape, SortFields, decoding, execute, explain_of
 
 if TYPE_CHECKING:
     from .collection import Collection, Filter
@@ -203,14 +205,13 @@ class Cursor(Results):
         after: str | None = None,
         budget: Budget,
         running: bool = False,
-        make: Callable[[dict[str, Any]], Any] | None = None,
+        shape: Shape = "dict",
         reads: frozenset[str] | None = None,
     ) -> None:
-        """``make``: what the reader gets for each record, made from its dict.
-        ``reads``: the only fields that the reader looks at, in place of a
-        ``projection``."""
+        """``shape``: what the reader gets for each record. ``reads``: the only
+        fields that the reader looks at, in place of a ``projection``."""
         super().__init__(collection, budget, running)
-        self._make = make
+        self._shape = shape
         self._reads = reads
         # Both come from the filter as it is now: a dict that the caller
         # changes before the query runs must not change half of the query.
@@ -218,30 +219,22 @@ class Cursor(Results):
         self._filter = spec
         self._query = collection._compiled(spec)
         # For the collection's key as far as it is known: ``_plan`` asks.
-        self._key, compiled = collection._projection(projection)
+        self._key, self._projected = collection._projection(projection)
         self._projection = None if projection is None else copy.copy(projection)
-        self._give(compiled)
         self._hint = hint
         self._after = after
-        self._last: _paging.Position | None = None
-        #: Size of the last record returned, as it is stored.
-        self._last_size = 0
+        #: The last record returned: its key in the tree, and as it is stored.
+        self._last: Match | None = None
         self._sort: SortFields | None = None
         self._skip = _count_arg("skip", skip)
         self._limit = _count_arg("limit", limit)
         if sort is not None:
             self._sort = normalize_sort(sort)
 
-    def _give(self, compiled: tuple[Any, Any]) -> None:
-        """What the reader gets, for a projection as ``compiled_projection`` gives it."""
-        project, self._projected = compiled
-        if self._reads is not None:
-            self._projected = self._reads, True
-        make = self._make
-        if make is None or project is None:
-            self._project = project or make
-        else:
-            self._project = lambda doc: make(project(doc))
+    @property
+    def _last_size(self) -> int:
+        """Size of the last record returned, as it is stored."""
+        return 0 if self._last is None else len(self._last[1])
 
     def _check_not_started(self) -> None:
         if self._iter is not None or self._closed:
@@ -293,16 +286,19 @@ class Cursor(Results):
         """
         return self._token_for(self._last)
 
-    def _token_for(self, position: _paging.Position | None) -> str | None:
-        """The pagination token for ``position`` (``None``: nothing returned yet)."""
+    def _token_for(self, last: Match | None) -> str | None:
+        """The pagination token for the page after ``last`` (``None``: nothing
+        returned yet)."""
         order = self._order()
         if order is None:
             raise InvalidOperation(
                 f"pagination needs a defined order: pass sort=..., e.g. {shown(self._key)}"
             )
-        if position is None:
+        if last is None:
             return None
-        return _paging.make_token(order, position)
+        # As it is stored: the reader may have changed the dict.
+        pk, raw, _ = last
+        return _paging.make_token(order, (compile_sort(order)(decode_record(raw)), pk))
 
     def _order(self) -> SortFields | None:
         """The effective sort: pages without an explicit sort go in the order of
@@ -359,7 +355,7 @@ class Cursor(Results):
             return None
         if layout.key != self._key:
             self._key = layout.key
-            self._give(compiled_projection(self._projection, layout.key))
+            self._projected = compiled_projection(self._projection, layout.key)
         plan = self._query.plan(snapshot, layout, self._order(), self._hint)
         alive = self._collection._alive(layout.expiring) if layout.expiring else None
         return plan, layout.tree, alive, layout.expiring
@@ -417,10 +413,13 @@ class Cursor(Results):
                 return
             plan, tree, alive, expiring = planned
             order = self._order()
-            position_key = compile_sort(order) if order is not None else None
-            project = self._project
-            fields = decoded_fields(self._projected, self._query.fields, order, expiring)
-            for pk, raw, doc in execute(
+            projected = self._projected
+            if self._reads is not None:
+                projected = Projection(dict, self._reads, True, True)
+            decode, finish = decoding(projected, self._query.fields, order, expiring, self._shape)
+            if self._reads is not None:
+                finish = None  # it does not mind what else there is
+            for match in execute(
                 snapshot,
                 tree,
                 plan,
@@ -433,13 +432,11 @@ class Cursor(Results):
                 position,
                 alive=alive,
                 matcher_of=self._query.matcher,
-                fields=fields,
+                decode=decode,
                 batch=self._batch,
             ):
-                if position_key is not None:
-                    self._last = (position_key(doc), pk)
-                self._last_size = len(raw)
-                yield project(doc) if project is not None else doc
+                self._last = match
+                yield match[2] if finish is None else finish(match[2])
                 if lease is not None:
                     # Read again. An expired cursor fails at once, even when
                     # it already holds the records that come next.

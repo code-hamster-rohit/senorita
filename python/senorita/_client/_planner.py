@@ -36,16 +36,16 @@ from functools import lru_cache
 from itertools import batched, islice
 from operator import itemgetter
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 
 from .._codec import NaivePolicy, decode_record
-from .._core import Fields, Matcher
+from .._core import Decoder, Matcher, as_record
 from .._keys import K_LIST, K_NAN, K_POS_INF, encode_key, invert
 from .._query import Predicate, compile_sort, filter_spec
 from .._query.limits import Budget
 from .._query.operators import operators_in, unwrap
 from .._query.paths import split_path
-from .._query.shape import SortKey
+from .._query.shape import Projection, SortKey
 from ..errors import ValidationError, shown
 from ..storage import Snapshot, TreeId
 from ._indexes import ID_INDEX, IndexSpec
@@ -615,7 +615,7 @@ def _source(
     matcher_of: Callable[[], Matcher | None] | None = None,
     rest: Accept | None = None,
     docs: bool = True,
-    decode: Callable[[bytes], dict[str, Any]] = decode_record,
+    decode: Decode = decode_record,
     batch: int | None = None,
 ) -> Iterator[Match]:
     """Accepted records, in the plan's read order, read lazily, each decoded
@@ -733,7 +733,7 @@ def _selected(
     stats: Explain,
     budget: Budget,
     docs: bool,
-    decode: Callable[[bytes], dict[str, Any]],
+    decode: Decode,
 ) -> Iterator[Match]:
     """The ``rows`` of one chunk that the filter accepts (see ``_source``).
     They count as examined up to the last one looked at, as one by one."""
@@ -757,50 +757,51 @@ def _selected(
     stats.records_examined += len(rows) - counted
 
 
-def decoded_fields(
-    projection: tuple[frozenset[str], bool] | None,
+Shape = Literal["dict", "record"]
+"""What the reader of a query gets: dicts, or a :class:`Record` for each."""
+Decode = Callable[[bytes], dict[str, Any]]
+
+
+def decoding(
+    projection: Projection | None,
     read: Iterable[str],
-    order: SortFields | None,
-    expiring: Sequence[IndexSpec],
-) -> Fields | None:
-    """What a query decodes of each record (M6 design, step 8): the top-level
-    fields that its projection (``query.projection_fields``) looks at, and
-    those that its filter (``Compiled.fields``), its sort and the expiry of
-    records read. ``None``: all of them."""
+    order: SortFields | None = None,
+    expiring: Sequence[IndexSpec] = (),
+    shape: Shape = "dict",
+) -> tuple[Decode, Callable[[dict[str, Any]], Any] | None]:
+    """How a query decodes each record, and what makes of that what its reader gets
+    (``None``: it has it already).
+
+    It decodes the top-level fields that its projection looks at, and those that
+    its filter (``Compiled.fields``), its sort and the expiry of records read (M6
+    design, step 8)."""
     if projection is None:
-        return None
-    names, keep = projection
-    if not read and not order and not expiring:  # the usual find_one
-        return _fields(names, keep) if keep or names else None
+        return _decoder(_NO_NAMES, False, shape).decode, None
+    names, keep = projection.names, projection.keep
     used = set(read)
     if order:
         used.update(parts[0] for parts, _ in order)
     for spec in expiring:
         used.add(split_path(spec.fields[0][0])[0])
-    if keep:
-        return _fields(names | used, True)
-    left_out = names - used
-    return _fields(left_out, False) if left_out else None
+    # What the query itself needs besides.
+    more = used - names if keep else used & names
+    fields = names
+    if more:
+        fields = names | more if keep else names - more
+    if projection.flat:
+        decode = _decoder(fields, keep, shape).decode
+        return decode, _decoder(names, keep, shape).pick if more else None
+    project = projection.project
+    decode = _decoder(fields, keep, "dict").decode
+    return decode, project if shape == "dict" else lambda doc: as_record(project(doc))
 
 
-@lru_cache(maxsize=256)
-def _fields(names: frozenset[str], keep: bool) -> Fields:
-    return Fields(names, keep)
+_NO_NAMES: frozenset[str] = frozenset()
 
 
-def decoder(fields: Fields | None) -> Callable[[bytes], dict[str, Any]]:
-    """How to decode records: only ``fields`` of each, or all of a record
-    where those cannot be decoded alone. That is where the record is unusual
-    or damaged, and ``decode_record`` decides, raising what it raises."""
-    if fields is None:
-        return decode_record
-    partial = fields.decode
-
-    def decode(raw: bytes) -> dict[str, Any]:
-        doc = partial(raw)
-        return decode_record(raw) if doc is None else doc
-
-    return decode
+@lru_cache(maxsize=512)
+def _decoder(names: frozenset[str], keep: bool, shape: Shape) -> Decoder:
+    return Decoder(names, keep, shape)
 
 
 def _seek(plan: Plan, sort_fields: SortFields | None, pk: bytes) -> Plan:
@@ -902,7 +903,7 @@ def execute(
     alive: Predicate | None = None,
     matcher_of: Callable[[], Matcher | None] | None = None,
     docs: bool = True,
-    fields: Fields | None = None,
+    decode: Decode = decode_record,
     batch: int | None = None,
 ) -> Generator[Match]:
     """Run ``plan``, within ``budget``; ``limit=None`` or ``0`` means no limit.
@@ -911,7 +912,7 @@ def execute(
     (records that expire). ``matcher_of`` gives the matcher of stored records
     for the same filter as ``pred`` (see ``_source``). ``docs=False``: the
     caller counts the matches, and needs no records (no sort either).
-    ``fields`` (from ``decoded_fields``): decode only those of each record.
+    ``decode`` (from ``decoding``): makes each record of its bytes.
 
     ``after`` (keyset pagination) keeps only records whose (sort key, primary
     key) comes after it; ``sort_fields`` must be set when it is given.
@@ -946,9 +947,7 @@ def execute(
         and not plan.ties_in_pk_order
     )
     assert docs or key is None, "a sort needs the records"
-    source = _source(
-        view, tree, plan, accept, stats, budget, matcher_of, rest, docs, decoder(fields), batch
-    )
+    source = _source(view, tree, plan, accept, stats, budget, matcher_of, rest, docs, decode, batch)
     if in_memory_sort:
         assert key is not None
         result: Iterator[Match] = iter(_sorted(source, key, stop, budget)[skip:])

@@ -9,13 +9,14 @@ lists inside it, and says how to change the stored one.
 from __future__ import annotations
 
 import keyword
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, NoReturn
 
+from .._core import Decoder, FieldsAsAttributes, use_classes
 from .._query.update import own_copy
 from ..errors import shown
 
-__all__ = ["Draft", "Record", "RecordList", "RecordPart", "plain"]
+__all__ = ["Draft", "Record", "RecordList", "RecordPart", "plain", "read_draft", "read_record"]
 
 _BY_FUNCTION = "a function with @db.<collection>.update above it"
 
@@ -27,8 +28,13 @@ def _would_be_lost(way: str) -> str:
     )
 
 
+def _has_no_field(record: Any, name: str) -> AttributeError:
+    # Python adds what may have been meant, from dir().
+    return AttributeError(f"this record has no field {shown(name)}", name=name, obj=record)
+
+
 def _fixed(value: Any) -> Any:
-    """``value``, of a record that was just decoded, as a part of a Record."""
+    """``value`` as a part of a Record."""
     kind = type(value)
     if kind is dict:
         return RecordPart(value)
@@ -37,7 +43,7 @@ def _fixed(value: Any) -> Any:
     return value
 
 
-class Record(dict[str, Any]):
+class Record(FieldsAsAttributes):
     """A record as :meth:`Collection.get`, :meth:`Collection.where` and the other
     short words give it: a dict whose fields are attributes, too. ``lamp.price``
     is ``lamp["price"]``, and ``user.address.city`` works as well. (A field that
@@ -59,14 +65,6 @@ class Record(dict[str, Any]):
             fixed = _fixed(value)
             if fixed is not value:
                 super().__setitem__(name, fixed)  # the name is there, so the size stays
-
-    def __getattr__(self, name: str) -> Any:
-        try:
-            return self[name]
-        except KeyError:
-            # Python adds what may have been meant, from dir().
-            message = f"this record has no field {shown(name)}"
-            raise AttributeError(message, name=name, obj=self) from None
 
     def __dir__(self) -> list[str]:
         return [*super().__dir__(), *self]
@@ -199,7 +197,7 @@ def plain(value: Any) -> Any:
     return value
 
 
-class Draft(dict[str, Any]):
+class Draft(FieldsAsAttributes):
     """The record that a function below ``@db.<collection>.update`` gets: a dict
     whose fields are attributes, too, and which it can change as it likes. What it
     has changed is stored when it returns."""
@@ -211,16 +209,6 @@ class Draft(dict[str, Any]):
         for name, value in self.items():
             if type(value) in (dict, list):
                 super().__setitem__(name, _open(value))  # the name is there already
-
-    def __getattr__(self, name: str) -> Any:
-        try:
-            return self[name]
-        except KeyError:
-            raise self._has_no(name) from None
-
-    def _has_no(self, name: str) -> AttributeError:
-        # Python adds what may have been meant, from dir().
-        return AttributeError(f"this record has no field {shown(name)}", name=name, obj=self)
 
     def __dir__(self) -> list[str]:
         return [*super().__dir__(), *self]
@@ -237,7 +225,7 @@ class Draft(dict[str, Any]):
         try:
             del self[name]
         except KeyError:
-            raise self._has_no(name) from None
+            raise _has_no_field(self, name) from None
 
     def __setitem__(self, name: str, value: Any) -> None:
         super().__setitem__(name, _open(value))
@@ -278,3 +266,10 @@ for _name in (
     "sort",
 ):
     setattr(RecordList, _name, RecordList._refuse)
+
+# Rust makes them when it decodes a record, faster than their own __init__ does it.
+use_classes(Record, RecordPart, Draft, RecordList, _has_no_field)
+
+#: A stored record as a :class:`Record`, and as a :class:`Draft`.
+read_record: Callable[[bytes], Record] = Decoder(shape="record").decode
+read_draft: Callable[[bytes], Draft] = Decoder(shape="draft").decode

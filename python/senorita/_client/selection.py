@@ -405,10 +405,10 @@ class Records:
         found = self._selected()
         if found._limit == 0:
             return None
-        doc = found._collection._find_one(
-            found._spec(), found._only, found._order, found._skip, None, None
+        record: Record | None = found._collection._find_one(
+            found._spec(), found._only, found._order, found._skip, None, None, "record"
         )
-        return None if doc is None else Record(doc)
+        return record
 
     def show(self, count: int = 20) -> None:
         """Print the first ``count`` records as a table, and how many more there
@@ -599,7 +599,7 @@ class Selection(Records):
                 skip=self._skip,
                 limit=self._limit or 0,
                 budget=coll._budget(None),
-                make=Record,
+                shape="record",
             )
         )
 

@@ -34,6 +34,7 @@ from collections.abc import Callable, Iterator, Mapping
 from decimal import Decimal
 from typing import Any
 
+from .. import _codec
 from .._config import Config
 from .._keys import encode_key, type_class
 from ..errors import ResourceLimitExceeded, ValidationError, shown, types_of
@@ -80,15 +81,33 @@ _TYPE_CHECKS: dict[str, Callable[[Any], bool]] = {
     "date": lambda v: isinstance(v, _dt.date) and not isinstance(v, _dt.datetime),
     "uuid": lambda v: isinstance(v, uuid.UUID),
 }
+#: The same for stored values: the type tags of the codec.
+_TYPE_TAGS = {
+    "null": bytes([_codec.T_NONE]),
+    "bool": bytes([_codec.T_FALSE, _codec.T_TRUE]),
+    "number": bytes([_codec.T_INT, _codec.T_BIGINT, _codec.T_FLOAT, _codec.T_DECIMAL]),
+    "int": bytes([_codec.T_INT, _codec.T_BIGINT]),
+    "float": bytes([_codec.T_FLOAT]),
+    "decimal": bytes([_codec.T_DECIMAL]),
+    "string": bytes([_codec.T_STR]),
+    "bytes": bytes([_codec.T_BYTES]),
+    "list": bytes([_codec.T_LIST]),
+    "dict": bytes([_codec.T_DICT]),
+    "datetime": bytes([_codec.T_DATETIME]),
+    "date": bytes([_codec.T_DATE]),
+    "uuid": bytes([_codec.T_UUID]),
+}
 # MongoDB's names for the same types. (MongoDB's "date" is a datetime, so it
 # has no alias here: Senorita's "date" is a calendar date.)
-_TYPE_CHECKS |= {
-    "array": _TYPE_CHECKS["list"],
-    "object": _TYPE_CHECKS["dict"],
-    "double": _TYPE_CHECKS["float"],
-    "long": _TYPE_CHECKS["int"],
-    "binData": _TYPE_CHECKS["bytes"],
-}
+for _theirs, _ours in {
+    "array": "list",
+    "object": "dict",
+    "double": "float",
+    "long": "int",
+    "binData": "bytes",
+}.items():
+    _TYPE_CHECKS[_theirs] = _TYPE_CHECKS[_ours]
+    _TYPE_TAGS[_theirs] = _TYPE_TAGS[_ours]
 
 
 def filter_spec(filter: Any) -> Mapping[str, Any]:
@@ -262,7 +281,7 @@ def compile_filter(
 Node = tuple[Any, ...]
 #: What the matcher does not know: for those records the predicate decides.
 _UNKNOWN: Node = ("unknown",)
-_KNOWN = frozenset({"eq", "in", "cmp", "exists"})
+_KNOWN = frozenset({"eq", "in", "cmp", "exists", "type", "contains", "truthy", "length", "regex"})
 
 
 def compile_query(
@@ -390,7 +409,7 @@ class _Compiler:
         if self.fields is not None:
             self.fields.add(parts[0])
         if isinstance(cond, re.Pattern):
-            return self.regex(parts, self.compile_regex(cond)), _UNKNOWN
+            return self.regex(parts, self.compile_regex(cond))
         if isinstance(cond, (Condition, Template)):
             what = "a t-string" if isinstance(cond, Template) else "a condition built with F"
             raise ValidationError(
@@ -408,7 +427,7 @@ class _Compiler:
         compiled: list[tuple[Predicate, Node]] = []
         if "$regex" in ops:
             pattern, options = unwrap(ops["$regex"]), unwrap(ops.get("$options"))
-            compiled.append((self.regex(parts, self.compile_regex(pattern, options)), _UNKNOWN))
+            compiled.append(self.regex(parts, self.compile_regex(pattern, options)))
         elif "$options" in ops:
             raise ValidationError("$options needs a $regex next to it")
         compiled += [
@@ -421,13 +440,13 @@ class _Compiler:
     def compile_regex(self, pattern: Any, options: Any = None) -> Any:
         return compile_regex(pattern, options, self.config.max_regex_length)
 
-    def regex(self, parts: tuple[str, ...], pattern: Any) -> Predicate:
+    def regex(self, parts: tuple[str, ...], pattern: Any) -> tuple[Predicate, Node]:
         """Strings (and string elements of arrays) the pattern matches anywhere."""
         is_match = pattern.is_match
         expand = self.expand
-        return lambda doc: any(
-            isinstance(c, str) and is_match(c) for c in expand(resolve(doc, parts))
-        )
+        return (
+            lambda doc: any(isinstance(c, str) and is_match(c) for c in expand(resolve(doc, parts)))
+        ), ("regex", parts, pattern)
 
     def operator(
         self, parts: tuple[str, ...], op: str, arg: Any, depth: int
@@ -439,7 +458,7 @@ class _Compiler:
         if op == "$elemMatch":
             return self.elem_match(parts, arg, depth), _UNKNOWN
         if op == "$length":
-            return self.length(parts, arg, depth), _UNKNOWN
+            return self.length(parts, arg, depth)
         arg = unwrap(arg)
         if op == "$eq":
             return self.eq(parts, arg)
@@ -459,27 +478,30 @@ class _Compiler:
             want = bool(arg)
             return (lambda doc: bool(resolve(doc, parts)) == want), ("exists", parts, want)
         if op == "$contains":
-            return self.contains(parts, arg), _UNKNOWN
+            return self.contains(parts, arg)
         if op == "$truthy":
             if not isinstance(arg, bool):
                 raise ValidationError("$truthy needs true or false")
-            return (lambda doc: any(map(bool, resolve(doc, parts))) is arg), _UNKNOWN
+            return (lambda doc: any(map(bool, resolve(doc, parts))) is arg), ("truthy", parts, arg)
         if op == "$type":
-            return self.type_(parts, arg), _UNKNOWN
+            return self.type_(parts, arg)
         if op == "$all":
-            return self.all_(parts, arg), _UNKNOWN
+            return self.all_(parts, arg)
         if op == "$size":
             if isinstance(arg, bool) or not isinstance(arg, int) or arg < 0:
                 raise ValidationError("$size needs a non-negative int")
+            is_list = ("type", parts, _TYPE_TAGS["list"])
+            as_long = ("length", parts, ("eq", ("n",), encode_key(arg), False, _plain(arg)))
             return (
                 lambda doc: any(isinstance(v, list) and len(v) == arg for v in resolve(doc, parts))
-            ), _UNKNOWN
+            ), ("and", [is_list, as_long])
         raise self.unknown(op)
 
-    def contains(self, parts: tuple[str, ...], target: Any) -> Predicate:
+    def contains(self, parts: tuple[str, ...], target: Any) -> tuple[Predicate, Node]:
         """``target in field``, as in Python, and false where Python raises."""
         tkey = self.key(target)
         is_text, is_bytes = isinstance(target, str), isinstance(target, (bytes, bytearray))
+        part = target if is_text else bytes(target) if is_bytes else None
 
         def holds(value: Any) -> bool:
             if isinstance(value, list):
@@ -488,9 +510,10 @@ class _Compiler:
                 return is_text and target in value
             return is_bytes and isinstance(value, bytes) and target in value
 
-        return lambda doc: any(map(holds, resolve(doc, parts)))
+        node = ("contains", parts, tkey, _plain(target), part)
+        return (lambda doc: any(map(holds, resolve(doc, parts)))), node
 
-    def length(self, parts: tuple[str, ...], arg: Any, depth: int) -> Predicate:
+    def length(self, parts: tuple[str, ...], arg: Any, depth: int) -> tuple[Predicate, Node]:
         """``len(field)`` compared as a field that holds it would be, one that is
         missing where the field has no length."""
         ops = operators_in(arg, self.strict, "$length on", self.shown(parts))
@@ -505,8 +528,12 @@ class _Compiler:
                 raise ValidationError(
                     "$length takes a number, or comparisons with numbers such as {'$gt': 2}"
                 )
-        test = _Compiler(self.config).operators(("n",), ops or {"$eq": arg}, depth + 1)[0]
-        return lambda doc: test({"n": [len(v) for v in resolve(doc, parts) if _has_length(v)]})
+        test, node = _Compiler(self.config).operators(("n",), ops or {"$eq": arg}, depth + 1)
+        return (lambda doc: test({"n": [len(v) for v in resolve(doc, parts) if _has_length(v)]})), (
+            "length",
+            parts,
+            node,
+        )
 
     def not_(self, parts: tuple[str, ...], arg: Any, depth: int) -> tuple[Predicate, Node]:
         ops = operators_in(arg, self.strict, "$not on", self.shown(parts))
@@ -534,13 +561,13 @@ class _Compiler:
         if len(values) > limit:
             raise ResourceLimitExceeded(f"{op} lists more than max_in_values ({limit}) values")
 
-    def all_(self, parts: tuple[str, ...], arg: Any) -> Predicate:
+    def all_(self, parts: tuple[str, ...], arg: Any) -> tuple[Predicate, Node]:
         """Equal to every one of the values: each is the field, or one of its elements."""
         if not isinstance(arg, (list, tuple)):
             raise ValidationError("$all needs a list")
         self.check_count("$all", arg)
         if not arg:
-            return lambda doc: False
+            return (lambda doc: False), ("or", [])
         wanted = {self.key(v) for v in arg}
         match_missing = all(unwrap(v) is None for v in arg)
         expand = self.expand
@@ -551,7 +578,7 @@ class _Compiler:
                 return match_missing
             return wanted.issubset(encode_key(c, "utc") for c in expand(values))
 
-        return pred
+        return pred, ("and", [self.eq(parts, v)[1] for v in arg])
 
     def in_(self, parts: tuple[str, ...], op: str, arg: Any) -> tuple[Predicate, Node]:
         if not isinstance(arg, (list, tuple, set, frozenset)):
@@ -589,9 +616,9 @@ class _Compiler:
 
         return pred, ("cmp", op, parts, tkey, _plain(unwrap(arg)))
 
-    def type_(self, parts: tuple[str, ...], arg: Any) -> Predicate:
+    def type_(self, parts: tuple[str, ...], arg: Any) -> tuple[Predicate, Node]:
         names = list(arg) if isinstance(arg, (list, tuple)) else [arg]
-        checks = []
+        checks, tags = [], b""
         for name in names:
             check = _TYPE_CHECKS.get(name) if isinstance(name, str) else None
             if check is None:
@@ -599,8 +626,11 @@ class _Compiler:
                     f"unknown $type; use one of {', '.join(sorted(_TYPE_CHECKS))}"
                 )
             checks.append(check)
+            tags += _TYPE_TAGS[name]
         expand = self.expand
-        return lambda doc: any(check(v) for v in expand(resolve(doc, parts)) for check in checks)
+        return (
+            lambda doc: any(check(v) for v in expand(resolve(doc, parts)) for check in checks)
+        ), ("type", parts, tags)
 
     def elem_match(self, parts: tuple[str, ...], arg: Any, depth: int) -> Predicate:
         spec = element_filter(arg)

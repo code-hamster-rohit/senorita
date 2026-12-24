@@ -5,6 +5,7 @@ for a record that the decoder refuses; and queries return what they returned."""
 from __future__ import annotations
 
 import datetime as dt
+import re
 import struct
 from decimal import Decimal
 from typing import Any
@@ -43,8 +44,15 @@ values = st.recursive(
 )
 records = st.dictionaries(st.sampled_from([*NAMES, "d"]), values, max_size=4)
 paths = st.sampled_from(["a", "b", "c", "d.a", "d.b", "a.a", "missing"])
-OPERATORS = ["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$not"]
-UNKNOWN = ["$size", "$regex", "$type", "$all", "$contains", "$length", "$truthy"]
+#: All but $elemMatch: that one is left to the predicate.
+OPERATORS = [
+    *["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$not"],
+    *["$size", "$regex", "$type", "$all", "$contains", "$length", "$truthy"],
+]
+TYPES = [
+    *["null", "bool", "number", "int", "float", "decimal", "string", "bytes", "list", "dict"],
+    *["datetime", "date", "uuid", "array", "object"],
+]
 
 
 @st.composite
@@ -56,7 +64,7 @@ def filters(draw: st.DrawFn, depth: int = 0) -> dict[str, Any]:
     path = draw(paths)
     if kind == "value":
         return {path: draw(scalars | st.lists(scalars, max_size=2))}
-    op = draw(st.sampled_from(OPERATORS + UNKNOWN))
+    op = draw(st.sampled_from(OPERATORS))
     arg: Any
     if op in ("$in", "$nin", "$all"):
         arg = draw(st.lists(scalars, max_size=3))
@@ -65,11 +73,15 @@ def filters(draw: st.DrawFn, depth: int = 0) -> dict[str, Any]:
     elif op == "$size":
         arg = draw(st.integers(0, 3))
     elif op == "$length":
-        arg = draw(st.integers(0, 3) | st.just(trusted({"$gt": 1})))
+        lengths = st.integers(0, 3) | st.sampled_from([1.0, Decimal("2.0"), 0.5, float("nan")])
+        arg = draw(lengths)
+        compare = draw(st.sampled_from([None, "$ne", "$gt", "$lte", "$in", "$nin"]))
+        if compare is not None:
+            arg = trusted({compare: [arg, 2] if compare in ("$in", "$nin") else arg})
     elif op == "$regex":
-        arg = "a"
+        arg = draw(st.sampled_from(["a", "^a", "b$", "^$", "é", "[^a]"]))
     elif op == "$type":
-        arg = "string"
+        arg = draw(st.sampled_from(TYPES) | st.lists(st.sampled_from(TYPES), max_size=3))
     elif op == "$not":
         arg = trusted({draw(st.sampled_from(["$gt", "$eq", "$in"])): draw(scalars)})
         if "$in" in arg.operators:
@@ -90,6 +102,23 @@ def test_the_matcher_answers_as_the_predicate(record: dict[str, Any], spec: Any)
     answer = _core.Matcher(program).matches(raw)
     if answer is not None:
         assert answer == pred(decode_record(raw)), (spec, record)
+
+
+@given(records, filters())
+def test_the_matcher_knows_every_answer(record: dict[str, Any], spec: Any) -> None:
+    """The predicate is asked only where a path leads through an array, or for integers
+    of more than 128 bits."""
+
+    def unusual(value: Any) -> bool:
+        if isinstance(value, dict):
+            return any(map(unusual, value.values()))
+        if isinstance(value, (list, tuple)):
+            return any(map(unusual, value))
+        return isinstance(value, int) and not -(2**127) < value < 2**127
+
+    if unusual(record) or any(isinstance(record.get(name), list) for name in ("a", "d")):
+        return
+    assert verdict(spec, encode_record(record)) is not None
 
 
 @given(records, filters(), st.data())
@@ -136,10 +165,44 @@ def test_no_answer_for_a_record_the_decoder_refuses(
         ((F.when < dt.datetime(2021, 1, 1, tzinfo=dt.UTC)).spec, True),
         ({"day": dt.date(2020, 2, 29)}, True),
         ({"score": trusted({"$gt": 12, "$lte": 12.5})}, True),
-        ({"name": trusted({"$regex": "^user"})}, None),  # the predicate decides
-        ({"city": "Goa", "name": trusted({"$regex": "^x"})}, None),
-        ({"city": "Pune", "name": trusted({"$regex": "^user"})}, False),  # no regex needed
-        ({"price": Decimal("2.50")}, None),  # Decimal keys come from Python
+        ({"name": trusted({"$regex": "^user"})}, True),
+        ({"name": trusted({"$regex": "^USER", "$options": "i"})}, True),
+        ({"tags": re.compile("^c$")}, True),
+        ({"city": "Goa", "name": trusted({"$regex": "^x"})}, False),
+        ({"age": trusted({"$regex": "4"})}, False),
+        ({"price": Decimal("2.50")}, True),
+        ({"price": trusted({"$lt": 2.4999})}, False),
+        ({"price": 2.5}, True),
+        ({"big": 2**100}, True),
+        ({"big": trusted({"$gt": 1e30})}, True),
+        ({"tags": trusted({"$contains": "a"})}, True),
+        ({"tags": trusted({"$contains": "b"})}, False),
+        ({"name": trusted({"$contains": "0007"})}, True),
+        ({"name": trusted({"$contains": ""})}, True),
+        ({"name": trusted({"$contains": b"0007"})}, False),
+        ({"raw": trusted({"$contains": b"\x00\x02"})}, True),
+        ({"sub": trusted({"$contains": "k"})}, True),
+        ({"sub": trusted({"$contains": 1})}, False),
+        ({"age": trusted({"$contains": 41})}, False),
+        ({"missing": trusted({"$contains": "a"})}, False),
+        ({"tags": trusted({"$length": 2})}, True),
+        ({"name": trusted({"$length": trusted({"$gt": 11, "$lt": 13})})}, True),
+        ({"city": trusted({"$length": trusted({"$in": [1, 2]})})}, False),
+        ({"word": trusted({"$length": 4})}, True),  # characters, not bytes
+        ({"raw": trusted({"$length": 3})}, True),
+        ({"age": trusted({"$length": trusted({"$ne": 1})})}, True),  # it has none
+        ({"missing": trusted({"$length": 0})}, False),
+        ({"tags": trusted({"$truthy": True})}, True),
+        ({"nothing": trusted({"$truthy": True})}, False),
+        ({"missing": trusted({"$truthy": False})}, True),
+        ({"price": trusted({"$type": "decimal"})}, True),
+        ({"tags": trusted({"$type": ["int", "string"]})}, True),
+        ({"tags": trusted({"$size": 2})}, True),
+        ({"name": trusted({"$size": 12})}, False),
+        ({"tags": trusted({"$all": ["c", "a"]})}, True),
+        ({"tags": trusted({"$all": []})}, False),
+        ({"tags": trusted({"$elemMatch": trusted({"$gt": "b"})})}, None),  # the predicate decides
+        ({"city": "Pune", "tags": trusted({"$elemMatch": trusted({"$gt": "b"})})}, False),
         ({"items.k": 1}, None),  # into an array of dicts: Python looks
     ],
 )
@@ -155,6 +218,10 @@ def test_answers_on_a_usual_record(spec: dict[str, Any], answer: bool | None) ->
         "when": dt.datetime(2020, 1, 1, tzinfo=dt.UTC),
         "day": dt.date(2020, 2, 29),
         "price": Decimal("2.5"),
+        "big": 2**100,
+        "raw": b"\x01\x00\x02",
+        "word": "Café",
+        "nothing": 0,
         "items": [{"k": 1}],
     }
     raw = encode_record(record)
@@ -176,6 +243,7 @@ def test_a_name_given_twice_counts_as_the_decoder_keeps_it() -> None:
     assert decode_record(nested) == {"d": {"a": 2}}
     assert verdict({"d.a": 2}, nested) is True
     assert verdict({"d": {"a": 2}}, nested) is True  # its key too
+    assert verdict({"d": trusted({"$length": 1})}, nested) is True
 
 
 def test_a_false_number_of_entries_gets_no_answer() -> None:

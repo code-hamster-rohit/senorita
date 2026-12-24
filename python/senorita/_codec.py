@@ -14,7 +14,7 @@ from __future__ import annotations
 import datetime as _dt
 import struct
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -144,9 +144,10 @@ class _Encoder:
             self._text(T_BYTES, bytes(v))
         elif isinstance(v, Mapping):
             self._enter(depth)
+            items = tuple(v.items())  # another thread may change it meanwhile
             out.append(T_DICT)
-            out += _U32.pack(len(v))
-            for key, item in v.items():
+            out += _U32.pack(len(items))
+            for key, item in items:
                 if self.check_names:
                     check_field_name(key)
                 elif not isinstance(key, str):
@@ -157,6 +158,7 @@ class _Encoder:
                 self.value(item, depth + 1)
         elif isinstance(v, (list, tuple)):
             self._enter(depth)
+            v = tuple(v)
             out.append(T_LIST)
             out += _U32.pack(len(v))
             for item in v:
@@ -228,14 +230,14 @@ def python_encode_record(
     return bytes(enc.out)
 
 
-def decode_record(data: bytes) -> dict[str, Any]:
-    """Decode bytes produced by :func:`encode_record`. Raises CorruptionError on bad input."""
-    record: dict[str, Any] | None = _core.decode_record(data)  # M6, as above
-    return record if record is not None else python_decode_record(data)
+#: ``decode_record(data)`` decodes the bytes that :func:`encode_record` made. It
+#: raises CorruptionError for others. As above, Rust decodes the usual records (M6),
+#: and calls :func:`python_decode_record` for everything else.
+decode_record: Callable[[bytes], dict[str, Any]] = _core.Decoder().decode
 
 
 def python_decode_record(data: bytes) -> dict[str, Any]:
-    """:func:`decode_record` in Python: the reference for the Rust codec."""
+    """``decode_record`` in Python: the reference for the Rust codec."""
     if not data:
         raise CorruptionError("empty record")
     if data[0] != FORMAT_VERSION:

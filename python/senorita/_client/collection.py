@@ -41,6 +41,7 @@ from .._query import (
 from .._query.limits import Budget
 from .._query.operators import operators_in, unwrap
 from .._query.paths import split_path
+from .._query.shape import Projection as _Projection
 from .._query.shape import compiled_projection
 from .._query.text import Template
 from .._query.update import Steps, _set, key_stays
@@ -65,7 +66,7 @@ from ._ndjson import ImportResult
 from ._texts import TextNotes
 from .aggregation import AggregationCursor
 from .cursor import Cursor, _count_arg
-from .records import Record
+from .records import Record, read_record
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
 from .selection import Records, Selection, _Distinct, every_record
 
@@ -225,7 +226,7 @@ class Collection(Records):
 
     def _add(self, records: list[Any]) -> list[Record]:
         prepared = self._insert(records, _catalog.SIMPLE_KEY)
-        return [Record(decode_record(p.raw)) for p in prepared]
+        return [read_record(p.raw) for p in prepared]
 
     def get(self, key: Any = ..., /, **values: Any) -> Record | None:
         """The record with this key, or ``None`` if there is none:
@@ -253,9 +254,10 @@ class Collection(Records):
         while True:
             name = self._key
             _check_id(key, name)
-            is_key, doc = self._find_by_key({name: key}, name, key, None, None)
+            is_key, found = self._find_by_key({name: key}, name, key, None, None, "record")
             if is_key:
-                return None if doc is None else Record(doc)
+                record: Record | None = found
+                return record
 
     @overload
     def update(
@@ -434,7 +436,9 @@ class Collection(Records):
     ) -> dict[str, Any] | None:
         """The first record ``find()`` would return with the same arguments, or
         ``None``."""
-        return self._find_one(filter, projection, sort, skip, hint, timeout)
+        found: dict[str, Any] | None
+        found = self._find_one(filter, projection, sort, skip, hint, timeout)
+        return found
 
     def _find_one(
         self,
@@ -444,17 +448,20 @@ class Collection(Records):
         skip: int,
         hint: str | None,
         timeout: Timeout,
-    ) -> dict[str, Any] | None:
+        shape: _planner.Shape = "dict",
+    ) -> Any:
         if sort is None and hint is None and skip == 0:
             if isinstance(filter, (Condition, Template)):
                 filter = filter_spec(filter)
             if type(filter) is dict and len(filter) == 1:
                 [(name, value)] = filter.items()
                 if name == self._key and _plain_id(value := _bare(value)):
-                    is_key, found = self._find_by_key(filter, name, value, projection, timeout)
+                    is_key, found = self._find_by_key(
+                        filter, name, value, projection, timeout, shape
+                    )
                     if is_key:
                         return found
-        return self._find_first(filter, projection, sort, skip, hint, timeout)
+        return self._find_first(filter, projection, sort, skip, hint, timeout, shape)
 
     def _find_first(
         self,
@@ -464,14 +471,15 @@ class Collection(Records):
         skip: int,
         hint: str | None,
         timeout: Timeout,
-    ) -> dict[str, Any] | None:
+        shape: _planner.Shape,
+    ) -> Any:
         """``find(...).limit(1)`` without a cursor (M6 design, step 4): the same
         checks in the same order, the same plan, and it is counted, timed and
         logged the same way. Only the cursor's machinery is left out."""
         budget = self._budget(timeout)
         spec = None if filter is None else filter_spec(filter)
         query = self._compiled(spec)
-        key, (project, projected) = self._projection(projection)
+        key, projected = self._projection(projection)
         skip = _count_arg("skip", skip)
         order = None if sort is None else normalize_sort(sort)
         self._db.cluster._check_open()  # as a cursor does, before its clock starts
@@ -483,7 +491,10 @@ class Collection(Records):
                 if layout is None:
                     return None
                 if layout.key != key:
-                    project, projected = compiled_projection(projection, layout.key)
+                    projected = compiled_projection(projection, layout.key)
+                decode, finish = _planner.decoding(
+                    projected, query.fields, order, layout.expiring, shape
+                )
                 found = _planner.execute(
                     view,
                     layout.tree,
@@ -495,7 +506,7 @@ class Collection(Records):
                     budget,
                     alive=self._alive(layout.expiring) if layout.expiring else None,
                     matcher_of=query.matcher,
-                    fields=_planner.decoded_fields(projected, query.fields, order, layout.expiring),
+                    decode=decode,
                 )
                 try:
                     match = next(found, None)
@@ -503,8 +514,7 @@ class Collection(Records):
                     found.close()
                 if match is None:
                     return None
-                doc = match[2]
-                return doc if project is None else project(doc)
+                return match[2] if finish is None else finish(match[2])
         except Exception as exc:
             error = exc
             raise
@@ -521,7 +531,8 @@ class Collection(Records):
         value: Any,
         projection: Projection,
         timeout: Timeout,
-    ) -> tuple[bool, dict[str, Any] | None]:
+        shape: _planner.Shape,
+    ) -> tuple[bool, Any]:
         """``find_one({name: value})`` without a planner or a cursor (M6 design,
         step 2): the record by its key. It is counted, timed and logged as the
         find that it is, and its plan is the one the planner would choose.
@@ -529,7 +540,7 @@ class Collection(Records):
         ``(False, None)``, and nothing is counted, if ``name`` is not the
         collection's key."""
         budget = self._budget(timeout)
-        key, (project, projected) = self._projection(projection)
+        key, projected = self._projection(projection)
         if key != name:
             return False, None
         pk = encode_key(value, self._naive)
@@ -552,16 +563,12 @@ class Collection(Records):
                     return True, None
                 stats.records_examined = 1
                 ttl = layout.expiring
-                fields = (
-                    None if projected is None else _planner.decoded_fields(projected, (), None, ttl)
-                )
-                doc = None if fields is None else fields.decode(raw)
-                if doc is None:
-                    doc = decode_record(raw)
+                decode, finish = _planner.decoding(projected, (), None, ttl, shape)
+                doc = decode(raw)
                 if ttl and _ttl.is_expired(ttl, doc, self._ctx._now()):
                     return True, None
                 stats.returned = 1
-                return True, doc if project is None else project(doc)
+                return True, doc if finish is None else finish(doc)
         except Exception as exc:
             error = exc
             raise
@@ -1283,16 +1290,16 @@ class Collection(Records):
                 raise
         return now, make(now)  # it was checked for another key
 
-    def _projection(self, spec: Projection) -> tuple[str, tuple[Any, Any]]:
+    def _projection(self, spec: Projection) -> tuple[str, _Projection | None]:
         """``compiled_projection(spec)`` for the collection's key (see ``_for_key``)."""
         if spec is None:
-            return self._key, (None, None)
+            return self._key, None
         return self._for_key(partial(compiled_projection, spec))
 
     def _projected(self, doc: dict[str, Any] | None, spec: Projection) -> dict[str, Any] | None:
         """``doc``, which an operation has just found, with what ``spec`` keeps."""
-        project = compiled_projection(spec, self._key)[0]
-        return doc if doc is None or project is None else project(doc)
+        projection = compiled_projection(spec, self._key)
+        return doc if doc is None or projection is None else projection.project(doc)
 
     def _meta(self, view: Snapshot) -> dict[str, Any] | None:
         """The collection's catalog record. Shared (see ``_layout``): new
@@ -1305,10 +1312,16 @@ class Collection(Records):
         return None if layout is None else layout.tree
 
     def _query(
-        self, filter: Filter, sort: Any, limit: int | None, skip: int = 0
+        self,
+        filter: Filter,
+        sort: Any,
+        limit: int | None,
+        skip: int = 0,
+        decode: _planner.Decode = decode_record,
     ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
         """Validate the query of a write. The function returned runs it on a
-        view, with the planner, and yields the matching records one by one."""
+        view, with the planner, and yields the matching records one by one,
+        each as ``decode`` makes it."""
         if isinstance(filter, (Condition, Template)):
             filter = filter_spec(filter)
         if not skip and type(filter) is dict and len(filter) == 1:
@@ -1316,11 +1329,11 @@ class Collection(Records):
             if name == self._key and _plain_id(value := _bare(value)):
                 if sort is not None:
                     normalize_sort(sort)  # makes no difference to one record
-                return self._by_key(filter, name, value, limit)
-        return self._planned(filter, sort, limit, skip)
+                return self._by_key(filter, name, value, limit, decode)
+        return self._planned(filter, sort, limit, skip, decode)
 
     def _planned(
-        self, filter: Filter, sort: Any, limit: int | None, skip: int = 0
+        self, filter: Filter, sort: Any, limit: int | None, skip: int, decode: _planner.Decode
     ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
         query = self._compiled(None if filter is None else filter_spec(filter))
         sort_fields = normalize_sort(sort) if sort is not None else None
@@ -1340,20 +1353,26 @@ class Collection(Records):
                 budget,
                 alive=self._alive(layout.expiring) if layout.expiring else None,
                 matcher_of=query.matcher,
+                decode=decode,
             )
             return found if limit == 1 else _several_at_a_time(found)
 
         return run
 
     def _with_key(
-        self, key: Any, name: str
+        self, key: Any, name: str, decode: _planner.Decode
     ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
         """The query of a write to the record with this ``key``, the field ``name``."""
         _check_id(key, name)
-        return self._by_key({name: key}, name, key, 1)
+        return self._by_key({name: key}, name, key, 1, decode)
 
     def _by_key(
-        self, filter: dict[str, Any], name: str, value: Any, limit: int | None
+        self,
+        filter: dict[str, Any],
+        name: str,
+        value: Any,
+        limit: int | None,
+        decode: _planner.Decode,
     ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
         """The query of a write to ``{name: value}``, where ``name`` is the key
         (M6 design, step 2): the record by its key, as the planner's IDHACK
@@ -1364,7 +1383,7 @@ class Collection(Records):
         def run(view: Snapshot, budget: Budget) -> Iterator[_planner.Match]:
             layout = self._layout(view)
             if layout is not None and layout.key != name:  # it has another key by now
-                return self._planned(filter, None, limit)(view, budget)
+                return self._planned(filter, None, limit, 0, decode)(view, budget)
             stats = _planner.explain_of(plan)
             if budget.stats is None:  # the first attempt is the one logged
                 budget.stats = stats
@@ -1377,7 +1396,7 @@ class Collection(Records):
             if raw is None:
                 return iter(())
             stats.records_examined += 1
-            doc = decode_record(raw)
+            doc = decode(raw)
             ttl = layout.expiring
             if ttl and _ttl.is_expired(ttl, doc, self._ctx._now()):
                 return iter(())

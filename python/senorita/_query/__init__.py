@@ -20,7 +20,6 @@ from .shape import (
     compile_sort,
     compiled_projection,
     normalize_sort,
-    projection_fields,
 )
 from .update import Updater, compile_update
 
@@ -47,6 +46,5 @@ __all__ = [
     "knows_something",
     "literal",
     "normalize_sort",
-    "projection_fields",
     "trusted",
 ]

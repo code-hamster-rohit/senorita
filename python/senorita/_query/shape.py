@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 from .._keys import encode_key, invert
 from ..errors import ValidationError, shown, types_of
@@ -15,12 +15,12 @@ __all__ = [
     "DESC",
     "Only",
     "Order",
+    "Projection",
     "Projector",
     "SortKey",
     "compile_projection",
     "compile_sort",
     "compiled_projection",
-    "projection_fields",
 ]
 
 ASC = 1
@@ -79,27 +79,43 @@ def compile_projection(
     return exclude
 
 
+class Projection(NamedTuple):
+    """A projection, compiled for the records of a collection."""
+
+    #: Makes of a record what the projection says.
+    project: Projector
+    #: The top-level fields that it looks at (M6 design, step 8): it keeps only those,
+    #: or with ``keep`` false, all but those. A record decoded with only its fields
+    #: projects as the whole record does.
+    names: frozenset[str]
+    keep: bool
+    #: That is all it does: a record with only its fields is what it makes.
+    flat: bool
+
+
 #: Projections compiled before, by their exact spec (``_projection_key``):
 #: the same projection comes with every call of an endpoint.
-_compiled: dict[tuple[Any, ...], tuple[Projector | None, tuple[frozenset[str], bool] | None]] = {}
+_compiled: dict[tuple[Any, ...], Projection | None] = {}
 #: Projections kept. When it is full, the cache starts again, empty.
 _KEPT = 256
+_NOTHING = object()
 
 
 def compiled_projection(
     spec: Mapping[str, Any] | Sequence[str] | None, key: str = "_id"
-) -> tuple[Projector | None, tuple[frozenset[str], bool] | None]:
-    """``compile_projection(spec, key)`` and ``projection_fields(spec, key)``,
-    kept for the next call with the same spec (M6 design, step 8). Both are
-    shared: the projector only reads what it was made from."""
+) -> Projection | None:
+    """``spec`` compiled for a collection with this ``key``, and kept for the next
+    call with the same one. It is shared: the projector only reads what it was made
+    from. ``None``: records stay as they are."""
     if spec is None:
-        return None, None
+        return None
     same = _projection_key(spec, key)
     if same is not None:
-        kept = _compiled.get(same)
-        if kept is not None:
-            return kept
-    compiled = compile_projection(spec, key), projection_fields(spec, key)
+        kept: Any = _compiled.get(same, _NOTHING)
+        if kept is not _NOTHING:
+            return kept  # type: ignore[no-any-return]
+    project = compile_projection(spec, key)
+    compiled = None if project is None else Projection(project, *_fields_of(spec, key))
     if same is not None:
         if len(_compiled) >= _KEPT:
             _compiled.clear()
@@ -120,31 +136,28 @@ def _projection_key(spec: Any, key: str) -> tuple[Any, ...] | None:
     return None
 
 
-def projection_fields(
-    spec: Mapping[str, Any] | Sequence[str] | None, key: str = "_id"
-) -> tuple[frozenset[str], bool] | None:
-    """The top-level fields that ``compile_projection(spec, key)`` looks at (M6
-    design, step 8): ``(names, True)`` when it keeps only those, ``(names,
-    False)`` when it keeps all but those; ``None`` without a projection. A
-    record decoded with only those fields projects as the whole record does.
-    For a valid ``spec``: ``compile_projection`` checks it."""
+def _fields_of(
+    spec: Mapping[str, Any] | Sequence[str], key: str
+) -> tuple[frozenset[str], bool, bool]:
+    """``names``, ``keep`` and ``flat`` of a :class:`Projection`, for a valid
+    ``spec``: ``compile_projection`` checks it."""
     parsed = _parse_projection(spec, key)
-    if parsed is None:
-        return None
+    assert parsed is not None
     keep_key, flags = parsed
     if not flags:  # {"_id": 1} keeps only _id, {"_id": 0} all the rest
-        return frozenset({key}), keep_key
+        return frozenset({key}), keep_key, True
+    flat = all(len(parts) == 1 for parts in flags)
     if all(flags.values()):
         names = {parts[0] for parts in flags}
         if keep_key:
             names.add(key)
-        return frozenset(names), True
+        return frozenset(names), True, flat
     # Only a field excluded whole can be left out: of one excluded in part,
     # the rest is kept.
     names = {parts[0] for parts in flags if len(parts) == 1}
     if not keep_key:
         names.add(key)
-    return frozenset(names), False
+    return frozenset(names), False, flat
 
 
 def _parse_projection(

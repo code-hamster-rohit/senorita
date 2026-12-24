@@ -525,6 +525,7 @@ dependencies = [
 name = "senorita-python"
 version = "1.0.0"
 dependencies = [
+ "memchr",
  "mimalloc",
  "pyo3",
  "regex",

@@ -13,9 +13,12 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 mod codec;
+mod errors;
 mod ids;
 mod keys;
 mod matcher;
+mod objects;
+mod pattern;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
@@ -33,6 +36,8 @@ use senorita_core::salvage::Salvage;
 use senorita_core::store::StoreOptions;
 use senorita_core::vfs::{OsVfs, Vfs};
 use senorita_core::wal::WalOptions;
+
+use crate::errors::senorita_error;
 
 /// mimalloc serves the allocations of the Rust code (M6 design, step 3): pages,
 /// keys, records and log records. Python's objects keep Python's allocator.
@@ -56,108 +61,6 @@ fn crc32c(py: Python<'_>, data: Cow<'_, [u8]>, crc: u32) -> u32 {
     } else {
         senorita_core::checksum::crc32c_append(crc, data)
     }
-}
-
-/// Memory a compiled pattern may use.
-const REGEX_SIZE_LIMIT: usize = 1 << 20;
-
-/// A regular expression that always matches in linear time (no ReDoS).
-///
-/// Rust's `regex` syntax: no backreferences and no look-around, which is what
-/// makes linear time possible. Flags: `i` (ignore case), `m` (multi-line),
-/// `s` (dot matches newline), `x` (ignore whitespace and allow comments).
-#[pyclass(frozen, name = "Regex", module = "senorita._core")]
-struct PyRegex {
-    inner: regex::Regex,
-    pattern: String,
-    flags: String,
-}
-
-#[pymethods]
-impl PyRegex {
-    #[new]
-    #[pyo3(signature = (pattern, flags = "", max_length = 4096))]
-    fn new(pattern: &str, flags: &str, max_length: usize) -> PyResult<Self> {
-        if pattern.len() > max_length {
-            return Err(senorita_error(
-                "ResourceLimitExceeded",
-                format!("regex pattern longer than max_regex_length ({max_length} bytes)"),
-            ));
-        }
-        let mut builder = regex::RegexBuilder::new(pattern);
-        builder.size_limit(REGEX_SIZE_LIMIT);
-        for flag in flags.chars() {
-            match flag {
-                'i' => builder.case_insensitive(true),
-                'm' => builder.multi_line(true),
-                's' => builder.dot_matches_new_line(true),
-                'x' => builder.ignore_whitespace(true),
-                _ => {
-                    return Err(senorita_error(
-                        "ValidationError",
-                        "unknown regex option; use i, m, s or x".to_string(),
-                    ));
-                }
-            };
-        }
-        let inner = builder.build().map_err(|e| {
-            // The pattern may be a user's input, and errors get logged, so
-            // only say what is wrong with it. A syntax error quotes it first;
-            // its last line is the reason.
-            let reason = match &e {
-                regex::Error::CompiledTooBig(_) => "pattern too complex".to_string(),
-                other => other
-                    .to_string()
-                    .rsplit_once("\nerror: ")
-                    .map_or_else(|| "syntax error".to_string(), |(_, why)| why.to_string()),
-            };
-            senorita_error(
-                "ValidationError",
-                format!(
-                    "invalid or unsupported regex: {reason}. Senorita matches in linear time, \
-                     so backreferences and look-around are not supported"
-                ),
-            )
-        })?;
-        Ok(Self {
-            inner,
-            pattern: pattern.to_owned(),
-            flags: flags.to_owned(),
-        })
-    }
-
-    /// True if the pattern matches anywhere in `text`.
-    fn is_match(&self, text: &str) -> bool {
-        self.inner.is_match(text)
-    }
-
-    #[getter]
-    fn pattern(&self) -> &str {
-        &self.pattern
-    }
-
-    #[getter]
-    fn flags(&self) -> &str {
-        &self.flags
-    }
-
-    fn __repr__(&self) -> String {
-        "Regex(...)".to_string() // the pattern may be a user's input
-    }
-}
-
-/// Build a `senorita.errors.<class>(message)` exception.
-fn senorita_error(class: &str, message: String) -> PyErr {
-    Python::attach(|py| {
-        match py
-            .import("senorita.errors")
-            .and_then(|m| m.getattr(class))
-            .and_then(|cls| cls.call1((message,)))
-        {
-            Ok(exc) => PyErr::from_value(exc),
-            Err(e) => e,
-        }
-    })
 }
 
 /// Raise the matching `senorita.errors` exception (readme, "Errors").
@@ -1136,15 +1039,17 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", senorita_core::VERSION)?;
     m.add_function(wrap_pyfunction!(crc32c, m)?)?;
     m.add_function(wrap_pyfunction!(codec::encode_record, m)?)?;
-    m.add_function(wrap_pyfunction!(codec::decode_record, m)?)?;
-    m.add_class::<codec::Fields>()?;
+    m.add_class::<codec::Decoder>()?;
     m.add_function(wrap_pyfunction!(keys::encode_key, m)?)?;
     m.add_function(wrap_pyfunction!(ids::new_id, m)?)?;
     m.add_class::<matcher::Matcher>()?;
+    m.add_function(wrap_pyfunction!(objects::use_classes, m)?)?;
+    m.add_function(wrap_pyfunction!(objects::as_record, m)?)?;
+    m.add_class::<objects::FieldsAsAttributes>()?;
     m.add_function(wrap_pyfunction!(restore, m)?)?;
     m.add_class::<PyEngine>()?;
     m.add_class::<PyHistogram>()?;
-    m.add_class::<PyRegex>()?;
+    m.add_class::<pattern::PyRegex>()?;
     m.add_class::<PySalvage>()?;
     Ok(())
 }

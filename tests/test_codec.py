@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import struct
+import subprocess
+import sys
+import threading
+import time
 import uuid
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from senorita import F, _core
+from senorita._client.records import Draft, Record, RecordList, RecordPart, read_draft, read_record
 from senorita._codec import (
     FORMAT_VERSION,
     decode_record,
@@ -18,6 +25,7 @@ from senorita._codec import (
     python_decode_record,
     python_encode_record,
 )
+from senorita._keys import encode_key, python_encode_key
 from senorita._query import compile_filter
 from senorita.errors import (
     CorruptionError,
@@ -227,6 +235,8 @@ class Text(str):
     pass
 
 
+#: What the Rust decoder makes, or ``None`` for what it leaves to Python.
+in_rust = _core.Decoder().quickly
 #: Everything a record may hold, and much that it may not.
 any_names = st.one_of(st.text(max_size=6), st.sampled_from(["", "$x", "a.b", "n\x00", "_id"]))
 wide_scalars = st.one_of(
@@ -291,15 +301,20 @@ def test_the_rust_encoder_writes_what_python_writes(
         assert encode_record(doc, max_size=size, max_depth=depth, check_names=check_names) == want
 
 
+offsets = st.integers(-1439, 1439).map(lambda m: dt.timezone(dt.timedelta(minutes=m)))
 usual_scalars = st.one_of(
     st.none(),
     st.booleans(),
     st.integers(-(2**63), 2**63 - 1),
+    st.integers(-(2**127) + 1, 2**127 - 1),
     st.floats(),
     st.text().filter(lambda s: not any("\ud800" <= c <= "\udfff" for c in s)),
     st.binary(),
     st.datetimes(timezones=st.just(dt.UTC)),
+    st.datetimes(dt.datetime(2, 1, 1), dt.datetime(9998, 1, 1), timezones=offsets),
     st.dates(),
+    st.decimals(),
+    st.uuids(),
 )
 usual_records = st.dictionaries(
     field_names,
@@ -319,15 +334,96 @@ usual_records = st.dictionaries(
 def test_usual_records_take_the_rust_path(doc: dict[str, Any]) -> None:
     data = _core.encode_record(doc, 2**24, 100, True)
     assert data is not None and data == python_encode_record(doc)
-    got = _core.decode_record(data)
+    got = in_rust(data)
     assert got is not None and same(got, python_decode_record(data))
+
+
+def shape_of(value: Any, *, top: bool = True) -> Any:
+    """The classes of the dicts and lists in ``value``."""
+    if isinstance(value, dict):
+        return type(value), {name: shape_of(item, top=False) for name, item in value.items()}
+    return (type(value), [shape_of(item) for item in value]) if isinstance(value, list) else None
+
+
+@settings(max_examples=300)
+@given(usual_records)
+def test_records_are_made_and_stored_in_rust(doc: dict[str, Any]) -> None:
+    """A Record and a Draft hold what the dict does, in the classes that their own
+    ``__init__`` gives, and are stored as the dict is."""
+    data = python_encode_record(doc)
+    plain = decode_record(data)
+    for made, called in ((read_record(data), Record(plain)), (read_draft(data), Draft(plain))):
+        assert repr(made) == repr(plain)  # NaN is not equal to itself
+        assert shape_of(made) == shape_of(called)
+        assert _core.encode_record(made, 2**24, 100, True) == data
+    assert _core.Decoder(shape="record").quickly(data) is not None
+    assert _core.Decoder(shape="draft").quickly(data) is not None
+    again = _core.as_record(plain)
+    assert type(again) is Record and shape_of(again) == shape_of(Record(plain))
+
+
+def test_what_rust_leaves_to_python_becomes_a_record_too() -> None:
+    deep: Any = {"k": [1]}
+    for _ in range(300):
+        deep = {"d": deep}
+    data = python_encode_record({"_id": 1, "deep": deep}, max_depth=400)
+    assert _core.Decoder(shape="record").quickly(data) is None
+    record = read_record(data)
+    assert type(record) is Record and record == decode_record(data)
+    part = record
+    for _ in range(301):
+        part = next(iter(reversed(part.values())))
+        assert type(part) is RecordPart
+    assert type(part.k) is RecordList
+    assert type(read_draft(data).deep.d.d) is Draft
+    assert type(_core.as_record(decode_record(data)).deep.d.d) is RecordPart
+    # Only the fields asked for, also in this case.
+    assert _core.Decoder({"_id"}, True).decode(data) == {"_id": 1}
+    assert _core.Decoder({"deep"}, False, "record").decode(data) == {"_id": 1}
+
+
+def test_a_record_that_changes_while_it_is_stored() -> None:
+    """On a free-threaded Python, another thread can change a dict or a list at any
+    time. What is stored may be of any moment, but it must be a record."""
+    items: list[int] = [1] * 50
+    fields: dict[str, Any] = {f"n{i}": i for i in range(50)}
+    doc = {"items": items, "fields": fields}
+    done = threading.Event()
+
+    def change() -> None:
+        n = 0
+        while not done.is_set():
+            n += 1
+            if n % 2:
+                del items[10:]
+                fields.pop("n7", None)
+                fields.pop("n8", None)
+            else:
+                items.extend([2] * 40)
+                fields.update(n7=n, n8=n)
+
+    thread = threading.Thread(target=change)
+    thread.start()
+    try:
+        until = time.monotonic() + 0.5
+        while time.monotonic() < until:
+            for encode in (encode_record, python_encode_record):
+                try:
+                    data = encode(doc)
+                except RuntimeError:  # as Python says it: it changed size during iteration
+                    continue
+                assert set(python_decode_record(data)) == {"items", "fields"}
+            encode_key(doc)
+    finally:
+        done.set()
+        thread.join()
 
 
 @settings(max_examples=300)
 @given(records)
 def test_the_rust_decoder_reads_what_python_reads(doc: dict[str, Any]) -> None:
     data = python_encode_record(doc)
-    got = _core.decode_record(data)
+    got = in_rust(data)
     assert got is not None, "every type is read in Rust"
     assert same(got, python_decode_record(data))
 
@@ -349,7 +445,7 @@ def test_damaged_records_are_never_read_differently(doc: dict[str, Any], data: A
         want: dict[str, Any] | None = python_decode_record(damaged)
     except SenoritaError:
         want = None
-    got = _core.decode_record(damaged)
+    got = in_rust(damaged)
     assert got is None or (want is not None and same(got, want))
     if want is None:
         with pytest.raises(SenoritaError):
@@ -366,5 +462,73 @@ def test_the_limits_of_dates_and_numbers() -> None:
     }
     data = _core.encode_record(doc, 2**24, 100, True)
     assert data is not None and data == python_encode_record(doc)
-    got = _core.decode_record(data)
+    got = in_rust(data)
     assert got is not None and same(got, python_decode_record(data))
+
+
+def test_the_time_zones_of_the_standard_library() -> None:
+    # A zone file with +05:30, and +06:00 from 2026 on. (Windows has none by itself.)
+    data = b"TZif" + bytes(16) + struct.pack(">6l", 0, 0, 0, 1, 2, 8)
+    data += struct.pack(">l", 1767225600) + b"\x01"
+    data += struct.pack(">lbB", 19800, 0, 0) + struct.pack(">lbB", 21600, 0, 4) + b"OLD\0NEW\0"
+    zone = ZoneInfo.from_file(io.BytesIO(data), key="Test/Zone")
+    summer, winter = dt.datetime(2025, 6, 1, 12, tzinfo=zone), dt.datetime(2026, 6, 1, tzinfo=zone)
+    assert (summer.utcoffset(), winter.utcoffset()) == (
+        dt.timedelta(hours=5, minutes=30),
+        dt.timedelta(hours=6),
+    )
+    odd = dt.timezone(dt.timedelta(hours=-3, microseconds=7))
+    for at in (summer, winter, dt.datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=odd)):
+        stored = _core.encode_record({"at": at}, 2**24, 100, True)
+        assert stored is not None and stored == python_encode_record({"at": at})
+        assert decode_record(stored) == {"at": at.astimezone(dt.UTC)}
+        assert _core.encode_key(at) == python_encode_key(at)
+
+
+class OwnZone(dt.tzinfo):
+    def utcoffset(self, at: dt.datetime | None) -> dt.timedelta:
+        return dt.timedelta(hours=1)
+
+
+def test_other_time_zones_are_left_to_python() -> None:
+    at = dt.datetime(2026, 1, 1, tzinfo=OwnZone())
+    assert _core.encode_record({"at": at}, 2**24, 100, True) is None
+    assert _core.encode_key(at) is None
+    assert decode_record(encode_record({"at": at})) == {"at": at}
+
+
+def test_years_that_utc_does_not_have() -> None:
+    for at in (
+        dt.datetime(1, 1, 1, tzinfo=dt.timezone(dt.timedelta(hours=1))),
+        dt.datetime(9999, 12, 31, 23, tzinfo=dt.timezone(dt.timedelta(hours=-1))),
+    ):
+        assert _core.encode_record({"at": at}, 2**24, 100, True) is None
+        with pytest.raises(ValidationError, match="out of range"):
+            encode_record({"at": at})
+        assert encode_key(at) == python_encode_key(at)
+
+
+def test_more_names_than_the_decoder_keeps() -> None:
+    """The names of fields are kept, but only so many (``objects.rs``)."""
+    many = [{f"field_{n}_{i}": i for i in range(40)} for n in range(300)]
+    odd = [{"": 1, "1st": 2, "é": 3, "x" * 23: 4, "y" * 24: 5, "né" * 12: 6}]
+    wide = [{f"day{i}": i for i in range(1000)}]
+    for _ in range(2):
+        for doc in many + odd + wide:
+            data = python_encode_record({"doc": doc}, check_names=False)
+            assert list(decode_record(data)["doc"].items()) == list(doc.items())
+
+
+def test_the_names_of_fields_are_kept() -> None:
+    code = """
+import sys
+from senorita._codec import decode_record, encode_record
+def names(doc):
+    return [name for name in decode_record(encode_record(doc))]
+once = [names({f"n{i}": 1})[0] for i in range(50_000)]  # these are data
+price = "".join(["pri", "ce"])
+names({price: 1, "b": 2})  # the second time it gets its place
+[first], [second] = names({price: 3}), names({price: 4})
+assert first is second is sys.intern(price)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)

@@ -56,8 +56,7 @@ from . import migrations as _migrations
 from ._async_functions import again, changing, in_transaction, with_rule
 from ._functions import Owner, identity, on_behalf, running
 from ._ndjson import ImportResult
-from ._paging import Position
-from ._planner import Explain
+from ._planner import Explain, Match
 from ._runner import AT_ONCE, Runner, route, settle
 from .aggregation import AggregationCursor
 from .backup import BackupInfo
@@ -93,7 +92,7 @@ P = ParamSpec("P")
 R = TypeVar("R")
 Rule = TypeVar("Rule", bound=Callable[..., Any])
 Doc = dict[str, Any]
-Row = tuple[Doc, Position | None]
+Row = tuple[Doc, Match | None]
 
 #: Records an async cursor fetches per trip to the thread pool: few at first,
 #: so a query that stops early reads little, then more.
@@ -1117,7 +1116,7 @@ class Later:
     def close(self) -> None:
         pass
 
-    def _token_for(self, position: Position | None) -> None:
+    def _token_for(self, last: Match | None) -> None:
         pass
 
     def __repr__(self) -> str:
@@ -1139,7 +1138,7 @@ class _Fetching:
         self._grow = True
         self._started = False
         self._done = False  # no fetch after the last one started
-        self._position: Position | None = None  # of the last record returned
+        self._last: Match | None = None  # the last record returned
 
     def _rows(self, n: int) -> tuple[list[Row], bool]:
         """The next batch, up to ``n`` records or ``CHUNK_BYTES``, and whether
@@ -1199,7 +1198,7 @@ class _Fetching:
                 self._ahead = self._start_fetch()  # the next batch, while the caller works
             if not self._buffer:
                 raise StopAsyncIteration
-        doc, self._position = self._buffer.popleft()
+        doc, self._last = self._buffer.popleft()
         return doc
 
     async def close(self) -> None:
@@ -1288,7 +1287,7 @@ class AsyncCursor(_Fetching):
     @property
     def last_token(self) -> str | None:
         """Token for the next page: the position of the last record returned."""
-        return self._sync._token_for(self._position)
+        return self._sync._token_for(self._last)
 
     async def explain(self) -> Explain:
         """Run the query and report the plan and the work it did. Does not consume this cursor."""

@@ -1,8 +1,9 @@
 """Type stubs for the compiled extension (crates/senorita-python)."""
 
 import os
+from collections.abc import Callable
 from collections.abc import Set as AbstractSet
-from typing import Any
+from typing import Any, Literal
 
 __version__: str
 
@@ -165,10 +166,6 @@ def encode_record(doc: object, max_size: int, max_depth: int, check_names: bool)
     """The record codec (``senorita._codec``) in Rust: the bytes of a usual
     record, or ``None`` to leave it to the Python codec."""
 
-def decode_record(data: object) -> dict[str, Any] | None:
-    """The record in ``data``, or ``None`` to leave it to the Python codec,
-    also when it is malformed."""
-
 def new_id() -> str:
     """See ``senorita.new_id``."""
 
@@ -213,14 +210,44 @@ class Regex:
     @property
     def flags(self) -> str: ...
 
-class Fields:
-    """Decodes only the top-level fields of records that a query needs (M6
-    design, step 8): ``names``, or with ``keep`` false, all but ``names``."""
+class Decoder:
+    """Decodes stored records: whole, or only the top-level fields that a query
+    needs (M6 design, step 8): ``names``, or with ``keep`` false, all but
+    ``names``. ``shape`` says what they become: dicts, or what ``records.py``
+    has for them."""
 
-    def __init__(self, names: AbstractSet[str], keep: bool) -> None: ...
-    def decode(self, record: bytes) -> dict[str, Any] | None:
-        """The record with only those fields, in its order, as ``decode_record``
-        makes them; ``None`` where ``decode_record`` would leave it to Python."""
+    def __init__(
+        self,
+        names: AbstractSet[str] = ...,
+        keep: bool = False,
+        shape: Literal["dict", "record", "draft"] = "dict",
+    ) -> None: ...
+    def decode(self, record: bytes) -> Any:
+        """The record with those fields, in its order. A damaged one raises what
+        ``python_decode_record`` raises, also if the damage is elsewhere in it."""
+    def quickly(self, record: object) -> Any:
+        """The same, but ``None`` for what ``decode`` leaves to the Python codec:
+        unusual records and damaged ones."""
+    def pick(self, record: dict[str, Any]) -> Any:
+        """Those fields of a record that was decoded with more."""
+
+class FieldsAsAttributes(dict[str, Any]):
+    """A dict whose fields are attributes, too. An attribute of the class, such as
+    ``items``, goes before a field."""
+
+    def __getattr__(self, name: str) -> Any: ...
+
+def use_classes(
+    record: type,
+    part: type,
+    draft: type,
+    list: type,
+    missing: Callable[[Any, str], AttributeError],
+) -> None:
+    """What ``Decoder`` makes, and the error for a field that is not there."""
+
+def as_record(fields: dict[str, Any]) -> Any:
+    """``Record(fields)``, for a dict that nobody else has."""
 
 class Matcher:
     """A filter for stored records, answering without decoding them (M6 design,
