@@ -152,6 +152,26 @@ def test_to_list_takes_a_length_and_leaves_the_rest(stocked: senorita.Collection
             stocked.find().to_list(bad)
 
 
+def test_numbers_beyond_any_collection(coll: senorita.Collection) -> None:
+    """They come from clients (``?skip=99999999999999999999``). To skip more records
+    than there can be leaves none, and such a limit leaves all."""
+    coll.insert_many({"_id": i, "tags": [1, 2]} for i in range(5))
+    for huge in (2**60, 2**63 - 1, 2**63, 2**64, 10**5000):
+        assert coll.find(skip=huge).to_list() == []
+        assert coll.find(skip=huge, limit=huge).to_list() == []
+        assert len(coll.find(limit=huge).to_list()) == 5
+        assert [d["_id"] for d in coll.find(sort="_id", skip=3, limit=huge)] == [3, 4]
+        assert [d["_id"] for d in coll.find(sort="tags", skip=3, limit=huge)] == [3, 4]
+        assert len(coll.find().batch_size(huge).to_list(huge)) == 5
+        for stages, count in (([], 5), ([{"$unwind": "$tags"}], 10)):
+            assert coll.aggregate([*stages, {"$skip": huge}]).to_list() == []
+            assert len(coll.aggregate([*stages, {"$limit": huge}]).to_list()) == count
+        with pytest.raises(ValidationError):
+            coll.find(skip=-huge)
+    with pytest.raises(ValidationError):
+        coll.find(timeout=10**5000)
+
+
 def test_batch_size_sets_how_many_records_each_read_fetches(coll: senorita.Collection) -> None:
     coll.insert_many({"_id": i} for i in range(300))
     for size in (1, 7, 1000):

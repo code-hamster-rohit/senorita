@@ -94,7 +94,10 @@ def parse_duration(value: float | str) -> float:
     if isinstance(value, bool):
         raise ConfigurationError(f"invalid duration {value!r}")
     if isinstance(value, (int, float)):
-        seconds = float(value)
+        try:
+            seconds = float(value)
+        except OverflowError:  # an int of hundreds of digits (M7 design, step 6)
+            raise ConfigurationError("invalid duration: the number is too large") from None
     elif isinstance(value, str) and (match := _DURATION_RE.fullmatch(value)):
         number, unit = match.groups()
         seconds = float(number) * _SECONDS[(unit or "s").lower()]

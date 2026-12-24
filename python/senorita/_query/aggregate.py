@@ -28,7 +28,7 @@ from .._keys import encode_key
 from ..errors import ResourceLimitExceeded, ValidationError, shown
 from .expr import MISSING, Expr, compile_expr
 from .filter import compile_filter, filter_spec
-from .limits import Budget, size_of
+from .limits import MOST_RECORDS, Budget, size_of
 from .paths import candidates, resolve, split_path
 from .shape import compile_projection, compile_sort, normalize_sort
 from .update import _set, _unset
@@ -94,7 +94,7 @@ def _count(name: str, value: Any, *, positive: bool = False) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < (1 if positive else 0):
         kind = "a positive" if positive else "a non-negative"
         raise ValidationError(f"{name} needs {kind} int")
-    return value
+    return min(value, MOST_RECORDS)
 
 
 def split_pipeline(pipeline: Any) -> tuple[Pushdown, list[tuple[str, Any]]]:

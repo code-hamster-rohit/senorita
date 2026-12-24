@@ -17,7 +17,7 @@ from .._query import (
     filter_spec,
     normalize_sort,
 )
-from .._query.limits import Budget
+from .._query.limits import MOST_RECORDS, Budget
 from ..errors import InvalidOperation, TransactionExpired, ValidationError, types_of
 from . import _paging
 from ._indexes import IndexSpec
@@ -32,13 +32,13 @@ __all__ = ["Cursor"]
 def _count_arg(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValidationError(f"{name} must be a non-negative int, got {types_of(value)}")
-    return value
+    return min(value, MOST_RECORDS)
 
 
 def _positive_arg(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValidationError(f"{name} must be a positive int, got {types_of(value)}")
-    return value
+    return min(value, MOST_RECORDS)
 
 
 def close_generator(gen: Generator[Any] | None) -> None:

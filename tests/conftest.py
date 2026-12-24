@@ -17,9 +17,11 @@ settings.register_profile("default", deadline=None)
 settings.register_profile(
     "ci", deadline=None, max_examples=500, suppress_health_check=[HealthCheck.too_slow]
 )
-#: The long fuzzing run of tests/test_fuzz.py (M7 design, step 6).
+#: The long fuzzing run of tests/test_fuzz.py (M7 design, step 6). Hypothesis keeps
+#: every example it tried in memory, so for more of them, run it again with other
+#: seeds (``--hypothesis-seed``): 100,000 at once take gigabytes.
 settings.register_profile(
-    "fuzz", deadline=None, max_examples=100_000, suppress_health_check=[HealthCheck.too_slow]
+    "fuzz", deadline=None, max_examples=10_000, suppress_health_check=[HealthCheck.too_slow]
 )
 settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
 

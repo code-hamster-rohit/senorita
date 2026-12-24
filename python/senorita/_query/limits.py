@@ -9,7 +9,12 @@ from typing import Any
 
 from ..errors import ResourceLimitExceeded
 
-__all__ = ["Budget", "size_of"]
+__all__ = ["MOST_RECORDS", "Budget", "size_of"]
+
+#: No collection holds as many records, so a greater ``skip``, ``limit`` or batch
+#: asks for the same as this one. Python's iterators refuse numbers of 2**63 and
+#: more, and the engine those of 2**64. The sum of two of these is still accepted.
+MOST_RECORDS = 2**60
 
 
 class Budget:

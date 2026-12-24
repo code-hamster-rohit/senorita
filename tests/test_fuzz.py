@@ -262,6 +262,8 @@ accumulators = st.dictionaries(
     max_size=1,
 )
 field_paths = paths.map(lambda path: f"${path}")
+#: Mostly a number that does something; it can be anything, too.
+how_many = st.one_of(st.integers(-1, 5), st.integers(-1, 5), scalars)
 stages = st.one_of(
     stage("$match", filters),
     stage("$project", st.dictionaries(paths, st.one_of(st.integers(0, 1), expressions))),
@@ -285,8 +287,8 @@ stages = st.one_of(
         ),
     ),
     stage("$sort", st.dictionaries(paths, st.sampled_from([1, -1]), max_size=3)),
-    stage("$skip", st.integers(-1, 5)),
-    stage("$limit", st.integers(-1, 5)),
+    stage("$skip", how_many),
+    stage("$limit", how_many),
     stage("$count", names),
     stage(
         "$lookup",
@@ -427,6 +429,9 @@ def test_any_record(record: Any, path: Any) -> None:
 
 
 @given(st.fixed_dictionaries({}, optional=dict.fromkeys(["skip", "limit", "timeout"], values)))
+@example({"skip": 2**63})  # finding 13
+@example({"skip": 1, "limit": 2**63 - 1})
+@example({"timeout": 10**400})
 def test_any_number_of_records(options: dict[str, Any]) -> None:
     items = collection()
     works_or_refuses(lambda: items.find({}, **options).to_list())
@@ -436,6 +441,8 @@ def test_any_number_of_records(options: dict[str, Any]) -> None:
 
 
 @given(st.lists(stages, max_size=4))
+@example([{"$unwind": "$tags"}, {"$skip": 2**63}])  # finding 13
+@example([{"$unwind": "$tags"}, {"$limit": 2**63}])
 def test_any_pipeline(pipeline: list[Any]) -> None:
     items = collection()
     works_or_refuses(lambda: items.aggregate(pipeline).to_list())

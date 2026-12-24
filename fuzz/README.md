@@ -66,4 +66,4 @@ It gets a fix and a regression test in the code it found, and its input joins th
 
 ## The corpora
 
-`fuzz/corpus/<target>/` holds each target's inputs, named by the SHA-1 of their contents. `python fuzz/seeds.py` writes the seeds, made from the 1.0.0 compatibility fixtures and from records that `senorita` encodes. After a run, `python fuzz/run.py --collect` adds the inputs that cover something that the committed ones do not. It never removes any: the seeds and the inputs of old findings stay.
+`fuzz/corpus/<target>/` holds each target's inputs, named by the SHA-1 of their contents. `python fuzz/seeds.py` writes the seeds, made from the 1.0.0 compatibility fixtures and from records that `senorita` encodes. After a run, `python fuzz/run.py --collect` adds the inputs that reach code that the committed ones do not. It never removes any: the seeds and the inputs of old findings stay.

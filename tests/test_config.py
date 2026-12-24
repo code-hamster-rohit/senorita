@@ -163,7 +163,14 @@ def test_parse_duration(text: str | float, expected: float) -> None:
     assert parse_duration(text) == expected
 
 
-@pytest.mark.parametrize("bad", ["0s", "-1s", "soon", True, -3, float("nan")])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        *("0s", "-1s", "soon", True, -3, float("nan")),
+        pytest.param(10**5000, id="too large"),
+        pytest.param(-(10**5000), id="too small"),
+    ],
+)
 def test_parse_duration_rejects(bad: object) -> None:
     with pytest.raises(ConfigurationError):
         parse_duration(bad)  # type: ignore[arg-type]
