@@ -158,6 +158,9 @@ checkpoint_wal_size = "1GiB"
 wal_segment_size = "64MiB"
 
 [backup]
+# folder = "E:/backups"          # backups are made there while the database is open
+every = "1d"
+# keep = "30d"                   # without it: 7 days, 4 weeks and 12 months, one of each
 # wal_archive = "E:/archive"     # a copy of the log, to restore any moment
 
 [transactions]

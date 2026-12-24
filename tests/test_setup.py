@@ -897,7 +897,8 @@ def test_every_line_of_that_file_works(program: Program) -> None:
     lines = [line for line in lines if not line.startswith("encryption = ")]
     full = "\n".join(lines).replace("E:/backups", (program.folder / "backups").as_posix())
     program.says(full, quick=False)
-    assert key_of(program.db.products) == "name"
+    with pytest.warns(senorita.NoRecoveryKeyWarning):
+        assert key_of(program.db.products) == "name"
     assert set(program.indexes()) == {"price_1", "tags_1", "barcode_1"}
     assert program.indexes("sessions")["last_seen_1"]["expire_after"] == 1800
     config = program.db.cluster.config
