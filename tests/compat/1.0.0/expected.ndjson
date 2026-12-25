@@ -1,4 +1,4 @@
-{"fixture":"plain","state":"full","databases":{"other":["notes"],"shop":["items","keys","old","sessions"]}}
+{"fixture":"plain","state":"full","databases":{"other":["notes"],"shop":["items","keys","old","products","sessions","visits"]}}
 {"fixture":"plain","state":"full","collection":"other.notes","record":{"_id":"n1","text":"hello"}}
 {"fixture":"plain","state":"full","collection":"other.notes","record":{"_id":"n2","text":"world","when":{"$dateOnly":"2026-12-21"}}}
 {"fixture":"plain","state":"full","collection":"shop.items","record":{"_id":0,"sku":"SKU-00000","name":"Laptop 0","category":"tech","price":{"$decimal":"0.00"},"stock":0,"ratio":0.0,"special":1.5,"tags":[],"added":{"$date":"2026-01-01T00:00:00.000000Z"},"since":{"$dateOnly":"2020-01-01"},"uid":{"$uuid":"00000000-0000-0000-0000-000000000000"},"blob":{"$binary":""},"big":{"$bigint":"1180591620717411303424"},"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}},"empty":true}}
@@ -121,6 +121,10 @@
 {"fixture":"plain","state":"full","collection":"shop.items","record":{"_id":117,"sku":"SKU-00117","name":"Desk 117","category":"tech","price":{"$decimal":"329.17"},"stock":21,"ratio":16.714285714285715,"special":1.5,"tags":["a","c","e"],"added":{"$date":"2026-01-05T21:00:00.000117Z"},"since":{"$dateOnly":"2020-04-27"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000e233b"},"blob":{"$binary":"AAECAwQFBgcICQoLDA0ODxAREhMU"},"big":-117,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"full","collection":"shop.items","record":{"_id":118,"sku":"SKU-00118","name":"Chair 118","category":"home","price":{"$decimal":"366.18"},"stock":34,"ratio":16.857142857142858,"special":1.5,"tags":["b","c","e"],"added":{"$date":"2026-01-05T22:00:00.000118Z"},"since":{"$dateOnly":"2020-04-28"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000e422a"},"blob":{"$binary":"AAECAwQFBgcICQoLDA0ODxAREhMUFQ=="},"big":-118,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"full","collection":"shop.items","record":{"_id":119,"sku":"SKU-00119","name":"Lamp 119","category":"office","price":{"$decimal":"403.19"},"stock":47,"ratio":17.0,"special":1.5,"tags":["a","b","c","e"],"added":{"$date":"2026-01-05T23:00:00.000119Z"},"since":{"$dateOnly":"2020-04-29"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000e6119"},"blob":{"$binary":"AAECAwQFBgcICQoLDA0ODxAREhMUFRY="},"big":-119,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"plain","state":"full","collection":"shop.items","record":{"_id":200,"name":"a gift"}}
+{"fixture":"plain","state":"full","collection":"shop.items","record":{"_id":201,"sku":null}}
+{"fixture":"plain","state":"full","collection":"shop.items","record":{"_id":202,"name":"a sample"}}
+{"fixture":"plain","state":"full","collection":"shop.items","record":{"_id":203,"sku":null}}
 {"fixture":"plain","state":"full","collection":"shop.keys","record":{"_id":{"$float":"-Infinity"},"n":10}}
 {"fixture":"plain","state":"full","collection":"shop.keys","record":{"_id":{"$decimal":"-1E+50"},"n":12}}
 {"fixture":"plain","state":"full","collection":"shop.keys","record":{"_id":{"$bigint":"-9223372036854775808"},"n":0}}
@@ -164,17 +168,57 @@
 {"fixture":"plain","state":"full","collection":"shop.old","record":{"_id":7,"v":7}}
 {"fixture":"plain","state":"full","collection":"shop.old","record":{"_id":8,"v":8}}
 {"fixture":"plain","state":"full","collection":"shop.old","record":{"_id":9,"v":9}}
-{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s10","user":10,"seen":{"$date":"2100-01-01T00:10:00.000000Z"}}}
-{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s11","user":11,"seen":{"$date":"2100-01-01T00:11:00.000000Z"}}}
-{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s12","user":12,"seen":{"$date":"2100-01-01T00:12:00.000000Z"}}}
-{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s13","user":13,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
-{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s14","user":14,"seen":{"$date":"2100-01-01T00:14:00.000000Z"}}}
-{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s15","user":15,"seen":{"$date":"2100-01-01T00:15:00.000000Z"}}}
-{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s16","user":16,"seen":{"$date":"2100-01-01T00:16:00.000000Z"}}}
-{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s17","user":17,"seen":{"$date":"2100-01-01T00:17:00.000000Z"}}}
-{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s18","user":18,"seen":{"$date":"2100-01-01T00:18:00.000000Z"}}}
-{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s19","user":19,"seen":{"$date":"2100-01-01T00:19:00.000000Z"}}}
-{"fixture":"plain","state":"incremental","databases":{"other":["notes"],"shop":["items","keys","sessions"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 0","price":0,"tags":[],"kinds":[]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 1","price":5,"tags":["office"],"kinds":["a"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 10","price":50,"tags":["office"],"kinds":["a","b"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 11","price":55,"tags":["office","light"],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 12","price":60,"tags":[],"kinds":[]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 13","price":65,"tags":["office"],"kinds":["a"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 14","price":70,"tags":["office","light"],"kinds":["a","b"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 15","price":75,"tags":[],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 16","price":80,"tags":["office"],"kinds":[]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 17","price":85,"tags":["office","light"],"kinds":["a"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 18","price":90,"tags":[],"kinds":["a","b"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 19","price":95,"tags":["office"],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 2","price":10,"tags":["office","light"],"kinds":["a","b"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 3","price":15,"tags":[],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 4","price":20,"tags":["office"],"kinds":[]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 5","price":25,"tags":["office","light"],"kinds":["a"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 6","price":30,"tags":[],"kinds":["a","b"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 7","price":35,"tags":"office","kinds":["a","b","c"]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 8","price":40,"tags":["office","light"],"kinds":[]}}
+{"fixture":"plain","state":"full","collection":"shop.products","record":{"name":"Lamp 9","price":45,"tags":[],"kinds":["a"]}}
+{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s10","user":5,"seen":{"$date":"2100-01-01T00:10:00.000000Z"},"device":[]}}
+{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s11","user":5,"seen":{"$date":"2100-01-01T00:11:00.000000Z"},"device":[]}}
+{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s12","user":6,"seen":{"$date":"2100-01-01T00:12:00.000000Z"},"device":null}}
+{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s13","user":6,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
+{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s14","user":7,"seen":{"$date":"2100-01-01T00:14:00.000000Z"},"device":"desk"}}
+{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s15","user":7,"seen":{"$date":"2100-01-01T00:15:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s16","user":8,"seen":{"$date":"2100-01-01T00:16:00.000000Z"},"device":"desk"}}
+{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s17","user":8,"seen":{"$date":"2100-01-01T00:17:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s18","user":9,"seen":{"$date":"2100-01-01T00:18:00.000000Z"},"device":"desk"}}
+{"fixture":"plain","state":"full","collection":"shop.sessions","record":{"_id":"s19","user":9,"seen":{"$date":"2100-01-01T00:19:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7Y3JFCxi5","page":0,"n":0}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7Y9hwzRT6","page":1,"n":1}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7YAgwuC46","page":2,"n":2}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7YCRfbKre","page":3,"n":3}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7YFyteFSa","page":4,"n":4}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7YLiYa9gB","page":0,"n":5}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7YQ9SycWf","page":1,"n":6}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7YQdEgJcy","page":2,"n":7}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7YRpgB1Yz","page":3,"n":8}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7YSSzM9DA","page":4,"n":9}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7YT8phvcn","page":0,"n":10}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7YToXgcZ7","page":1,"n":11}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7YagjNEFV","page":2,"n":12}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7YeZi4WXv","page":3,"n":13}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7Yk48Csps","page":4,"n":14}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7YqM8Ym47","page":0,"n":15}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7Yuwa6xNX","page":1,"n":16}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7Z1JbsUop","page":2,"n":17}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7Z7QC622y","page":3,"n":18}}
+{"fixture":"plain","state":"full","collection":"shop.visits","record":{"id":"Cow7V9L7ZERhNkfA","page":4,"n":19}}
+{"fixture":"plain","state":"incremental","databases":{"other":["notes"],"shop":["items","keys","products","sessions","visits"]}}
 {"fixture":"plain","state":"incremental","collection":"other.notes","record":{"_id":"n1","text":"hello"}}
 {"fixture":"plain","state":"incremental","collection":"other.notes","record":{"_id":"n2","text":"world","when":{"$dateOnly":"2026-12-21"}}}
 {"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":1,"sku":"SKU-00001","name":"Phone 1","category":"home","price":{"$decimal":"37.01"},"stock":13,"ratio":0.14285714285714285,"special":{"$float":"NaN"},"tags":["a"],"added":{"$date":"2026-01-01T01:00:00.000001Z"},"since":{"$dateOnly":"2020-01-02"},"uid":{"$uuid":"00000000-0000-0000-0000-000000001eef"},"blob":{"$binary":"AA=="},"big":-1,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
@@ -185,7 +229,7 @@
 {"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":6,"sku":"SKU-00006","name":"Phone 6","category":"tech","price":{"$decimal":"222.06"},"stock":28,"ratio":0.8571428571428571,"special":1.5,"tags":["b","c"],"added":{"$date":"2026-01-01T06:00:00.000006Z"},"since":{"$dateOnly":"2020-01-07"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000b99a"},"blob":{"$binary":"AAECAwQF"},"big":-6,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":7,"sku":"SKU-00007","name":"Desk 7","category":"home","price":{"$decimal":"259.07"},"stock":41,"ratio":1.0,"special":1.5,"tags":["a","b","c"],"added":{"$date":"2026-01-01T07:00:00.000007Z"},"since":{"$dateOnly":"2020-01-08"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000d889"},"blob":{"$binary":"AAECAwQFBg=="},"big":-7,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":8,"sku":"SKU-00008","name":"Chair 8","category":"office","price":{"$decimal":"296.08"},"stock":4,"ratio":1.1428571428571428,"special":1.5,"tags":["d"],"added":{"$date":"2026-01-01T08:00:00.000008Z"},"since":{"$dateOnly":"2020-01-09"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000f778"},"blob":{"$binary":"AAECAwQFBgc="},"big":-8,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
-{"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":9,"sku":"SKU-00009","name":"Lamp 9","category":"tech","price":{"$decimal":"333.09"},"stock":17,"ratio":1.2857142857142858,"special":1.5,"tags":["a","d"],"added":{"$date":"2026-01-01T09:00:00.000009Z"},"since":{"$dateOnly":"2020-01-10"},"uid":{"$uuid":"00000000-0000-0000-0000-000000011667"},"blob":{"$binary":"AAECAwQFBgcI"},"big":-9,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":9,"name":"Lamp 9","category":"tech","price":{"$decimal":"333.09"},"stock":17,"ratio":1.2857142857142858,"special":1.5,"tags":["a","d"],"added":{"$date":"2026-01-01T09:00:00.000009Z"},"since":{"$dateOnly":"2020-01-10"},"uid":{"$uuid":"00000000-0000-0000-0000-000000011667"},"blob":{"$binary":"AAECAwQFBgcI"},"big":-9,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":10,"sku":"SKU-00010","name":"Laptop 10","category":"home","price":{"$decimal":"9.99"},"stock":31,"ratio":1.4285714285714286,"special":1.5,"tags":["b","d","sale"],"added":{"$date":"2026-01-01T10:00:00.000010Z"},"since":{"$dateOnly":"2020-01-11"},"uid":{"$uuid":"00000000-0000-0000-0000-000000013556"},"blob":{"$binary":"AAECAwQFBgcICQ=="},"big":{"$bigint":"1180591620717411303434"},"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":12,"sku":"SKU-00012","name":"Desk 12","category":"tech","price":{"$decimal":"444.12"},"stock":6,"ratio":1.7142857142857142,"special":1.5,"tags":["c","d"],"added":{"$date":"2026-01-01T12:00:00.000012Z"},"since":{"$dateOnly":"2020-01-13"},"uid":{"$uuid":"00000000-0000-0000-0000-000000017334"},"blob":{"$binary":"AAECAwQFBgcICQoL"},"big":-12,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":13,"sku":"SKU-00013","name":"Chair 13","category":"home","price":{"$decimal":"481.13"},"stock":19,"ratio":1.8571428571428572,"special":1.5,"tags":["a","c","d"],"added":{"$date":"2026-01-01T13:00:00.000013Z"},"since":{"$dateOnly":"2020-01-14"},"uid":{"$uuid":"00000000-0000-0000-0000-000000019223"},"blob":{"$binary":"AAECAwQFBgcICQoLDA=="},"big":-13,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
@@ -296,6 +340,10 @@
 {"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":127,"sku":"SKU-00127","name":"Desk 127","category":"home","price":{"$decimal":"699.27"},"stock":1,"ratio":18.142857142857142,"special":1.5,"tags":["a","b","c","d","e"],"added":{"$date":"2026-01-06T07:00:00.000127Z"},"since":{"$dateOnly":"2020-05-07"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000f5891"},"blob":{"$binary":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg=="},"big":-127,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":128,"sku":"SKU-00128","name":"Chair 128","category":"office","price":{"$decimal":"736.28"},"stock":14,"ratio":18.285714285714285,"special":1.5,"tags":[],"added":{"$date":"2026-01-06T08:00:00.000128Z"},"since":{"$dateOnly":"2020-05-08"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000f7780"},"blob":{"$binary":""},"big":-128,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":129,"sku":"SKU-00129","name":"Lamp 129","category":"tech","price":{"$decimal":"773.29"},"stock":27,"ratio":18.428571428571427,"special":1.5,"tags":["a"],"added":{"$date":"2026-01-06T09:00:00.000129Z"},"since":{"$dateOnly":"2020-05-09"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000f966f"},"blob":{"$binary":"AA=="},"big":-129,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":200,"name":"a gift"}}
+{"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":201,"sku":"SKU-00201"}}
+{"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":202,"name":"a sample"}}
+{"fixture":"plain","state":"incremental","collection":"shop.items","record":{"_id":203,"sku":null}}
 {"fixture":"plain","state":"incremental","collection":"shop.keys","record":{"_id":{"$float":"-Infinity"},"n":10}}
 {"fixture":"plain","state":"incremental","collection":"shop.keys","record":{"_id":{"$decimal":"-1E+50"},"n":12}}
 {"fixture":"plain","state":"incremental","collection":"shop.keys","record":{"_id":{"$bigint":"-9223372036854775808"},"n":0}}
@@ -329,17 +377,54 @@
 {"fixture":"plain","state":"incremental","collection":"shop.keys","record":{"_id":{"$dateOnly":"0001-01-01"},"n":30}}
 {"fixture":"plain","state":"incremental","collection":"shop.keys","record":{"_id":{"$dateOnly":"2026-12-21"},"n":31}}
 {"fixture":"plain","state":"incremental","collection":"shop.keys","record":{"_id":{"$dateOnly":"9999-12-31"},"n":32}}
-{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s10","user":10,"seen":{"$date":"2100-01-01T00:10:00.000000Z"}}}
-{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s11","user":11,"seen":{"$date":"2100-01-01T00:11:00.000000Z"}}}
-{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s12","user":12,"seen":{"$date":"2100-01-01T00:12:00.000000Z"}}}
-{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s13","user":13,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
-{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s14","user":14,"seen":{"$date":"2100-01-01T00:14:00.000000Z"}}}
-{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s15","user":15,"seen":{"$date":"2100-01-01T00:15:00.000000Z"}}}
-{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s16","user":16,"seen":{"$date":"2100-01-01T00:16:00.000000Z"}}}
-{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s17","user":17,"seen":{"$date":"2100-01-01T00:17:00.000000Z"}}}
-{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s18","user":18,"seen":{"$date":"2100-01-01T00:18:00.000000Z"}}}
-{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s19","user":19,"seen":{"$date":"2100-01-01T00:19:00.000000Z"}}}
-{"fixture":"plain","state":"closed","databases":{"other":["notes"],"shop":["items","keys","sessions"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 10","price":50,"tags":["office"],"kinds":["a","b"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 11","price":55,"tags":["office","light"],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 12","price":60,"tags":[],"kinds":[]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 13","price":65,"tags":["office"],"kinds":["a"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 14","price":70,"tags":["office","light"],"kinds":["a","b"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 15","price":75,"tags":[],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 16","price":80,"tags":["office"],"kinds":[]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 17","price":85,"tags":["office","light"],"kinds":["a"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 18","price":90,"tags":[],"kinds":["a","b"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 19","price":95,"tags":["office"],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 4","price":20,"tags":["office"],"kinds":[]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 5","price":26,"tags":["office","light","office"],"kinds":["a"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 6","price":30,"tags":[],"kinds":["a","b"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 7","price":35,"tags":"office","kinds":["a","b","c"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 8","price":40,"tags":["office","light"],"kinds":[]}}
+{"fixture":"plain","state":"incremental","collection":"shop.products","record":{"name":"Lamp 9","price":45,"tags":[],"kinds":["a"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s10","user":5,"seen":{"$date":"2100-01-01T00:10:00.000000Z"},"device":[]}}
+{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s11","user":5,"seen":{"$date":"2100-01-01T00:11:00.000000Z"},"device":[]}}
+{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s12","user":6,"seen":{"$date":"2100-01-01T00:12:00.000000Z"},"device":null}}
+{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s13","user":6,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
+{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s14","user":7,"seen":{"$date":"2100-01-01T00:14:00.000000Z"},"device":"desk"}}
+{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s15","user":7,"seen":{"$date":"2100-01-01T00:15:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s16","user":8,"seen":{"$date":"2100-01-01T00:16:00.000000Z"},"device":"desk"}}
+{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s17","user":8,"seen":{"$date":"2100-01-01T00:17:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s18","user":9,"seen":{"$date":"2100-01-01T00:18:00.000000Z"},"device":"desk"}}
+{"fixture":"plain","state":"incremental","collection":"shop.sessions","record":{"_id":"s19","user":9,"seen":{"$date":"2100-01-01T00:19:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7Y3JFCxi5","page":0,"n":0}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7Y9hwzRT6","page":1,"n":1}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7YAgwuC46","page":2,"n":2}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7YCRfbKre","page":3,"n":3}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7YFyteFSa","page":4,"n":4}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7YLiYa9gB","page":0,"n":5}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7YQ9SycWf","page":1,"n":6}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7YQdEgJcy","page":2,"n":7}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7YRpgB1Yz","page":3,"n":8}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7YSSzM9DA","page":4,"n":9}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7YT8phvcn","page":0,"n":10}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7YToXgcZ7","page":1,"n":11}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7YagjNEFV","page":2,"n":12}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7YeZi4WXv","page":3,"n":13}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7Yk48Csps","page":4,"n":14}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7YqM8Ym47","page":0,"n":15}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7Yuwa6xNX","page":1,"n":16}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7Z1JbsUop","page":2,"n":17}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7Z7QC622y","page":3,"n":18}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7V9L7ZERhNkfA","page":4,"n":19}}
+{"fixture":"plain","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VA5JWjgagatj","page":3,"n":100}}
+{"fixture":"plain","state":"closed","databases":{"other":["notes"],"shop":["items","keys","products","sessions","visits"]}}
 {"fixture":"plain","state":"closed","collection":"other.notes","record":{"_id":"n1","text":"hello again"}}
 {"fixture":"plain","state":"closed","collection":"other.notes","record":{"_id":"n2","text":"world","when":{"$dateOnly":"2026-12-21"}}}
 {"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":1,"sku":"SKU-00001","name":"Phone 1","category":"home","price":{"$decimal":"37.01"},"stock":13,"ratio":0.14285714285714285,"special":{"$float":"NaN"},"tags":["a"],"added":{"$date":"2026-01-01T01:00:00.000001Z"},"since":{"$dateOnly":"2020-01-02"},"uid":{"$uuid":"00000000-0000-0000-0000-000000001eef"},"blob":{"$binary":"AA=="},"big":-1,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
@@ -350,7 +435,7 @@
 {"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":6,"sku":"SKU-00006","name":"Phone 6","category":"tech","price":{"$decimal":"222.06"},"stock":28,"ratio":0.8571428571428571,"special":1.5,"tags":["b","c"],"added":{"$date":"2026-01-01T06:00:00.000006Z"},"since":{"$dateOnly":"2020-01-07"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000b99a"},"blob":{"$binary":"AAECAwQF"},"big":-6,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":7,"sku":"SKU-00007","name":"Desk 7","category":"home","price":{"$decimal":"259.07"},"stock":41,"ratio":1.0,"special":1.5,"tags":["a","b","c"],"added":{"$date":"2026-01-01T07:00:00.000007Z"},"since":{"$dateOnly":"2020-01-08"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000d889"},"blob":{"$binary":"AAECAwQFBg=="},"big":-7,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":8,"sku":"SKU-00008","name":"Chair 8","category":"office","price":{"$decimal":"296.08"},"stock":4,"ratio":1.1428571428571428,"special":1.5,"tags":["d"],"added":{"$date":"2026-01-01T08:00:00.000008Z"},"since":{"$dateOnly":"2020-01-09"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000f778"},"blob":{"$binary":"AAECAwQFBgc="},"big":-8,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
-{"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":9,"sku":"SKU-00009","name":"Lamp 9","category":"tech","price":{"$decimal":"333.09"},"stock":17,"ratio":1.2857142857142858,"special":1.5,"tags":["a","d"],"added":{"$date":"2026-01-01T09:00:00.000009Z"},"since":{"$dateOnly":"2020-01-10"},"uid":{"$uuid":"00000000-0000-0000-0000-000000011667"},"blob":{"$binary":"AAECAwQFBgcI"},"big":-9,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":9,"name":"Lamp 9","category":"tech","price":{"$decimal":"333.09"},"stock":17,"ratio":1.2857142857142858,"special":1.5,"tags":["a","d"],"added":{"$date":"2026-01-01T09:00:00.000009Z"},"since":{"$dateOnly":"2020-01-10"},"uid":{"$uuid":"00000000-0000-0000-0000-000000011667"},"blob":{"$binary":"AAECAwQFBgcI"},"big":-9,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":10,"sku":"SKU-00010","name":"Laptop 10","category":"home","price":{"$decimal":"9.99"},"stock":31,"ratio":1.4285714285714286,"special":1.5,"tags":["b","d","sale"],"added":{"$date":"2026-01-01T10:00:00.000010Z"},"since":{"$dateOnly":"2020-01-11"},"uid":{"$uuid":"00000000-0000-0000-0000-000000013556"},"blob":{"$binary":"AAECAwQFBgcICQ=="},"big":{"$bigint":"1180591620717411303434"},"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":12,"sku":"SKU-00012","name":"Desk 12","category":"tech","price":{"$decimal":"444.12"},"stock":6,"ratio":1.7142857142857142,"special":1.5,"tags":["c","d"],"added":{"$date":"2026-01-01T12:00:00.000012Z"},"since":{"$dateOnly":"2020-01-13"},"uid":{"$uuid":"00000000-0000-0000-0000-000000017334"},"blob":{"$binary":"AAECAwQFBgcICQoL"},"big":-12,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":13,"sku":"SKU-00013","name":"Chair 13","category":"home","price":{"$decimal":"481.13"},"stock":19,"ratio":1.8571428571428572,"special":1.5,"tags":["a","c","d"],"added":{"$date":"2026-01-01T13:00:00.000013Z"},"since":{"$dateOnly":"2020-01-14"},"uid":{"$uuid":"00000000-0000-0000-0000-000000019223"},"blob":{"$binary":"AAECAwQFBgcICQoLDA=="},"big":-13,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
@@ -461,6 +546,10 @@
 {"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":127,"sku":"SKU-00127","name":"Desk 127","category":"home","price":{"$decimal":"699.27"},"stock":1,"ratio":18.142857142857142,"special":1.5,"tags":["a","b","c","d","e"],"added":{"$date":"2026-01-06T07:00:00.000127Z"},"since":{"$dateOnly":"2020-05-07"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000f5891"},"blob":{"$binary":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg=="},"big":-127,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":128,"sku":"SKU-00128","name":"Chair 128","category":"office","price":{"$decimal":"736.28"},"stock":14,"ratio":18.285714285714285,"special":1.5,"tags":[],"added":{"$date":"2026-01-06T08:00:00.000128Z"},"since":{"$dateOnly":"2020-05-08"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000f7780"},"blob":{"$binary":""},"big":-128,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":129,"sku":"SKU-00129","name":"Lamp 129","category":"tech","price":{"$decimal":"773.29"},"stock":27,"ratio":18.428571428571427,"special":1.5,"tags":["a"],"added":{"$date":"2026-01-06T09:00:00.000129Z"},"since":{"$dateOnly":"2020-05-09"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000f966f"},"blob":{"$binary":"AA=="},"big":-129,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":200,"name":"a gift"}}
+{"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":201,"sku":"SKU-00201"}}
+{"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":202,"name":"a sample"}}
+{"fixture":"plain","state":"closed","collection":"shop.items","record":{"_id":203,"sku":null}}
 {"fixture":"plain","state":"closed","collection":"shop.keys","record":{"_id":{"$float":"-Infinity"},"n":10}}
 {"fixture":"plain","state":"closed","collection":"shop.keys","record":{"_id":{"$decimal":"-1E+50"},"n":12}}
 {"fixture":"plain","state":"closed","collection":"shop.keys","record":{"_id":{"$bigint":"-9223372036854775808"},"n":0}}
@@ -494,16 +583,53 @@
 {"fixture":"plain","state":"closed","collection":"shop.keys","record":{"_id":{"$dateOnly":"0001-01-01"},"n":30}}
 {"fixture":"plain","state":"closed","collection":"shop.keys","record":{"_id":{"$dateOnly":"2026-12-21"},"n":31}}
 {"fixture":"plain","state":"closed","collection":"shop.keys","record":{"_id":{"$dateOnly":"9999-12-31"},"n":32}}
-{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s10","user":10,"seen":{"$date":"2100-01-01T00:10:00.000000Z"}}}
-{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s11","user":11,"seen":{"$date":"2100-01-01T00:11:00.000000Z"}}}
-{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s12","user":12,"seen":{"$date":"2100-01-01T00:12:00.000000Z"}}}
-{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s13","user":13,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
-{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s14","user":14,"seen":{"$date":"2100-01-01T00:14:00.000000Z"}}}
-{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s16","user":16,"seen":{"$date":"2100-01-01T00:16:00.000000Z"}}}
-{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s17","user":17,"seen":{"$date":"2100-01-01T00:17:00.000000Z"}}}
-{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s18","user":18,"seen":{"$date":"2100-01-01T00:18:00.000000Z"}}}
-{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s19","user":19,"seen":{"$date":"2100-01-01T00:19:00.000000Z"}}}
-{"fixture":"plain","state":"final","databases":{"other":["notes"],"shop":["items","keys","sessions"]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 10","price":50,"tags":["office"],"kinds":["a","b"]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 11","price":55,"tags":["office","light"],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 12","price":60,"tags":[],"kinds":[]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 13","price":65,"tags":["office"],"kinds":["a"]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 14","price":70,"tags":["office","light"],"kinds":["a","b"]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 15","price":75,"tags":[],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 16","price":80,"tags":["office"],"kinds":[]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 17","price":85,"tags":["office","light"],"kinds":["a"]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 18","price":90,"tags":[],"kinds":["a","b"]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 19","price":95,"tags":["office"],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 4","price":20,"tags":["office"],"kinds":[]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 5","price":26,"tags":["office","light","office"],"kinds":["a"]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 6","price":30,"tags":[],"kinds":["a","b"]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 7","price":35,"tags":"office","kinds":["a","b","c"]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 8","price":40,"tags":["office","light"],"kinds":[]}}
+{"fixture":"plain","state":"closed","collection":"shop.products","record":{"name":"Lamp 9","price":45,"tags":[],"kinds":["a"]}}
+{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s10","user":5,"seen":{"$date":"2100-01-01T00:10:00.000000Z"},"device":[]}}
+{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s11","user":5,"seen":{"$date":"2100-01-01T00:11:00.000000Z"},"device":[]}}
+{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s12","user":6,"seen":{"$date":"2100-01-01T00:12:00.000000Z"},"device":null}}
+{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s13","user":6,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
+{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s14","user":7,"seen":{"$date":"2100-01-01T00:14:00.000000Z"},"device":"desk"}}
+{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s16","user":8,"seen":{"$date":"2100-01-01T00:16:00.000000Z"},"device":"desk"}}
+{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s17","user":8,"seen":{"$date":"2100-01-01T00:17:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s18","user":9,"seen":{"$date":"2100-01-01T00:18:00.000000Z"},"device":"desk"}}
+{"fixture":"plain","state":"closed","collection":"shop.sessions","record":{"_id":"s19","user":9,"seen":{"$date":"2100-01-01T00:19:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7Y3JFCxi5","page":0,"n":0}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7Y9hwzRT6","page":1,"n":1}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7YAgwuC46","page":2,"n":2}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7YCRfbKre","page":3,"n":3}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7YFyteFSa","page":4,"n":4}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7YLiYa9gB","page":0,"n":5}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7YQ9SycWf","page":1,"n":6}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7YQdEgJcy","page":2,"n":7}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7YRpgB1Yz","page":3,"n":8}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7YSSzM9DA","page":4,"n":9}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7YT8phvcn","page":0,"n":10}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7YToXgcZ7","page":1,"n":11}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7YagjNEFV","page":2,"n":12}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7YeZi4WXv","page":3,"n":13}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7Yk48Csps","page":4,"n":14}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7YqM8Ym47","page":0,"n":15}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7Yuwa6xNX","page":1,"n":16}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7Z1JbsUop","page":2,"n":17}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7Z7QC622y","page":3,"n":18}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7V9L7ZERhNkfA","page":4,"n":19}}
+{"fixture":"plain","state":"closed","collection":"shop.visits","record":{"id":"Cow7VA5JWjgagatj","page":3,"n":100}}
+{"fixture":"plain","state":"final","databases":{"other":["notes"],"shop":["items","keys","products","sessions","visits"]}}
 {"fixture":"plain","state":"final","collection":"other.notes","record":{"_id":"n1","text":"hello again"}}
 {"fixture":"plain","state":"final","collection":"other.notes","record":{"_id":"n2","text":"world","when":{"$dateOnly":"2026-12-21"}}}
 {"fixture":"plain","state":"final","collection":"other.notes","record":{"_id":"n3","text":"after the last checkpoint"}}
@@ -514,7 +640,7 @@
 {"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":6,"sku":"SKU-00006","name":"Phone 6","category":"tech","price":{"$decimal":"222.06"},"stock":28,"ratio":0.8571428571428571,"special":1.5,"tags":["b","c"],"added":{"$date":"2026-01-01T06:00:00.000006Z"},"since":{"$dateOnly":"2020-01-07"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000b99a"},"blob":{"$binary":"AAECAwQF"},"big":-6,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":7,"sku":"SKU-00007","name":"Desk 7","category":"home","price":{"$decimal":"259.07"},"stock":41,"ratio":1.0,"special":1.5,"tags":["a","b","c"],"added":{"$date":"2026-01-01T07:00:00.000007Z"},"since":{"$dateOnly":"2020-01-08"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000d889"},"blob":{"$binary":"AAECAwQFBg=="},"big":-7,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":8,"sku":"SKU-00008","name":"Chair 8","category":"office","price":{"$decimal":"296.08"},"stock":14,"ratio":1.1428571428571428,"special":1.5,"tags":["d"],"added":{"$date":"2026-01-01T08:00:00.000008Z"},"since":{"$dateOnly":"2020-01-09"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000f778"},"blob":{"$binary":"AAECAwQFBgc="},"big":-8,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
-{"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":9,"sku":"SKU-00009","name":"Lamp 9","category":"tech","price":{"$decimal":"333.09"},"stock":17,"ratio":1.2857142857142858,"special":1.5,"tags":["a","d"],"added":{"$date":"2026-01-01T09:00:00.000009Z"},"since":{"$dateOnly":"2020-01-10"},"uid":{"$uuid":"00000000-0000-0000-0000-000000011667"},"blob":{"$binary":"AAECAwQFBgcI"},"big":-9,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":9,"name":"Lamp 9","category":"tech","price":{"$decimal":"333.09"},"stock":17,"ratio":1.2857142857142858,"special":1.5,"tags":["a","d"],"added":{"$date":"2026-01-01T09:00:00.000009Z"},"since":{"$dateOnly":"2020-01-10"},"uid":{"$uuid":"00000000-0000-0000-0000-000000011667"},"blob":{"$binary":"AAECAwQFBgcI"},"big":-9,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":10,"sku":"SKU-00010","name":"Laptop 10","category":"home","price":{"$decimal":"9.99"},"stock":31,"ratio":1.4285714285714286,"special":1.5,"tags":["b","d","sale"],"added":{"$date":"2026-01-01T10:00:00.000010Z"},"since":{"$dateOnly":"2020-01-11"},"uid":{"$uuid":"00000000-0000-0000-0000-000000013556"},"blob":{"$binary":"AAECAwQFBgcICQ=="},"big":{"$bigint":"1180591620717411303434"},"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":12,"sku":"SKU-00012","name":"Desk 12","category":"tech","price":{"$decimal":"444.12"},"stock":6,"ratio":1.7142857142857142,"special":1.5,"tags":["c","d"],"added":{"$date":"2026-01-01T12:00:00.000012Z"},"since":{"$dateOnly":"2020-01-13"},"uid":{"$uuid":"00000000-0000-0000-0000-000000017334"},"blob":{"$binary":"AAECAwQFBgcICQoL"},"big":-12,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":13,"sku":"SKU-00013","name":"Chair 13","category":"home","price":{"$decimal":"481.13"},"stock":19,"ratio":1.8571428571428572,"special":1.5,"tags":["a","c","d"],"added":{"$date":"2026-01-01T13:00:00.000013Z"},"since":{"$dateOnly":"2020-01-14"},"uid":{"$uuid":"00000000-0000-0000-0000-000000019223"},"blob":{"$binary":"AAECAwQFBgcICQoLDA=="},"big":-13,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
@@ -628,6 +754,10 @@
 {"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":130,"sku":"SKU-00130","name":"Laptop 130","category":"home","price":{"$decimal":"810.30"},"stock":40,"ratio":18.571428571428573,"special":1.5,"tags":["b"],"added":{"$date":"2026-01-06T10:00:00.000130Z"},"since":{"$dateOnly":"2020-05-10"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000fb55e"},"blob":{"$binary":"AAE="},"big":{"$bigint":"1180591620717411303554"},"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":131,"sku":"SKU-00131","name":"Phone 131","category":"office","price":{"$decimal":"847.31"},"stock":3,"ratio":18.714285714285715,"special":1.5,"tags":["a","b"],"added":{"$date":"2026-01-06T11:00:00.000131Z"},"since":{"$dateOnly":"2020-05-11"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000fd44d"},"blob":{"$binary":"AAEC"},"big":-131,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":132,"sku":"SKU-00132","name":"Desk 132","category":"tech","price":{"$decimal":"884.32"},"stock":16,"ratio":18.857142857142858,"special":1.5,"tags":["c"],"added":{"$date":"2026-01-06T12:00:00.000132Z"},"since":{"$dateOnly":"2020-05-12"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000ff33c"},"blob":{"$binary":"AAECAw=="},"big":-132,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":200,"name":"a gift"}}
+{"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":201,"sku":"SKU-00201"}}
+{"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":202,"name":"a sample"}}
+{"fixture":"plain","state":"final","collection":"shop.items","record":{"_id":203,"sku":null}}
 {"fixture":"plain","state":"final","collection":"shop.keys","record":{"_id":{"$float":"-Infinity"},"n":10}}
 {"fixture":"plain","state":"final","collection":"shop.keys","record":{"_id":{"$decimal":"-1E+50"},"n":12}}
 {"fixture":"plain","state":"final","collection":"shop.keys","record":{"_id":{"$bigint":"-9223372036854775808"},"n":0}}
@@ -661,23 +791,72 @@
 {"fixture":"plain","state":"final","collection":"shop.keys","record":{"_id":{"$dateOnly":"0001-01-01"},"n":30}}
 {"fixture":"plain","state":"final","collection":"shop.keys","record":{"_id":{"$dateOnly":"2026-12-21"},"n":31}}
 {"fixture":"plain","state":"final","collection":"shop.keys","record":{"_id":{"$dateOnly":"9999-12-31"},"n":32}}
-{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s10","user":10,"seen":{"$date":"2100-01-01T00:10:00.000000Z"}}}
-{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s11","user":11,"seen":{"$date":"2100-01-01T00:11:00.000000Z"}}}
-{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s12","user":12,"seen":{"$date":"2100-01-01T00:12:00.000000Z"}}}
-{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s13","user":13,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
-{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s14","user":14,"seen":{"$date":"2100-01-01T00:14:00.000000Z"}}}
-{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s16","user":16,"seen":{"$date":"2100-01-01T00:16:00.000000Z"}}}
-{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s17","user":17,"seen":{"$date":"2100-01-01T00:17:00.000000Z"}}}
-{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s18","user":18,"seen":{"$date":"2100-01-01T00:18:00.000000Z"}}}
-{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s19","user":19,"seen":{"$date":"2100-01-01T00:19:00.000000Z"}}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 10","price":50,"tags":["office"],"kinds":["a","b"]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 11","price":55,"tags":["office","light"],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 12","price":60,"tags":[],"kinds":[]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 13","price":65,"tags":["office"],"kinds":["a"]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 14","price":70,"tags":["office","light"],"kinds":["a","b"]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 15","price":75,"tags":[],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 16","price":80,"tags":["office"],"kinds":[]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 17","price":85,"tags":["office","light"],"kinds":["a"]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 18","price":90,"tags":[],"kinds":["a","b"]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 19","price":95,"tags":["office"],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 3","price":15,"tags":[],"kinds":["a","b","c"]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 4","price":20,"tags":["office"],"kinds":[]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 5","price":26,"tags":["office","light","office"],"kinds":["a"]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 6","price":30,"tags":[],"kinds":["a","b"]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 7","price":35,"tags":"office","kinds":["a","b","c"]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 8","price":40,"tags":["office","light"],"kinds":[]}}
+{"fixture":"plain","state":"final","collection":"shop.products","record":{"name":"Lamp 9","price":45,"tags":[],"kinds":["a"]}}
+{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s10","user":5,"seen":{"$date":"2100-01-01T00:10:00.000000Z"},"device":[]}}
+{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s11","user":5,"seen":{"$date":"2100-01-01T00:11:00.000000Z"},"device":[]}}
+{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s12","user":6,"seen":{"$date":"2100-01-01T00:12:00.000000Z"},"device":null}}
+{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s13","user":6,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
+{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s14","user":7,"seen":{"$date":"2100-01-01T00:14:00.000000Z"},"device":"desk"}}
+{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s16","user":8,"seen":{"$date":"2100-01-01T00:16:00.000000Z"},"device":"desk"}}
+{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s17","user":8,"seen":{"$date":"2100-01-01T00:17:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s18","user":9,"seen":{"$date":"2100-01-01T00:18:00.000000Z"},"device":"desk"}}
+{"fixture":"plain","state":"final","collection":"shop.sessions","record":{"_id":"s19","user":9,"seen":{"$date":"2100-01-01T00:19:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7Y3JFCxi5","page":0,"n":0}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7Y9hwzRT6","page":1,"n":1}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7YAgwuC46","page":2,"n":2}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7YCRfbKre","page":3,"n":3}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7YFyteFSa","page":4,"n":4}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7YLiYa9gB","page":0,"n":5}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7YQ9SycWf","page":1,"n":6}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7YQdEgJcy","page":2,"n":7}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7YRpgB1Yz","page":3,"n":8}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7YSSzM9DA","page":4,"n":9}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7YT8phvcn","page":0,"n":10}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7YToXgcZ7","page":1,"n":11}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7YagjNEFV","page":2,"n":12}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7YeZi4WXv","page":3,"n":13}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7Yk48Csps","page":4,"n":14}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7YqM8Ym47","page":0,"n":15}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7Yuwa6xNX","page":1,"n":16}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7Z1JbsUop","page":2,"n":17}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7Z7QC622y","page":3,"n":18}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7V9L7ZERhNkfA","page":4,"n":19}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7VA5JWjgagatj","page":3,"n":100}}
+{"fixture":"plain","state":"final","collection":"shop.visits","record":{"id":"Cow7VAyFyaPhBeCV","page":3,"n":101}}
 {"fixture":"plain","state":"final","database":"shop","migrations":[[1,"index on name"],[2,"mark empty stock"]]}
 {"fixture":"plain","state":"final","collection":"shop.items","filter":{"sku":"SKU-00042"},"sort":null,"hint":"by_sku","ids":[42]}
+{"fixture":"plain","state":"final","collection":"shop.items","filter":{"sku":null},"sort":[["_id",1]],"hint":"by_sku","ids":[9,200,202,203]}
+{"fixture":"plain","state":"final","collection":"shop.items","filter":{},"sort":[["sku",-1]],"hint":"by_sku","ids":[201,132,131,130,129,128,127,126,125,124,123,122,121,120,119,118,117,116,115,114,113,112,111,109,108,107,106,105,104,103,102,101,100,98,97,96,95,94,93,92,91,90,89,87,86,85,84,83,82,81,80,79,78,76,75,74,73,72,71,70,69,68,67,65,64,63,62,61,60,59,58,57,56,54,53,52,51,50,49,48,47,46,45,43,42,41,40,39,38,37,36,35,34,32,31,30,29,28,27,26,25,24,23,21,20,19,18,17,16,15,14,13,12,10,8,7,6,5,4,3,1,9,200,202,203]}
 {"fixture":"plain","state":"final","collection":"shop.items","filter":{"category":"tech"},"sort":[["category",1],["price",-1]],"hint":"by_category_price","ids":[27,54,81,108,24,51,78,132,21,48,102,129,18,72,126,42,69,96,123,12,39,93,120,9,36,63,117,6,87,114,57,84,111,15,30,45,60,75,90,105]}
 {"fixture":"plain","state":"final","collection":"shop.items","filter":{"tags":"b"},"sort":[["_id",1]],"hint":"by_tags","ids":[6,7,10,14,15,18,19,23,26,27,30,31,34,35,38,39,42,43,46,47,50,51,54,58,59,62,63,67,70,71,74,75,78,79,82,83,86,87,90,91,94,95,98,102,103,106,107,111,114,115,118,119,122,123,126,127,130,131]}
 {"fixture":"plain","state":"final","collection":"shop.items","filter":{"tags":"sale"},"sort":[["_id",1]],"hint":"by_tags","ids":[5,10,15,20,25,30,35,40,45,50,60,65,70,75,80,85,90,95,100,105,115]}
 {"fixture":"plain","state":"final","collection":"shop.items","filter":{"name":"Desk 7"},"sort":null,"hint":"by_name","ids":[7]}
 {"fixture":"plain","state":"final","collection":"shop.sessions","filter":{"seen":{"$date":"2100-01-01T00:12:00.000000Z"}},"sort":null,"hint":"by_seen","ids":["s12"]}
-{"fixture":"encrypted","state":"full","databases":{"other":["notes"],"shop":["items","keys","old","sessions"]}}
+{"fixture":"plain","state":"final","collection":"shop.sessions","filter":{"user":5},"sort":[["_id",1]],"hint":"by_user_device","ids":["s10","s11"]}
+{"fixture":"plain","state":"final","collection":"shop.sessions","filter":{"user":6,"device":null},"sort":[["_id",-1]],"hint":"by_user_device","ids":["s13","s12"]}
+{"fixture":"plain","state":"final","collection":"shop.sessions","filter":{"user":8,"device":"phone"},"sort":null,"hint":"by_user_device","ids":["s17"]}
+{"fixture":"plain","state":"final","collection":"shop.products","filter":{"name":"Lamp 3"},"sort":null,"hint":"_id_","ids":["Lamp 3"]}
+{"fixture":"plain","state":"final","collection":"shop.products","filter":{"tags":"office"},"sort":[["name",1]],"hint":"by_tags","ids":["Lamp 10","Lamp 11","Lamp 13","Lamp 14","Lamp 16","Lamp 17","Lamp 19","Lamp 4","Lamp 5","Lamp 7","Lamp 8"]}
+{"fixture":"plain","state":"final","collection":"shop.products","filter":{"tags":{"contains":"office"}},"sort":[["name",1]],"hint":"by_tags","ids":["Lamp 10","Lamp 11","Lamp 13","Lamp 14","Lamp 16","Lamp 17","Lamp 19","Lamp 4","Lamp 5","Lamp 7","Lamp 8"]}
+{"fixture":"plain","state":"final","collection":"shop.products","filter":{"kinds":{"contains":"b"}},"sort":[["name",-1]],"hint":"by_kinds","ids":["Lamp 7","Lamp 6","Lamp 3","Lamp 19","Lamp 18","Lamp 15","Lamp 14","Lamp 11","Lamp 10"]}
+{"fixture":"plain","state":"final","collection":"shop.visits","filter":{"page":3},"sort":[["id",1]],"hint":"by_page","ids":["Cow7V9L7YCRfbKre","Cow7V9L7YRpgB1Yz","Cow7V9L7YeZi4WXv","Cow7V9L7Z7QC622y","Cow7VA5JWjgagatj","Cow7VAyFyaPhBeCV"]}
+{"fixture":"encrypted","state":"full","databases":{"other":["notes"],"shop":["items","keys","old","products","sessions","visits"]}}
 {"fixture":"encrypted","state":"full","collection":"other.notes","record":{"_id":"n1","text":"hello"}}
 {"fixture":"encrypted","state":"full","collection":"other.notes","record":{"_id":"n2","text":"world","when":{"$dateOnly":"2026-12-21"}}}
 {"fixture":"encrypted","state":"full","collection":"shop.items","record":{"_id":0,"sku":"SKU-00000","name":"Laptop 0","category":"tech","price":{"$decimal":"0.00"},"stock":0,"ratio":0.0,"special":1.5,"tags":[],"added":{"$date":"2026-01-01T00:00:00.000000Z"},"since":{"$dateOnly":"2020-01-01"},"uid":{"$uuid":"00000000-0000-0000-0000-000000000000"},"blob":{"$binary":""},"big":{"$bigint":"1180591620717411303424"},"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}},"empty":true}}
@@ -800,6 +979,10 @@
 {"fixture":"encrypted","state":"full","collection":"shop.items","record":{"_id":117,"sku":"SKU-00117","name":"Desk 117","category":"tech","price":{"$decimal":"329.17"},"stock":21,"ratio":16.714285714285715,"special":1.5,"tags":["a","c","e"],"added":{"$date":"2026-01-05T21:00:00.000117Z"},"since":{"$dateOnly":"2020-04-27"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000e233b"},"blob":{"$binary":"AAECAwQFBgcICQoLDA0ODxAREhMU"},"big":-117,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"full","collection":"shop.items","record":{"_id":118,"sku":"SKU-00118","name":"Chair 118","category":"home","price":{"$decimal":"366.18"},"stock":34,"ratio":16.857142857142858,"special":1.5,"tags":["b","c","e"],"added":{"$date":"2026-01-05T22:00:00.000118Z"},"since":{"$dateOnly":"2020-04-28"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000e422a"},"blob":{"$binary":"AAECAwQFBgcICQoLDA0ODxAREhMUFQ=="},"big":-118,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"full","collection":"shop.items","record":{"_id":119,"sku":"SKU-00119","name":"Lamp 119","category":"office","price":{"$decimal":"403.19"},"stock":47,"ratio":17.0,"special":1.5,"tags":["a","b","c","e"],"added":{"$date":"2026-01-05T23:00:00.000119Z"},"since":{"$dateOnly":"2020-04-29"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000e6119"},"blob":{"$binary":"AAECAwQFBgcICQoLDA0ODxAREhMUFRY="},"big":-119,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"encrypted","state":"full","collection":"shop.items","record":{"_id":200,"name":"a gift"}}
+{"fixture":"encrypted","state":"full","collection":"shop.items","record":{"_id":201,"sku":null}}
+{"fixture":"encrypted","state":"full","collection":"shop.items","record":{"_id":202,"name":"a sample"}}
+{"fixture":"encrypted","state":"full","collection":"shop.items","record":{"_id":203,"sku":null}}
 {"fixture":"encrypted","state":"full","collection":"shop.keys","record":{"_id":{"$float":"-Infinity"},"n":10}}
 {"fixture":"encrypted","state":"full","collection":"shop.keys","record":{"_id":{"$decimal":"-1E+50"},"n":12}}
 {"fixture":"encrypted","state":"full","collection":"shop.keys","record":{"_id":{"$bigint":"-9223372036854775808"},"n":0}}
@@ -843,17 +1026,57 @@
 {"fixture":"encrypted","state":"full","collection":"shop.old","record":{"_id":7,"v":7}}
 {"fixture":"encrypted","state":"full","collection":"shop.old","record":{"_id":8,"v":8}}
 {"fixture":"encrypted","state":"full","collection":"shop.old","record":{"_id":9,"v":9}}
-{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s10","user":10,"seen":{"$date":"2100-01-01T00:10:00.000000Z"}}}
-{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s11","user":11,"seen":{"$date":"2100-01-01T00:11:00.000000Z"}}}
-{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s12","user":12,"seen":{"$date":"2100-01-01T00:12:00.000000Z"}}}
-{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s13","user":13,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
-{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s14","user":14,"seen":{"$date":"2100-01-01T00:14:00.000000Z"}}}
-{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s15","user":15,"seen":{"$date":"2100-01-01T00:15:00.000000Z"}}}
-{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s16","user":16,"seen":{"$date":"2100-01-01T00:16:00.000000Z"}}}
-{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s17","user":17,"seen":{"$date":"2100-01-01T00:17:00.000000Z"}}}
-{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s18","user":18,"seen":{"$date":"2100-01-01T00:18:00.000000Z"}}}
-{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s19","user":19,"seen":{"$date":"2100-01-01T00:19:00.000000Z"}}}
-{"fixture":"encrypted","state":"incremental","databases":{"other":["notes"],"shop":["items","keys","sessions"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 0","price":0,"tags":[],"kinds":[]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 1","price":5,"tags":["office"],"kinds":["a"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 10","price":50,"tags":["office"],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 11","price":55,"tags":["office","light"],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 12","price":60,"tags":[],"kinds":[]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 13","price":65,"tags":["office"],"kinds":["a"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 14","price":70,"tags":["office","light"],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 15","price":75,"tags":[],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 16","price":80,"tags":["office"],"kinds":[]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 17","price":85,"tags":["office","light"],"kinds":["a"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 18","price":90,"tags":[],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 19","price":95,"tags":["office"],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 2","price":10,"tags":["office","light"],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 3","price":15,"tags":[],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 4","price":20,"tags":["office"],"kinds":[]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 5","price":25,"tags":["office","light"],"kinds":["a"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 6","price":30,"tags":[],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 7","price":35,"tags":"office","kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 8","price":40,"tags":["office","light"],"kinds":[]}}
+{"fixture":"encrypted","state":"full","collection":"shop.products","record":{"name":"Lamp 9","price":45,"tags":[],"kinds":["a"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s10","user":5,"seen":{"$date":"2100-01-01T00:10:00.000000Z"},"device":[]}}
+{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s11","user":5,"seen":{"$date":"2100-01-01T00:11:00.000000Z"},"device":[]}}
+{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s12","user":6,"seen":{"$date":"2100-01-01T00:12:00.000000Z"},"device":null}}
+{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s13","user":6,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
+{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s14","user":7,"seen":{"$date":"2100-01-01T00:14:00.000000Z"},"device":"desk"}}
+{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s15","user":7,"seen":{"$date":"2100-01-01T00:15:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s16","user":8,"seen":{"$date":"2100-01-01T00:16:00.000000Z"},"device":"desk"}}
+{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s17","user":8,"seen":{"$date":"2100-01-01T00:17:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s18","user":9,"seen":{"$date":"2100-01-01T00:18:00.000000Z"},"device":"desk"}}
+{"fixture":"encrypted","state":"full","collection":"shop.sessions","record":{"_id":"s19","user":9,"seen":{"$date":"2100-01-01T00:19:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36rqXp99sL","page":0,"n":0}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36rvCm6CTq","page":1,"n":1}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36ryT3g193","page":2,"n":2}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36rzo18og5","page":3,"n":3}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36s6TBTfzf","page":4,"n":4}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36sBdQXE4Q","page":0,"n":5}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36sE6ypdwh","page":1,"n":6}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36sHRUHMhj","page":2,"n":7}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36sHkkCsqQ","page":3,"n":8}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36sQHFhCMX","page":4,"n":9}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36sRVfdJ3q","page":0,"n":10}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36sXLZxMkT","page":1,"n":11}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36sciD2VJJ","page":2,"n":12}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36sj4cvMnt","page":3,"n":13}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36snH2DXpT","page":4,"n":14}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36spoJf11a","page":0,"n":15}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36suYHmXQS","page":1,"n":16}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36sznaWhrG","page":2,"n":17}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36t4ceUfDs","page":3,"n":18}}
+{"fixture":"encrypted","state":"full","collection":"shop.visits","record":{"id":"Cow7VD36tBRiAkvK","page":4,"n":19}}
+{"fixture":"encrypted","state":"incremental","databases":{"other":["notes"],"shop":["items","keys","products","sessions","visits"]}}
 {"fixture":"encrypted","state":"incremental","collection":"other.notes","record":{"_id":"n1","text":"hello"}}
 {"fixture":"encrypted","state":"incremental","collection":"other.notes","record":{"_id":"n2","text":"world","when":{"$dateOnly":"2026-12-21"}}}
 {"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":1,"sku":"SKU-00001","name":"Phone 1","category":"home","price":{"$decimal":"37.01"},"stock":13,"ratio":0.14285714285714285,"special":{"$float":"NaN"},"tags":["a"],"added":{"$date":"2026-01-01T01:00:00.000001Z"},"since":{"$dateOnly":"2020-01-02"},"uid":{"$uuid":"00000000-0000-0000-0000-000000001eef"},"blob":{"$binary":"AA=="},"big":-1,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
@@ -864,7 +1087,7 @@
 {"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":6,"sku":"SKU-00006","name":"Phone 6","category":"tech","price":{"$decimal":"222.06"},"stock":28,"ratio":0.8571428571428571,"special":1.5,"tags":["b","c"],"added":{"$date":"2026-01-01T06:00:00.000006Z"},"since":{"$dateOnly":"2020-01-07"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000b99a"},"blob":{"$binary":"AAECAwQF"},"big":-6,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":7,"sku":"SKU-00007","name":"Desk 7","category":"home","price":{"$decimal":"259.07"},"stock":41,"ratio":1.0,"special":1.5,"tags":["a","b","c"],"added":{"$date":"2026-01-01T07:00:00.000007Z"},"since":{"$dateOnly":"2020-01-08"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000d889"},"blob":{"$binary":"AAECAwQFBg=="},"big":-7,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":8,"sku":"SKU-00008","name":"Chair 8","category":"office","price":{"$decimal":"296.08"},"stock":4,"ratio":1.1428571428571428,"special":1.5,"tags":["d"],"added":{"$date":"2026-01-01T08:00:00.000008Z"},"since":{"$dateOnly":"2020-01-09"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000f778"},"blob":{"$binary":"AAECAwQFBgc="},"big":-8,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
-{"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":9,"sku":"SKU-00009","name":"Lamp 9","category":"tech","price":{"$decimal":"333.09"},"stock":17,"ratio":1.2857142857142858,"special":1.5,"tags":["a","d"],"added":{"$date":"2026-01-01T09:00:00.000009Z"},"since":{"$dateOnly":"2020-01-10"},"uid":{"$uuid":"00000000-0000-0000-0000-000000011667"},"blob":{"$binary":"AAECAwQFBgcI"},"big":-9,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":9,"name":"Lamp 9","category":"tech","price":{"$decimal":"333.09"},"stock":17,"ratio":1.2857142857142858,"special":1.5,"tags":["a","d"],"added":{"$date":"2026-01-01T09:00:00.000009Z"},"since":{"$dateOnly":"2020-01-10"},"uid":{"$uuid":"00000000-0000-0000-0000-000000011667"},"blob":{"$binary":"AAECAwQFBgcI"},"big":-9,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":10,"sku":"SKU-00010","name":"Laptop 10","category":"home","price":{"$decimal":"9.99"},"stock":31,"ratio":1.4285714285714286,"special":1.5,"tags":["b","d","sale"],"added":{"$date":"2026-01-01T10:00:00.000010Z"},"since":{"$dateOnly":"2020-01-11"},"uid":{"$uuid":"00000000-0000-0000-0000-000000013556"},"blob":{"$binary":"AAECAwQFBgcICQ=="},"big":{"$bigint":"1180591620717411303434"},"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":12,"sku":"SKU-00012","name":"Desk 12","category":"tech","price":{"$decimal":"444.12"},"stock":6,"ratio":1.7142857142857142,"special":1.5,"tags":["c","d"],"added":{"$date":"2026-01-01T12:00:00.000012Z"},"since":{"$dateOnly":"2020-01-13"},"uid":{"$uuid":"00000000-0000-0000-0000-000000017334"},"blob":{"$binary":"AAECAwQFBgcICQoL"},"big":-12,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":13,"sku":"SKU-00013","name":"Chair 13","category":"home","price":{"$decimal":"481.13"},"stock":19,"ratio":1.8571428571428572,"special":1.5,"tags":["a","c","d"],"added":{"$date":"2026-01-01T13:00:00.000013Z"},"since":{"$dateOnly":"2020-01-14"},"uid":{"$uuid":"00000000-0000-0000-0000-000000019223"},"blob":{"$binary":"AAECAwQFBgcICQoLDA=="},"big":-13,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
@@ -975,6 +1198,10 @@
 {"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":127,"sku":"SKU-00127","name":"Desk 127","category":"home","price":{"$decimal":"699.27"},"stock":1,"ratio":18.142857142857142,"special":1.5,"tags":["a","b","c","d","e"],"added":{"$date":"2026-01-06T07:00:00.000127Z"},"since":{"$dateOnly":"2020-05-07"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000f5891"},"blob":{"$binary":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg=="},"big":-127,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":128,"sku":"SKU-00128","name":"Chair 128","category":"office","price":{"$decimal":"736.28"},"stock":14,"ratio":18.285714285714285,"special":1.5,"tags":[],"added":{"$date":"2026-01-06T08:00:00.000128Z"},"since":{"$dateOnly":"2020-05-08"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000f7780"},"blob":{"$binary":""},"big":-128,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":129,"sku":"SKU-00129","name":"Lamp 129","category":"tech","price":{"$decimal":"773.29"},"stock":27,"ratio":18.428571428571427,"special":1.5,"tags":["a"],"added":{"$date":"2026-01-06T09:00:00.000129Z"},"since":{"$dateOnly":"2020-05-09"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000f966f"},"blob":{"$binary":"AA=="},"big":-129,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":200,"name":"a gift"}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":201,"sku":"SKU-00201"}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":202,"name":"a sample"}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.items","record":{"_id":203,"sku":null}}
 {"fixture":"encrypted","state":"incremental","collection":"shop.keys","record":{"_id":{"$float":"-Infinity"},"n":10}}
 {"fixture":"encrypted","state":"incremental","collection":"shop.keys","record":{"_id":{"$decimal":"-1E+50"},"n":12}}
 {"fixture":"encrypted","state":"incremental","collection":"shop.keys","record":{"_id":{"$bigint":"-9223372036854775808"},"n":0}}
@@ -1008,17 +1235,54 @@
 {"fixture":"encrypted","state":"incremental","collection":"shop.keys","record":{"_id":{"$dateOnly":"0001-01-01"},"n":30}}
 {"fixture":"encrypted","state":"incremental","collection":"shop.keys","record":{"_id":{"$dateOnly":"2026-12-21"},"n":31}}
 {"fixture":"encrypted","state":"incremental","collection":"shop.keys","record":{"_id":{"$dateOnly":"9999-12-31"},"n":32}}
-{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s10","user":10,"seen":{"$date":"2100-01-01T00:10:00.000000Z"}}}
-{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s11","user":11,"seen":{"$date":"2100-01-01T00:11:00.000000Z"}}}
-{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s12","user":12,"seen":{"$date":"2100-01-01T00:12:00.000000Z"}}}
-{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s13","user":13,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
-{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s14","user":14,"seen":{"$date":"2100-01-01T00:14:00.000000Z"}}}
-{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s15","user":15,"seen":{"$date":"2100-01-01T00:15:00.000000Z"}}}
-{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s16","user":16,"seen":{"$date":"2100-01-01T00:16:00.000000Z"}}}
-{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s17","user":17,"seen":{"$date":"2100-01-01T00:17:00.000000Z"}}}
-{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s18","user":18,"seen":{"$date":"2100-01-01T00:18:00.000000Z"}}}
-{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s19","user":19,"seen":{"$date":"2100-01-01T00:19:00.000000Z"}}}
-{"fixture":"encrypted","state":"closed","databases":{"other":["notes"],"shop":["items","keys","sessions"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 10","price":50,"tags":["office"],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 11","price":55,"tags":["office","light"],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 12","price":60,"tags":[],"kinds":[]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 13","price":65,"tags":["office"],"kinds":["a"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 14","price":70,"tags":["office","light"],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 15","price":75,"tags":[],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 16","price":80,"tags":["office"],"kinds":[]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 17","price":85,"tags":["office","light"],"kinds":["a"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 18","price":90,"tags":[],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 19","price":95,"tags":["office"],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 4","price":20,"tags":["office"],"kinds":[]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 5","price":26,"tags":["office","light","office"],"kinds":["a"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 6","price":30,"tags":[],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 7","price":35,"tags":"office","kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 8","price":40,"tags":["office","light"],"kinds":[]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.products","record":{"name":"Lamp 9","price":45,"tags":[],"kinds":["a"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s10","user":5,"seen":{"$date":"2100-01-01T00:10:00.000000Z"},"device":[]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s11","user":5,"seen":{"$date":"2100-01-01T00:11:00.000000Z"},"device":[]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s12","user":6,"seen":{"$date":"2100-01-01T00:12:00.000000Z"},"device":null}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s13","user":6,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s14","user":7,"seen":{"$date":"2100-01-01T00:14:00.000000Z"},"device":"desk"}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s15","user":7,"seen":{"$date":"2100-01-01T00:15:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s16","user":8,"seen":{"$date":"2100-01-01T00:16:00.000000Z"},"device":"desk"}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s17","user":8,"seen":{"$date":"2100-01-01T00:17:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s18","user":9,"seen":{"$date":"2100-01-01T00:18:00.000000Z"},"device":"desk"}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.sessions","record":{"_id":"s19","user":9,"seen":{"$date":"2100-01-01T00:19:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36rqXp99sL","page":0,"n":0}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36rvCm6CTq","page":1,"n":1}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36ryT3g193","page":2,"n":2}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36rzo18og5","page":3,"n":3}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36s6TBTfzf","page":4,"n":4}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36sBdQXE4Q","page":0,"n":5}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36sE6ypdwh","page":1,"n":6}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36sHRUHMhj","page":2,"n":7}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36sHkkCsqQ","page":3,"n":8}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36sQHFhCMX","page":4,"n":9}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36sRVfdJ3q","page":0,"n":10}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36sXLZxMkT","page":1,"n":11}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36sciD2VJJ","page":2,"n":12}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36sj4cvMnt","page":3,"n":13}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36snH2DXpT","page":4,"n":14}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36spoJf11a","page":0,"n":15}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36suYHmXQS","page":1,"n":16}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36sznaWhrG","page":2,"n":17}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36t4ceUfDs","page":3,"n":18}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VD36tBRiAkvK","page":4,"n":19}}
+{"fixture":"encrypted","state":"incremental","collection":"shop.visits","record":{"id":"Cow7VDf8B2nnJUSz","page":3,"n":100}}
+{"fixture":"encrypted","state":"closed","databases":{"other":["notes"],"shop":["items","keys","products","sessions","visits"]}}
 {"fixture":"encrypted","state":"closed","collection":"other.notes","record":{"_id":"n1","text":"hello again"}}
 {"fixture":"encrypted","state":"closed","collection":"other.notes","record":{"_id":"n2","text":"world","when":{"$dateOnly":"2026-12-21"}}}
 {"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":1,"sku":"SKU-00001","name":"Phone 1","category":"home","price":{"$decimal":"37.01"},"stock":13,"ratio":0.14285714285714285,"special":{"$float":"NaN"},"tags":["a"],"added":{"$date":"2026-01-01T01:00:00.000001Z"},"since":{"$dateOnly":"2020-01-02"},"uid":{"$uuid":"00000000-0000-0000-0000-000000001eef"},"blob":{"$binary":"AA=="},"big":-1,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
@@ -1029,7 +1293,7 @@
 {"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":6,"sku":"SKU-00006","name":"Phone 6","category":"tech","price":{"$decimal":"222.06"},"stock":28,"ratio":0.8571428571428571,"special":1.5,"tags":["b","c"],"added":{"$date":"2026-01-01T06:00:00.000006Z"},"since":{"$dateOnly":"2020-01-07"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000b99a"},"blob":{"$binary":"AAECAwQF"},"big":-6,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":7,"sku":"SKU-00007","name":"Desk 7","category":"home","price":{"$decimal":"259.07"},"stock":41,"ratio":1.0,"special":1.5,"tags":["a","b","c"],"added":{"$date":"2026-01-01T07:00:00.000007Z"},"since":{"$dateOnly":"2020-01-08"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000d889"},"blob":{"$binary":"AAECAwQFBg=="},"big":-7,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":8,"sku":"SKU-00008","name":"Chair 8","category":"office","price":{"$decimal":"296.08"},"stock":4,"ratio":1.1428571428571428,"special":1.5,"tags":["d"],"added":{"$date":"2026-01-01T08:00:00.000008Z"},"since":{"$dateOnly":"2020-01-09"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000f778"},"blob":{"$binary":"AAECAwQFBgc="},"big":-8,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
-{"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":9,"sku":"SKU-00009","name":"Lamp 9","category":"tech","price":{"$decimal":"333.09"},"stock":17,"ratio":1.2857142857142858,"special":1.5,"tags":["a","d"],"added":{"$date":"2026-01-01T09:00:00.000009Z"},"since":{"$dateOnly":"2020-01-10"},"uid":{"$uuid":"00000000-0000-0000-0000-000000011667"},"blob":{"$binary":"AAECAwQFBgcI"},"big":-9,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":9,"name":"Lamp 9","category":"tech","price":{"$decimal":"333.09"},"stock":17,"ratio":1.2857142857142858,"special":1.5,"tags":["a","d"],"added":{"$date":"2026-01-01T09:00:00.000009Z"},"since":{"$dateOnly":"2020-01-10"},"uid":{"$uuid":"00000000-0000-0000-0000-000000011667"},"blob":{"$binary":"AAECAwQFBgcI"},"big":-9,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":10,"sku":"SKU-00010","name":"Laptop 10","category":"home","price":{"$decimal":"9.99"},"stock":31,"ratio":1.4285714285714286,"special":1.5,"tags":["b","d","sale"],"added":{"$date":"2026-01-01T10:00:00.000010Z"},"since":{"$dateOnly":"2020-01-11"},"uid":{"$uuid":"00000000-0000-0000-0000-000000013556"},"blob":{"$binary":"AAECAwQFBgcICQ=="},"big":{"$bigint":"1180591620717411303434"},"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":12,"sku":"SKU-00012","name":"Desk 12","category":"tech","price":{"$decimal":"444.12"},"stock":6,"ratio":1.7142857142857142,"special":1.5,"tags":["c","d"],"added":{"$date":"2026-01-01T12:00:00.000012Z"},"since":{"$dateOnly":"2020-01-13"},"uid":{"$uuid":"00000000-0000-0000-0000-000000017334"},"blob":{"$binary":"AAECAwQFBgcICQoL"},"big":-12,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":13,"sku":"SKU-00013","name":"Chair 13","category":"home","price":{"$decimal":"481.13"},"stock":19,"ratio":1.8571428571428572,"special":1.5,"tags":["a","c","d"],"added":{"$date":"2026-01-01T13:00:00.000013Z"},"since":{"$dateOnly":"2020-01-14"},"uid":{"$uuid":"00000000-0000-0000-0000-000000019223"},"blob":{"$binary":"AAECAwQFBgcICQoLDA=="},"big":-13,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
@@ -1140,6 +1404,10 @@
 {"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":127,"sku":"SKU-00127","name":"Desk 127","category":"home","price":{"$decimal":"699.27"},"stock":1,"ratio":18.142857142857142,"special":1.5,"tags":["a","b","c","d","e"],"added":{"$date":"2026-01-06T07:00:00.000127Z"},"since":{"$dateOnly":"2020-05-07"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000f5891"},"blob":{"$binary":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg=="},"big":-127,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":128,"sku":"SKU-00128","name":"Chair 128","category":"office","price":{"$decimal":"736.28"},"stock":14,"ratio":18.285714285714285,"special":1.5,"tags":[],"added":{"$date":"2026-01-06T08:00:00.000128Z"},"since":{"$dateOnly":"2020-05-08"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000f7780"},"blob":{"$binary":""},"big":-128,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":129,"sku":"SKU-00129","name":"Lamp 129","category":"tech","price":{"$decimal":"773.29"},"stock":27,"ratio":18.428571428571427,"special":1.5,"tags":["a"],"added":{"$date":"2026-01-06T09:00:00.000129Z"},"since":{"$dateOnly":"2020-05-09"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000f966f"},"blob":{"$binary":"AA=="},"big":-129,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":200,"name":"a gift"}}
+{"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":201,"sku":"SKU-00201"}}
+{"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":202,"name":"a sample"}}
+{"fixture":"encrypted","state":"closed","collection":"shop.items","record":{"_id":203,"sku":null}}
 {"fixture":"encrypted","state":"closed","collection":"shop.keys","record":{"_id":{"$float":"-Infinity"},"n":10}}
 {"fixture":"encrypted","state":"closed","collection":"shop.keys","record":{"_id":{"$decimal":"-1E+50"},"n":12}}
 {"fixture":"encrypted","state":"closed","collection":"shop.keys","record":{"_id":{"$bigint":"-9223372036854775808"},"n":0}}
@@ -1173,16 +1441,53 @@
 {"fixture":"encrypted","state":"closed","collection":"shop.keys","record":{"_id":{"$dateOnly":"0001-01-01"},"n":30}}
 {"fixture":"encrypted","state":"closed","collection":"shop.keys","record":{"_id":{"$dateOnly":"2026-12-21"},"n":31}}
 {"fixture":"encrypted","state":"closed","collection":"shop.keys","record":{"_id":{"$dateOnly":"9999-12-31"},"n":32}}
-{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s10","user":10,"seen":{"$date":"2100-01-01T00:10:00.000000Z"}}}
-{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s11","user":11,"seen":{"$date":"2100-01-01T00:11:00.000000Z"}}}
-{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s12","user":12,"seen":{"$date":"2100-01-01T00:12:00.000000Z"}}}
-{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s13","user":13,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
-{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s14","user":14,"seen":{"$date":"2100-01-01T00:14:00.000000Z"}}}
-{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s16","user":16,"seen":{"$date":"2100-01-01T00:16:00.000000Z"}}}
-{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s17","user":17,"seen":{"$date":"2100-01-01T00:17:00.000000Z"}}}
-{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s18","user":18,"seen":{"$date":"2100-01-01T00:18:00.000000Z"}}}
-{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s19","user":19,"seen":{"$date":"2100-01-01T00:19:00.000000Z"}}}
-{"fixture":"encrypted","state":"final","databases":{"other":["notes"],"shop":["items","keys","sessions"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 10","price":50,"tags":["office"],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 11","price":55,"tags":["office","light"],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 12","price":60,"tags":[],"kinds":[]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 13","price":65,"tags":["office"],"kinds":["a"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 14","price":70,"tags":["office","light"],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 15","price":75,"tags":[],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 16","price":80,"tags":["office"],"kinds":[]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 17","price":85,"tags":["office","light"],"kinds":["a"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 18","price":90,"tags":[],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 19","price":95,"tags":["office"],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 4","price":20,"tags":["office"],"kinds":[]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 5","price":26,"tags":["office","light","office"],"kinds":["a"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 6","price":30,"tags":[],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 7","price":35,"tags":"office","kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 8","price":40,"tags":["office","light"],"kinds":[]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.products","record":{"name":"Lamp 9","price":45,"tags":[],"kinds":["a"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s10","user":5,"seen":{"$date":"2100-01-01T00:10:00.000000Z"},"device":[]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s11","user":5,"seen":{"$date":"2100-01-01T00:11:00.000000Z"},"device":[]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s12","user":6,"seen":{"$date":"2100-01-01T00:12:00.000000Z"},"device":null}}
+{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s13","user":6,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
+{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s14","user":7,"seen":{"$date":"2100-01-01T00:14:00.000000Z"},"device":"desk"}}
+{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s16","user":8,"seen":{"$date":"2100-01-01T00:16:00.000000Z"},"device":"desk"}}
+{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s17","user":8,"seen":{"$date":"2100-01-01T00:17:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s18","user":9,"seen":{"$date":"2100-01-01T00:18:00.000000Z"},"device":"desk"}}
+{"fixture":"encrypted","state":"closed","collection":"shop.sessions","record":{"_id":"s19","user":9,"seen":{"$date":"2100-01-01T00:19:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36rqXp99sL","page":0,"n":0}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36rvCm6CTq","page":1,"n":1}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36ryT3g193","page":2,"n":2}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36rzo18og5","page":3,"n":3}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36s6TBTfzf","page":4,"n":4}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36sBdQXE4Q","page":0,"n":5}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36sE6ypdwh","page":1,"n":6}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36sHRUHMhj","page":2,"n":7}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36sHkkCsqQ","page":3,"n":8}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36sQHFhCMX","page":4,"n":9}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36sRVfdJ3q","page":0,"n":10}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36sXLZxMkT","page":1,"n":11}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36sciD2VJJ","page":2,"n":12}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36sj4cvMnt","page":3,"n":13}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36snH2DXpT","page":4,"n":14}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36spoJf11a","page":0,"n":15}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36suYHmXQS","page":1,"n":16}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36sznaWhrG","page":2,"n":17}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36t4ceUfDs","page":3,"n":18}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VD36tBRiAkvK","page":4,"n":19}}
+{"fixture":"encrypted","state":"closed","collection":"shop.visits","record":{"id":"Cow7VDf8B2nnJUSz","page":3,"n":100}}
+{"fixture":"encrypted","state":"final","databases":{"other":["notes"],"shop":["items","keys","products","sessions","visits"]}}
 {"fixture":"encrypted","state":"final","collection":"other.notes","record":{"_id":"n1","text":"hello again"}}
 {"fixture":"encrypted","state":"final","collection":"other.notes","record":{"_id":"n2","text":"world","when":{"$dateOnly":"2026-12-21"}}}
 {"fixture":"encrypted","state":"final","collection":"other.notes","record":{"_id":"n3","text":"after the last checkpoint"}}
@@ -1193,7 +1498,7 @@
 {"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":6,"sku":"SKU-00006","name":"Phone 6","category":"tech","price":{"$decimal":"222.06"},"stock":28,"ratio":0.8571428571428571,"special":1.5,"tags":["b","c"],"added":{"$date":"2026-01-01T06:00:00.000006Z"},"since":{"$dateOnly":"2020-01-07"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000b99a"},"blob":{"$binary":"AAECAwQF"},"big":-6,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":7,"sku":"SKU-00007","name":"Desk 7","category":"home","price":{"$decimal":"259.07"},"stock":41,"ratio":1.0,"special":1.5,"tags":["a","b","c"],"added":{"$date":"2026-01-01T07:00:00.000007Z"},"since":{"$dateOnly":"2020-01-08"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000d889"},"blob":{"$binary":"AAECAwQFBg=="},"big":-7,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":8,"sku":"SKU-00008","name":"Chair 8","category":"office","price":{"$decimal":"296.08"},"stock":14,"ratio":1.1428571428571428,"special":1.5,"tags":["d"],"added":{"$date":"2026-01-01T08:00:00.000008Z"},"since":{"$dateOnly":"2020-01-09"},"uid":{"$uuid":"00000000-0000-0000-0000-00000000f778"},"blob":{"$binary":"AAECAwQFBgc="},"big":-8,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
-{"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":9,"sku":"SKU-00009","name":"Lamp 9","category":"tech","price":{"$decimal":"333.09"},"stock":17,"ratio":1.2857142857142858,"special":1.5,"tags":["a","d"],"added":{"$date":"2026-01-01T09:00:00.000009Z"},"since":{"$dateOnly":"2020-01-10"},"uid":{"$uuid":"00000000-0000-0000-0000-000000011667"},"blob":{"$binary":"AAECAwQFBgcI"},"big":-9,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":9,"name":"Lamp 9","category":"tech","price":{"$decimal":"333.09"},"stock":17,"ratio":1.2857142857142858,"special":1.5,"tags":["a","d"],"added":{"$date":"2026-01-01T09:00:00.000009Z"},"since":{"$dateOnly":"2020-01-10"},"uid":{"$uuid":"00000000-0000-0000-0000-000000011667"},"blob":{"$binary":"AAECAwQFBgcI"},"big":-9,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":10,"sku":"SKU-00010","name":"Laptop 10","category":"home","price":{"$decimal":"9.99"},"stock":31,"ratio":1.4285714285714286,"special":1.5,"tags":["b","d","sale"],"added":{"$date":"2026-01-01T10:00:00.000010Z"},"since":{"$dateOnly":"2020-01-11"},"uid":{"$uuid":"00000000-0000-0000-0000-000000013556"},"blob":{"$binary":"AAECAwQFBgcICQ=="},"big":{"$bigint":"1180591620717411303434"},"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":12,"sku":"SKU-00012","name":"Desk 12","category":"tech","price":{"$decimal":"444.12"},"stock":6,"ratio":1.7142857142857142,"special":1.5,"tags":["c","d"],"added":{"$date":"2026-01-01T12:00:00.000012Z"},"since":{"$dateOnly":"2020-01-13"},"uid":{"$uuid":"00000000-0000-0000-0000-000000017334"},"blob":{"$binary":"AAECAwQFBgcICQoL"},"big":-12,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":13,"sku":"SKU-00013","name":"Chair 13","category":"home","price":{"$decimal":"481.13"},"stock":19,"ratio":1.8571428571428572,"special":1.5,"tags":["a","c","d"],"added":{"$date":"2026-01-01T13:00:00.000013Z"},"since":{"$dateOnly":"2020-01-14"},"uid":{"$uuid":"00000000-0000-0000-0000-000000019223"},"blob":{"$binary":"AAECAwQFBgcICQoLDA=="},"big":-13,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
@@ -1307,6 +1612,10 @@
 {"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":130,"sku":"SKU-00130","name":"Laptop 130","category":"home","price":{"$decimal":"810.30"},"stock":40,"ratio":18.571428571428573,"special":1.5,"tags":["b"],"added":{"$date":"2026-01-06T10:00:00.000130Z"},"since":{"$dateOnly":"2020-05-10"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000fb55e"},"blob":{"$binary":"AAE="},"big":{"$bigint":"1180591620717411303554"},"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":131,"sku":"SKU-00131","name":"Phone 131","category":"office","price":{"$decimal":"847.31"},"stock":3,"ratio":18.714285714285715,"special":1.5,"tags":["a","b"],"added":{"$date":"2026-01-06T11:00:00.000131Z"},"since":{"$dateOnly":"2020-05-11"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000fd44d"},"blob":{"$binary":"AAEC"},"big":-131,"flags":{"active":false,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
 {"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":132,"sku":"SKU-00132","name":"Desk 132","category":"tech","price":{"$decimal":"884.32"},"stock":16,"ratio":18.857142857142858,"special":1.5,"tags":["c"],"added":{"$date":"2026-01-06T12:00:00.000132Z"},"since":{"$dateOnly":"2020-05-12"},"uid":{"$uuid":"00000000-0000-0000-0000-0000000ff33c"},"blob":{"$binary":"AAECAw=="},"big":-132,"flags":{"active":true,"note":null},"nested":{"a":[1,2.5,"x",null,true],"b":{"c":"ñ漢🙂","d":[]}}}}
+{"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":200,"name":"a gift"}}
+{"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":201,"sku":"SKU-00201"}}
+{"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":202,"name":"a sample"}}
+{"fixture":"encrypted","state":"final","collection":"shop.items","record":{"_id":203,"sku":null}}
 {"fixture":"encrypted","state":"final","collection":"shop.keys","record":{"_id":{"$float":"-Infinity"},"n":10}}
 {"fixture":"encrypted","state":"final","collection":"shop.keys","record":{"_id":{"$decimal":"-1E+50"},"n":12}}
 {"fixture":"encrypted","state":"final","collection":"shop.keys","record":{"_id":{"$bigint":"-9223372036854775808"},"n":0}}
@@ -1340,19 +1649,68 @@
 {"fixture":"encrypted","state":"final","collection":"shop.keys","record":{"_id":{"$dateOnly":"0001-01-01"},"n":30}}
 {"fixture":"encrypted","state":"final","collection":"shop.keys","record":{"_id":{"$dateOnly":"2026-12-21"},"n":31}}
 {"fixture":"encrypted","state":"final","collection":"shop.keys","record":{"_id":{"$dateOnly":"9999-12-31"},"n":32}}
-{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s10","user":10,"seen":{"$date":"2100-01-01T00:10:00.000000Z"}}}
-{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s11","user":11,"seen":{"$date":"2100-01-01T00:11:00.000000Z"}}}
-{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s12","user":12,"seen":{"$date":"2100-01-01T00:12:00.000000Z"}}}
-{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s13","user":13,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
-{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s14","user":14,"seen":{"$date":"2100-01-01T00:14:00.000000Z"}}}
-{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s16","user":16,"seen":{"$date":"2100-01-01T00:16:00.000000Z"}}}
-{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s17","user":17,"seen":{"$date":"2100-01-01T00:17:00.000000Z"}}}
-{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s18","user":18,"seen":{"$date":"2100-01-01T00:18:00.000000Z"}}}
-{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s19","user":19,"seen":{"$date":"2100-01-01T00:19:00.000000Z"}}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 10","price":50,"tags":["office"],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 11","price":55,"tags":["office","light"],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 12","price":60,"tags":[],"kinds":[]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 13","price":65,"tags":["office"],"kinds":["a"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 14","price":70,"tags":["office","light"],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 15","price":75,"tags":[],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 16","price":80,"tags":["office"],"kinds":[]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 17","price":85,"tags":["office","light"],"kinds":["a"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 18","price":90,"tags":[],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 19","price":95,"tags":["office"],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 3","price":15,"tags":[],"kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 4","price":20,"tags":["office"],"kinds":[]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 5","price":26,"tags":["office","light","office"],"kinds":["a"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 6","price":30,"tags":[],"kinds":["a","b"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 7","price":35,"tags":"office","kinds":["a","b","c"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 8","price":40,"tags":["office","light"],"kinds":[]}}
+{"fixture":"encrypted","state":"final","collection":"shop.products","record":{"name":"Lamp 9","price":45,"tags":[],"kinds":["a"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s10","user":5,"seen":{"$date":"2100-01-01T00:10:00.000000Z"},"device":[]}}
+{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s11","user":5,"seen":{"$date":"2100-01-01T00:11:00.000000Z"},"device":[]}}
+{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s12","user":6,"seen":{"$date":"2100-01-01T00:12:00.000000Z"},"device":null}}
+{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s13","user":6,"seen":{"$date":"2100-01-01T00:13:00.000000Z"}}}
+{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s14","user":7,"seen":{"$date":"2100-01-01T00:14:00.000000Z"},"device":"desk"}}
+{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s16","user":8,"seen":{"$date":"2100-01-01T00:16:00.000000Z"},"device":"desk"}}
+{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s17","user":8,"seen":{"$date":"2100-01-01T00:17:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s18","user":9,"seen":{"$date":"2100-01-01T00:18:00.000000Z"},"device":"desk"}}
+{"fixture":"encrypted","state":"final","collection":"shop.sessions","record":{"_id":"s19","user":9,"seen":{"$date":"2100-01-01T00:19:00.000000Z"},"device":["phone","tablet"]}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36rqXp99sL","page":0,"n":0}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36rvCm6CTq","page":1,"n":1}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36ryT3g193","page":2,"n":2}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36rzo18og5","page":3,"n":3}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36s6TBTfzf","page":4,"n":4}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36sBdQXE4Q","page":0,"n":5}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36sE6ypdwh","page":1,"n":6}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36sHRUHMhj","page":2,"n":7}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36sHkkCsqQ","page":3,"n":8}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36sQHFhCMX","page":4,"n":9}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36sRVfdJ3q","page":0,"n":10}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36sXLZxMkT","page":1,"n":11}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36sciD2VJJ","page":2,"n":12}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36sj4cvMnt","page":3,"n":13}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36snH2DXpT","page":4,"n":14}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36spoJf11a","page":0,"n":15}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36suYHmXQS","page":1,"n":16}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36sznaWhrG","page":2,"n":17}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36t4ceUfDs","page":3,"n":18}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VD36tBRiAkvK","page":4,"n":19}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VDf8B2nnJUSz","page":3,"n":100}}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","record":{"id":"Cow7VEa7Wu429CFG","page":3,"n":101}}
 {"fixture":"encrypted","state":"final","database":"shop","migrations":[[1,"index on name"],[2,"mark empty stock"]]}
 {"fixture":"encrypted","state":"final","collection":"shop.items","filter":{"sku":"SKU-00042"},"sort":null,"hint":"by_sku","ids":[42]}
+{"fixture":"encrypted","state":"final","collection":"shop.items","filter":{"sku":null},"sort":[["_id",1]],"hint":"by_sku","ids":[9,200,202,203]}
+{"fixture":"encrypted","state":"final","collection":"shop.items","filter":{},"sort":[["sku",-1]],"hint":"by_sku","ids":[201,132,131,130,129,128,127,126,125,124,123,122,121,120,119,118,117,116,115,114,113,112,111,109,108,107,106,105,104,103,102,101,100,98,97,96,95,94,93,92,91,90,89,87,86,85,84,83,82,81,80,79,78,76,75,74,73,72,71,70,69,68,67,65,64,63,62,61,60,59,58,57,56,54,53,52,51,50,49,48,47,46,45,43,42,41,40,39,38,37,36,35,34,32,31,30,29,28,27,26,25,24,23,21,20,19,18,17,16,15,14,13,12,10,8,7,6,5,4,3,1,9,200,202,203]}
 {"fixture":"encrypted","state":"final","collection":"shop.items","filter":{"category":"tech"},"sort":[["category",1],["price",-1]],"hint":"by_category_price","ids":[27,54,81,108,24,51,78,132,21,48,102,129,18,72,126,42,69,96,123,12,39,93,120,9,36,63,117,6,87,114,57,84,111,15,30,45,60,75,90,105]}
 {"fixture":"encrypted","state":"final","collection":"shop.items","filter":{"tags":"b"},"sort":[["_id",1]],"hint":"by_tags","ids":[6,7,10,14,15,18,19,23,26,27,30,31,34,35,38,39,42,43,46,47,50,51,54,58,59,62,63,67,70,71,74,75,78,79,82,83,86,87,90,91,94,95,98,102,103,106,107,111,114,115,118,119,122,123,126,127,130,131]}
 {"fixture":"encrypted","state":"final","collection":"shop.items","filter":{"tags":"sale"},"sort":[["_id",1]],"hint":"by_tags","ids":[5,10,15,20,25,30,35,40,45,50,60,65,70,75,80,85,90,95,100,105,115]}
 {"fixture":"encrypted","state":"final","collection":"shop.items","filter":{"name":"Desk 7"},"sort":null,"hint":"by_name","ids":[7]}
 {"fixture":"encrypted","state":"final","collection":"shop.sessions","filter":{"seen":{"$date":"2100-01-01T00:12:00.000000Z"}},"sort":null,"hint":"by_seen","ids":["s12"]}
+{"fixture":"encrypted","state":"final","collection":"shop.sessions","filter":{"user":5},"sort":[["_id",1]],"hint":"by_user_device","ids":["s10","s11"]}
+{"fixture":"encrypted","state":"final","collection":"shop.sessions","filter":{"user":6,"device":null},"sort":[["_id",-1]],"hint":"by_user_device","ids":["s13","s12"]}
+{"fixture":"encrypted","state":"final","collection":"shop.sessions","filter":{"user":8,"device":"phone"},"sort":null,"hint":"by_user_device","ids":["s17"]}
+{"fixture":"encrypted","state":"final","collection":"shop.products","filter":{"name":"Lamp 3"},"sort":null,"hint":"_id_","ids":["Lamp 3"]}
+{"fixture":"encrypted","state":"final","collection":"shop.products","filter":{"tags":"office"},"sort":[["name",1]],"hint":"by_tags","ids":["Lamp 10","Lamp 11","Lamp 13","Lamp 14","Lamp 16","Lamp 17","Lamp 19","Lamp 4","Lamp 5","Lamp 7","Lamp 8"]}
+{"fixture":"encrypted","state":"final","collection":"shop.products","filter":{"tags":{"contains":"office"}},"sort":[["name",1]],"hint":"by_tags","ids":["Lamp 10","Lamp 11","Lamp 13","Lamp 14","Lamp 16","Lamp 17","Lamp 19","Lamp 4","Lamp 5","Lamp 7","Lamp 8"]}
+{"fixture":"encrypted","state":"final","collection":"shop.products","filter":{"kinds":{"contains":"b"}},"sort":[["name",-1]],"hint":"by_kinds","ids":["Lamp 7","Lamp 6","Lamp 3","Lamp 19","Lamp 18","Lamp 15","Lamp 14","Lamp 11","Lamp 10"]}
+{"fixture":"encrypted","state":"final","collection":"shop.visits","filter":{"page":3},"sort":[["id",1]],"hint":"by_page","ids":["Cow7VD36rzo18og5","Cow7VD36sHkkCsqQ","Cow7VD36sj4cvMnt","Cow7VD36t4ceUfDs","Cow7VDf8B2nnJUSz","Cow7VEa7Wu429CFG"]}

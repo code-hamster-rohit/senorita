@@ -123,10 +123,14 @@ fn copy(from: &dyn VfsFile, to: &dyn VfsFile, start: u64, end: u64) -> Result<()
 }
 
 /// Copy the log from `from` to `to`, which must be durable and held, into the
-/// empty folder `dir`. Returns the files.
+/// new folder `dir`. Returns the files. Without any, there is no folder either:
+/// many ways to copy a backup pass over an empty one.
 pub fn copy_log(wal: &Wal, vfs: &dyn Vfs, from: Lsn, to: Lsn, dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for part in parts(wal, from, to, false) {
+        if files.is_empty() {
+            vfs.create_dir_all(dir)?;
+        }
         let source = vfs.open(&segment_path(&wal.dir, part.number), OpenMode::Open)?;
         let path = segment_path(dir, part.number);
         let target = vfs.open(&path, OpenMode::CreateNew)?;
@@ -134,7 +138,9 @@ pub fn copy_log(wal: &Wal, vfs: &dyn Vfs, from: Lsn, to: Lsn, dir: &Path) -> Res
         target.sync_all()?;
         files.push(path);
     }
-    vfs.sync_dir(dir)?;
+    if !files.is_empty() {
+        vfs.sync_dir(dir)?;
+    }
     Ok(files)
 }
 

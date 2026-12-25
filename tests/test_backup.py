@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -510,6 +511,39 @@ def test_damaged_backups(tmp_path: Path) -> None:
         file.write_bytes(good)
     verify_backup(folder / "2")
     assert restored(folder / "2", tmp_path / "r") == want
+
+
+def test_a_copy_without_empty_folders_restores(tmp_path: Path) -> None:
+    """Storage for objects, git and many archives keep files only."""
+    folder = tmp_path / "backups"
+    with create(tmp_path / "c") as cluster:
+        fill(cluster)
+        cluster.backup(folder / "1")
+        fill(cluster, 1000, 30)
+        info = cluster.backup(folder / "2", incremental=True)
+        want = contents(cluster)
+    assert not any(name.startswith("wal/") for name in info.files)
+    assert [path.name for path in folder.rglob("*") if path.is_dir()] == ["1", "2"]
+    assert restored(folder / "2", tmp_path / "r1") == want
+    (folder / "2" / "wal").mkdir()  # as development builds left it
+    assert restored(folder / "2", tmp_path / "r2") == want
+
+
+@pytest.mark.parametrize("name", ["1/data.sdb", "2/pages.sdb"])
+def test_restoring_names_what_is_lost(tmp_path: Path, name: str) -> None:
+    folder = tmp_path / "backups"
+    with create(tmp_path / "c") as cluster:
+        fill(cluster)
+        cluster.backup(folder / "1")
+        fill(cluster, 1000, 30)
+        cluster.backup(folder / "2", incremental=True)
+    lost = folder / name
+    lost.write_bytes(lost.read_bytes()[:-1])
+    for _ in range(2):
+        with pytest.raises(CorruptionError, match=re.escape(f"{lost} is not there, or not as")):
+            restore(folder / "2", tmp_path / "r")
+        assert not (tmp_path / "r").exists()
+        lost.unlink(missing_ok=True)
 
 
 def test_a_damaged_page_in_a_backup_never_becomes_a_cluster(tmp_path: Path) -> None:

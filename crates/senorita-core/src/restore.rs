@@ -160,7 +160,12 @@ fn collect_log(
     wal: &Path,
     keys: &KeyRing,
 ) -> Result<bool> {
-    let mut log = find_segments(vfs, &last.join(WAL_DIR))?;
+    let own = last.join(WAL_DIR);
+    let mut log = if vfs.exists(&own)? {
+        find_segments(vfs, &own)?
+    } else {
+        Vec::new()
+    };
     // Where the backup ends, the archive goes on in the last segment that
     // starts there or before. The backup can have a part of it.
     let mut beyond = Vec::new();

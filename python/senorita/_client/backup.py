@@ -32,7 +32,7 @@ import tempfile
 import time
 import uuid
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Container, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -388,11 +388,17 @@ def _newest_base(
     return None
 
 
-def _lost_file(chain: Iterable[BackupInfo]) -> Path | None:
-    """A file that is not as long as its manifest says. This takes no time: only
-    ``verify_backup()`` reads the files."""
+#: Where a backup has its pages: a full one, and an incremental one.
+_PAGES = frozenset({"data.sdb", "pages.sdb"})
+
+
+def _lost_file(chain: Iterable[BackupInfo], names: Container[str] | None = None) -> Path | None:
+    """A file (one of ``names``, if given) that is not as long as its manifest says.
+    This takes no time: only ``verify_backup()`` reads the files."""
     for backup in chain:
         for name, expected in backup.files.items():
+            if names is not None and name not in names:
+                continue
             try:
                 size = (backup.path / name).stat().st_size
             except OSError:
@@ -535,6 +541,11 @@ def restore(
         raise ConfigurationError(
             "the backup is encrypted: pass encryption=senorita.Encryption(...)"
         )
+    # Known at once, and not after hours of copying. The rest has a substitute, or
+    # the engine finds out: the settings, one of two key files, the log.
+    lost = _lost_file(chain, _PAGES)
+    if lost is not None:
+        raise CorruptionError(f"{lost} is not there, or not as long as it was")
     log = None
     if archive is not None:
         log = Path(archive).absolute() / info.history

@@ -1948,9 +1948,13 @@ fn archived(vfs: &MemVfs, rng: &mut Rng, history: &Mutex<History>) -> (Engine, P
 }
 
 fn log_in_backup(vfs: &MemVfs) -> usize {
-    vfs.list_dir(&Path::new("backup").join(WAL_DIR))
-        .unwrap()
-        .len()
+    let dir = Path::new("backup").join(WAL_DIR);
+    if !vfs.exists(&dir).unwrap() {
+        return 0;
+    }
+    let files = vfs.list_dir(&dir).unwrap().len();
+    assert!(files > 0, "an empty folder gets lost in a copy");
+    files
 }
 
 #[test]
@@ -2039,7 +2043,7 @@ fn going_back_to_a_moment_copies_only_the_log_up_to_it() {
         let backup_dir = Path::new("backup");
         let folders = [dir(), &dir().join(WAL_DIR), &archive, backup_dir];
         let used: u64 = folders.into_iter().map(size).sum();
-        let used = used + size(&backup_dir.join(WAL_DIR));
+        assert_eq!(log_in_backup(&vfs), 0);
         let room = 512 * 1024;
         assert!(size(&archive) > 2 * room, "{}", size(&archive));
         vfs.set_faults(Faults {

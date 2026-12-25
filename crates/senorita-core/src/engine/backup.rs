@@ -181,8 +181,6 @@ impl Engine {
             ));
         }
         write_file_atomic(vfs, &dir.join(INCOMPLETE), b"")?;
-        let wal_dir = dir.join(WAL_DIR);
-        vfs.create_dir_all(&wal_dir)?;
 
         // So that there is little log to copy. If the disk is full or worse,
         // the last checkpoint will do.
@@ -250,7 +248,8 @@ impl Engine {
             end = self.store.wal().durable_lsn();
             (last_ts, last_time) = (self.visible_ts(), 0);
         }
-        for path in copy_log(self.store.wal(), vfs, saved.checkpoint_lsn, end, &wal_dir)? {
+        let (from, wal_dir) = (saved.checkpoint_lsn, dir.join(WAL_DIR));
+        for path in copy_log(self.store.wal(), vfs, from, end, &wal_dir)? {
             let file = path.file_name().unwrap_or_default().to_string_lossy();
             files.push(describe(vfs, dir, format!("{WAL_DIR}/{file}"))?);
         }

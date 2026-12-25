@@ -426,7 +426,7 @@ A backup is a folder:
 | `BACKUP.incomplete` | there until the manifest is written: the backup is not complete |
 | `data.sdb` | a full backup: the data file at a checkpoint, page for page as on the disk |
 | `pages.sdb` | an incremental backup: the pages changed since the checkpoint of the backup before |
-| `wal/<number>.wal` | the log from that checkpoint to the backup's end, segments copied byte for byte; none if nothing was committed in between |
+| `wal/<number>.wal` | the log from that checkpoint to the backup's end, segments copied byte for byte. If nothing was committed in between, there is no such folder; an empty one means the same |
 | `KEYS`, `KEYS.bak` | an encrypted cluster's key file, with every data key that was in use while the backup was made |
 | `senorita.toml` | the cluster's settings, if it has a file |
 
