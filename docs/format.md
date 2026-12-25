@@ -392,7 +392,7 @@ A reader refuses a key file:
 - with `IncompatibleFormatError` if its version is above 1;
 - with `CorruptionError` if the HMAC is wrong ("it was changed"), or a data key does not open;
 - with `EncryptionKeyError` if no slot of the kind asked for exists, or if the key, passphrase or account does not open it;
-- with `CorruptionError` if a passphrase slot names a cost outside what this build would write (memory from 8 KiB to 4 GiB, 1–64 passes, 1–16 lanes), so that a changed file cannot make opening take all memory, or forever.
+- with `CorruptionError` if a passphrase slot names a cost outside what this build would write (1–16 lanes, memory from 8 KiB for each lane to 4 GiB, 1–64 passes), so that a changed file cannot make opening take all memory, or forever.
 
 ### 5.2 Ciphers
 
@@ -450,7 +450,7 @@ The pages are copied while commits go on, so they are not of one moment; the log
 | `encrypted` | `true` or `false` |
 | `files` | for every other file of the backup, by its path relative to the folder with `/`: `{"size", "sha256"}` |
 
-It is written to `BACKUP.json.partial`, synced, and renamed. A manifest of another format is refused with `IncompatibleFormatError`, one that does not parse or lacks a key with `CorruptionError`, and so are backups of a chain that name different histories or page sizes. `verify_backup()` checks every file of a backup, and of the backups it builds on, against its size and SHA-256. A restore relies on the checksums of the pages and the log records, and by default checks the cluster it made.
+It is written to `BACKUP.json.partial`, synced, and renamed. A manifest of another format is refused with `IncompatibleFormatError`, one that does not parse, lacks a key, or has a value of another kind, such as the path of a file outside of the backup, with `CorruptionError`, and so are backups of a chain that name different histories or page sizes. `verify_backup()` checks every file of a backup, and of the backups it builds on, against its size and SHA-256. A restore relies on the checksums of the pages and the log records, and by default checks the cluster it made.
 
 **The pages file** (version 1):
 
@@ -467,7 +467,7 @@ With the setting `wal_archive`, a cluster copies its log into `<wal_archive>/<hi
 
 ## 8. NDJSON
 
-An export is UTF-8 text with one record per line, ended by `\n`, in `_id` order. Each line is a JSON object in **extended JSON**: values that JSON lacks become objects with one key, which starts with `$`:
+An export is UTF-8 text with one record per line, ended by `\n`, in the order of their keys. Each line is a JSON object in **extended JSON**: values that JSON lacks become objects with one key, which starts with `$`:
 
 | Value | Written as |
 |---|---|
@@ -485,7 +485,9 @@ No field name starts with `$`, so this cannot be ambiguous. There is no header, 
 
 ## 9. `senorita.toml`
 
-Settings, in TOML: tables of keys, `[storage]`, `[durability]`, `[transactions]`, `[limits]`, `[data]`, `[security]`, `[backup]` and `[observability]`. The [readme](../readme.md#configuration) lists the keys and their defaults. Sizes may be written as `"16MiB"`, durations as `"60s"`. The file has no version. A key that the build does not know is ignored with a warning, so that a newer file still loads. Invalid TOML, a top-level key that is not a table, or a value of the wrong kind is refused with `ConfigurationError`.
+Settings, in TOML: tables of keys, `[storage]`, `[durability]`, `[transactions]`, `[limits]`, `[data]`, `[security]`, `[backup]` and `[observability]`. The [readme](../readme.md#configuration) lists the keys and their defaults. Sizes may be written as `"16MiB"`, durations as `"60s"`. Two more tables make it the [setup file](api.md#the-setup-file) of a program: `[database]` says where its database is, and `[collections.<name>]` what a collection needs. `open_cluster()` passes over both.
+
+The file has no version. A setting that the build does not know is ignored with a warning, so that a newer file still loads. In the two tables of a setup file, an unknown key is refused with `ConfigurationError`, and so is a typing mistake in their names: the records would be in another place, or have another key. Invalid TOML, a top-level key that is not a table, and a value of the wrong kind are refused as well.
 
 ## 10. Versions, from 1.0 on
 

@@ -283,9 +283,10 @@ pip install -e ".[dev]"
 pytest
 ruff check . && ruff format --check . && mypy
 cargo test -p senorita-core
+cargo test -p senorita-python
 ```
 
-`pip install` compiles the engine, and has to run again after a change of the Rust code. `HYPOTHESIS_PROFILE=ci` tests every property with 500 examples, and `SENORITA_TEST_SEEDS=200` makes the crash tests of the engine longer. `python benchmarks/pgo.py` builds a wheel like those of the releases (it needs `rustup component add llvm-tools`).
+`pip install` compiles the engine, and has to run again after a change of the Rust code. The last line tests what connects the engine with Python, and needs the folder of Python's own `python315.dll` on the `PATH`. `HYPOTHESIS_PROFILE=ci` tests every property with 500 examples, and `SENORITA_TEST_SEEDS=200` makes the crash tests of the engine longer. `python benchmarks/pgo.py` builds a wheel like those of the releases (it needs `rustup component add llvm-tools`).
 
 ### What is where
 

@@ -25,7 +25,7 @@ Install the older release again. If it opens the cluster, that is all.
 If it refuses a file with `IncompatibleFormatError` ("written by a newer Senorita"), the newer release wrote that file in a form the older one does not know. The changelog says which releases do that, and when. Then either:
 
 - **restore the backup** taken before the upgrade: what was committed after it is lost; or
-- **move the data across:** with the newer release, export each collection to NDJSON (`collection.export_ndjson(path)`). Then, with the older release, create a new cluster and import it (`collection.import_ndjson(path)`). NDJSON holds records only, so create the indexes again, and set up encryption, migrations and settings as before.
+- **move the data across:** with the newer release, export each collection to NDJSON (`collection.export_ndjson(path)`). Then, with the older release, create a new cluster and import it (`collection.import_ndjson(path)`). NDJSON holds records only. If a collection has a key of its own, create it with this key before the import (`create_collection("products", key="name")`, or `key = "name"` in the setup file). Otherwise its records get an `_id`. Create the indexes again, and set up encryption, migrations and settings as before.
 
 A cluster that the older release cannot read is never changed by it: it refuses the file before it writes anything.
 
@@ -34,6 +34,8 @@ A cluster that the older release cannot read is never changed by it: it refuses 
 Builds before 1.0 wrote some formats that 1.0 does not read. A cluster opens with 1.0 if its data file has format version 3, its log version 2, its key file version 1, and its backups format 1. That covers every development build since M4, and `IncompatibleFormatError` says when one does not.
 
 **Take a new full backup** of an encrypted cluster once 1.0 has opened it. Development builds could leave a key out of a backup if keys were changed, or encryption was turned on, while the backup was made. Such a backup cannot be restored.
+
+**Run `repair()` once** if the cluster has a unique index, or if your program stored tuples in a field with an index. Development builds wrote some entries of such indexes in another form, or not at all, so that a search could miss a record or find it twice. `check(deep=True)` names the indexes in question, and `repair()` builds them again.
 
 For an older cluster: export every collection with the build that wrote it, then create a cluster with 1.0 and import them, as above.
 

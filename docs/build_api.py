@@ -213,7 +213,7 @@ every = "1d"
 
 `senorita.db` looks for it where the environment variable `SENORITA_CONFIG` says, then in the
 working directory, then next to the program. `senorita.open(folder)` takes the one in the folder.
-A word that does not belong in the first two sections is an error.
+An unknown word in the first two sections is an error, and so is a typing mistake in their names.
 
 | In `[database]` | Meaning |
 |---|---|

@@ -443,7 +443,7 @@ Tiers: **MVP** is the first usable release, **v1.0** is industry-ready, **Later*
 | **Record** | `insert_one`, `insert_many`, upsert | `find`, `find_one`, `count`, `distinct`, `aggregate` | `update_one`, `update_many`, `replace_one`, `find_one_and_update` | `delete_one`, `delete_many`, `find_one_and_delete` | MVP |
 | **Bulk** | `bulk_write([...])`: mixed operations in one round trip, ordered or unordered | | | | After 1.0 |
 
-The table shows the plan. 1.0 has no `senorita init`, `configure()`, `upgrade()`, `destroy()`, `set_quota()`, `modify()` and `options`, and no validators. The [API reference](../api.md) lists what it has.
+The table shows the plan. In 1.0, `python -m senorita init` writes a setup file and creates no cluster, and there is no `configure()`, `upgrade()`, `destroy()`, `set_quota()`, `modify()` and `options`, and no validators. The [API reference](../api.md) lists what it has.
 
 **Query operators (MVP):** comparison `$eq $ne $gt $gte $lt $lte $in $nin`; logical `$and $or $not $nor`; element `$exists $type`; array `$all $elemMatch $size`; `$regex` (linear-time engine, no ReDoS); dot notation for nested fields (`"address.city"`). In a dict, operators on a field need `trusted()`; `F` writes them for you (section 5).
 
@@ -1025,7 +1025,7 @@ Pages and WAL records (later also temp spill files and backups)
 - **Optional frame compression** (LZ4 or Zstd) for remote clients. Leave it off for local sockets.
 
 **Server internals**
-- An async I/O front end accepts connections: asyncio plus uvloop in the MVP, tokio in v1.0.
+- An async I/O front end accepts connections: asyncio in the MVP, tokio in v1.0.
 - A bounded worker pool runs engine operations, with admission control (maximum requests in flight).
 - **Graceful shutdown:** stop accepting connections, drain in-flight requests within a deadline, checkpoint, release the lock, exit.
 - **Admin HTTP endpoint** on a separate port, bound to localhost by default: `/health` (liveness), `/ready` (readiness), `/metrics` (Prometheus).
@@ -1268,7 +1268,7 @@ A database earns trust through its tests. This is where the "resilient" goal is 
 | Model-based tests | Random sequences of CRUD and transaction operations run against Senorita **and** a plain in-memory dict model; results must match exactly | Hypothesis `RuleBasedStateMachine` |
 | Differential tests | The Rust engine against the pure-Python reference engine, operation by operation. Optionally, query semantics against MongoDB for the compatible operator subset | Hypothesis, CI service containers |
 | Crash tests | Run a workload in a subprocess and kill it (`TerminateProcess`) at random moments and at named failpoints (before or after a WAL append, during `fsync`, mid-checkpoint). Reopen and check the invariants below | Custom harness, `fail` crate for failpoints |
-| Power-loss simulation | A test VFS keeps unsynced writes in memory and drops or tears them when a "power cut" is simulated. Also run on LazyFS, a FUSE file system that loses unsynced data | Fault-injecting VFS, LazyFS |
+| Power-loss simulation | A test VFS keeps unsynced writes in memory and drops or tears them when a "power cut" is simulated. | Fault-injecting VFS |
 | Fault injection | `ENOSPC`, `EIO` on read, write and `fsync`, slow disks, random bit flips. Senorita must detect each one and degrade gracefully | Fault-injecting VFS |
 | Deterministic simulation | Concurrency and, later, replication run under a seeded scheduler with a simulated clock, disk and network. Any failure replays from its seed | Simulation harness (the FoundationDB and TigerBeetle approach) |
 | Concurrency checks | Explore interleavings of lock-free structures; detect data races and undefined behaviour | `loom`, ThreadSanitizer, Miri, a free-threaded CPython CI job |

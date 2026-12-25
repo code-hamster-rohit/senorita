@@ -254,8 +254,8 @@ it is in use. The copy is the state at the end of the call;
 
 `incremental=True` copies only what changed since the newest backup
 in the same parent folder, which it needs from then on. It makes a full
-backup if there is none, or if the last full one is older than
-`full_every` (`None`: any age will do).
+backup if there is none, if one that it needs lost a file, or if the last
+full one is older than `full_every` (`None`: any age will do).
 
 A backup of an encrypted cluster is encrypted with the same keys, and
 opens with what opens the cluster now, or with `encryption`.
@@ -2261,7 +2261,7 @@ every = "1d"
 
 `senorita.db` looks for it where the environment variable `SENORITA_CONFIG` says, then in the
 working directory, then next to the program. `senorita.open(folder)` takes the one in the folder.
-A word that does not belong in the first two sections is an error.
+An unknown word in the first two sections is an error, and so is a typing mistake in their names.
 
 | In `[database]` | Meaning |
 |---|---|

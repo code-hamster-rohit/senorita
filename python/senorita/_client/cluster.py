@@ -516,8 +516,8 @@ class Cluster:
 
         ``incremental=True`` copies only what changed since the newest backup
         in the same parent folder, which it needs from then on. It makes a full
-        backup if there is none, or if the last full one is older than
-        ``full_every`` (``None``: any age will do).
+        backup if there is none, if one that it needs lost a file, or if the last
+        full one is older than ``full_every`` (``None``: any age will do).
 
         A backup of an encrypted cluster is encrypted with the same keys, and
         opens with what opens the cluster now, or with ``encryption``.

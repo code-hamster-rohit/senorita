@@ -23,6 +23,7 @@ from typing import Any, Literal
 from .errors import ConfigurationError, ValidationError
 
 __all__ = [
+    "SECTIONS",
     "SETUP_SECTIONS",
     "Config",
     "errors_in",
@@ -449,6 +450,10 @@ _PARSERS: tuple[tuple[tuple[str, ...], Callable[[Any], Any]], ...] = (
 )
 
 
+#: The sections of the settings.
+SECTIONS = tuple(dict.fromkeys(section for section, _ in _SCHEMA))
+
+
 def _check_names(overrides: Mapping[str, Any]) -> None:
     known = [f.name for f in fields(Config)]
     for name in overrides:
@@ -491,7 +496,11 @@ def _from_file(sections: Mapping[str, Mapping[str, Any]], path: Path) -> dict[st
             if entry is None:
                 # A file for a newer version still loads: what this one does not
                 # know is ignored, with a warning.
-                guess = _guess(key, [known for place, known in _SCHEMA if place == section])
+                if section in SECTIONS:
+                    guess = _guess(key, [known for place, known in _SCHEMA if place == section])
+                else:
+                    meant = similar(section.lower(), SECTIONS)
+                    guess = f". Did you mean [{meant}]?" if meant else ""
                 warnings.warn(
                     f"{path}: option [{section}].{key} is not supported in this version; "
                     f"ignored{guess}",
@@ -517,8 +526,11 @@ def _from_env(env: Mapping[str, str]) -> dict[str, Any]:
             continue  # where a program's database is, not a setting of it
         entry = _SCHEMA.get((section, key))
         if entry is None:
+            known = [f"{place}__{name}" for place, name in (*_SCHEMA, *sorted(SETUP_NAMES))]
+            meant = similar(f"{section}__{key}", known)
+            guess = f". Did you mean SENORITA_{meant.upper()}?" if meant else ""
             warnings.warn(
-                f"environment variable {var} is not a known option; ignored",
+                f"environment variable {var} is not a known option; ignored{guess}",
                 skip_file_prefixes=PACKAGE,
             )
             continue

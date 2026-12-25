@@ -392,6 +392,7 @@ UpdateResult(matched_count=1, modified_count=1, upserted_id=None)
 
 - `_id` never changes, and an update names each field once: not `a` and `a.b` together.
 - A number in a path is a position in an array: `"reviews.0.stars"`. One past the end fills the gap with `None`, at most 1,000 times.
+- **Decimals** are added and multiplied as Python does it: rounded to the 28 digits of its usual context, or to what your program has set with the module `decimal`. A float among them counts with the digits that Python shows, so `Decimal(35)` times `0.9` is `Decimal("31.5")`. What is only stored is never rounded.
 - An update that cannot be applied to a record, such as `$inc` on text, raises `ValidationError`, and nothing is changed, in any record.
 - Whatever neither of the two can say, a function can. Below [`@db.products.update`](api.md#collectionupdate), it gets the record, and changes it with all that Python has.
 
@@ -449,7 +450,7 @@ In the short word `sort()`, a minus sign before the name is for the highest firs
 
 - Everything has a place: see [how values compare](#how-values-compare). A missing field sorts as `None`, first.
 - An array sorts by its smallest element, or by its largest if the order is descending. An empty one has none, and sorts as a list: after all text, like the mug's tags above.
-- Records that are equal in every field of the sort come in the order of their `_id`. So a sort always gives the same order.
+- Records that are equal in every field of the sort come in the order of their `_id`, or of the [other key](api.md#the-setup-file) that the collection has. So a sort always gives the same order.
 - Without a sort, the order is not defined.
 
 **Pages.** `skip` reads and discards what it skips, so the later pages of a long list get slower and slower. A token does not have that cost: it says where the last page ended, and the next one begins there.
@@ -593,7 +594,7 @@ An expression computes a value from a record:
 | `$arrayElemAt` | An element of a list by its position: `["$tags", 0]`, or `-1` for the last |
 | `$in` | Whether a value is in a list: `["office", "$tags"]` |
 
-Arithmetic with `None` or a missing field gives `None`. Decimals are computed as Python does it, with the 28 digits of its usual context; a float among them counts with the digits that Python shows, so `Decimal(35)` times `0.9` is `Decimal("31.5")`.
+Arithmetic with `None` or a missing field gives `None`. Decimals are computed [as in an update](#operators-of-an-update), and so they are in `sum()`, `average()` and the accumulators.
 
 ```python
 >>> worth = {"$multiply": ["$price", {"$ifNull": ["$stock", 0]}]}
@@ -631,7 +632,7 @@ Two conditions on text and arrays use one, too:
 
 So for `find((F.city == "Pune") & (F.age > 30), sort="age")`, the index `[("city", 1), ("age", 1)]` does everything.
 
-**The key is part of every index** that is not unique: records with equal values stand there in the order of their `_id`. So an index on `status` alone gives `find({"status": "open"}, sort=[("_id", -1)], limit=20)`, the newest twenty if the ids grow with time, as generated ones do. It reads these twenty. That works for `'office' in tags`, too, and with a condition on `_id`.
+**The key is part of every index** that is not unique: records with equal values stand there in the order of their keys, which is the `_id` unless the collection has another. So an index on `status` alone gives `find({"status": "open"}, sort=[("_id", -1)], limit=20)`, the newest twenty if the ids grow with time, as generated ones do. It reads these twenty. That works for `'office' in tags`, too, and with a condition on `_id`.
 
 **If several indexes could serve a query**, Senorita looks into them and takes the one that leads to the fewest records, or the one that finds enough for the `limit` first. If that is still most of the collection, it reads the whole collection, which is quicker. It remembers the choice, and makes it again after a while, because the data changes.
 

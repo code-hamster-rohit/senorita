@@ -13,7 +13,8 @@ database is, and what its collections need::
 
 The settings of a cluster, such as ``[storage]``, may stand in the same file:
 ``_config.py`` reads those. An unknown word in the sections above is an error,
-because a typing mistake in ``unique`` must not go unnoticed.
+because a typing mistake in ``unique`` must not go unnoticed, and so is a typing
+mistake in the names of these sections.
 """
 
 from __future__ import annotations
@@ -31,7 +32,17 @@ from typing import TYPE_CHECKING, Any
 
 from .. import _logs as logs
 from .._codec import check_field_name
-from .._config import PACKAGE, Config, errors_in, folder_at, parse_duration, read_toml, similar
+from .._config import (
+    PACKAGE,
+    SECTIONS,
+    SETUP_SECTIONS,
+    Config,
+    errors_in,
+    folder_at,
+    parse_duration,
+    read_toml,
+    similar,
+)
 from .._names import validate_collection_name, validate_database_name
 from ..errors import (
     CollectionNotFound,
@@ -176,6 +187,8 @@ def read(file: Path | None, *, main: bool) -> tuple[Setup, Config]:
     ``main``, which is ``senorita.db``, the environment can also say where the
     database is."""
     sections = {} if file is None else read_toml(file)
+    for name, table in sections.items():
+        _known_section(file, name, table)
     config = Config._of(sections, file, os.environ, {})
     database = dict(sections.get("database", {}))
     place = f"{file}: [database]"
@@ -211,6 +224,23 @@ def read(file: Path | None, *, main: bool) -> tuple[Setup, Config]:
             for name, table in sections["collections"].items()
         }
     return Setup(file, folder, named, create, collections), config
+
+
+def _known_section(file: Path | None, name: str, table: Mapping[str, object]) -> None:
+    """Without its ``[database]``, a program would keep its records in another folder,
+    and without its ``[collections.<name>]``, a collection would get another key, for
+    ever. Any other section that is not known can be one of a newer version."""
+    if name in SETUP_SECTIONS or name in SECTIONS:
+        return
+    if table and set(table) <= set(_COLLECTION):  # "collections." was forgotten
+        meant = section_of(name)
+    elif (found := similar(name.lower(), SETUP_SECTIONS)) == "collections" and table:
+        meant = section_of(next(iter(table)))
+    elif found:
+        meant = f"[{found}]"
+    else:
+        return
+    raise ConfigurationError(f"{file}: unknown section {shown(name)}. Did you mean {meant}?")
 
 
 def _known_words(where: str, table: Iterable[str], known: tuple[str, ...]) -> None:

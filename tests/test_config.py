@@ -166,6 +166,25 @@ def test_precedence_code_over_env_over_file(tmp_path: Path) -> None:
     assert cfg.naive_datetime == "utc"  # file
 
 
+def test_a_mistyped_place_is_a_warning_with_a_guess(tmp_path: Path) -> None:
+    toml = tmp_path / "senorita.toml"
+    toml.write_text("[securty]\nencryption = 'none'\n", encoding="utf-8")
+    with pytest.warns(UserWarning, match=r"\[securty\].encryption .* mean \[security\]\?$"):
+        assert Config.load(toml) == Config()
+    toml.write_text("[app]\nport = 5\n", encoding="utf-8")  # not like [backup]
+    with pytest.warns(UserWarning, match=r"\[app\].port is not supported .*; ignored$"):
+        assert Config.load(toml) == Config()
+    guesses = {
+        "SENORITA_STORAGE__CACH_SIZE": "SENORITA_STORAGE__CACHE_SIZE",
+        "SENORITA_DATABSE__FOLDER": "SENORITA_DATABASE__FOLDER",
+    }
+    for typed, meant in guesses.items():
+        with pytest.warns(UserWarning, match=rf"variable {typed} .* Did you mean {meant}\?$"):
+            Config.load(env={typed: "1GiB"})
+    with pytest.warns(UserWarning, match="SENORITA_SERVER__PORT is not a known option; ignored$"):
+        Config.load(env={"SENORITA_SERVER__PORT": "7700"})
+
+
 def test_future_options_warn_but_load(tmp_path: Path) -> None:
     toml = tmp_path / "senorita.toml"
     toml.write_text("[server]\nport = 7700\n", encoding="utf-8")
