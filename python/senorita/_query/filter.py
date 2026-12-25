@@ -304,10 +304,10 @@ def compile_query(
     return _Compiler(config, fields=fields).filter(spec, 0)
 
 
-def _plain(value: Any) -> int | str | None:
+def _plain(value: Any) -> int | float | str | None:
     """A target that the matcher may compare with stored values as it is,
-    without their keys: an int or a str, which order as their keys do."""
-    return value if type(value) in (int, str) else None
+    without their keys: a number or a str, which it orders as their keys do."""
+    return value if type(value) in (int, float, str) else None
 
 
 def knows_something(node: Node) -> bool:

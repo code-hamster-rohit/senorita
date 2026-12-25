@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyList, PyTuple, PyType};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
 use crate::codec::{Decoder, encode_record};
 use crate::input::Input;
@@ -274,14 +274,15 @@ fn path<'py>(py: Python<'py>, input: &mut Input<'_>) -> Bound<'py, PyAny> {
     PyList::new(py, names).expect("a list").into_any()
 }
 
-/// What a node may compare its key with directly: nothing, an int or a str.
+/// What a node may compare its key with directly: nothing, a number or a str.
 fn plain<'py>(py: Python<'py>, input: &mut Input<'_>) -> Bound<'py, PyAny> {
-    match input.byte() % 3 {
+    match input.byte() % 4 {
         0 => py.None().into_bound(py),
         1 => (input.u64() as i64)
             .into_pyobject(py)
             .expect("an int")
             .into_any(),
+        2 => PyFloat::new(py, f64::from_bits(input.u64())).into_any(),
         _ => String::from_utf8_lossy(input.piece(8))
             .into_owned()
             .into_pyobject(py)
@@ -412,47 +413,70 @@ pub fn matcher(data: &[u8]) {
     });
 }
 
-/// Target 15: the keys that the matcher computes from a record's bytes,
-/// without decoding it, are those that `encode_key` makes of the decoded
-/// values. For each field of a record that decodes, the filter "the field
-/// equals its value", with the key of the value, must not be false: true, or
-/// left to Python.
+/// Target 15: the matcher's keys and its order of values. The keys that it
+/// computes from a record's bytes, without decoding it, are those that
+/// `encode_key` makes of the decoded values: "this field equals its value" must
+/// not be false (but true, or left to Python). And numbers and texts order the
+/// same with each other whether it compares them as they are or by their keys.
 pub fn keys(data: &[u8]) {
+    fn at<'py>(name: &Bound<'py, PyAny>) -> Bound<'py, PyAny> {
+        let path = PyList::new(name.py(), [name]);
+        path.expect("a list").into_any()
+    }
     Python::attach(|py| {
         let bytes = PyBytes::new(py, data);
         let Some(record) = decode_record(py, &bytes) else {
             return;
         };
         let record = record.cast_into::<PyDict>().expect("a record is a dict");
+        let answer = |program: Vec<Bound<'_, PyAny>>| {
+            let program = PyTuple::new(py, program).expect("a tuple");
+            let matcher = py.get_type::<Matcher>().call1((program,));
+            matcher
+                .and_then(|matcher| matcher.call_method1("matches", (&bytes,)))
+                .and_then(|answer| answer.extract::<Option<bool>>())
+                .expect("the matcher answers")
+        };
+        let text = |s: &str| PyString::new(py, s).into_any();
+        let none = || py.None().into_bound(py);
+        let mut plain = Vec::new();
         for (name, value) in record.iter() {
             let Some(key) = encode_key(py, &value) else {
                 continue;
             };
-            let at = PyList::new(py, [name]).expect("a list");
-            let program = PyTuple::new(
-                py,
-                [
-                    "eq".into_pyobject(py).expect("a str").into_any(),
-                    at.into_any(),
-                    key.into_any(),
-                    false
-                        .into_pyobject(py)
-                        .expect("a bool")
-                        .to_owned()
-                        .into_any(),
-                    py.None().into_bound(py),
-                ],
-            )
-            .expect("a tuple");
-            let answer = py
-                .get_type::<Matcher>()
-                .call1((program,))
-                .and_then(|matcher| matcher.call_method1("matches", (&bytes,)))
-                .expect("the matcher answers");
-            assert!(
-                answer.is_none() || answer.is_truthy().expect("a bool"),
+            let no = PyBool::new(py, false).to_owned().into_any();
+            let same = answer(vec![
+                text("eq"),
+                at(&name),
+                key.clone().into_any(),
+                no,
+                none(),
+            ]);
+            assert_ne!(
+                same,
+                Some(false),
                 "a field does not equal its own value: the matcher's key and encode_key differ"
             );
+            if value.is_exact_instance_of::<PyInt>()
+                || value.is_exact_instance_of::<PyFloat>()
+                || value.is_exact_instance_of::<PyString>()
+            {
+                plain.push((name, value, key.into_any()));
+            }
+        }
+        plain.truncate(8); // each is compared with each
+        for (name, _, _) in &plain {
+            for (_, value, key) in &plain {
+                for op in ["$lt", "$lte"] {
+                    let [by_key, as_it_is] = [none(), value.clone()].map(|plain| {
+                        answer(vec![text("cmp"), text(op), at(name), key.clone(), plain])
+                    });
+                    assert_eq!(
+                        by_key, as_it_is,
+                        "{op}: compared as they are, two values order differently"
+                    );
+                }
+            }
         }
     });
 }

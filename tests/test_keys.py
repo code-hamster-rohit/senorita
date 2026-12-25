@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import decimal
+import math
 import uuid
 from decimal import Decimal
 from typing import Any
@@ -229,6 +230,17 @@ def test_the_limits_of_numbers() -> None:
         5e-324,
         -5e-324,
         1.7976931348623157e308,
+        2**63 + 1,
+        -(2**64),
+        10**19,
+        10**38,
+        2.0**53,
+        2.0**52 - 0.5,
+        1e37,
+        1e38,
+        1e39,
+        1e-13,
+        math.nextafter(1e-13, 0),
         0.1,
         -0.1,
         1e-7,

@@ -451,6 +451,7 @@ impl VersionedTree {
             ts,
             reverse,
             current: Held::default(),
+            decided: false,
             done: Held::default(),
             same: 0,
             looked: 0,
@@ -478,7 +479,7 @@ impl VersionedTree {
         loop {
             match scan.advance()? {
                 Step::Entry => count += 1,
-                Step::Pause => return Ok((count, Some(scan.rest()?))),
+                Step::Pause => return Ok((count, scan.rest()?)),
                 Step::End => return Ok((count, None)),
             }
         }
@@ -557,6 +558,8 @@ pub(crate) struct Scan<'t> {
     reverse: bool,
     /// The key whose versions the walk is at.
     current: Held,
+    /// Forwards only: it is known whether that key has a value.
+    decided: bool,
     /// Backwards only: the key before that one, which is decided.
     done: Held,
     /// How many versions of the current key came that are not wanted.
@@ -589,9 +592,6 @@ impl Scan<'_> {
     /// `ts`; the first one left is visible, and the key's remaining versions
     /// are older.
     fn forward(&mut self) -> Result<Step> {
-        // Whether the current key's visible version was there. It was if the
-        // last step ended with an entry; a pause comes only before a new key.
-        let mut decided = !self.waiting;
         loop {
             if !std::mem::take(&mut self.waiting) && !self.walk.advance()? {
                 return Ok(Step::End);
@@ -600,12 +600,12 @@ impl Scan<'_> {
             let (escaped, ts) = split_version(stored)?;
             if escaped == self.current.key.as_slice() {
                 self.looked += 1;
-                if decided || ts > self.ts {
+                if self.decided || ts > self.ts {
                     self.same += 1;
                     if self.same >= MANY {
                         self.same = 0;
                         // Behind its last version, or to the visible one.
-                        let next = if decided {
+                        let next = if self.decided {
                             Bound::Excluded(version_key(escaped, 0))
                         } else {
                             Bound::Included(version_key(escaped, self.ts))
@@ -624,12 +624,12 @@ impl Scan<'_> {
                 self.same = 0;
                 self.current.key.clear();
                 self.current.key.extend_from_slice(escaped);
-                decided = false;
+                self.decided = false;
                 if ts > self.ts {
                     continue;
                 }
             }
-            decided = true;
+            self.decided = true;
             if !Payload::of(value)?.is_tombstone() {
                 return Ok(Step::Entry);
             }
@@ -727,14 +727,34 @@ impl Scan<'_> {
         self.tree.read_marked(len, first, KIND_VALUE)
     }
 
-    /// Where the rest of the range begins, after a key or a pause: the lower
-    /// bound for a new scan of it, or the upper one if this goes backwards.
-    pub(crate) fn rest(&self) -> Result<Vec<u8>> {
-        if self.reverse {
-            return unescape(&self.done.key);
+    /// Where the rest of the range begins, after a key, a pause or an error: the
+    /// lower bound for a new scan of it, or the upper one if this goes
+    /// backwards. `None`: the error came before anything else, so all of it is
+    /// left.
+    pub(crate) fn rest(&self) -> Result<Option<Vec<u8>>> {
+        let passed = if self.reverse {
+            &self.done.key
+        } else {
+            &self.current.key
+        };
+        if passed.is_empty() {
+            return Ok(None);
         }
-        let mut key = unescape(&self.current.key)?;
-        key.push(0); // the smallest key after it
+        let mut key = unescape(passed)?;
+        // Forwards, the error may have come between two versions of the key.
+        if !self.reverse && (self.decided || self.waiting) {
+            key.push(0); // the smallest key after it
+        }
+        Ok(Some(key))
+    }
+
+    /// The same, with the key that [`Step::Entry`] came to: its value could not
+    /// be read.
+    pub(crate) fn rest_with_entry(&self) -> Result<Vec<u8>> {
+        let mut key = unescape(self.entry()?.0)?;
+        if self.reverse {
+            key.push(0);
+        }
         Ok(key)
     }
 }

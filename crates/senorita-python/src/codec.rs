@@ -17,7 +17,7 @@ use pyo3::types::{
     PyInt, PyString, PyTimeAccess, PyTuple, PyType, PyTzInfo, PyTzInfoAccess,
 };
 
-use crate::matcher::check;
+use crate::matcher::{check, is_utf8};
 use crate::objects::{
     Items, MANY_NAMES, Shape, as_dict, as_list, decimal, decimal_text, known_name, unknown_classes,
     uuid, uuid_bytes,
@@ -442,12 +442,12 @@ pub struct Decoder {
 
 enum Names {
     /// To compare with one after another is the fastest.
-    Few(Vec<String>),
-    Many(HashSet<String>),
+    Few(Vec<Vec<u8>>),
+    Many(HashSet<Vec<u8>>),
 }
 
 impl Names {
-    fn contains(&self, name: &str) -> bool {
+    fn contains(&self, name: &[u8]) -> bool {
         match self {
             Names::Few(names) => names.iter().any(|known| known == name),
             Names::Many(names) => names.contains(name),
@@ -456,7 +456,7 @@ impl Names {
 }
 
 impl Decoder {
-    fn keeps(&self, name: &str) -> bool {
+    fn keeps(&self, name: &[u8]) -> bool {
         self.names.contains(name) == self.keep
     }
 
@@ -470,7 +470,7 @@ impl Decoder {
         let whole = decode.call1((data,))?.cast_into::<PyDict>()?;
         let fields = PyDict::new(py);
         for (name, value) in whole.iter() {
-            if self.keeps(name.cast::<PyString>()?.to_str()?) {
+            if self.keeps(name.cast::<PyString>()?.to_str()?.as_bytes()) {
                 fields.set_item(name, value)?;
             }
         }
@@ -483,10 +483,12 @@ impl Decoder {
     #[new]
     #[pyo3(signature = (names = HashSet::new(), keep = false, shape = "dict"))]
     fn new(names: HashSet<String>, keep: bool, shape: &str) -> PyResult<Self> {
-        let names = if names.len() <= 16 {
-            Names::Few(names.into_iter().collect())
+        let few = names.len() <= 16;
+        let names = names.into_iter().map(String::into_bytes);
+        let names = if few {
+            Names::Few(names.collect())
         } else {
-            Names::Many(names)
+            Names::Many(names.collect())
         };
         let shape = Shape::named(shape)?;
         Ok(Self { names, keep, shape })
@@ -516,13 +518,15 @@ impl Decoder {
         } else {
             let record = self.shape.dict(py, true)?;
             for _ in 0..n {
-                let name = std::str::from_utf8(reader.sized()?).ok()?;
+                let name = reader.sized()?;
                 if self.keeps(name) {
                     // A name met twice: its last value in its first place, as in
                     // the whole record.
-                    reader.field(&record, name.as_bytes(), n <= MANY_NAMES, 1)?;
-                } else {
+                    reader.field(&record, name, n <= MANY_NAMES, 1)?;
+                } else if is_utf8(name) {
                     reader.pos = check(bytes, reader.pos, 1)?;
+                } else {
+                    return None;
                 }
             }
             record
@@ -535,7 +539,7 @@ impl Decoder {
         let picked = self.shape.dict(record.py(), true);
         let picked = picked.ok_or_else(unknown_classes)?;
         for (name, value) in record.iter() {
-            if self.keeps(name.cast::<PyString>()?.to_str()?) {
+            if self.keeps(name.cast::<PyString>()?.to_str()?.as_bytes()) {
                 picked.set_item(name, value)?;
             }
         }

@@ -41,6 +41,15 @@ type Usual<T = ()> = Option<T>;
 struct Big(Vec<u32>);
 
 impl Big {
+    /// Multiply it by `base` to the power of `n`.
+    fn mul_power(&mut self, base: u32, n: u32) {
+        let step = u32::MAX.ilog(base); // so many at a time
+        for _ in 0..n / step {
+            self.mul_small(base.pow(step));
+        }
+        self.mul_small(base.pow(n % step));
+    }
+
     fn mul_small(&mut self, factor: u32) {
         let mut carry = 0u64;
         for limb in &mut self.0 {
@@ -72,24 +81,45 @@ impl Big {
         while !self.0.is_empty() {
             chunks.push(self.div_small(1_000_000_000));
         }
-        let mut out = Vec::new();
-        for (i, chunk) in chunks.iter().rev().enumerate() {
-            let text = if i == 0 {
-                chunk.to_string()
-            } else {
-                format!("{chunk:09}")
-            };
-            out.extend(text.bytes().map(|b| b - b'0'));
+        let mut out = vec![0; 9 * chunks.len()];
+        let (places, _) = out.as_chunks_mut::<9>();
+        for (place, chunk) in places.iter_mut().zip(chunks.into_iter().rev()) {
+            fill(place, u64::from(chunk));
         }
-        out
+        let zeros = out.iter().take_while(|&&digit| digit == 0).count();
+        out.split_off(zeros)
     }
+}
+
+/// Fill `place` with the last decimal digits of `n`.
+fn fill(place: &mut [u8], mut n: u64) {
+    for digit in place.iter_mut().rev() {
+        *digit = (n % 10) as u8;
+        n /= 10;
+    }
+}
+
+/// Write the decimal digits of `n`, which is 2^127 at most, to the start of
+/// `place`, and return how many they are.
+fn digits_of(n: u128, place: &mut [u8]) -> usize {
+    const PART: u128 = 10u128.pow(19);
+    let len = n.checked_ilog10().map_or(1, |log| log as usize + 1);
+    // With 64 bits that goes much faster than with 128.
+    if let Ok(n) = u64::try_from(n) {
+        fill(&mut place[..len], n);
+    } else {
+        let (first, last) = place[..len].split_at_mut(len - 19);
+        fill(first, (n / PART) as u64);
+        fill(last, (n % PART) as u64);
+    }
+    len
 }
 
 /// The exact decimal digits of a finite, non-zero `x`, and the power of ten of
 /// the last one: what `Decimal(x).as_tuple()` holds, without the sign.
 pub(crate) fn float_digits(x: f64) -> (Vec<u8>, i64) {
     let bits = x.abs().to_bits();
-    let biased = i64::try_from((bits >> 52) & 0x7FF).expect("11 bits");
+    let biased = ((bits >> 52) & 0x7FF) as i32;
     let fraction = bits & ((1 << 52) - 1);
     // x = mantissa * 2^power
     let (mut mantissa, mut power) = if biased == 0 {
@@ -99,28 +129,19 @@ pub(crate) fn float_digits(x: f64) -> (Vec<u8>, i64) {
     };
     let zeros = mantissa.trailing_zeros();
     mantissa >>= zeros;
-    power += i64::from(zeros);
+    power += zeros.cast_signed();
     let mut big = Big(vec![mantissa as u32, (mantissa >> 32) as u32]);
-    while big.0.last() == Some(&0) {
-        big.0.pop();
-    }
-    if power >= 0 {
-        for _ in 0..power {
-            big.mul_small(2);
-        }
-        (big.digits(), 0)
-    } else {
-        // m / 2^k = m * 5^k / 10^k
-        for _ in 0..-power {
-            big.mul_small(5);
-        }
-        (big.digits(), power)
-    }
+    // m / 2^k = m * 5^k / 10^k
+    let base = if power >= 0 { 2 } else { 5 };
+    big.mul_power(base, power.unsigned_abs());
+    (big.digits(), i64::from(power.min(0)))
 }
 
-/// A number from its decimal digits (no leading zeros) and the power of ten of
-/// the last digit.
+/// A number from its decimal digits and the power of ten of the last one.
 pub(crate) fn number(out: &mut Vec<u8>, negative: bool, mut digits: &[u8], mut exponent: i64) {
+    while let [0, rest @ ..] = digits {
+        digits = rest;
+    }
     while let [rest @ .., 0] = digits {
         digits = rest;
         exponent += 1;
@@ -149,12 +170,40 @@ pub(crate) fn float_key(out: &mut Vec<u8>, x: f64) {
         out.push(K_NAN);
     } else if x.is_infinite() {
         out.push(if x > 0.0 { K_POS_INF } else { K_NEG_INF });
-    } else if x == 0.0 {
-        out.push(K_ZERO);
+    } else if x.fract() == 0.0 && x.abs() < 1e38 {
+        int_key(out, x as i128);
+    } else if x.abs() >= FRACTIONS && x.abs() < 1e38 {
+        fraction_key(out, x);
     } else {
         let (digits, exponent) = float_digits(x);
         number(out, x < 0.0, &digits, exponent);
     }
+}
+
+/// `fraction_key` has the room for floats of this size and more.
+const FRACTIONS: f64 = 1e-13;
+
+/// The key of a float that has a fraction, and that is not tiny: several times
+/// faster than with [`float_digits`].
+fn fraction_key(out: &mut Vec<u8>, x: f64) {
+    let bits = x.abs().to_bits();
+    let mantissa = u128::from((bits & ((1 << 52) - 1)) | (1 << 52));
+    // x = mantissa / 2^point, and from 1e-13 on, the point is 96 at most.
+    let point = 1075 - ((bits >> 52) & 0x7FF);
+    let below = (1 << point) - 1;
+    let mut digits = [0; 16 + 99];
+    let whole = digits_of(mantissa >> point, &mut digits);
+    // Times 10^9, the next nine digits of the fraction are above the point. It
+    // has nine binary digits less each time, so this ends.
+    let mut fraction = mantissa & below;
+    let mut len = whole;
+    while fraction != 0 {
+        fraction *= 1_000_000_000;
+        fill(&mut digits[len..len + 9], (fraction >> point) as u64);
+        fraction &= below;
+        len += 9;
+    }
+    number(out, x < 0.0, &digits[..len], whole as i64 - len as i64);
 }
 
 /// The key of a `Decimal`, from its text as `str()` writes it. `None` for other
@@ -181,9 +230,7 @@ pub(crate) fn decimal_key(out: &mut Vec<u8>, text: &[u8]) -> Usual {
             b'0'..=b'9' => {
                 any_digit = true;
                 exponent -= i64::from(in_fraction);
-                if byte != b'0' || !digits.is_empty() {
-                    digits.push(byte - b'0');
-                }
+                digits.push(byte - b'0');
             }
             b'.' if !in_fraction => in_fraction = true,
             b'E' | b'e' => {
@@ -208,18 +255,9 @@ pub(crate) fn decimal_key(out: &mut Vec<u8>, text: &[u8]) -> Usual {
 
 /// The key of an integer.
 pub(crate) fn int_key(out: &mut Vec<u8>, n: i128) {
-    let mut digits = [0u8; 40]; // an i128 has at most 39
-    let mut rest = n.unsigned_abs();
-    let mut first = digits.len();
-    loop {
-        first -= 1;
-        digits[first] = (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    number(out, n < 0, &digits[first..], 0);
+    let mut digits = [0; 39];
+    let len = digits_of(n.unsigned_abs(), &mut digits);
+    number(out, n < 0, &digits[..len], 0);
 }
 
 pub(crate) fn escaped(out: &mut Vec<u8>, data: &[u8]) {
@@ -303,7 +341,7 @@ fn key(out: &mut Vec<u8>, v: &Bound<'_, PyAny>, depth: usize) -> Usual {
 /// The key of one value, or `None` to leave it to the Python code.
 #[pyfunction]
 pub fn encode_key<'py>(py: Python<'py>, value: &Bound<'py, PyAny>) -> Option<Bound<'py, PyBytes>> {
-    let mut out = Vec::with_capacity(32);
+    let mut out = Vec::with_capacity(64);
     key(&mut out, value, 0)?;
     Some(PyBytes::new(py, &out))
 }
@@ -312,26 +350,70 @@ pub fn encode_key<'py>(py: Python<'py>, value: &Bound<'py, PyAny>) -> Option<Bou
 mod tests {
     use super::*;
 
-    fn digits_of(text: &str) -> Vec<u8> {
+    fn digits(text: &str) -> Vec<u8> {
         text.bytes().map(|b| b - b'0').collect()
     }
 
     #[test]
     fn floats_have_their_exact_digits() {
-        assert_eq!(float_digits(0.5), (digits_of("5"), -1));
-        assert_eq!(float_digits(3.0), (digits_of("3"), 0));
-        assert_eq!(float_digits(1024.0), (digits_of("1024"), 0));
+        assert_eq!(float_digits(0.5), (digits("5"), -1));
+        assert_eq!(float_digits(3.0), (digits("3"), 0));
+        assert_eq!(float_digits(1024.0), (digits("1024"), 0));
         // Decimal(0.1) = 0.1000000000000000055511151231257827021181583404541015625
-        let (digits, exponent) = float_digits(0.1);
-        assert_eq!(exponent, -55);
-        assert_eq!(
-            digits,
-            digits_of("1000000000000000055511151231257827021181583404541015625")
-        );
-        let (digits, exponent) = float_digits(5e-324);
-        assert_eq!((digits.len(), exponent), (751, -1074));
-        let (digits, _) = float_digits(f64::MAX);
-        assert_eq!(digits.len(), 309);
+        let exact = digits("1000000000000000055511151231257827021181583404541015625");
+        assert_eq!(float_digits(0.1), (exact, -55));
+        let (smallest, exponent) = float_digits(5e-324);
+        assert_eq!((smallest.len(), exponent), (751, -1074));
+        // Python: int(sys.float_info.max)
+        let largest = format!("{:.0}", f64::MAX);
+        assert_eq!(float_digits(f64::MAX), (digits(&largest), 0));
+    }
+
+    /// The short way gives the keys that the long one gives.
+    #[test]
+    fn usual_floats_have_the_keys_of_their_digits() {
+        let same = |x: f64| {
+            let (mut quick, mut exact) = (Vec::new(), Vec::new());
+            float_key(&mut quick, x);
+            let (digits, exponent) = float_digits(x);
+            number(&mut exact, x < 0.0, &digits, exponent);
+            assert_eq!(quick, exact, "{x:e}");
+        };
+        for power in -60..130 {
+            let edge = 2f64.powi(power);
+            for x in [edge, edge.next_up(), edge.next_down(), edge * 1.5] {
+                same(x);
+                same(-x);
+            }
+        }
+        for x in [0.1, 0.05, 19.99, 123_456.789, 1e15 + 0.5, FRACTIONS, 1e38] {
+            for x in [x, x.next_up(), x.next_down()] {
+                same(x);
+            }
+        }
+        let mut random = 1u64;
+        for _ in 0..20_000 {
+            random = random.wrapping_mul(6_364_136_223_846_793_005) + 1;
+            let power = (random >> 20) % 200 + 1023 - 70;
+            same(f64::from_bits(
+                random >> 63 << 63 | power << 52 | random >> 12,
+            ));
+        }
+    }
+
+    #[test]
+    fn integers_of_any_size_have_the_keys_of_their_digits() {
+        let around = |n: i128| [n - 1, n, n + 1];
+        let twos = (0..=126).flat_map(|power| around(1 << power));
+        let tens = (0..=38).flat_map(|power| around(10i128.pow(power)));
+        for n in twos.chain(tens).chain([i128::MAX, i128::MIN]) {
+            for n in [n, n.wrapping_neg()] {
+                let (mut key, mut exact) = (Vec::new(), Vec::new());
+                int_key(&mut key, n);
+                number(&mut exact, n < 0, &digits(&n.unsigned_abs().to_string()), 0);
+                assert_eq!(key, exact, "{n}");
+            }
+        }
     }
 
     #[test]

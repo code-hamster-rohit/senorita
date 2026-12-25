@@ -143,11 +143,31 @@ def test_core_engine_directly(tmp_path: Path) -> None:
     assert engine.scan(7, b"b", None, True) == [(b"b", b"2")]
     assert engine.get(7, b"a") == b"1"
     assert engine.count(7) == 2
-    with pytest.raises(ValueError, match="malformed"):
-        engine.commit([(9, 7, None, None)])
     engine.close()
     with pytest.raises(senorita.InvalidOperation):
         engine.get(7, b"a")
+
+
+def test_core_engine_refuses_what_it_does_not_know(tmp_path: Path) -> None:
+    engine = raw_engine(tmp_path / "raw")
+    for operation in [
+        (9, 7, None, None),
+        (0, 7, b"a", None),
+        (1, 7, None, None),
+        (2, 7, b"", None),
+    ]:
+        with pytest.raises(ValueError, match="malformed operation"):
+            engine.commit([operation])
+    with pytest.raises(ValueError, match='unknown durability "quick"'):
+        engine.commit([], durability="quick")
+    with pytest.raises(ValueError, match='unknown key provider "paper"'):
+        engine.enable_encryption("paper", None, "auto")
+    with pytest.raises(ValueError, match='unknown cipher "rot13"'):
+        engine.enable_encryption("env", bytes(32), "rot13")
+    engine.close()
+    with pytest.raises(ValueError, match='unknown point "day"'):
+        _core.restore([str(tmp_path / "raw")], str(tmp_path / "new"), end=0, until=("day", 1))
+    assert not (tmp_path / "new").exists()
 
 
 def test_core_engine_snapshots_conflicts_and_vacuum(tmp_path: Path) -> None:
@@ -173,7 +193,7 @@ def test_core_engine_snapshots_conflicts_and_vacuum(tmp_path: Path) -> None:
     assert not engine.release(snap)
     report = engine.vacuum()
     # The old "a", and both versions of the deleted "b".
-    assert (report["removed"], report["finished"]) == (3, True)
+    assert (report["removed"], report["abandoned"], report["finished"]) == (3, 0, True)
     with pytest.raises(senorita.InvalidOperation, match="too old"):
         engine.get(7, b"a", ts)
     with pytest.raises(senorita.ValidationError, match="future"):

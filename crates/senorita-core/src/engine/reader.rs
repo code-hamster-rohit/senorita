@@ -11,8 +11,9 @@ use std::sync::RwLockReadGuard;
 use std::time::{Duration, Instant};
 
 use super::{Engine, TreeId};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::mvcc::{Payload, Scan, Step, Ts, VersionedTree, unescape_into};
+use crate::pager::CacheOnly;
 
 /// Versions looked at between two looks at the clock.
 const PAUSE: usize = 64;
@@ -101,6 +102,22 @@ pub struct Span<'a> {
     pub ts: Option<Ts>,
 }
 
+impl<'a> Span<'a> {
+    /// What is left of it if the rest begins there ([`Reader::read`]); `None`:
+    /// all of it.
+    #[must_use]
+    pub fn rest_from(mut self, rest: Option<&'a [u8]>) -> Self {
+        if rest.is_some() {
+            if self.reverse {
+                self.hi = rest;
+            } else {
+                self.lo = rest;
+            }
+        }
+        self
+    }
+}
+
 /// What a read does with an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Want {
@@ -159,6 +176,8 @@ impl Limits {
 pub struct Reader<'a> {
     pub(super) engine: &'a Engine,
     pub(super) _latch: RwLockReadGuard<'a, ()>,
+    /// It does not wait for the disk either: see [`Error::NotInCache`].
+    pub(super) _cached: Option<CacheOnly>,
 }
 
 impl Reader<'_> {
@@ -185,6 +204,9 @@ impl Reader<'_> {
     /// returns where the rest of the range begins: the `lo` of the next read, or
     /// its `hi` if it goes backwards. `None`: that was all of it. There can be a
     /// rest with nothing in it.
+    ///
+    /// [`Error::NotInCache`] says it, too: `found` has what came before the page
+    /// that is missing. `None` there means that all of the range is left.
     pub fn read(
         &self,
         span: &Span<'_>,
@@ -212,12 +234,16 @@ impl Reader<'_> {
             .scan(span.lo, span.hi, span.reverse, ts)?
             .pausing(pause);
         loop {
-            match scan.advance()? {
+            let step = match scan.advance() {
+                Err(Error::NotInCache(_)) => return Err(Error::NotInCache(scan.rest()?)),
+                step => step?,
+            };
+            match step {
                 Step::Entry => {}
                 Step::Pause => {
                     found.looked += pause;
                     if limits.reached(found) || started.elapsed() >= limits.time {
-                        return scan.rest().map(Some);
+                        return scan.rest();
                     }
                     continue;
                 }
@@ -231,7 +257,7 @@ impl Reader<'_> {
                 found.wanted += usize::from(wanted != Want::No);
                 Result::Ok(wanted != Want::No)
             };
-            let (taken, large) = with_value(&scan, |escaped, value, large| match &records {
+            let shown = with_value(&scan, |escaped, value, large| match &records {
                 None => Ok((take(Key::Escaped(escaped), value)?, large)),
                 Some(records) => {
                     let record = records.with_value(value, ts, |record, large| {
@@ -240,10 +266,16 @@ impl Reader<'_> {
                     // In a snapshot, every entry of an index has its record.
                     Ok(record.unwrap_or((false, large)))
                 }
-            })?;
+            });
+            let (taken, large) = match shown {
+                Err(Error::NotInCache(_)) => {
+                    return Err(Error::NotInCache(Some(scan.rest_with_entry()?)));
+                }
+                shown => shown?,
+            };
             // A large value takes as long to read as thousands of small ones.
             if taken && limits.reached(found) || large && started.elapsed() >= limits.time {
-                return scan.rest().map(Some);
+                return scan.rest();
             }
         }
     }
@@ -279,8 +311,9 @@ impl Reader<'_> {
     }
 
     /// Several point reads at one timestamp, in the order of `keys`. Stops
-    /// once the values read hold `max_bytes`, or after `time`, but not before it
-    /// has read one: the result then covers only the first keys.
+    /// once the values read hold `max_bytes`, after `time`, or where it would
+    /// have to wait for the disk ([`Engine::try_reader`]), but not before it has
+    /// read one: the result then covers only the first keys.
     pub fn get_many(
         &self,
         tree: TreeId,
@@ -296,7 +329,10 @@ impl Reader<'_> {
         let mut values = Vec::new();
         let mut bytes = 0;
         for key in keys {
-            let value = tree.get(key, ts)?;
+            let value = match tree.get(key, ts) {
+                Err(Error::NotInCache(_)) if !values.is_empty() => break,
+                value => value?,
+            };
             bytes += value.as_ref().map_or(0, Vec::len);
             values.push(value);
             let looked_at = values.len().is_multiple_of(PAUSE_BY_INDEX);
@@ -378,15 +414,7 @@ impl Engine {
         let started = Instant::now();
         let mut rest: Option<Vec<u8>> = None;
         loop {
-            let mut part = *span;
-            if let Some(rest) = &rest {
-                let begins = if span.reverse {
-                    &mut part.hi
-                } else {
-                    &mut part.lo
-                };
-                *begins = Some(rest);
-            }
+            let part = span.rest_from(rest.as_deref());
             let left = limits.time.saturating_sub(started.elapsed());
             let hold = Limits {
                 time: left.min(HOLD),

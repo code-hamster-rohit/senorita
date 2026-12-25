@@ -21,11 +21,14 @@ from senorita._query import compile_filter, compile_query
 from senorita.errors import CorruptionError, SenoritaError
 
 NAMES = ["a", "b", "c"]  # few names, so that filters meet the fields
+#: Ints and floats that are nearly equal, where not every int is a float.
+CLOSE = [2**53, 2**53 + 1, 2.0**53, 2**63 - 1, 2.0**63, -(2**63), -(2.0**63), 2**63, 2.0**53 + 2]
 scalars = st.one_of(
     st.none(),
     st.booleans(),
     st.integers(min_value=-3, max_value=3),
     st.integers(),  # beyond 64 bits too
+    st.sampled_from(CLOSE),
     st.sampled_from([0.0, -0.0, 0.5, 1.0, 2.5, float("inf"), float("-inf"), float("nan")]),
     st.floats(),
     st.sampled_from(["", "a", "b", "ab", "a\x00", "é"]),
@@ -144,6 +147,20 @@ def test_no_answer_for_a_record_the_decoder_refuses(
             assert answer == compile_filter(spec)(doc)
 
 
+@pytest.mark.parametrize("part", [b"where", b"abcdefgh", b"inside", b"xyz"])
+def test_names_and_texts_that_are_not_utf8(part: bytes) -> None:
+    """Of a field that the filter does not name, too, and however short they are."""
+    record = {"n": 1, "where": "abcdefgh", "sub": {"inside": 2, "list": ["xyz"]}, "last": 3}
+    raw = encode_record(record)
+    assert raw.count(part) == 1 and verdict({"n": 1}, raw) is True
+    for wrong in (b"\xff", b"\xc3", b"\x80"):
+        damaged = raw.replace(part, part[:-1] + wrong)
+        with pytest.raises(CorruptionError):
+            decode_record(damaged)
+        assert verdict({"n": 1}, damaged) is None
+        assert _core.Decoder({"n"}, True).quickly(damaged) is None
+
+
 @pytest.mark.parametrize(
     ("spec", "answer"),
     [
@@ -175,6 +192,17 @@ def test_no_answer_for_a_record_the_decoder_refuses(
         ({"price": 2.5}, True),
         ({"big": 2**100}, True),
         ({"big": trusted({"$gt": 1e30})}, True),
+        ({"near": trusted({"$gt": 2.0**53})}, True),  # not every int is a float
+        ({"near": 2.0**53}, False),
+        ({"near": trusted({"$lt": 2.0**53 + 2})}, True),
+        ({"far": trusted({"$gt": 2**63 - 1})}, True),
+        ({"far": trusted({"$lte": 2**63 - 1})}, False),
+        ({"score": float("nan")}, False),
+        ({"score": trusted({"$gt": float("nan")})}, True),  # it is below all numbers
+        ({"age": trusted({"$lte": float("nan")})}, False),
+        ({"no": float("nan")}, True),
+        ({"no": trusted({"$lt": -float("inf")})}, True),
+        ({"no": trusted({"$gte": 0})}, False),
         ({"tags": trusted({"$contains": "a"})}, True),
         ({"tags": trusted({"$contains": "b"})}, False),
         ({"name": trusted({"$contains": "0007"})}, True),
@@ -219,6 +247,9 @@ def test_answers_on_a_usual_record(spec: dict[str, Any], answer: bool | None) ->
         "day": dt.date(2020, 2, 29),
         "price": Decimal("2.5"),
         "big": 2**100,
+        "near": 2**53 + 1,
+        "far": 2.0**63,
+        "no": float("nan"),
         "raw": b"\x01\x00\x02",
         "word": "Café",
         "nothing": 0,

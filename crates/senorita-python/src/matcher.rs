@@ -20,7 +20,7 @@ use std::sync::Arc;
 use memchr::memmem::Finder;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::codec::{
     FIRST_MICROS, FORMAT_VERSION, LAST_MICROS, LAST_ORDINAL, MAX_DECODE_DEPTH, T_BIGINT, T_BYTES,
@@ -57,11 +57,33 @@ impl Truth {
     }
 }
 
-/// A target compared with stored values as it is: an int with stored ints,
-/// a str with stored strs. They order as their keys do.
+/// A target compared with stored values as it is, without their keys: a number
+/// with stored ints and floats, a str with stored strs.
 enum Plain {
     Int(i64),
+    Float(f64),
     Str(Vec<u8>),
+}
+
+/// How two floats order, as their keys do: NaN is less than all others, and
+/// equal to itself.
+fn order_floats(a: f64, b: f64) -> Ordering {
+    let order = a.partial_cmp(&b);
+    order.unwrap_or_else(|| b.is_nan().cmp(&a.is_nan()))
+}
+
+/// How an int orders against a float, as their keys do: by their exact values.
+/// (Not every large int is a float.)
+fn order_numbers(n: i64, x: f64) -> Ordering {
+    const END: f64 = 9_223_372_036_854_775_808.0; // 2^63
+    if x >= END {
+        Ordering::Less
+    } else if x >= -END {
+        let whole = x.trunc();
+        n.cmp(&(whole as i64)).then(order_floats(whole, x))
+    } else {
+        Ordering::Greater // NaN, too
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +259,13 @@ fn plain_decimal(text: &[u8]) -> bool {
     mantissa_ok && exponent_ok
 }
 
+/// Nearly all names, and most texts, are short and plain ASCII. To look for that
+/// first makes the question three times faster.
+#[inline]
+pub(crate) fn is_utf8(text: &[u8]) -> bool {
+    text.is_ascii() || std::str::from_utf8(text).is_ok()
+}
+
 /// The end of the value at `pos`, checked as the decoder checks it: `None`
 /// if the decoder would refuse it, or it is deeper than the matcher goes.
 /// `codec::Decoder` checks the fields it leaves out with it, too.
@@ -262,7 +291,7 @@ pub(crate) fn check(data: &[u8], pos: usize, depth: usize) -> Option<usize> {
         T_UUID => array::<16>(data, at).map(|_| at + 16),
         T_STR => {
             let (text, end) = sized(data, at)?;
-            std::str::from_utf8(text).ok().map(|_| end)
+            is_utf8(text).then_some(end)
         }
         T_BYTES | T_BIGINT => sized(data, at).map(|(_, end)| end),
         T_DECIMAL => {
@@ -280,7 +309,9 @@ pub(crate) fn check(data: &[u8], pos: usize, depth: usize) -> Option<usize> {
             let (n, mut entry) = count(data, at)?;
             for _ in 0..n {
                 let (name, value) = sized(data, entry)?;
-                std::str::from_utf8(name).ok()?;
+                if !is_utf8(name) {
+                    return None;
+                }
                 entry = check(data, value, depth + 1)?;
             }
             Some(entry)
@@ -577,18 +608,23 @@ impl Look<'_> {
         })
     }
 
-    /// `test` on how the value at `pos` orders against `target`: ints and strs as
-    /// they are, everything else by its key.
+    /// `test` on how the value at `pos` orders against `target`: ints, floats and
+    /// strs as they are, everything else by its key.
     fn compared(&mut self, pos: usize, target: &Target, test: impl Fn(Ordering) -> bool) -> Truth {
         let data = self.data;
         let tag = data[pos];
         if class_of(tag) != target.class {
             return Truth::No;
         }
+        let int = || array(data, pos + 1).map(i64::from_le_bytes);
+        let float = || array(data, pos + 1).map(f64::from_le_bytes);
         let order = match (&target.plain, tag) {
-            (Some(Plain::Int(wanted)), T_INT) => {
-                array(data, pos + 1).map(|v| i64::from_le_bytes(v).cmp(wanted))
+            (Some(Plain::Int(wanted)), T_INT) => int().map(|n| n.cmp(wanted)),
+            (Some(Plain::Int(wanted)), T_FLOAT) => {
+                float().map(|x| order_numbers(*wanted, x).reverse())
             }
+            (Some(Plain::Float(wanted)), T_INT) => int().map(|n| order_numbers(n, *wanted)),
+            (Some(Plain::Float(wanted)), T_FLOAT) => float().map(|x| order_floats(x, *wanted)),
             (Some(Plain::Str(wanted)), T_STR) => {
                 sized(data, pos + 1).map(|(v, _)| v.cmp(wanted.as_slice()))
             }
@@ -760,7 +796,7 @@ impl Look<'_> {
 /// `("length", parts, node)` with a node for the record `{"n": [length]}`,
 /// `("regex", parts, regex)` with a `Regex`, and `("unknown",)`. `parts` is a tuple
 /// of the path's names, `key` an encoded key (`keys.encode_key`), `plain` the
-/// target itself if it is an int or a str, else `None`.
+/// target itself if it is an int, a float or a str, else `None`.
 #[pyclass(frozen, name = "Matcher", module = "senorita._core")]
 pub struct Matcher {
     root: Node,
@@ -795,10 +831,14 @@ impl Paths {
     }
 }
 
-/// The plain target of a node: an int that fits 64 bits, a str, or `None`.
+/// The plain target of a node: an int that fits 64 bits, a float, a str, or
+/// `None`.
 fn plain_of(value: &Bound<'_, PyAny>) -> PyResult<Option<Plain>> {
     if value.is_exact_instance_of::<PyInt>() {
         return Ok(value.extract::<i64>().ok().map(Plain::Int));
+    }
+    if value.is_exact_instance_of::<PyFloat>() {
+        return Ok(Some(Plain::Float(value.extract()?)));
     }
     if let Ok(text) = value.cast_exact::<PyString>() {
         return Ok(Some(Plain::Str(text.to_str()?.as_bytes().to_vec())));
@@ -922,7 +962,7 @@ impl Matcher {
             let Some((name, value)) = sized(data, entry) else {
                 return Truth::Unknown;
             };
-            if std::str::from_utf8(name).is_err() {
+            if !is_utf8(name) {
                 return Truth::Unknown;
             }
             if let Some(i) = self
@@ -1051,6 +1091,42 @@ impl Matcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Compared as they are, numbers order as their keys do.
+    #[test]
+    fn numbers_order_as_their_keys() {
+        let int = |n: i64| {
+            let mut out = Vec::new();
+            int_key(&mut out, i128::from(n));
+            out
+        };
+        let float = |x: f64| {
+            let mut out = Vec::new();
+            float_key(&mut out, x);
+            out
+        };
+        let mut ints = vec![0, 1, -1, 2, i64::MAX, i64::MIN];
+        let mut floats = vec![0.0, -0.0, 0.5, -0.5, 1.5, -1.5, 5e-324, f64::MAX, f64::MIN];
+        floats.extend([f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY]);
+        for power in [1, 31, 52, 53, 54, 62, 63] {
+            let edge = 2f64.powi(power);
+            for x in [edge, edge.next_up(), edge.next_down()] {
+                floats.extend([x, -x, x + 0.5, -x - 0.5]);
+            }
+            for by in [-1, 0, 1] {
+                let n = (1i128 << power) + by;
+                ints.extend([n, -n].into_iter().filter_map(|n| i64::try_from(n).ok()));
+            }
+        }
+        for &a in &floats {
+            for &b in &floats {
+                assert_eq!(order_floats(a, b), float(a).cmp(&float(b)), "{a:e} {b:e}");
+            }
+            for &n in &ints {
+                assert_eq!(order_numbers(n, a), int(n).cmp(&float(a)), "{n} {a:e}");
+            }
+        }
+    }
 
     #[test]
     fn plain_decimals() {

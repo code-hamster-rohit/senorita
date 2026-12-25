@@ -39,8 +39,8 @@ use std::sync::{
     TryLockError,
 };
 
-use super::Disk;
 use super::page::{self, Lsn, PageId};
+use super::{CacheOnly, Disk};
 use crate::error::{Error, Result};
 
 const NO_PAGE: u64 = u64::MAX;
@@ -379,7 +379,8 @@ impl Pool {
         }
     }
 
-    /// Pin the frame that holds page `id`, loading it on a miss.
+    /// Pin the frame that holds page `id`, loading it on a miss, unless the
+    /// thread is not to wait for the disk ([`CacheOnly`]).
     pub(crate) fn pin(&self, disk: &Disk, id: PageId, load: Load) -> Result<usize> {
         let mut st = lock(&self.state);
         loop {
@@ -393,6 +394,10 @@ impl Pool {
                 let loading = frame.loading.load(Ordering::Acquire);
                 drop(st);
                 if loading {
+                    if CacheOnly::here() {
+                        self.unpin(index);
+                        return Err(Error::NotInCache(None));
+                    }
                     // Another thread reads it, with its bytes locked.
                     drop(frame.read());
                     if frame.page.load(Ordering::Acquire) != id {
@@ -415,6 +420,9 @@ impl Pool {
                 return Ok(index);
             }
 
+            if load == Load::FromDisk && CacheOnly::here() {
+                return Err(Error::NotInCache(None));
+            }
             let empty;
             (st, empty) = self.vacate(st, disk);
             if st.map.contains_key(&id) {

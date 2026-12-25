@@ -45,7 +45,7 @@ use crate::crypto::{KEY_FILE, KeyRing, Keys};
 use crate::error::{Error, Result};
 use crate::metrics::Summary;
 use crate::mvcc::{self, SUFFIX_LEN, VersionedTree};
-use crate::pager::{History, Lsn, PageId, Pager, PoolStats, SPACE_SLOT};
+use crate::pager::{CacheOnly, History, Lsn, PageId, Pager, PoolStats, SPACE_SLOT};
 use crate::store::{DATA_FILE, NEW_DATA_FILE, Recovery, Store, StoreOptions, WAL_DIR};
 use crate::vfs::{Vfs, VfsLock};
 use crate::wal::Archive;
@@ -849,15 +849,20 @@ impl Engine {
         Reader {
             engine: self,
             _latch: latch,
+            _cached: None,
         }
     }
 
     /// A [`Reader`] if the structure latch is free right now; `None`, without
     /// waiting, while a commit, vacuum or checkpoint holds it or waits for it.
-    pub fn try_reader(&self) -> Option<Reader<'_>> {
+    ///
+    /// Without `disk`, it does not wait for the disk either: where it needs a
+    /// page that is not in the cache, it stops with [`Error::NotInCache`].
+    pub fn try_reader(&self, disk: bool) -> Option<Reader<'_>> {
         Some(Reader {
             engine: self,
             _latch: try_read(&self.latch)?,
+            _cached: (!disk).then(CacheOnly::new),
         })
     }
 

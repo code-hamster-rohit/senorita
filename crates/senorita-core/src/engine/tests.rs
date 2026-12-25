@@ -236,15 +236,7 @@ fn read_in_parts(
     let (mut all, mut parts) = (Vec::new(), 0);
     let mut begins: Option<Vec<u8>> = None;
     loop {
-        let (mut found, mut part) = (Found::default(), span);
-        if let Some(begins) = &begins {
-            let side = if part.reverse {
-                &mut part.hi
-            } else {
-                &mut part.lo
-            };
-            *side = Some(begins);
-        }
+        let (mut found, part) = (Found::default(), span.rest_from(begins.as_deref()));
         let rest = engine
             .reader()
             .read(&part, &limits, &mut found, &want)
@@ -1858,14 +1850,144 @@ fn a_read_in_parts_finds_what_one_read_finds() {
             assert!(got.len() <= 40, "{limits:?}: {}", got.len());
             assert!(got[..] == want[..got.len()] && !got.is_empty());
             // And it goes on from there.
-            let mut more = span;
-            *(if reverse { &mut more.hi } else { &mut more.lo }) = Some(&rest);
+            let more = span.rest_from(Some(&rest));
             let mut found = Found::default();
             let end = engine.read_on(&more, &Limits::NONE, &mut found, plus);
             assert_eq!(end.unwrap(), None);
             assert_eq!([got, found.rows.to_vec()].concat(), want);
         }
     }
+}
+
+/// M7 design, step 8: a read that keeps the GIL held up all of Python while it
+/// waited for the disk. Now it stops there, and another one goes on.
+#[test]
+fn a_reader_that_does_not_wait_for_the_disk_says_where_it_stopped() {
+    let vfs = Arc::new(MemVfs::new());
+    let mut options = options();
+    options.store.pager.cache_pages = 24;
+    let engine = Engine::open(vfs, dir(), options, true, "test", key().as_ref()).unwrap();
+    let mut random = 7u64;
+    let mut below = |n: usize| {
+        random = random.wrapping_mul(6_364_136_223_846_793_005) + 1;
+        (random >> 33) as usize % n
+    };
+    // Some keys have many versions, and some values are in overflow chains. The
+    // index has the records in the opposite order.
+    let name = |n: usize| format!("{n:03}");
+    let mut snapshots = Vec::new();
+    for n in 0..400 {
+        commit(&engine, &[put(2, &name(400 - n), &name(n))]);
+    }
+    for round in 0..1200 {
+        let n = match below(4) {
+            0 => 100 + below(3) * 40,
+            _ => below(400),
+        };
+        let op = match below(12) {
+            0 => del(1, &name(n)),
+            kind => {
+                let long = if kind == 1 { 9000 } else { 20 + below(300) };
+                put(1, &name(n), &["+", "-", "#"][below(3)].repeat(long))
+            }
+        };
+        commit(&engine, &[op]);
+        if round % 200 == 199 {
+            snapshots.push(engine.snapshot().ts);
+        }
+    }
+    let want = |value: &[u8]| match value[0] {
+        b'+' => Want::Copy,
+        b'#' => Want::Count,
+        _ => Want::No,
+    };
+    let (mut at_once, mut after, mut at) = (0, 0, 0);
+    for round in 0..600 {
+        let bounds = [(); 2].map(|()| (below(3) > 0).then(|| name(below(400)).into_bytes()));
+        let index = below(3) == 0;
+        let span = Span {
+            tree: if index { 2 } else { 1 },
+            records: index.then_some(1),
+            lo: bounds[0].as_deref(),
+            hi: bounds[1].as_deref(),
+            reverse: below(2) == 0,
+            ts: Some(snapshots[below(snapshots.len())]),
+        };
+        let mut all = Found::default();
+        let end = engine
+            .reader()
+            .read(&span, &Limits::NONE, &mut all, want)
+            .unwrap();
+        assert_eq!(end, None);
+        for _ in 0..below(30) {
+            engine.get(1, name(below(400)).as_bytes(), None).unwrap(); // other pages
+        }
+        let (mut found, mut begins) = (Found::default(), None::<Vec<u8>>);
+        loop {
+            let part = span.rest_from(begins.as_deref());
+            let quick = engine.try_reader(false).unwrap();
+            match quick.read(&part, &Limits::NONE, &mut found, want) {
+                Err(Error::NotInCache(None)) => at_once += 1,
+                Err(Error::NotInCache(Some(rest))) => {
+                    // After a key, or at one: its own version is still to come.
+                    *(if rest.last() == Some(&0) {
+                        &mut after
+                    } else {
+                        &mut at
+                    }) += 1;
+                    begins = Some(rest);
+                }
+                done => {
+                    assert_eq!(done.unwrap(), None);
+                    break;
+                }
+            }
+            drop(quick);
+            // One step with the disk.
+            let part = span.rest_from(begins.as_deref());
+            let step = Limits {
+                versions: found.looked + 1,
+                ..Limits::NONE
+            };
+            begins = engine.read_on(&part, &step, &mut found, want).unwrap();
+            if begins.is_none() {
+                break;
+            }
+        }
+        let got = (found.rows.to_vec(), found.wanted);
+        assert!(got == (all.rows.to_vec(), all.wanted), "{round}: {span:?}");
+    }
+    let stops = [at_once, after, at];
+    assert!(stops.iter().all(|&n| n > 20), "{stops:?}");
+
+    // Point reads have the values that came before the missing page.
+    let ts = snapshots.last().copied();
+    let keys: Vec<Vec<u8>> = (0..400).map(|n| name(n * 7 % 400).into_bytes()).collect();
+    let all = engine
+        .get_many(1, &keys, usize::MAX, Duration::MAX, ts)
+        .unwrap();
+    let (mut values, mut parts, mut missing) = (Vec::new(), 0, 0);
+    while values.len() < keys.len() {
+        let left = &keys[values.len()..];
+        let quick = engine.try_reader(false).unwrap();
+        match quick.get_many(1, left, usize::MAX, Duration::MAX, ts) {
+            Err(Error::NotInCache(_)) => {
+                drop(quick);
+                values.push(engine.get(1, &left[0], ts).unwrap());
+                missing += 1;
+            }
+            part => {
+                let part = part.unwrap();
+                assert!(!part.is_empty());
+                values.extend(part);
+                parts += 1;
+            }
+        }
+    }
+    assert!(
+        values == all && parts > 20 && missing > 20,
+        "{parts} {missing}"
+    );
 }
 
 #[test]

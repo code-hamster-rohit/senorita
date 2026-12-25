@@ -926,6 +926,50 @@ fn a_loss_that_is_noticed_during_a_sync_stops_the_checkpoint() {
     assert_eq!(pager.checkpoint_lsn(), 0, "the log is needed from there");
 }
 
+/// M7 design, step 8: a read that keeps the GIL held up all of Python while it
+/// waited for the disk.
+#[test]
+fn who_does_not_wait_for_the_disk_has_what_is_in_the_cache() {
+    let vfs = MemVfs::new();
+    let (pager, ids) = with_sixty_pages(&vfs);
+    let missing = |id| matches!(pager.read(id), Err(Error::NotInCache(None)));
+    let before = pager.stats();
+    {
+        let _cached = CacheOnly::new();
+        drop(CacheOnly::new()); // it ends with the last one
+        check(&pager, &ids[55..]);
+        assert!(missing(ids[0]) && missing(ids[0]));
+        // Other threads wait as ever, and what they bring is there.
+        std::thread::scope(|s| {
+            s.spawn(|| check(&pager, &ids[1..2]));
+        });
+        check(&pager, &ids[1..2]);
+    }
+    assert_eq!(pager.stats().misses - before.misses, 1);
+    check(&pager, &ids);
+}
+
+#[test]
+fn a_page_on_its_way_is_not_in_the_cache_yet() {
+    let vfs = MemVfs::new();
+    let (pager, ids) = with_sixty_pages(&vfs);
+    // More often than there are frames: none stays pinned.
+    for id in ids[..20].chunks(1) {
+        vfs.hold_reads();
+        std::thread::scope(|s| {
+            let slow = s.spawn(|| check(&pager, id));
+            assert!(until(1, || vfs.held_reads()));
+            let quick = || {
+                let _cached = CacheOnly::new();
+                matches!(pager.read(id[0]), Err(Error::NotInCache(None)))
+            };
+            assert!(goes_on(|| assert!(quick()), || vfs.release_reads()));
+            slow.join().unwrap();
+            assert!(!quick());
+        });
+    }
+}
+
 #[test]
 fn pages_are_read_side_by_side() {
     let vfs = MemVfs::new();

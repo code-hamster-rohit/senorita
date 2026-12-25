@@ -99,7 +99,13 @@ class BTreeEngine:
     ) -> int:
         """Commit atomically; returns the commit timestamp. ``durability``
         ("group" or "relaxed") overrides the engine's mode for this commit."""
-    def vacuum(self, budget: int = 10_000) -> dict[str, Any]: ...
+    def vacuum(self, budget: int = 10_000) -> dict[str, Any]:
+        """Remove versions that nobody can read any more, for about ``budget``
+        of them. ``examined`` and ``removed`` count them; ``trees_freed`` counts
+        dropped trees that are gone now, and ``abandoned`` those that were
+        damaged: a compaction has to find their pages. ``finished``: that was the
+        end of a pass over everything."""
+
     def checkpoint(self) -> None: ...
     def encryption(self) -> dict[str, Any] | None:
         """How the cluster is encrypted: ``cipher``, ``key_provider``,

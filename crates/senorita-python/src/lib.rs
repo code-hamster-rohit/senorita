@@ -2,18 +2,19 @@
 //!
 //! Only thin bindings live here; the engine itself is in `senorita-core`.
 //! Rules (plan section 8.1): release the GIL during real work, and to wait
-//! for a lock that another thread may hold through real work (and only then,
-//! see [`SMALL_READ`]), cross the boundary rarely, and never let a Rust panic
-//! reach Python.
+//! for the disk or for a lock that another thread may hold through real work
+//! (and only then: see [`gil`]), hold no lock while Python code can run, cross
+//! the boundary rarely, and never let a Rust panic reach Python.
 
 use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 mod codec;
 mod errors;
+mod gil;
 mod ids;
 mod keys;
 mod matcher;
@@ -21,13 +22,14 @@ mod objects;
 mod pattern;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
+use pyo3::pybacked::PyBackedBytes;
+use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use senorita_core::Error;
 use senorita_core::crypto::{Cipher, Cost, KeySource, Secret, Zeroizing};
 use senorita_core::engine::{
-    ArchiveStart, Durability, Engine, EngineOptions, Found, HOLD, Holder, KeyOptions, Limits, Op,
-    Reader, Span, Trouble, Want, hex,
+    ArchiveStart, Durability, Engine, EngineOptions, Found, Holder, KeyOptions, Limits, Op, Span,
+    Trouble, Want, hex,
 };
 use senorita_core::metrics::{Histogram, Summary};
 use senorita_core::pager::PagerOptions;
@@ -38,6 +40,7 @@ use senorita_core::vfs::{OsVfs, Vfs};
 use senorita_core::wal::WalOptions;
 
 use crate::errors::senorita_error;
+use crate::gil::{LONGEST, SMALL_READ, SMALL_SEARCH, read, read_span};
 use crate::matcher::{Matcher, Scratch, Truth};
 
 /// mimalloc serves the allocations of the Rust code (M6 design, step 3): pages,
@@ -64,9 +67,10 @@ fn crc32c(py: Python<'_>, data: Cow<'_, [u8]>, crc: u32) -> u32 {
     }
 }
 
-/// Raise the matching `senorita.errors` exception (readme, "Errors").
-fn to_py(e: Error) -> PyErr {
-    let (class, message) = match &e {
+/// The matching exception of `senorita.errors` (readme, "Errors"), and what it
+/// says.
+fn class_of(e: &Error) -> (&'static str, String) {
+    match e {
         Error::Corruption(_) => ("CorruptionError", e.to_string()),
         Error::Format(_) => ("IncompatibleFormatError", e.to_string()),
         Error::InvalidArgument(m) => ("ValidationError", m.clone()),
@@ -81,10 +85,16 @@ fn to_py(e: Error) -> PyErr {
         Error::SnapshotTooOld(_) => ("InvalidOperation", e.to_string()),
         Error::Io(io) => match io.kind() {
             ErrorKind::WouldBlock => ("ClusterLockedError", io.to_string()),
-            ErrorKind::StorageFull => ("DiskFullError", io.to_string()),
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => ("DiskFullError", io.to_string()),
             _ => ("StorageError", e.to_string()),
         },
-    };
+        // Never: the read goes on without the GIL then.
+        Error::NotInCache(_) => ("StorageError", e.to_string()),
+    }
+}
+
+fn to_py(e: Error) -> PyErr {
+    let (class, message) = class_of(&e);
     senorita_error(class, message)
 }
 
@@ -111,71 +121,18 @@ struct PyEngine {
 }
 
 impl PyEngine {
+    /// The engine, or `None` once it is closed.
+    fn open(&self) -> Option<Arc<Engine>> {
+        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        inner.clone()
+    }
+
+    /// The engine, or the error that it is closed. That is made without the
+    /// lock: it runs Python code, which can let another thread run, and that one
+    /// may want to close the engine, too.
     fn engine(&self) -> PyResult<Arc<Engine>> {
-        self.inner
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .ok_or_else(closed_error)
+        self.open().ok_or_else(closed_error)
     }
-}
-
-/// Reads of at most this many entries keep the GIL.
-///
-/// Such a read takes microseconds. Releasing the GIL for it costs more than
-/// the read (point reads run twice as fast without), and doing so over and
-/// over can starve other threads: each release wakes a thread waiting for the
-/// GIL, which restarts that thread's switch-interval timer, and if the
-/// releasing thread takes the GIL back before the woken one runs, the waiter
-/// never asks for a switch. (That stalled a CI run of M3 step 3 for over an
-/// hour.) Holding the GIL leaves the switching to the interpreter, as for any
-/// Python code. Bigger reads, and every read that would wait for a commit,
-/// vacuum or checkpoint, still release it.
-const SMALL_READ: usize = 256;
-
-/// Run `read`: with the GIL held if `small` and the structure latch is free
-/// right now, otherwise with the GIL released.
-fn read<T: Send>(
-    py: Python<'_>,
-    engine: &Engine,
-    small: bool,
-    read: impl Fn(&Reader<'_>) -> senorita_core::Result<T> + Sync,
-) -> senorita_core::Result<T> {
-    if small && let Some(reader) = engine.try_reader() {
-        return read(&reader);
-    }
-    py.detach(|| read(&engine.reader()))
-}
-
-/// A search looks at up to this many versions with the GIL held: that takes
-/// about 100 microseconds.
-const SMALL_SEARCH: usize = 1024;
-
-/// How long a call goes on reading without the GIL before it returns to Python,
-/// which may want to stop: the operation's time can be up.
-const LONGEST: Duration = Duration::from_millis(20);
-
-/// Go through the entries of `span`: with the GIL held if `small` and the
-/// structure latch is free right now, and then not for long; otherwise with the
-/// GIL released, in parts between which commits get in. `span.ts` is a
-/// snapshot's, so that all parts read the same.
-fn read_span(
-    py: Python<'_>,
-    engine: &Engine,
-    small: bool,
-    span: &Span<'_>,
-    limits: Limits,
-    found: &mut Found,
-    want: impl FnMut(&[u8]) -> Want + Send,
-) -> senorita_core::Result<Option<Vec<u8>>> {
-    if small && let Some(reader) = engine.try_reader() {
-        let limits = Limits {
-            time: HOLD,
-            ..limits
-        };
-        return reader.read(span, &limits, found, want);
-    }
-    py.detach(|| engine.read_on(span, &limits, found, want))
 }
 
 fn parse_durability(name: &str) -> PyResult<Durability> {
@@ -221,12 +178,11 @@ fn parse_cipher(name: &str) -> PyResult<Cipher> {
 }
 
 /// (provider, secret, recovery key, cipher).
-type RawKey = (String, Option<Vec<u8>>, Option<String>, String);
+type RawKey = (String, Option<PyBackedBytes>, Option<String>, String);
 
 fn key_options((provider, secret, recovery, cipher): RawKey) -> PyResult<KeyOptions> {
-    let secret = secret.map(Zeroizing::new);
     Ok(KeyOptions {
-        source: key_source(&provider, secret.as_ref().map(|s| s.as_slice()))?,
+        source: key_source(&provider, secret.as_deref())?,
         recovery: recovery.map(Zeroizing::new),
         cipher: parse_cipher(&cipher)?,
     })
@@ -334,10 +290,7 @@ impl PyEngine {
 
     #[getter]
     fn closed(&self) -> bool {
-        self.inner
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_none()
+        self.open().is_none()
     }
 
     // Reads take `ts`: read as of that timestamp (from `snapshot()`), or as
@@ -510,12 +463,8 @@ impl PyEngine {
     ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
         let engine = self.engine()?;
         let max_bytes = max_bytes.unwrap_or(usize::MAX);
-        let reader = (keys.len() <= SMALL_READ).then(|| engine.try_reader());
-        let values = match reader.flatten() {
-            Some(reader) => reader.get_many(tree, &keys, max_bytes, HOLD, ts),
-            None => py.detach(|| engine.get_many(tree, &keys, max_bytes, LONGEST, ts)),
-        }
-        .map_err(|e| raise(&engine, e))?;
+        let values = gil::get_many(py, &engine, tree, &keys, max_bytes, ts)
+            .map_err(|e| raise(&engine, e))?;
         Ok(values
             .into_iter()
             .map(|v| v.map(|v| PyBytes::new(py, &v)))
@@ -560,8 +509,8 @@ impl PyEngine {
 
     /// Release a snapshot; False if it was not registered. Works after close.
     fn release(&self, snapshot_id: u64) -> bool {
-        self.engine()
-            .is_ok_and(|engine| engine.release(snapshot_id))
+        self.open()
+            .is_some_and(|engine| engine.release(snapshot_id))
     }
 
     /// Commit a batch atomically; returns its commit timestamp. Each op is
@@ -614,6 +563,7 @@ impl PyEngine {
         out.set_item("examined", report.examined)?;
         out.set_item("removed", report.removed)?;
         out.set_item("trees_freed", report.trees_freed)?;
+        out.set_item("abandoned", report.abandoned)?;
         out.set_item("finished", report.finished)?;
         Ok(out)
     }
@@ -657,27 +607,27 @@ impl PyEngine {
     }
 
     /// A new recovery key, as text.
-    fn create_recovery_key(&self, py: Python<'_>) -> PyResult<String> {
+    fn create_recovery_key<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
         let engine = self.engine()?;
         let key = py
             .detach(|| engine.create_recovery_key())
             .map_err(|e| raise(&engine, e))?;
-        Ok(key.to_string())
+        Ok(PyString::new(py, &key))
     }
 
     /// Replace the master key; returns a new recovery key if there was one.
     #[pyo3(signature = (provider, secret))]
-    fn rotate_master_key(
+    fn rotate_master_key<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         provider: &str,
         secret: Option<&[u8]>,
-    ) -> PyResult<Option<String>> {
+    ) -> PyResult<Option<Bound<'py, PyString>>> {
         let (engine, source) = (self.engine()?, key_source(provider, secret)?);
-        let key = py.detach(|| engine.rotate_master_key(&source));
-        Ok(key
-            .map_err(|e| raise(&engine, e))?
-            .map(|key| key.to_string()))
+        let key = py
+            .detach(|| engine.rotate_master_key(&source))
+            .map_err(|e| raise(&engine, e))?;
+        Ok(key.map(|key| PyString::new(py, &key)))
     }
 
     /// Write with a new data key from now on; `reencrypt_step` does the rest.
@@ -875,7 +825,7 @@ impl PyEngine {
         py: Python<'py>,
         dir: PathBuf,
         since: Option<u64>,
-        key: Option<(String, Option<Vec<u8>>)>,
+        key: Option<(String, Option<PyBackedBytes>)>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let engine = self.engine()?;
         let key = key
@@ -1006,11 +956,14 @@ fn restore(
     encryption: Option<RawKey>,
     cache_pages: usize,
 ) -> PyResult<(u64, u64, bool)> {
-    let until = match until {
-        None => None,
-        Some((kind, value)) if kind == "time" => Some(Until::Time(value)),
-        Some((_, value)) => Some(Until::Ts(value)),
-    };
+    let until = until.map(|(kind, value)| match kind.as_str() {
+        "time" => Ok(Until::Time(value)),
+        "ts" => Ok(Until::Ts(value)),
+        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "unknown point {other:?}; use \"time\" or \"ts\""
+        ))),
+    });
+    let until = until.transpose()?;
     let key = encryption.map(key_options).transpose()?;
     let mut options = EngineOptions::default();
     options.store.pager.cache_pages = cache_pages;
@@ -1042,9 +995,18 @@ struct PySalvage {
 }
 
 impl PySalvage {
-    fn with<T>(&self, f: impl FnOnce(&mut Salvage) -> T) -> PyResult<T> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.as_mut().map(f).ok_or_else(closed_error)
+    fn lock(&self) -> MutexGuard<'_, Option<Salvage>> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run `f` without the GIL: another thread may be reading.
+    fn with<T: Send>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut Salvage) -> T + Send,
+    ) -> PyResult<T> {
+        let done = py.detach(|| self.lock().as_mut().map(f));
+        done.ok_or_else(closed_error)
     }
 }
 
@@ -1071,7 +1033,7 @@ impl PySalvage {
     /// trees, commits in the log, damaged or missing places in it, and bytes
     /// at its end that cannot be read.
     fn found<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let found = self.with(|s| s.found())?;
+        let found = self.with(py, |s| s.found())?;
         let out = PyDict::new(py);
         out.set_item("pages", found.pages)?;
         out.set_item("damaged_pages", found.damaged_pages)?;
@@ -1083,18 +1045,18 @@ impl PySalvage {
     }
 
     /// The trees that have entries left.
-    fn trees(&self) -> PyResult<Vec<u64>> {
-        self.with(|s| s.trees())
+    fn trees(&self, py: Python<'_>) -> PyResult<Vec<u64>> {
+        self.with(py, |s| s.trees())
     }
 
     /// Whether a leaf of the tree is missing, as far as those beside it say.
-    fn is_torn(&self, tree: u64) -> PyResult<bool> {
-        self.with(|s| s.is_torn(tree))
+    fn is_torn(&self, py: Python<'_>, tree: u64) -> PyResult<bool> {
+        self.with(py, |s| s.is_torn(tree))
     }
 
     /// Start to read a tree: call `rows` until it is done.
-    fn start(&self, tree: u64) -> PyResult<()> {
-        self.with(|s| s.start(tree))
+    fn start(&self, py: Python<'_>, tree: u64) -> PyResult<()> {
+        self.with(py, |s| s.start(tree))
     }
 
     /// The next entries: ([(key, value)], keys whose value is lost, whether
@@ -1106,7 +1068,7 @@ impl PySalvage {
         limit: usize,
         max_bytes: usize,
     ) -> PyResult<SalvagedRows<'py>> {
-        let rescued = py.detach(|| self.with(|s| s.rows(limit, max_bytes)))?;
+        let rescued = self.with(py, |s| s.rows(limit, max_bytes))?;
         let unsure = rescued.unsure.iter().map(|k| PyBytes::new(py, k));
         let unsure = unsure.collect();
         Ok((
@@ -1124,11 +1086,8 @@ impl PySalvage {
     }
 
     /// Let go of the cluster's lock.
-    fn close(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| self.lock().take());
     }
 }
 
@@ -1175,4 +1134,22 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<pattern::PyRegex>()?;
     m.add_class::<PySalvage>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    /// As the system reports them.
+    #[test]
+    fn a_full_disk_is_told_apart_from_other_failures() {
+        let class = |code| class_of(&Error::Io(io::Error::from_raw_os_error(code))).0;
+        assert_eq!(class(39), "DiskFullError"); // ERROR_HANDLE_DISK_FULL
+        assert_eq!(class(112), "DiskFullError"); // ERROR_DISK_FULL
+        assert_eq!(class(1295), "DiskFullError"); // ERROR_DISK_QUOTA_EXCEEDED
+        assert_eq!(class(5), "StorageError"); // ERROR_ACCESS_DENIED
+        assert_eq!(class(1117), "StorageError"); // ERROR_IO_DEVICE
+    }
 }

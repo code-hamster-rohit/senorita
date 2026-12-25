@@ -469,8 +469,9 @@ fn a_scan_can_stop_anywhere_and_go_on() {
                         break;
                     }
                     let rest = scan.rest().unwrap();
+                    assert!(rest.is_some());
                     let side = if reverse { &mut hi } else { &mut lo };
-                    *side = Some(rest);
+                    *side = rest;
                 }
                 assert_eq!(got, all, "at {ts}, reverse {reverse}, {pause} and {most}");
             }

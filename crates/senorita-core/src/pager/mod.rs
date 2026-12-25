@@ -22,9 +22,11 @@
 //! good checksum. The pager knows which one it should have ([`Unsynced`]), and
 //! takes no other.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
+use std::marker::PhantomData;
 use std::mem;
 use std::ops::Range;
 use std::path::Path;
@@ -107,6 +109,33 @@ impl Default for PagerOptions {
             page_size: DEFAULT_PAGE_SIZE,
             cache_pages: 1024,
         }
+    }
+}
+
+thread_local! {
+    /// How many [`CacheOnly`] this thread has.
+    static CACHE_ONLY: Cell<u32> = const { Cell::new(0) };
+}
+
+/// While it lives, its thread does not wait for the disk: reading a page that
+/// is not in the cache is [`Error::NotInCache`].
+pub(crate) struct CacheOnly(PhantomData<*const ()>); // it cannot leave the thread
+
+impl CacheOnly {
+    pub(crate) fn new() -> Self {
+        CACHE_ONLY.set(CACHE_ONLY.get() + 1);
+        Self(PhantomData)
+    }
+
+    /// Whether this thread has one.
+    fn here() -> bool {
+        CACHE_ONLY.get() > 0
+    }
+}
+
+impl Drop for CacheOnly {
+    fn drop(&mut self) {
+        CACHE_ONLY.set(CACHE_ONLY.get() - 1);
     }
 }
 
