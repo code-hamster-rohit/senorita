@@ -11,11 +11,13 @@ $limit $lookup``. Blocking stages (they read all their input first):
 memory, up to ``sort_memory_limit`` each (and :data:`MAX_GROUPS` groups);
 spilling to disk comes later. The operation's time is checked for every record
 that enters a stage.
+
+No two fields share a list or a dict, in one record or in two: a stage would change
+both. So what a stage puts into a record is a copy (``own_copy``).
 """
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from itertools import islice
@@ -28,10 +30,11 @@ from ..errors import ResourceLimitExceeded, ValidationError, shown
 from .expr import MISSING, Expr, compile_expr
 from .filter import compile_filter, filter_spec
 from .limits import MOST_RECORDS, Budget, size_of
-from .paths import candidates, resolve, split_path
-from .shape import compile_projection, compile_sort, normalize_sort
+from .operators import is_operator
+from .paths import candidates, position, resolve, split_path
+from .shape import _include, _path_tree, compile_projection, compile_sort, normalize_sort
 from .totals import Total, is_number
-from .update import _set, _unset
+from .update import _get, _pad, _set, check_depth, own_copy
 
 __all__ = ["MAX_GROUPS", "Pushdown", "Stage", "compile_stages", "split_pipeline"]
 
@@ -131,70 +134,116 @@ def _match(spec: Any, config: Config) -> Stage:
     return lambda docs: (d for d in docs if pred(d))
 
 
-def _project(spec: Any) -> Stage:
+def _fields(stage: str, spec: Any) -> dict[tuple[str, ...], Any]:
+    """What ``$project`` or ``$addFields`` says of each field. A dict that is no
+    expression names fields inside a field, as in MongoDB: ``{"a": {"b": 1}}`` is
+    ``{"a.b": 1}``."""
     if not isinstance(spec, Mapping) or not spec:
-        raise ValidationError("$project needs a non-empty dict")
-    include: list[str] = []
-    exclude: list[str] = []
-    computed: dict[str, Expr] = {}
+        raise ValidationError(f"{stage} needs a non-empty dict")
+    found: dict[tuple[str, ...], Any] = {}
+
+    def add(path: tuple[str, ...], value: Any) -> None:
+        check_depth(len(path))
+        if not isinstance(value, Mapping) or not value or any(map(is_operator, value)):
+            found[path] = value
+            return
+        for name, inner in value.items():
+            add((*path, check_field_name(name)), inner)
+
     for path, value in spec.items():
-        split_path(path)
-        if isinstance(value, (bool, int)) and value in (0, 1):
-            (include if value else exclude).append(path)
+        add(split_path(path), value)
+    return found
+
+
+def _with(there: Any, parts: tuple[str, ...], value: Any, i: int = 0) -> Any:
+    """``there`` with ``value`` at ``parts[i:]``, or without that field if ``value`` is
+    missing. As in MongoDB, a list on the way stands for each of its elements, and
+    what is neither a list nor a dict becomes one. As in updates, a number is a
+    position in a list. Dicts are changed in place."""
+    if i == len(parts):
+        return value
+    part, last = parts[i], i + 1 == len(parts)
+    if isinstance(there, list):
+        index = position(part)
+        if index is None:
+            return [_with(element, parts, own_copy(value), i) for element in there]
+        if value is not MISSING or not last:
+            _pad(there, index, parts)
+            there[index] = _with(there[index], parts, value, i + 1)
+        elif index < len(there):
+            there[index] = None  # the others keep their positions
+        return there
+    if not isinstance(there, dict):
+        there = {}
+    if value is not MISSING or not last:
+        there[part] = _with(there.get(part), parts, value, i + 1)
+    else:
+        there.pop(part, None)
+    return there
+
+
+def _project(spec: Any) -> Stage:
+    flags: dict[tuple[str, ...], bool] = {}
+    computed: list[tuple[tuple[str, ...], Expr]] = []
+    for parts, value in _fields("$project", spec).items():
+        if not is_number(value) and not isinstance(value, bool):
+            computed.append((parts, compile_expr(value)))
+        elif isinstance(value, (int, float)) and value in (0, 1):
+            flags[parts] = bool(value)
         else:
-            computed[path] = compile_expr(value)
-    kept = include or computed
-    if kept and [p for p in exclude if p != "_id"]:
-        raise ValidationError("$project cannot mix exclusion with inclusion or new fields")
-    if not kept:
-        project = compile_projection(dict.fromkeys(exclude, 0))
+            raise ValidationError(
+                f"$project takes 1 or 0 or an expression for {shown('.'.join(parts))}. A number "
+                "that is to be its value needs literal()"
+            )
+    if not computed and not any(flags.values()):
+        project = compile_projection({".".join(parts): 0 for parts in flags})
         assert project is not None
-        return lambda docs: (project(d) for d in docs)
-    base = compile_projection([p for p in include if p != "_id"])
-    assert base is not None
+        return lambda docs: map(project, docs)
+    with_id = flags.pop(("_id",), True)
+    if not all(flags.values()):
+        raise ValidationError("$project cannot mix exclusion with inclusion or new fields")
+    tree = _path_tree(flags)
+    for parts, _ in computed:
+        # What is on the way to a new field stays as an empty dict, or a list of them.
+        node: Any = tree
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+            if node is True:
+                break
 
     def apply(doc: Doc) -> Doc:
-        out = base(doc)
-        if exclude:  # only "_id" can be
-            out.pop("_id", None)
-        values = {path: expr(doc) for path, expr in computed.items()}
-        for path, value in values.items():
-            if value is not MISSING:
-                _set(out, split_path(path), value)
+        out: Doc = _include(doc, tree)
+        if with_id and "_id" in doc:
+            out = {"_id": doc["_id"], **out}
+        for parts, value in [(parts, own_copy(expr(doc))) for parts, expr in computed]:
+            _with(out, parts, value)
         return out
 
-    return lambda docs: (apply(d) for d in docs)
+    return lambda docs: map(apply, docs)
 
 
 def _add_fields(spec: Any) -> Stage:
-    if not isinstance(spec, Mapping) or not spec:
-        raise ValidationError("$addFields needs a non-empty dict")
-    fields = {path: (split_path(path), compile_expr(expr)) for path, expr in spec.items()}
+    fields = [(parts, compile_expr(value)) for parts, value in _fields("$addFields", spec).items()]
 
     def apply(doc: Doc) -> Doc:
-        values = [(parts, expr(doc)) for parts, expr in fields.values()]
-        for parts, value in values:
-            if value is MISSING:
-                _unset(doc, parts)
-            else:
-                _set(doc, parts, value)
+        for parts, value in [(parts, own_copy(expr(doc))) for parts, expr in fields]:
+            _with(doc, parts, value)
         return doc
 
-    return lambda docs: (apply(d) for d in docs)
+    return lambda docs: map(apply, docs)
 
 
 def _unset_stage(spec: Any) -> Stage:
     paths = [spec] if isinstance(spec, str) else spec
-    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths):
+    if (
+        not isinstance(paths, (list, tuple))
+        or not paths
+        or not all(isinstance(path, str) for path in paths)
+    ):
         raise ValidationError("$unset needs a field name or a list of field names")
-    parts = [split_path(p) for p in paths]
-
-    def apply(doc: Doc) -> Doc:
-        for p in parts:
-            _unset(doc, p)
-        return doc
-
-    return lambda docs: (apply(d) for d in docs)
+    project = compile_projection(dict.fromkeys(paths, 0))
+    assert project is not None
+    return lambda docs: map(project, docs)
 
 
 def _unwind(spec: Any) -> Stage:
@@ -218,19 +267,23 @@ def _unwind(spec: Any) -> Stage:
 
     def run(docs: Iterator[Doc]) -> Iterator[Doc]:
         for doc in docs:
-            found = resolve(doc, parts)
-            value = found[0] if len(found) == 1 else (found or MISSING)
+            found, value = _get(doc, parts)
+            if not found and len(parts) > 1 and resolve(doc, parts):
+                raise ValidationError(
+                    f"$unwind: the way to {shown(path)} goes through a list, which has to be "
+                    "unwound first"
+                )
             if isinstance(value, list) and value:
                 # Each output record is a copy of everything but the array:
                 # copying that too would take time quadratic in its length.
                 _set(doc, parts, None)
                 for i, element in enumerate(value):
-                    out = copy.deepcopy(doc)
+                    out = own_copy(doc)
                     _set(out, parts, element)
                     if index_name is not None:
                         out[index_name] = i
                     yield out
-            elif isinstance(value, list) or value is MISSING or value is None:
+            elif isinstance(value, list) or value is None:  # None: missing, too
                 if preserve:
                     if index_name is not None:
                         doc[index_name] = None
@@ -244,10 +297,14 @@ def _unwind(spec: Any) -> Stage:
 
 
 class _Accumulator:
-    def __init__(self, op: str, expr: Expr) -> None:
+    def __init__(self, op: str, arg: Any) -> None:
         self.op = op
-        self.expr = expr
+        self.expr = compile_expr(arg)
         self.held = 0  # bytes, in every group together
+        #: A value as it is, not a dict or list which holds one several times.
+        self.plain = isinstance(arg, str)
+        #: What it keeps of a value.
+        self.own: Callable[[Any], Any] = own_copy
 
     def start(self) -> Any:
         if self.op in ("$sum", "$avg"):
@@ -275,28 +332,28 @@ class _Accumulator:
                 except ArithmeticError:
                     raise ValidationError(f"the result of {op} is out of range") from None
             return state
-        if op in ("$min", "$max"):
+        if op in ("$min", "$max"):  # the state is the value with its key
             if value is MISSING or value is None:
                 return state
+            key = encode_key(value, "utc")
             if state is not MISSING:
-                smaller = encode_key(value, "utc") < encode_key(state, "utc")
-                if smaller != (op == "$min"):
+                if not (key < state[0] if op == "$min" else key > state[0]):
                     return state
-        elif op == "$push":
+                self.held -= size_of(state[1])
+            self.held += size_of(value)
+            return key, value
+        if op == "$push":
             if value is not MISSING:
                 self.held += size_of(value)
-                state.append(value)
-            return state
+                state.append(self.own(value))
         elif op == "$addToSet":
             if value is not MISSING and (key := encode_key(value, "utc")) not in state:
                 self.held += len(key) + size_of(value)
-                state[key] = value
-            return state
-        elif op == "$first" and not first:
-            return state
-        # $min, $max, $first and $last keep one value: this one, from now on.
-        self.held += size_of(value) - size_of(state)
-        return None if value is MISSING else value
+                state[key] = self.own(value)
+        elif op == "$last" or first:
+            self.held += size_of(value) - size_of(state)
+            return None if value is MISSING else value
+        return state
 
     def result(self, state: Any) -> Any:
         if isinstance(state, Total):
@@ -308,7 +365,9 @@ class _Accumulator:
             return list(state.values())
         if state is MISSING:
             return None
-        return state
+        if self.op == "$push":
+            return state
+        return self.own(state[1] if self.op in ("$min", "$max") else state)
 
 
 def _group(spec: Any, budget: Budget) -> Stage:
@@ -339,8 +398,12 @@ def _group(spec: Any, budget: Budget) -> Stage:
             raise ValidationError(f"unknown accumulator {shown(op)}")
         if op == "$count" and arg != {}:
             raise ValidationError("$count takes an empty dict: {'$count': {}}")
-        accumulators[name] = _Accumulator(op, compile_expr(arg))
+        accumulators[name] = _Accumulator(op, arg)
     keeping = [acc for acc in accumulators.values() if acc.op not in ("$sum", "$avg", "$count")]
+    if whole := [acc for acc in keeping if acc.plain]:
+        # One of them, such as {"$push": "$$ROOT"}, can have the records themselves,
+        # because the others make copies.
+        whole[0].own = lambda value: value
 
     def run(docs: Iterator[Doc]) -> Iterator[Doc]:
         groups: dict[bytes, tuple[Any, dict[str, Any]]] = {}
@@ -365,7 +428,7 @@ def _group(spec: Any, budget: Budget) -> Stage:
                 if total > budget.memory:
                     raise budget.out_of_memory("$group")
         for key, states in groups.values():
-            out: Doc = {"_id": key}
+            out: Doc = {"_id": own_copy(key)}
             for name, acc in accumulators.items():
                 out[name] = acc.result(states[name])
             yield out

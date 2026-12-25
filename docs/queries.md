@@ -503,15 +503,15 @@ A pipeline can do more. It is a list of stages, and each takes the records that 
 | `$match` | A [filter](#filters) | Keeps the records that match |
 | `$sort` | `{"price": -1, "name": 1}` | [Sorts](#sorting-and-paging) them |
 | `$skip` `$limit` | A number | Leaves out the first ones, or keeps only so many |
-| `$project` | `{"name": 1, "total": expression}` | Keeps these fields, and adds computed ones. With `0`, leaves fields out |
-| `$addFields` `$set` | `{"total": expression}` | Adds computed fields and keeps the rest. Two names for the same stage |
-| `$unset` | `"a"` or `["a", "b"]` | Leaves out fields |
+| `$project` | `{"name": 1, "total": expression}` | Keeps [these fields](#fields-in-fields) and the `_id`, and adds computed ones. With `0`, leaves fields out |
+| `$addFields` `$set` | `{"total": expression}` | Adds [computed fields](#fields-in-fields) and keeps the rest. Two names for the same stage |
+| `$unset` | `"a"` or `["a", "b.c"]` | Leaves out [fields](#fields-in-fields) |
 | `$unwind` | `"$tags"` | One record for each element of an array, with the element in its place |
 | `$group` | `{"_id": expression, "n": accumulator}` | One record for each [group](#groups) |
 | `$count` | `"n"` | One record with the number of records in this field; none if there are none |
 | `$lookup` | See below | Adds to each record those of another collection that belong to it |
 
-**`$unwind`** leaves out records whose array is empty or missing. As a dict it can keep them, and say the position of each element: `{"path": "$tags", "includeArrayIndex": "at", "preserveNullAndEmptyArrays": True}`.
+**`$unwind`** leaves out records whose array is empty or missing. As a dict it can keep them, and say the position of each element: `{"path": "$tags", "includeArrayIndex": "at", "preserveNullAndEmptyArrays": True}`. An array inside another one's elements takes two stages: `$unwind` the outer one first.
 
 **`$lookup`** compares a field of the records (`localField`) with one of the other collection (`foreignField`, which should have an index), and puts a list of those that are equal into the field `as`:
 
@@ -528,6 +528,28 @@ A pipeline can do more. It is a list of stages, and each takes the records that 
 ```
 
 `$match`, `$sort`, `$skip` and `$limit` at the beginning, in this order, run like `find()` and can use an index. So put them first. `$group` and `$sort` keep what they collect in memory, up to the setting `sort_memory_limit`; beyond it they raise `ResourceLimitExceeded`.
+
+### Fields in fields
+
+`$project`, `$addFields` and `$unset` reach into a field in two ways: with a path, as in `{"size.h": 0}`, or with a dict, as in `{"size": {"h": 0}}`. Both mean the same, and the other fields of `size` stay as they are:
+
+```python
+>>> for row in products.aggregate([
+...     {"$match": {"_id": "chair"}},
+...     {"$project": {"size": 1}},
+...     {"$addFields": {"size": {"d": 70, "area": {"$multiply": ["$size.w", "$size.h"]}}}},
+... ]):
+...     print(row)
+{'_id': 'chair', 'size': {'w': 60, 'h': 110, 'd': 70, 'area': 6600}}
+
+```
+
+- To put a whole dict in the place of the field, mark it: `{"size": literal({"w": 50})}`.
+- In `$project`, `1` and `0` (or `True` and `False`) say which fields to keep. A number that is to be the value of a field needs `literal()`, too.
+- `$project` keeps the `_id` unless it is told not to, as in `{"name": 1, "_id": 0}`. In a collection with [another key](api.md#the-setup-file), the key is a field like the others, and has to be named.
+- An array on the way stands for each of its elements: `{"$unset": "items.price"}` takes the price out of all of them. A number in a path is a position in the array, as in `items.0.price`.
+
+Each record that comes out is a new one. To change it changes nothing else, not even another field that was computed from the same value.
 
 ### Groups
 
@@ -550,7 +572,7 @@ An expression computes a value from a record:
 | Expression | Is |
 |---|---|
 | `"$price"`, `"$size.h"` | The value of a field. Through an array of dicts, the list of the values in them |
-| `"$$ROOT"` | The whole record (`"$$CURRENT"` is the same) |
+| `"$$ROOT"` | The whole record (`"$$CURRENT"` is the same). `"$$ROOT.price"` is `"$price"` |
 | `5`, `"text"`, `None`, ... | The value itself. Text that begins with `$` is a field |
 | `{"$literal": value}` or `literal(value)` | The value itself, whatever it is |
 | `{"a": expression}`, `[expression, ...]` | A dict or a list of the results |
@@ -558,7 +580,8 @@ An expression computes a value from a record:
 | Operators | |
 |---|---|
 | `$add` `$multiply` | Of any number of numbers: `{"$multiply": ["$price", "$stock"]}` |
-| `$subtract` `$divide` `$mod` | Of two numbers |
+| `$subtract` `$divide` | Of two numbers |
+| `$mod` | The rest of a division, with the sign of the first number: `{"$mod": [-7, 3]}` is `-1` |
 | `$abs` | Of one number |
 | `$concat` | Joins texts |
 | `$toLower` `$toUpper` | Changes the case of a text |
@@ -570,7 +593,7 @@ An expression computes a value from a record:
 | `$arrayElemAt` | An element of a list by its position: `["$tags", 0]`, or `-1` for the last |
 | `$in` | Whether a value is in a list: `["office", "$tags"]` |
 
-Arithmetic with `None` or a missing field gives `None`.
+Arithmetic with `None` or a missing field gives `None`. Decimals are computed as Python does it, with the 28 digits of its usual context; a float among them counts with the digits that Python shows, so `Decimal(35)` times `0.9` is `Decimal("31.5")`.
 
 ```python
 >>> worth = {"$multiply": ["$price", {"$ifNull": ["$stock", 0]}]}

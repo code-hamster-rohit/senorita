@@ -564,9 +564,21 @@ def test_any_number_of_records(options: dict[str, Any]) -> None:
 @given(st.lists(stages, max_size=4))
 @example([{"$unwind": "$tags"}, {"$skip": 2**63}])  # finding 13
 @example([{"$unwind": "$tags"}, {"$limit": 2**63}])
+@example([{"$set": {"x": "$c", "y": ["$c", "$$ROOT"]}}])
+@example([{"$group": {"_id": "$c", "x": {"$push": "$c"}, "y": {"$last": "$c"}}}])
 def test_any_pipeline(pipeline: list[Any]) -> None:
     items = collection()
-    works_or_refuses(lambda: items.aggregate(pipeline).to_list())
+    found = works_or_refuses(lambda: items.aggregate(pipeline).to_list())
+
+    # Every dict and list has one place: to change it there changes nothing else.
+    places: set[int] = set()
+    waiting = [found or []]
+    while waiting:
+        value = waiting.pop()
+        assert id(value) not in places
+        places.add(id(value))
+        inside = value.values() if isinstance(value, dict) else value
+        waiting += [inner for inner in inside if isinstance(inner, (dict, list))]
 
 
 # --- 18. Names ---------------------------------------------------------------------------------

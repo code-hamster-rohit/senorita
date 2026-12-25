@@ -18,8 +18,15 @@ import pytest
 import senorita
 from senorita import F, ResourceLimitExceeded, ValidationError, trusted
 from senorita._core import Matcher
-from senorita._query import compile_filter, compile_query, compile_update
+from senorita._query import (
+    compile_filter,
+    compile_query,
+    compile_sort,
+    compile_update,
+    normalize_sort,
+)
 from senorita._query.limits import size_of
+from senorita._query.paths import resolve
 from senorita.storage import CHUNK_BYTES, Snapshot, btree
 
 from .conftest import DISK_CONFIG
@@ -390,6 +397,35 @@ def test_lengths_are_configurable() -> None:
         senorita.Config(sync_interval=math.inf)
 
 
+def test_many_ways_to_a_value() -> None:
+    """In a list, a number in a path is a position and may be the name of a field, too.
+    With lists in lists, the number of ways would double at each level."""
+    doc: Any = {"0": 5}
+    for _ in range(49):
+        doc = {"0": [doc]}
+    for length in (20, 50, 60, 75, 99):
+        parts = ("0",) * length
+        assert len(resolve(doc, parts)) < 99
+        path = ".".join(parts)
+        assert not compile_filter({path: 6})(doc)
+        compile_sort(normalize_sort(path))(doc)
+    assert resolve(doc, ("0",) * 99) == [5]  # by the positions
+    assert 5 in resolve({"0": [{"0": [{"0": 5}]}]}, ("0",) * 3)  # by the names
+    with senorita.open_cluster() as cluster:
+        coll = cluster["db"]["items"]
+        coll.create_index(".".join("0" * 70), name="deep")
+        coll.insert_one(doc)
+        assert coll.count(F[".".join("0" * 99)] == 5) == 1
+
+
+def test_an_update_of_many_fields() -> None:
+    """Whether two paths are in conflict was asked of each pair of them."""
+    fields = {f"f{n}.a": n for n in range(50_000)}
+    began = time.perf_counter()
+    compile_update({"$set": fields})
+    assert time.perf_counter() - began < 20  # it took minutes
+
+
 def test_an_update_cannot_grow_an_array_without_end() -> None:
     def update(path: str) -> Any:
         doc = {"a": [0, 1]}
@@ -406,7 +442,7 @@ def test_an_update_cannot_grow_an_array_without_end() -> None:
 def test_only_small_plain_numbers_are_array_positions(part: str) -> None:
     doc = {"a": [5, 6, 7, 8]}
     assert not compile_filter({f"a.{part}": 8})(doc)
-    with pytest.raises(ValidationError, match="not a dict or list"):
+    with pytest.raises(ValidationError, match=r"is a list, and .* is no position in it"):
         compile_update({"$set": {f"a.{part}": 1}})(doc, False)
     compile_update({"$unset": {f"a.{part}": 1}})(doc, False)
     assert doc == {"a": [5, 6, 7, 8]}

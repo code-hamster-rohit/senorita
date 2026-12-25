@@ -17,6 +17,7 @@ refuses operators in a plain dict, as in filters: see ``operators.py``.
 from __future__ import annotations
 
 import datetime as _dt
+import uuid
 from collections.abc import Callable, Mapping, MutableMapping
 from decimal import Decimal
 from typing import Any
@@ -26,8 +27,9 @@ from .._keys import encode_key
 from ..errors import ResourceLimitExceeded, ValidationError, shown, types_of
 from .filter import compile_filter, element_filter
 from .operators import Trusted, operators_in, unwrap
-from .paths import position, split_path
+from .paths import DICT, position, split_path
 from .text import Template, changes, refuse_text
+from .totals import in_one_kind, is_number
 
 __all__ = ["Steps", "Updater", "compile_update", "key_stays", "own_copy"]
 
@@ -68,23 +70,12 @@ def key_stays(key: str) -> str:
     )
 
 
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
-
-
 def _arith(a: Any, b: Any, op: str) -> Any:
     try:
-        if isinstance(a, Decimal) or isinstance(b, Decimal):
-            a, b = _decimal(a), _decimal(b)
+        a, b = in_one_kind(a, b)
         return a + b if op == "$inc" else a * b
     except ArithmeticError:  # such as a Decimal past its largest exponent
         raise ValidationError(f"the result of {op} is out of range") from None
-
-
-def _decimal(value: Any) -> Decimal:
-    """A float as Python shows it: 0.9 is ``Decimal("0.9")``, so that nine tenths
-    of ``Decimal("35")`` are 31.5, not 31.50000000000000077715611724."""
-    return Decimal(repr(value)) if type(value) is float else Decimal(value)
 
 
 class Steps(list[dict[str, Any]]):
@@ -105,18 +96,27 @@ def check_depth(depth: int) -> None:
         raise ResourceLimitExceeded(f"a value is nested more than {DEEPEST} levels deep")
 
 
+#: Nothing in a value of one of these types can change, so it needs no copy.
+_FIXED = frozenset(
+    {str, int, float, bool, type(None), bytes, Decimal, _dt.datetime, _dt.date, uuid.UUID}
+)
+
+
 def own_copy(value: Any, depth: int = 0) -> Any:
     """``value`` as a record has it once it is stored: its lists and dicts are
     its own, and a tuple is a list."""
-    if isinstance(value, (str, bytes, int, float)) or value is None:
+    if type(value) in _FIXED:
         return value
     if isinstance(value, (list, tuple)):
         check_depth(depth)
-        return [own_copy(item, depth + 1) for item in value]
-    if isinstance(value, Mapping):
+        return [item if type(item) in _FIXED else own_copy(item, depth + 1) for item in value]
+    if isinstance(value, DICT):
         check_depth(depth)
-        return {name: own_copy(item, depth + 1) for name, item in value.items()}
-    return value
+        return {
+            name: item if type(item) in _FIXED else own_copy(item, depth + 1)
+            for name, item in value.items()
+        }
+    return bytes(value) if isinstance(value, (bytearray, memoryview)) else value
 
 
 def _as_it_is(value: Any) -> Any:
@@ -160,19 +160,27 @@ def _compile(spec: Any, config: Config, key: str, own: Callable[[Any], Any] = _a
             raise ValidationError(f"unknown update operator {shown(op)}")
 
     steps: list[_Step] = []
-    seen: list[tuple[str, ...]] = []
+    #: The paths so far, as a tree of their parts. A path ends where there is ``None``.
+    claimed: dict[str, Any] = {}
 
     def claim(path: Any) -> tuple[str, ...]:
         parts = split_path(path)
         if parts[0] == key:
             raise ValidationError(key_stays(key))
-        for other in seen:
-            shorter = min(len(other), len(parts))
-            if other[:shorter] == parts[:shorter]:
+        node = claimed
+        for n, part in enumerate(parts, 1):
+            last = n == len(parts)
+            if part not in node:
+                node[part] = None if last else {}
+            elif last or node[part] is None:  # one is the other, or lies in it
+                other, inner = parts[:n], node[part]
+                while inner:
+                    name, inner = next(iter(inner.items()))
+                    other += (name,)
                 raise ValidationError(
                     f"conflicting update paths {_shown(other)} and {_shown(parts)}"
                 )
-        seen.append(parts)
+            node = node[part]
         return parts
 
     for op, args in spec.items():
@@ -217,14 +225,15 @@ def _compile_step(
     if op == "$unset":
         return lambda doc, _: _unset(doc, parts)
     if op in ("$inc", "$mul"):
-        if not _is_number(arg):
+        if not is_number(arg):
             raise ValidationError(f"{op} needs a number, got {types_of(arg)}")
+        first = arg if op == "$inc" else (type(arg) if type(arg) in (float, Decimal) else int)(0)
 
         def arith(doc: dict[str, Any], _: bool) -> None:
             found, current = _get(doc, parts)
             if not found:
-                _set(doc, parts, arg if op == "$inc" else arg * 0)
-            elif _is_number(current):
+                _set(doc, parts, first)
+            elif is_number(current):
                 _set(doc, parts, _arith(current, arg, op))
             else:
                 raise ValidationError(f"{op} on non-number field {_shown(parts)}")
@@ -358,7 +367,7 @@ def _compile_pull(parts: tuple[str, ...], arg: Any, config: Config) -> _Step:
 def _get(doc: Any, parts: tuple[str, ...]) -> tuple[bool, Any]:
     value = doc
     for part in parts:
-        if isinstance(value, Mapping) and part in value:
+        if isinstance(value, DICT) and part in value:
             value = value[part]
         elif (
             isinstance(value, list) and (index := position(part)) is not None and index < len(value)
@@ -383,7 +392,7 @@ def _set(doc: dict[str, Any], parts: tuple[str, ...], value: Any) -> None:
             if nxt is None:
                 nxt = container[index] = {}
         else:
-            raise _blocked(parts, i)
+            raise _blocked(container, parts, i)
         container = nxt
     last = parts[-1]
     if isinstance(container, MutableMapping):
@@ -392,7 +401,7 @@ def _set(doc: dict[str, Any], parts: tuple[str, ...], value: Any) -> None:
         _pad(container, index, parts)
         container[index] = value
     else:
-        raise _blocked(parts, len(parts) - 1)
+        raise _blocked(container, parts, len(parts) - 1)
 
 
 def _unset(doc: dict[str, Any], parts: tuple[str, ...]) -> None:
@@ -421,8 +430,10 @@ def _pad(array: list[Any], index: int, parts: tuple[str, ...]) -> None:
     array.extend([None] * missing)
 
 
-def _blocked(parts: tuple[str, ...], i: int) -> ValidationError:
-    return ValidationError(
-        f"cannot update {_shown(parts)}: {_shown(parts[:i]) if i else 'the record'} "
-        "is not a dict or list"
-    )
+def _blocked(container: Any, parts: tuple[str, ...], i: int) -> ValidationError:
+    """Why ``container``, at ``parts[:i]``, has no place for the next part."""
+    if isinstance(container, list):
+        why = f"is a list, and {shown(parts[i])} is no position in it"
+    else:
+        why = "is not a dict or list"
+    return ValidationError(f"cannot update {_shown(parts)}: {_shown(parts[:i])} {why}")

@@ -233,6 +233,12 @@ def test_projections_are_kept_by_their_spec() -> None:
     assert compiled_projection(None) is None
     assert compiled_projection({}) is None
     assert compiled_projection({}) is None  # kept
+    # One with very many names would take much memory.
+    names = [f"f{n}" for n in range(200)]
+    assert compiled_projection(names) is compiled_projection(names)
+    names.append("a")
+    assert compiled_projection(names) is not compiled_projection(names)
+    assert compiled_projection(dict.fromkeys(names, 0)) is not None
     for bad in ({"a": 2}, {"a": 1, "b": 0}, {"a": 1, "a.b": 1}, {"a": 1.0}):
         for _ in range(2):  # never kept: it raises every time
             with pytest.raises(ValidationError):

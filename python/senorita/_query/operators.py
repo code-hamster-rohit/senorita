@@ -23,7 +23,7 @@ from typing import Any
 
 from ..errors import ValidationError, shown
 
-__all__ = ["Literal", "Trusted", "literal", "operators_in", "trusted", "unwrap"]
+__all__ = ["Literal", "Trusted", "is_operator", "literal", "operators_in", "trusted", "unwrap"]
 
 
 class Literal:
@@ -69,7 +69,11 @@ class Trusted:
     __slots__ = ("operators",)
 
     def __init__(self, operators: Mapping[str, Any]) -> None:
-        if not isinstance(operators, Mapping) or not operators or not all(map(_is_op, operators)):
+        if (
+            not isinstance(operators, Mapping)
+            or not operators
+            or not all(map(is_operator, operators))
+        ):
             raise ValidationError(
                 "trusted() marks one dict of operators, e.g. {'age': trusted({'$gt': 18})}; it "
                 "does not take a whole filter, because every value in it would be trusted too"
@@ -97,7 +101,7 @@ def trusted(operators: Mapping[str, Any]) -> Trusted:
     return operators if isinstance(operators, Trusted) else Trusted(operators)
 
 
-def _is_op(name: object) -> bool:
+def is_operator(name: object) -> bool:
     return isinstance(name, str) and name.startswith("$")
 
 
@@ -114,7 +118,7 @@ def operators_in(
         return value.operators
     if not isinstance(value, Mapping):
         return None
-    names = [name for name in value if _is_op(name)]
+    names = [name for name in value if is_operator(name)]
     if not names:
         return None
     where = f"{position} {shown('.'.join(path))}"

@@ -3,7 +3,7 @@
 An expression is compiled once into a function of a record:
 
 * ``"$a.b"``: a field value; a path that crosses an array yields an array
-* ``"$$ROOT"``: the whole record
+* ``"$$ROOT"``: the whole record; ``"$$ROOT.a"`` is ``"$a"``
 * literals: numbers, strings that do not start with ``$``, ``None``, booleans
 * ``{"$literal": value}`` or ``literal(value)``: ``value`` as is, even
   ``"$not-a-field"``. Outside input needs one of them: here a ``$`` is part of
@@ -17,20 +17,25 @@ An expression is compiled once into a function of a record:
 Missing fields evaluate to :data:`MISSING`. Arithmetic and ``$concat`` on a
 null or missing value give ``None``, as in MongoDB. Truthiness is MongoDB's:
 ``False``, ``None``, ``0`` and missing are false; everything else is true.
+
+A result may be a part of the record, or of the expression. Who puts it into a
+record makes a copy (``update.own_copy``).
 """
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Callable, Mapping
 from decimal import Decimal
 from typing import Any
 
+from .._codec import check_field_name
 from .._keys import encode_key
 from ..errors import ValidationError, shown, types_of
 from .builder import Condition, Field
 from .operators import Literal, Trusted, unwrap
-from .paths import split_path
+from .paths import DICT, split_path
+from .text import Template
+from .totals import in_one_kind, is_number
 
 __all__ = ["MISSING", "Expr", "compile_expr", "is_missing", "truthy"]
 
@@ -56,28 +61,17 @@ def is_missing(value: Any) -> bool:
 def truthy(value: Any) -> bool:
     if value is MISSING or value is None or value is False:
         return False
-    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
-        return value != 0
-    return True
-
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
+    return bool(value) if is_number(value) else True
 
 
 def _nullish(value: Any) -> bool:
     return value is None or value is MISSING
 
 
-def _numeric(a: Any, b: Any) -> tuple[Any, Any]:
-    if isinstance(a, Decimal) or isinstance(b, Decimal):
-        return Decimal(a), Decimal(b)
-    return a, b
-
-
 def _field(path: str) -> Expr:
-    if path == "$ROOT" or path == "$CURRENT":
+    if path in ("$ROOT", "$CURRENT"):
         return lambda doc: doc
+    path = path.removeprefix("$ROOT.").removeprefix("$CURRENT.")
     if path.startswith("$"):
         raise ValidationError(f"unknown variable ${path}; supported: $$ROOT, $$CURRENT")
     parts = split_path(path)
@@ -89,12 +83,12 @@ def _walk(value: Any, parts: tuple[str, ...]) -> Any:
     (skipping those without the field) and always yields an array."""
     if not parts:
         return value
-    if isinstance(value, Mapping):
+    if isinstance(value, DICT):
         return _walk(value[parts[0]], parts[1:]) if parts[0] in value else MISSING
     if isinstance(value, list):
         out = []
         for element in value:
-            if isinstance(element, (Mapping, list)):
+            if isinstance(element, (list, *DICT)):
                 found = _walk(element, parts)
                 if found is not MISSING:
                     out.append(found)
@@ -107,15 +101,23 @@ def _key(value: Any) -> bytes:
 
 
 def _constant(value: Any) -> Expr:
-    if isinstance(value, (Mapping, list, tuple, bytearray)):
-        # A copy for each record: a later stage may change it in place.
-        return lambda doc: copy.deepcopy(value)
     return lambda doc: value
 
 
-def _out_of_range(op: str) -> ValidationError:
-    """For numbers too big to divide as floats, or past Decimal's exponents."""
-    return ValidationError(f"the result of {op} is out of range")
+def _binary(op: str, a: Any, b: Any) -> Any:
+    """``$subtract``, ``$divide`` or ``$mod`` of two numbers."""
+    a, b = in_one_kind(a, b)
+    if op == "$subtract":
+        return a - b
+    if b == 0:
+        raise ValidationError(f"{op} by zero")
+    if op == "$divide":
+        return a / b
+    if isinstance(a, Decimal):
+        return a % b
+    # The sign is that of a, as in MongoDB and for decimals. In Python, it is b's.
+    rest = abs(a) % abs(b)
+    return -rest if a < 0 else rest
 
 
 class _Compiler:
@@ -125,8 +127,8 @@ class _Compiler:
         if isinstance(spec, str):
             if spec.startswith("$"):
                 return _field(spec[1:])
-            return lambda doc: spec
-        if isinstance(spec, list):
+            return _constant(spec)
+        if isinstance(spec, (list, tuple)):
             items = [self.compile(item, depth + 1) for item in spec]
             return lambda doc: [_none_if_missing(item(doc)) for item in items]
         if isinstance(spec, Mapping):
@@ -136,6 +138,8 @@ class _Compiler:
             if any(isinstance(k, str) and k.startswith("$") for k in keys):
                 found = ", ".join(shown(k) for k in keys[:5])
                 raise ValidationError(f"an operator must be the only key in its dict: {found}")
+            for key in keys:
+                check_field_name(key)
             fields = {k: self.compile(v, depth + 1) for k, v in spec.items()}
 
             def build(doc: Mapping[str, Any]) -> dict[str, Any]:
@@ -149,15 +153,15 @@ class _Compiler:
             return build
         if isinstance(spec, Literal):
             return _constant(spec.value)
-        if isinstance(spec, (Field, Condition, Trusted)):
+        if isinstance(spec, (Field, Condition, Trusted, Template)):
             raise ValidationError(
-                "F and trusted() are for filters: in an expression, write a field as '$name' "
-                "and an operator as a plain dict"
+                "F, t-strings and trusted() are for filters: in an expression, write a field as "
+                "'$name' and an operator as a plain dict"
             )
-        return lambda doc: spec  # numbers, None, booleans, dates, ...
+        return _constant(spec)  # numbers, None, booleans, dates, ...
 
     def args(self, op: str, arg: Any, depth: int, count: int | None = None) -> list[Expr]:
-        items = arg if isinstance(arg, list) else [arg]
+        items = arg if isinstance(arg, (list, tuple)) else [arg]
         if count is not None and len(items) != count:
             raise ValidationError(f"{op} takes {count} argument(s), got {len(items)}")
         return [self.compile(item, depth + 1) for item in items]
@@ -172,15 +176,15 @@ class _Compiler:
                 values = [t(doc) for t in terms]
                 if any(_nullish(v) for v in values):
                     return None
-                if not all(_is_number(v) for v in values):
+                if not all(is_number(v) for v in values):
                     raise ValidationError(f"{op} needs numbers, got {types_of(*values)}")
                 total: Any = 0 if op == "$add" else 1
                 try:
                     for v in values:
-                        total, v = _numeric(total, v)
+                        total, v = in_one_kind(total, v)
                         total = total + v if op == "$add" else total * v
                 except ArithmeticError:
-                    raise _out_of_range(op) from None
+                    raise ValidationError(f"the result of {op} is out of range") from None
                 return total
 
             return fold
@@ -191,17 +195,12 @@ class _Compiler:
                 a, b = left(doc), right(doc)
                 if _nullish(a) or _nullish(b):
                     return None
-                if not (_is_number(a) and _is_number(b)):
+                if not (is_number(a) and is_number(b)):
                     raise ValidationError(f"{op} needs numbers, got {types_of(a, b)}")
-                if op != "$subtract" and b == 0:
-                    raise ValidationError(f"{op} by zero")
                 try:
-                    a, b = _numeric(a, b)
-                    if op == "$subtract":
-                        return a - b
-                    return a / b if op == "$divide" else a % b
-                except ArithmeticError:
-                    raise _out_of_range(op) from None
+                    return _binary(op, a, b)
+                except ArithmeticError:  # too large for a float, or for a Decimal
+                    raise ValidationError(f"the result of {op} is out of range") from None
 
             return binary
         if op == "$abs":
@@ -211,9 +210,10 @@ class _Compiler:
                 v = inner(doc)
                 if _nullish(v):
                     return None
-                if not _is_number(v):
+                if not is_number(v):
                     raise ValidationError(f"$abs needs a number, got {types_of(v)}")
-                return abs(v)
+                # abs() would round a Decimal to 28 digits.
+                return v.copy_abs() if isinstance(v, Decimal) else abs(v)
 
             return absolute
         if op == "$concat":
@@ -235,6 +235,8 @@ class _Compiler:
                 v = inner(doc)
                 if _nullish(v):
                     return ""
+                if isinstance(v, (Mapping, list, bytes)):
+                    raise ValidationError(f"{op} needs text, got {types_of(v)}")
                 text = v if isinstance(v, str) else str(v)
                 return text.lower() if op == "$toLower" else text.upper()
 

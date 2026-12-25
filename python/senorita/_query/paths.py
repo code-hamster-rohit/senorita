@@ -8,7 +8,11 @@ from typing import Any
 
 from ..errors import ValidationError, shown
 
-__all__ = ["candidates", "position", "resolve", "split_path"]
+__all__ = ["DICT", "candidates", "position", "resolve", "split_path"]
+
+#: For ``isinstance()``: a ``Mapping``. That it is one of those is quickly told of a
+#: ``dict``, as nearly all are, but not whether it is a ``Mapping``.
+DICT = (dict, Mapping)
 
 
 def split_path(path: object) -> tuple[str, ...]:
@@ -55,26 +59,45 @@ def resolve(doc: Any, parts: tuple[str, ...]) -> list[Any]:
     A tuple is one, too: a record on its way in may hold tuples, which are
     stored as lists.
     """
+    value = doc
+    for part in parts:
+        if type(value) is not dict:
+            break
+        if part not in value:
+            return []
+        value = value[part]
+    else:
+        return [value]
     found: list[Any] = []
-    _walk(doc, parts, 0, found)
+    _walk(doc, parts, 0, found, None)
     return found
 
 
-def _walk(value: Any, parts: tuple[str, ...], i: int, found: list[Any]) -> None:
+def _walk(
+    value: Any, parts: tuple[str, ...], i: int, found: list[Any], seen: set[tuple[int, int]] | None
+) -> None:
     if i == len(parts):
         found.append(value)
         return
     part = parts[i]
-    if isinstance(value, Mapping):
+    if isinstance(value, DICT):
         if part in value:
-            _walk(value[part], parts, i + 1, found)
+            _walk(value[part], parts, i + 1, found, seen)
     elif isinstance(value, (list, tuple)):
         index = position(part)
         if index is not None and index < len(value):
-            _walk(value[index], parts, i + 1, found)
+            # The element with this position is searched twice, once for the rest of
+            # the path and once for a field with this name. In lists in lists, the
+            # ways to a place would double with every level: go only once from each.
+            if seen is None:
+                seen = set()
+            elif (id(value), i) in seen:
+                return
+            seen.add((id(value), i))
+            _walk(value[index], parts, i + 1, found, seen)
         for element in value:
-            if isinstance(element, Mapping):
-                _walk(element, parts, i, found)
+            if isinstance(element, DICT):
+                _walk(element, parts, i, found, seen)
 
 
 def candidates(values: list[Any]) -> Iterator[Any]:

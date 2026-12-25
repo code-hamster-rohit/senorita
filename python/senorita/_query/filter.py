@@ -236,6 +236,8 @@ def _value_key(value: Any, out: list[Any], depth: int) -> bool:
         zone = value.tzinfo
         return (zone is None or zone is _dt.UTC) and not value.fold
     if kind in _LISTS:
+        if len(value) > _MAX_KEY:
+            return False
         out.append(len(value))
         return all(_value_key(item, out, depth + 1) for item in value)
     if kind is Literal:

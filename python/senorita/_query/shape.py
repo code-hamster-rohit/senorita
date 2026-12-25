@@ -8,7 +8,7 @@ from typing import Any, NamedTuple
 from .._keys import encode_key, invert
 from ..errors import ValidationError, shown, types_of
 from .builder import Descending, Field
-from .paths import resolve, split_path
+from .paths import DICT, resolve, split_path
 
 __all__ = [
     "ASC",
@@ -98,6 +98,8 @@ class Projection(NamedTuple):
 _compiled: dict[tuple[Any, ...], Projection | None] = {}
 #: Projections kept. When it is full, the cache starts again, empty.
 _KEPT = 256
+#: One with more names than this is compiled every time: it would take much memory.
+_LONGEST = 200
 _NOTHING = object()
 
 
@@ -127,11 +129,13 @@ def _projection_key(spec: Any, key: str) -> tuple[Any, ...] | None:
     """The spec (for ``key``) as a key of ``_compiled``, if it is one of the
     usual kinds: a dict of names and ints or bools, or a list or tuple of names.
     ``1`` and ``True`` share one, as they do the same. ``None``: not kept."""
+    if type(spec) not in (dict, list, tuple, Only) or len(spec) > _LONGEST:
+        return None
     if type(spec) is dict:
         items = tuple(spec.items())
         if all(type(name) is str and type(flag) in (int, bool) for name, flag in items):
             return (key, "dict", *items)
-    elif type(spec) in (list, tuple, Only) and all(type(name) is str for name in spec):
+    elif all(type(name) is str for name in spec):
         return (key, "only" if type(spec) is Only else "list", *spec)
     return None
 
@@ -210,26 +214,26 @@ def _path_tree(flags: Mapping[tuple[str, ...], bool]) -> dict[str, Any]:
 
 def _include(value: Any, tree: dict[str, Any]) -> Any:
     if isinstance(value, list):
-        return [_include(v, tree) for v in value if isinstance(v, Mapping)]
+        return [_include(v, tree) for v in value if isinstance(v, DICT)]
     out: dict[str, Any] = {}
     for name, item in value.items():
         sub = tree.get(name)
         if sub is True:
             out[name] = item
-        elif sub is not None and isinstance(item, (Mapping, list)):
+        elif sub is not None and isinstance(item, (list, *DICT)):
             out[name] = _include(item, sub)
     return out
 
 
 def _exclude(value: Any, tree: dict[str, Any]) -> Any:
     if isinstance(value, list):
-        return [_exclude(v, tree) if isinstance(v, Mapping) else v for v in value]
+        return [_exclude(v, tree) if isinstance(v, DICT) else v for v in value]
     out: dict[str, Any] = {}
     for name, item in value.items():
         sub = tree.get(name)
         if sub is True:
             continue
-        out[name] = _exclude(item, sub) if sub and isinstance(item, (Mapping, list)) else item
+        out[name] = _exclude(item, sub) if sub and isinstance(item, (list, *DICT)) else item
     return out
 
 

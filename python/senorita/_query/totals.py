@@ -1,4 +1,5 @@
-"""Sums and averages, for pipelines and for ``sum()`` and ``average()``."""
+"""Numbers, and sums and averages of them: for updates, pipelines, ``sum()`` and
+``average()``."""
 
 from __future__ import annotations
 
@@ -6,13 +7,25 @@ from decimal import Decimal
 from math import isfinite
 from typing import Any
 
-from .update import _decimal
-
-__all__ = ["Total", "is_number"]
+__all__ = ["Total", "as_decimal", "in_one_kind", "is_number"]
 
 
 def is_number(value: Any) -> bool:
     return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
+
+
+def as_decimal(value: float | Decimal) -> Decimal:
+    """A float as Python shows it: 0.9 is ``Decimal("0.9")``, so that nine tenths
+    of ``Decimal("35")`` are 31.5, not 31.50000000000000077715611724."""
+    return Decimal(float.__repr__(value) if isinstance(value, float) else value)
+
+
+def in_one_kind(a: Any, b: Any) -> tuple[Any, Any]:
+    """Two numbers to compute with. Python does not mix decimals with floats: if one
+    is a decimal, both are."""
+    if isinstance(a, Decimal) or isinstance(b, Decimal):
+        return as_decimal(a), as_decimal(b)
+    return a, b
 
 
 def _plus(total: float, lost: float, value: float) -> tuple[float, float]:
@@ -63,7 +76,7 @@ class Total:
             total, lost = _plus(self._float, self._lost, float(self._int))
             # Past the largest float, what was lost is no number any more.
             total += lost if isfinite(lost) else 0.0
-        return total if self._decimal is None else self._decimal + _decimal(total)
+        return total if self._decimal is None else self._decimal + as_decimal(total)
 
     def average(self) -> Any:
         """``None`` if there were no numbers."""
