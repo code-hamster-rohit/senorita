@@ -42,7 +42,7 @@ import threading
 import time
 import tomllib
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from ctypes import wintypes
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -291,21 +291,29 @@ class Run:
     def replay(self, jobs: int) -> None:
         """Run every target over its corpus once. What fails here fails at
         the start of every turn."""
+
+        def replay(name: str) -> None:
+            turn = self.start(name, "-runs=0")
+            code = turn.process.wait()
+            turn.reader.join()
+            if code == 0:
+                self.say(f"{name}: its corpus runs, coverage {turn.coverage}")
+            else:
+                self.say(f"{name}: ITS CORPUS FAILS (exit code {code}): {turn.message}")
+
+        self.each(jobs, replay)
+
+    def each(self, jobs: int, do: Callable[[str], None]) -> None:
+        """Call `do` with every target, for `jobs` of them at once."""
         names = deque(self.progress)
 
         def work() -> None:
-            while names:
+            while not self.stopping.is_set():
                 try:
                     name = names.popleft()
                 except IndexError:
                     return
-                turn = self.start(name, "-runs=0")
-                code = turn.process.wait()
-                turn.reader.join()
-                if code == 0:
-                    self.say(f"{name}: its corpus runs, coverage {turn.coverage}")
-                else:
-                    self.say(f"{name}: ITS CORPUS FAILS (exit code {code}): {turn.message}")
+                do(name)
 
         workers = [threading.Thread(target=work) for _ in range(jobs)]
         for worker in workers:
@@ -435,23 +443,27 @@ def targets() -> list[str]:
         return [target["name"] for target in tomllib.load(file)["bin"]]
 
 
-def collect(data: Path, names: Iterable[str]) -> None:
+def collect(run: Run, jobs: int) -> None:
     """Add to ``fuzz/corpus`` the inputs that reach code the committed ones do
     not. Those stay: they are seeds, and the inputs of old findings.
 
     Only code that was not reached counts (``-use_counters=0``), and not how often
     it runs: that would keep seven times as much for hardly any more coverage.
     """
-    run = Run(data, 0, 0)
-    for name in names:
+
+    def merge(name: str) -> None:
         folder = FUZZ / "corpus" / name
         before = len(list(folder.iterdir()))
         turn = run.start(name, "-merge=1", "-use_counters=0", str(folder))
         code = turn.process.wait()
         turn.reader.join()
-        files = list(folder.iterdir())
-        size = sum(path.stat().st_size for path in files) / 1024
-        print(f"{name}: {before} inputs, now {len(files)}, {size:.0f} KiB (exit code {code})")
+        sizes = [path.stat().st_size for path in folder.iterdir()]
+        run.messages.put(
+            f"{name}: {before} inputs, now {len(sizes)}, {sum(sizes) / 1024:.0f} KiB "
+            f"(exit code {code})"
+        )
+
+    run.each(jobs, merge)
 
 
 def main() -> None:
@@ -480,7 +492,7 @@ def main() -> None:
         except OSError:
             sys.exit(f"a run is already going on in {data}")
         if args.collect:
-            collect(data, names)
+            collect(run, args.jobs)
             return
         for name in args.again:
             run.progress[name] = Progress()
