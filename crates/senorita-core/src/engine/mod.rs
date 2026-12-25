@@ -259,7 +259,8 @@ pub struct Checkpoints {
     pub done: u64,
     pub failed: u64,
     /// The error of the last one, if it failed. A failed checkpoint loses
-    /// nothing: the log keeps what it did not get to write.
+    /// nothing: the log keeps what it did not get to write. Also why the log
+    /// from before it is still there, if it could not be deleted.
     pub failure: Option<String>,
     /// When the last one succeeded, or when the engine opened.
     pub last: Instant,
@@ -517,6 +518,31 @@ fn create_store(
     Ok(store)
 }
 
+/// The checkpoint with which a cluster opens: it brings what the log had to
+/// the data file. A full disk is no reason not to open: everything is in the
+/// log, so the cluster works without. Returns why it failed then.
+fn first_checkpoint(store: &Store) -> Result<Option<String>> {
+    match store.checkpoint() {
+        Ok(()) => Ok(old_log(store)),
+        // After a failed sync, only the next recovery knows what is on the disk.
+        Err(Error::Io(e))
+            if store.wal().failure().is_none() && store.pager().failure().is_none() =>
+        {
+            Ok(Some(e.to_string()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// After a checkpoint: why the log before it is still there.
+fn old_log(store: &Store) -> Option<String> {
+    let why = store.wal().undeleted()?;
+    Some(format!(
+        "the checkpoint is done, but the log before it is still there: {why}. The next one tries \
+         again"
+    ))
+}
+
 /// The new data file is complete: give it its name, durably.
 pub(crate) fn give_name(vfs: &dyn Vfs, dir: &Path) -> Result<()> {
     vfs.rename(&dir.join(NEW_DATA_FILE), &dir.join(DATA_FILE))?;
@@ -577,13 +603,20 @@ impl Engine {
             options.store.pager.page_size = keys.page_size();
         }
         let ring = KeyRing::new(keys.as_ref());
-        let (store, recovery) = if exists {
-            Store::open(Arc::clone(&vfs), dir, options.store, Arc::clone(&ring))?
+        let (store, recovery, failure) = if exists {
+            let (store, recovery) = Store::recover(
+                Arc::clone(&vfs),
+                dir,
+                DATA_FILE,
+                options.store,
+                Arc::clone(&ring),
+                &mut |_, _| false,
+            )?;
+            let failure = first_checkpoint(&store)?;
+            (store, recovery, failure)
         } else {
-            (
-                create_store(&vfs, dir, options.store, &ring)?,
-                Recovery::default(),
-            )
+            let store = create_store(&vfs, dir, options.store, &ring)?;
+            (store, Recovery::default(), None)
         };
         let pager = store.pager();
         let max_stored_key =
@@ -624,7 +657,7 @@ impl Engine {
             checkpoints: Mutex::new(Checkpoints {
                 done: 0,
                 failed: 0,
-                failure: None,
+                failure,
                 last: Instant::now(),
                 took: Duration::ZERO,
                 retry_at: 0,
@@ -976,7 +1009,7 @@ impl Engine {
         drop(latch);
         // Written without the latch (M7 design, step 1b): a write can wait
         // behind a slow sync of the log, and nobody else should.
-        self.store.wal().write(record)?;
+        record.write()?;
         match durability {
             Durability::Group => self.publish(commit_ts, end)?,
             Durability::Relaxed => {
@@ -1217,7 +1250,7 @@ impl Engine {
         match result {
             Ok(()) => {
                 state.done += 1;
-                state.failure = None;
+                state.failure = old_log(&self.store);
                 state.retry_at = 0;
                 state.last = Instant::now();
                 state.took = start.elapsed();

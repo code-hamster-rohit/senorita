@@ -47,8 +47,15 @@ fn conformance(vfs: &dyn Vfs, root: &Path) {
         a.read_exact_at(&mut short, 13).unwrap_err().kind(),
         ErrorKind::UnexpectedEof
     );
+    a.set_len(5000).unwrap();
+    let end = usize::try_from(a.written_end().unwrap()).unwrap();
+    assert!((15..=5000).contains(&end));
+    let mut rest = vec![1; 5000 - end];
+    a.read_exact_at(&mut rest, end as u64).unwrap();
+    assert!(rest.iter().all(|&b| b == 0));
     a.set_len(5).unwrap();
     assert_eq!(a.size().unwrap(), 5);
+    assert_eq!(a.written_end().unwrap(), 5);
     a.sync_data().unwrap();
     a.sync_all().unwrap();
     drop(a);
@@ -127,6 +134,35 @@ fn os_sync_dir_flushes_the_directory() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("new"), b"").unwrap();
     os::flush_dir(dir.path()).unwrap();
+}
+
+#[test]
+fn os_files_say_how_far_they_were_written() {
+    // NTFS does. It spares opening a cluster reading a log segment that is
+    // mostly empty.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a");
+    let vfs = OsVfs::new();
+    let file = vfs.open(&path, OpenMode::CreateNew).unwrap();
+    assert_eq!(file.written_end().unwrap(), 0);
+    file.set_len(1 << 26).unwrap();
+    assert_eq!(file.written_end().unwrap(), 0);
+    file.write_all_at(b"the end", 100_000).unwrap();
+    file.write_all_at(b"the start", 0).unwrap();
+    let written = 100_007..=110_000;
+    assert!(written.contains(&file.written_end().unwrap()));
+    let another = vfs.open(&path, OpenMode::Open).unwrap();
+    assert!(written.contains(&another.written_end().unwrap()));
+    drop((file, another));
+    let file = vfs.open(&path, OpenMode::Open).unwrap();
+    let end = file.written_end().unwrap();
+    assert!(written.contains(&end));
+    let mut rest = vec![1; 1 << 20];
+    file.read_exact_at(&mut rest, end).unwrap();
+    assert!(rest.iter().all(|&b| b == 0));
+    // Zeros that were written count too.
+    file.write_all_at(&[0; 5000], 200_000).unwrap();
+    assert!(file.written_end().unwrap() >= 205_000);
 }
 
 #[test]
@@ -367,4 +403,59 @@ fn mem_vfs_rejects_escaping_paths() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn a_failing_write_leaves_whole_sectors_of_its_first_half() {
+    let vfs = MemVfs::new();
+    let file = vfs.open(&path("a"), OpenMode::CreateNew).unwrap();
+    file.set_len(4096).unwrap();
+    for (offset, length, written) in [(0, 32, 0), (0, 2100, 1024), (300, 1000, 212)] {
+        vfs.set_faults(Faults {
+            fail_writes: 1,
+            ..Faults::default()
+        });
+        file.write_all_at(&[0; 4096], 0).unwrap_err();
+        file.write_all_at(&[0; 4096], 0).unwrap();
+        vfs.set_faults(Faults {
+            fail_writes: 1,
+            ..Faults::default()
+        });
+        file.write_all_at(&vec![1; length], offset).unwrap_err();
+        let mut found = [0; 4096];
+        file.read_exact_at(&mut found, 0).unwrap();
+        let ones = found.iter().filter(|&&b| b == 1).count();
+        assert_eq!(ones, written, "{length} bytes at {offset}");
+    }
+}
+
+#[test]
+fn a_full_disk_takes_what_fits_and_has_room_again_after_a_removal() {
+    let vfs = MemVfs::new();
+    vfs.set_faults(Faults {
+        space_limit: Some(3000),
+        ..Faults::default()
+    });
+    let a = vfs.open(&path("a"), OpenMode::CreateNew).unwrap();
+    let b = vfs.open(&path("b"), OpenMode::CreateNew).unwrap();
+    a.write_all_at(&[1; 1000], 0).unwrap();
+    let full = b.write_all_at(&[2; 5000], 0).unwrap_err();
+    assert_eq!(full.kind(), ErrorKind::StorageFull);
+    assert_eq!(b.size().unwrap(), 1536);
+    assert!(b.set_len(2001).is_err());
+    vfs.remove_file(&path("a")).unwrap();
+    b.set_len(3000).unwrap();
+}
+
+#[test]
+fn a_file_can_refuse_to_go() {
+    let vfs = MemVfs::new();
+    drop(vfs.open(&path("a"), OpenMode::CreateNew).unwrap());
+    vfs.set_faults(Faults {
+        fail_removes: 1,
+        ..Faults::default()
+    });
+    vfs.remove_file(&path("a")).unwrap_err();
+    assert!(vfs.exists(&path("a")).unwrap());
+    vfs.remove_file(&path("a")).unwrap();
 }

@@ -557,3 +557,26 @@ fn a_crash_while_creating_can_be_tried_again() {
     }
     assert!(created > 0, "the test never got to the end of creating one");
 }
+
+#[test]
+fn encrypting_is_not_done_while_the_old_log_is_there() {
+    let key = key_number(1);
+    let (vfs, _) = filled(None);
+    let engine = open(&vfs, None).unwrap();
+    put(&engine, 1).unwrap(); // the log has a plain record
+    engine.enable_encryption(&key).unwrap();
+    vfs.set_faults(Faults {
+        fail_removes: u32::MAX, // another program has the log open
+        ..Faults::default()
+    });
+    for _ in 0..2 {
+        let err = reencrypt(&engine, || Ok(())).unwrap_err();
+        assert!(err.to_string().contains("still there"), "{err}");
+        assert!(engine.encryption().unwrap().rotating);
+    }
+    vfs.set_faults(Faults::default());
+    reencrypt(&engine, || Ok(())).unwrap();
+    assert!(!engine.encryption().unwrap().rotating);
+    engine.check().unwrap();
+    assert_eq!(files_with(&vfs, MARKER), [""; 0]);
+}

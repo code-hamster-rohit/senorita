@@ -299,7 +299,9 @@ The header, 32 bytes:
 | 16 | 8 | segment number |
 | 24 | 8 | LSN of its first record |
 
-A reader checks the version before the checksum, and refuses another version with `IncompatibleFormatError`. Checked the other way round, an older build would take the header of a newer segment for a torn one, and delete the segment. A segment whose header is not valid never started, or a crash interrupted its creation; recovery deletes it.
+A reader checks the version before the checksum, and refuses another version with `IncompatibleFormatError`. Checked the other way round, an older build would report a newer cluster as damaged.
+
+A segment whose header is all zeros, or whose file ends before it does, never started, or a power loss took it before anything in it was durable. There can be more than one, always at the end of the log, and recovery deletes them. Any other header that is not valid is damage, and refused with `CorruptionError`. So is a log in which no segment started: the old ones are deleted only once the header of a later one is durable. Only a cluster whose checkpoint LSN is 0 may be without: nothing was ever written to it.
 
 ### 4.2 Records
 
@@ -314,7 +316,9 @@ A reader checks the version before the checksum, and refuses another version wit
 
 An encrypted payload is `24-byte nonce | 16-byte tag | ciphertext`, and its length counts all three (section 5.3). The record at LSN `l` of a segment whose first LSN is `f` starts at byte `32 + l − f`; the next record follows directly.
 
-Recovery reads from the checkpoint LSN of the meta page, record by record. In the last segment it stops at the first record that is incomplete, has a wrong checksum or another LSN: that is where a crash tore the unsynced end. The non-zero bytes after that point are erased, so they can never pass for records later. In an earlier segment the same is damage, because a segment is synced whole before the next one starts, and it is refused with `CorruptionError`. So is a record with a right checksum that does not decrypt. A record of an unknown kind is refused with `IncompatibleFormatError`.
+Recovery reads from the checkpoint LSN of the meta page, record by record; what lies before it in the same segment does not matter any more. A log that ends before the checkpoint is refused with `CorruptionError`. In the last segment it stops at the first record that is incomplete, has a wrong checksum or another LSN: that is where a crash tore the unsynced end. The non-zero bytes after that point are erased, so they can never pass for records later. In an earlier segment the same is damage, because a segment is synced whole before the next one starts, and it is refused with `CorruptionError`. So is a record with a right checksum that does not decrypt. A record of an unknown kind is refused with `IncompatibleFormatError`.
+
+If only the program ended before, and not the machine, the last records may be in the system's memory and not on the disk yet. So recovery syncs the last segment before it uses anything from it. Otherwise pages made from those records could reach the disk before the records do.
 
 ### 4.3 Commit records
 
@@ -415,7 +419,7 @@ A backup is a folder:
 | `BACKUP.incomplete` | there until the manifest is written: the backup is not complete |
 | `data.sdb` | a full backup: the data file at a checkpoint, page for page as on the disk |
 | `pages.sdb` | an incremental backup: the pages changed since the checkpoint of the backup before |
-| `wal/<number>.wal` | the log from that checkpoint to the backup's end, segments copied byte for byte |
+| `wal/<number>.wal` | the log from that checkpoint to the backup's end, segments copied byte for byte; none if nothing was committed in between |
 | `KEYS`, `KEYS.bak` | an encrypted cluster's key file, with every data key that was in use while the backup was made |
 | `senorita.toml` | the cluster's settings, if it has a file |
 

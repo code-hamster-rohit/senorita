@@ -6,7 +6,9 @@ compile_error!("Senorita supports Windows only (see the readme, Supported platfo
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::thread;
 use std::time::Duration;
 
@@ -15,6 +17,11 @@ use windows_sys::Win32::Foundation::{
     ERROR_SHARING_VIOLATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{
+    FILE_REGION_INFO, FILE_REGION_INPUT, FILE_REGION_OUTPUT, FILE_REGION_USAGE_VALID_CACHED_DATA,
+    FSCTL_QUERY_FILE_REGIONS,
+};
 
 use super::{OpenMode, Vfs, VfsFile, VfsLock, locked_error};
 
@@ -95,6 +102,11 @@ impl VfsFile for OsFile {
         Ok(self.file.metadata()?.len())
     }
 
+    fn written_end(&self) -> io::Result<u64> {
+        let size = self.size()?;
+        Ok(valid_data_length(&self.file).map_or(size, |end| end.min(size)))
+    }
+
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.file.set_len(len)
     }
@@ -106,6 +118,53 @@ impl VfsFile for OsFile {
     fn sync_all(&self) -> io::Result<()> {
         self.file.sync_all()
     }
+}
+
+/// How far a file was ever written. NTFS keeps that, and gives zeros for all
+/// that follows, without a look at the disk. `None`: another file system, which
+/// does not say.
+///
+/// (NTFS cannot know what a program writes through a file mapped into its
+/// memory. No file here is written that way.)
+#[allow(unsafe_code)]
+fn valid_data_length(file: &File) -> Option<u64> {
+    /// `FILE_REGION_OUTPUT` with room for both regions: up to there, and from
+    /// there on.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Regions {
+        head: FILE_REGION_OUTPUT,
+        second: FILE_REGION_INFO,
+    }
+    let ask = FILE_REGION_INPUT {
+        FileOffset: 0,
+        Length: i64::MAX,
+        DesiredUsage: FILE_REGION_USAGE_VALID_CACHED_DATA,
+    };
+    let mut regions = Regions::default();
+    let mut returned = 0;
+    // SAFETY: the handle is open, both buffers are what this request wants,
+    // each is given with its own size, and nothing uses them afterwards.
+    let answered = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_QUERY_FILE_REGIONS,
+            (&raw const ask).cast(),
+            size_of_val(&ask) as u32,
+            (&raw mut regions).cast(),
+            size_of_val(&regions) as u32,
+            &raw mut returned,
+            ptr::null_mut(),
+        )
+    };
+    let first = regions.head.Region[0];
+    if answered == 0 || regions.head.RegionEntryCount == 0 || first.FileOffset != 0 {
+        return None;
+    }
+    if first.Usage & FILE_REGION_USAGE_VALID_CACHED_DATA == 0 {
+        return Some(0); // the only region is the unwritten one
+    }
+    u64::try_from(first.Length).ok()
 }
 
 #[derive(Debug)]

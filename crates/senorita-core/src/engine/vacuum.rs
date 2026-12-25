@@ -96,7 +96,7 @@ impl Engine {
             let (slice, record) =
                 self.vacuum_slice(budget.saturating_sub(report.examined).max(1))?;
             if let Some(record) = record {
-                self.store.wal().write(record)?; // without the latch (step 1b)
+                record.write()?; // without the latch (step 1b)
             }
             report.add(&slice);
             // Not inside the slice: a checkpoint holds the latch alone only
@@ -117,7 +117,7 @@ impl Engine {
     /// transaction. It stops where a call stopped before slices, when its
     /// budget ran out, so stopping is just as safe. Returns its log record,
     /// placed: the caller writes it once the latch is free.
-    fn vacuum_slice(&self, budget: u64) -> Result<(VacuumReport, Option<Pending>)> {
+    fn vacuum_slice(&self, budget: u64) -> Result<(VacuumReport, Option<Pending<'_>>)> {
         let _w = self.exclusive(Holder::Vacuum);
         let started = Instant::now();
         // `visible_ts` is read under the registry lock, like in `snapshot()`,

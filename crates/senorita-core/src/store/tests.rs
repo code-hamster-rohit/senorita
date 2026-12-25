@@ -788,3 +788,56 @@ fn a_commit_record_ends_with_its_last_page() {
         }
     }
 }
+
+#[test]
+fn a_power_loss_during_recovery_leaves_a_state_that_was_committed() {
+    // First only the program ends, so the end of the log is in the system's
+    // cache. The next one makes pages from it, writes some, and then the power
+    // fails: the pages must not have got to the disk before the log.
+    let key = |i: u32| (i * 7919 % 1000).to_be_bytes().to_vec();
+    let small = StoreOptions {
+        pager: PagerOptions {
+            cache_pages: 12,
+            ..options().pager
+        },
+        ..options()
+    };
+    let mut lost = 0;
+    for seed in 0..80 {
+        let vfs = MemVfs::new();
+        let store = with_tree(&vfs);
+        let tree = tree_of(&store);
+        let add = |i: u32, durable: bool| {
+            let txn = store.begin().unwrap();
+            tree.insert(&key(i), &[i as u8; 150]).unwrap();
+            if durable {
+                txn.commit().unwrap();
+            } else {
+                txn.append().unwrap();
+            }
+        };
+        (0..100).for_each(|i| add(i, true));
+        store.checkpoint().unwrap();
+        (100..220).for_each(|i| add(i, false));
+        drop((tree, store));
+
+        vfs.set_faults(Faults {
+            stop_after: Some(seed as u32 % 40),
+            ..Faults::default()
+        });
+        let _ = Store::open(vfs_arc(&vfs), dir(), small, ring());
+        vfs.set_faults(Faults::default());
+        vfs.crash(Crash::Random(seed));
+
+        let (store, _) = reopen(&vfs);
+        let tree = tree_of(&store);
+        tree.check().unwrap();
+        let found = contents(&tree);
+        let count = u32::try_from(found.len()).unwrap();
+        assert!(count >= 100, "seed {seed}");
+        let expected = (0..count).map(|i| (key(i), vec![i as u8; 150])).collect();
+        assert!(found == expected, "seed {seed}: not the first {count}");
+        lost += u32::from(count < 220);
+    }
+    assert!(lost > 0, "the power loss never took anything");
+}

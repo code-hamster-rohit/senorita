@@ -48,6 +48,12 @@ pub trait VfsFile: Send + Sync + Debug {
     /// Current size in bytes.
     fn size(&self) -> io::Result<u64>;
 
+    /// From here on the file reads as zeros only, because nothing was ever
+    /// written there. Its size, if the system does not say.
+    fn written_end(&self) -> io::Result<u64> {
+        self.size()
+    }
+
     /// Truncate or extend (with zeros) to `len` bytes.
     fn set_len(&self, len: u64) -> io::Result<()>;
 

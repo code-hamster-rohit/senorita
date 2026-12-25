@@ -1465,3 +1465,212 @@ fn everything_at_once_loses_nothing() {
         verify(&engine);
     }
 }
+
+// --- found in the review (M7 design, step 8) ------------------------------------------------
+
+#[test]
+fn a_cluster_opens_on_a_full_disk() {
+    for key in both() {
+        let vfs = MemVfs::new();
+        let engine = open(&vfs, key.as_ref());
+        let history = Mutex::new(History::new());
+        let mut rng = Rng(33);
+        for _ in 0..60 {
+            churn(&engine, &mut rng, &history);
+        }
+        engine.checkpoint_latched().unwrap(); // a fresh segment: it has room
+        let put = |engine: &Engine, name: &[u8], length: usize| {
+            let ops = vec![Op::Put {
+                tree: 1,
+                key: name.to_vec(),
+                value: vec![7; length],
+            }];
+            let ts = engine.commit(&ops, None).unwrap();
+            lock(&history).insert(ts, ops);
+        };
+        put(&engine, b"needs new pages", 20_000);
+        drop(engine); // the program was killed
+        let used: u64 = all_files(&vfs).iter().map(|(_, b)| b.len() as u64).sum();
+        vfs.set_faults(Faults {
+            space_limit: Some(used),
+            ..Faults::default()
+        });
+
+        let engine = open(&vfs, key.as_ref());
+        let why = engine.checkpoints().failure.expect("there is no room");
+        assert!(why.contains("disk full"), "{why}");
+        assert_eq!(engine.trouble(), None);
+        assert!(contents(&engine) == model(&lock(&history), engine.last_ts()));
+        // The log has room for small commits, and somebody makes space.
+        put(&engine, b"small", 10);
+        vfs.set_faults(Faults::default());
+        engine.checkpoint().unwrap();
+        assert_eq!(engine.checkpoints().failure, None);
+        verify(&engine);
+        drop(engine);
+        vfs.crash(Crash::LoseUnsynced);
+        let engine = open(&vfs, key.as_ref());
+        assert_eq!(engine.checkpoints().failure, None);
+        assert!(contents(&engine) == model(&lock(&history), engine.last_ts()));
+    }
+}
+
+#[test]
+fn log_that_cannot_be_deleted_is_reported_until_it_is_gone() {
+    let vfs = MemVfs::new();
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(34);
+    let refuse = |fail_removes| {
+        vfs.set_faults(Faults {
+            fail_removes,
+            ..Faults::default()
+        });
+    };
+    let failure = |engine: &Engine| engine.checkpoints().failure.unwrap_or_default();
+    let mut write = |engine: &Engine| {
+        engine.store.release_log(); // no archive needs it
+        while engine.stats().wal_segments < 3 {
+            churn(engine, &mut rng, &history);
+        }
+    };
+
+    let engine = open(&vfs, None);
+    write(&engine);
+    refuse(1);
+    engine.checkpoint().unwrap(); // another program reads the log
+    assert_eq!(engine.checkpoints().done, 1);
+    assert!(failure(&engine).contains("could not be deleted"));
+    engine.checkpoint().unwrap();
+    assert_eq!(engine.checkpoints().failure, None);
+    assert_eq!(engine.stats().wal_segments, 1);
+
+    // It does not keep the cluster closed either.
+    write(&engine);
+    drop(engine);
+    refuse(9);
+    let options = EngineOptions {
+        store: StoreOptions {
+            keep_log: false,
+            ..options().store
+        },
+        ..options()
+    };
+    let engine = Engine::open(Arc::new(vfs.clone()), dir(), options, false, "test", None).unwrap();
+    assert!(failure(&engine).contains("could not be deleted"));
+    refuse(0);
+    engine.checkpoint().unwrap();
+    assert_eq!(engine.checkpoints().failure, None);
+    assert!(contents(&engine) == model(&lock(&history), engine.last_ts()));
+}
+
+/// A cluster with an archive, both with everything up to now, and a backup in
+/// which nothing was committed after its checkpoint: it has no log.
+fn archived(vfs: &MemVfs, rng: &mut Rng, history: &Mutex<History>) -> (Engine, PathBuf) {
+    let engine = open(vfs, None);
+    engine.start_archive(Path::new("archive")).unwrap();
+    let archive = Path::new("archive").join(hex(&engine.history()));
+    for _ in 0..120 {
+        churn(&engine, rng, history);
+    }
+    engine.archive_step().unwrap();
+    assert!(vfs.list_dir(&archive).unwrap().len() > 2);
+    (engine, archive)
+}
+
+fn log_in_backup(vfs: &MemVfs) -> usize {
+    vfs.list_dir(&Path::new("backup").join(WAL_DIR))
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn a_backup_ahead_of_the_archive_is_restored_alone() {
+    let vfs = MemVfs::new();
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(35);
+    let (engine, archive) = archived(&vfs, &mut rng, &history);
+    for _ in 0..5 {
+        churn(&engine, &mut rng, &history); // the archive does not get these
+    }
+    let backup = engine.backup(Path::new("backup"), None, None).unwrap();
+    assert_eq!(log_in_backup(&vfs), 0);
+    let last = engine.last_ts();
+    drop(engine);
+    let chain = [("backup", &backup)];
+    let (facts, now) = restored(&vfs, "copy", &chain, Some(&archive), None, None).unwrap();
+    assert_eq!(facts.last_ts, last);
+    assert!(now == model(&lock(&history), last));
+
+    // Its log goes on from there, also over a crash.
+    let copy = Path::new("copy");
+    let engine = open_dir(&vfs, copy, None).unwrap();
+    assert!(engine.stats().wal_lsn >= backup.to);
+    for _ in 0..20 {
+        churn(&engine, &mut rng, &history);
+    }
+    let last = engine.last_ts();
+    drop(engine);
+    vfs.crash(Crash::LoseUnsynced);
+    let engine = open_dir(&vfs, copy, None).unwrap();
+    verify(&engine);
+    assert!(contents(&engine) == model(&lock(&history), last));
+}
+
+#[test]
+fn restoring_needs_the_archive_only_from_the_end_of_the_backup_on() {
+    let vfs = MemVfs::new();
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(36);
+    let (engine, archive) = archived(&vfs, &mut rng, &history);
+    let backup = engine.backup(Path::new("backup"), None, None).unwrap();
+    assert_eq!(log_in_backup(&vfs), 0);
+    for _ in 0..100 {
+        churn(&engine, &mut rng, &history);
+    }
+    engine.archive_step().unwrap();
+    // What it had before does not matter, whatever it looks like.
+    let oldest = &vfs.list_dir(&archive).unwrap()[0];
+    let file = vfs.open(&archive.join(oldest), OpenMode::Open).unwrap();
+    file.write_all_at(&[0xEE; 64], 0).unwrap();
+    let chain = [("backup", &backup)];
+    let (facts, now) = restored(&vfs, "copy", &chain, Some(&archive), None, None).unwrap();
+    assert_eq!(facts.last_ts, engine.last_ts());
+    assert!(now == model(&lock(&history), facts.last_ts));
+}
+
+#[test]
+fn a_damaged_end_of_the_archive_is_copied_again() {
+    for still_here in [true, false] {
+        let vfs = MemVfs::new();
+        let history = Mutex::new(History::new());
+        let mut rng = Rng(37);
+        let (engine, archive) = archived(&vfs, &mut rng, &history);
+        let newest = archive.join(vfs.list_dir(&archive).unwrap().last().unwrap());
+        drop(engine);
+        let engine = open(&vfs, None);
+        if !still_here {
+            // The cluster ran without the archive for a while.
+            engine.store.release_log();
+            let segment = engine.stats().wal_segments;
+            while engine.stats().wal_segments == segment {
+                churn(&engine, &mut rng, &history);
+            }
+            engine.checkpoint().unwrap();
+        }
+        let file = vfs.open(&newest, OpenMode::Open).unwrap();
+        file.write_all_at(&[0xEE; 8], 0).unwrap();
+        let start = engine.start_archive(Path::new("archive")).unwrap();
+        if still_here {
+            assert_eq!(start, ArchiveStart::Continued);
+            engine.archive_step().unwrap();
+            let mut head = [0; 8];
+            let file = vfs.open(&newest, OpenMode::Open).unwrap();
+            file.read_exact_at(&mut head, 0).unwrap();
+            assert_ne!(head, [0xEE; 8]);
+        } else {
+            // Nobody has it any more, so nobody deletes what is left of it.
+            assert_eq!(start, ArchiveStart::Gap);
+            assert!(vfs.exists(&newest).unwrap());
+        }
+    }
+}

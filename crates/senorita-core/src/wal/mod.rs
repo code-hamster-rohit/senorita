@@ -22,17 +22,22 @@
 //!   the process restarts and recovers (the PostgreSQL "fsyncgate" lesson).
 //! * **Recovery** reads forward from the checkpoint and stops at the first
 //!   record that is incomplete or damaged: a crash can tear the unsynced
-//!   tail. If a later segment exists, the earlier one was fully synced before
-//!   it was created, so damage there is reported as corruption instead. So is
-//!   a record with the right checksum that does not decrypt: no crash makes
-//!   one.
-//! * **Segments are made ahead** ([`Wal::prepare_segment`]): the file of the
-//!   next one exists, at its full size and durable, before it is needed, and
-//!   gets its header only when it starts. One that never started has no
-//!   valid header, so recovery deletes it, as a segment whose creation a
-//!   crash interrupted.
+//!   tail. If a later segment exists, the earlier one was synced whole before
+//!   that one started, so damage there is reported as corruption instead. So
+//!   is a record with the right checksum that does not decrypt: no crash makes
+//!   one. Every record is durable before it is handed out. (Only the program
+//!   may have ended before, not the machine: then the end of the log is not on
+//!   the disk yet, and pages made from it must not get there first.)
+//! * **A segment starts with its header.** Its file is there before, at its
+//!   full size, mostly made ahead ([`Wal::prepare_segment`]), and has zeros in
+//!   that place. If it still does when the log is opened, the segment never
+//!   started, or a power loss took it before its first sync: recovery deletes
+//!   it. Any other header that is not valid is damage.
+//! * **The log always has a segment.** Old ones are deleted only once the
+//!   header of a later one is durable, so a log without any was damaged, or
+//!   somebody deleted its files.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, TryReserveError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,6 +69,9 @@ const SEGMENT_MAGIC: &[u8; 8] = b"SNRTAWAL";
 /// Version 2 (M4): records name their data key, and can be encrypted.
 const WAL_VERSION: u32 = 2;
 
+/// Bytes read or copied at a time.
+const PIECE: usize = 1 << 20;
+
 /// Record kind for a transaction commit.
 pub const KIND_COMMIT: u8 = 1;
 
@@ -80,6 +88,13 @@ pub struct WalOptions {
     /// Size each segment is preallocated to. A single larger record still fits:
     /// its segment simply grows.
     pub segment_size: u64,
+}
+
+impl WalOptions {
+    /// The size of a new segment's file.
+    fn room(&self) -> u64 {
+        self.segment_size.max(SEGMENT_HEADER as u64)
+    }
 }
 
 impl Default for WalOptions {
@@ -120,6 +135,7 @@ pub struct WalRecovery {
     pub trailing_garbage: u64,
 }
 
+#[derive(Clone, Copy)]
 struct Segment {
     number: u64,
     first_lsn: Lsn,
@@ -136,6 +152,8 @@ struct Writer {
     sync_file: Arc<dyn VfsFile>,
     number: u64,
     offset: u64,
+    /// The size of the current segment's file.
+    room: u64,
     next_lsn: Lsn,
     segments: Vec<Segment>,
     /// Records that have their place in the log but are not written yet
@@ -150,20 +168,25 @@ impl Writer {
     }
 }
 
-/// A record with its place in the log, to be written with [`Wal::write`]
-/// (M7 design, step 1b): the engine places records while it holds its
-/// latch, and writes them after letting it go.
+/// A record with its place in the log ([`Wal::place`]), to be written with
+/// [`Pending::write`] (M7 design, step 1b): the engine places records while it
+/// holds its latch, and writes them after letting it go.
+///
+/// Nothing after it can become durable before it is written. So if it is
+/// dropped instead, the log refuses all work from then on, as after a write
+/// that failed: everybody would wait for it forever otherwise.
 #[must_use = "a placed record must be written, or the log stops there"]
-pub struct Pending {
+pub struct Pending<'a> {
+    wal: &'a Wal,
     lsn: Lsn,
     end: Lsn,
     file: Arc<dyn VfsFile>,
     offset: u64,
-    /// `None`: written already, when it was placed.
-    bytes: Option<Vec<u8>>,
+    bytes: Vec<u8>,
+    settled: bool,
 }
 
-impl Pending {
+impl Pending<'_> {
     /// The record's LSN.
     #[must_use]
     pub fn lsn(&self) -> Lsn {
@@ -174,6 +197,38 @@ impl Pending {
     #[must_use]
     pub fn end(&self) -> Lsn {
         self.end
+    }
+
+    /// Write the record. If that fails, the log refuses all work from then
+    /// on, as after a failed sync: the caller has let its changes stand, and
+    /// the log will never have them.
+    pub fn write(mut self) -> Result<()> {
+        let result = self.file.write_all_at(&self.bytes, self.offset);
+        self.settle(result)
+    }
+
+    fn settle(&mut self, result: io::Result<()>) -> Result<()> {
+        self.settled = true;
+        let result = match result {
+            Ok(()) => {
+                let length = self.bytes.len() as u64;
+                self.wal.appended.fetch_add(length, Ordering::Relaxed);
+                Ok(())
+            }
+            // First: nobody waiting may take the gap for written.
+            Err(e) => Err(self.wal.mark_failed("a write of the WAL", &e)),
+        };
+        lock(&self.wal.writer).placed.remove(&self.lsn);
+        self.wal.written.notify_all();
+        result
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = self.settle(Err(io::Error::other("its record was given up")));
+        }
     }
 }
 
@@ -217,6 +272,8 @@ pub struct Wal {
     appended: AtomicU64,
     /// Positions from which somebody still needs the log ([`Wal::hold`]).
     holds: Mutex<BTreeMap<u64, Lsn>>,
+    /// [`Wal::undeleted`]. Locked by who deletes segments, one at a time.
+    undeleted: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for Wal {
@@ -232,8 +289,28 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn segment_path(dir: &Path, number: u64) -> PathBuf {
+fn no_memory(_: TryReserveError) -> Error {
+    Error::Io(io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        "there is not enough memory to read a record of the log",
+    ))
+}
+
+/// What a log that failed says to whoever still wants something of it.
+fn refused(why: &str) -> Error {
+    Error::Io(io::Error::other(why))
+}
+
+pub(crate) fn segment_path(dir: &Path, number: u64) -> PathBuf {
     dir.join(format!("{number:016x}.wal"))
+}
+
+/// The numbers of the segments in `dir`, ascending.
+fn segment_numbers(vfs: &dyn Vfs, dir: &Path) -> Result<Vec<u64>> {
+    let names = vfs.list_dir(dir)?;
+    let mut numbers: Vec<u64> = names.iter().filter_map(|n| parse_segment_name(n)).collect();
+    numbers.sort_unstable();
+    Ok(numbers)
 }
 
 pub(crate) fn parse_segment_name(name: &str) -> Option<u64> {
@@ -284,6 +361,69 @@ pub(crate) fn parse_segment_header(h: &[u8]) -> Result<Option<(u64, Lsn)>> {
     Ok(Some((number, first)))
 }
 
+/// What a segment's file has where its header goes.
+enum Header {
+    /// Zeros, or the file ends before: the segment never started, or a power
+    /// loss took it before its first sync. Nobody was promised anything in it.
+    Missing,
+    Damaged,
+    /// Valid: the LSN of the segment's first record.
+    Starts(Lsn),
+}
+
+fn read_header(file: &dyn VfsFile, size: u64, number: u64) -> Result<Header> {
+    let mut head = [0u8; SEGMENT_HEADER];
+    if size >= SEGMENT_HEADER as u64 {
+        file.read_exact_at(&mut head, 0)?;
+    }
+    if head == [0; SEGMENT_HEADER] {
+        return Ok(Header::Missing);
+    }
+    Ok(match parse_segment_header(&head)? {
+        Some((found, first_lsn)) if found == number => Header::Starts(first_lsn),
+        _ => Header::Damaged,
+    })
+}
+
+/// A segment in a folder that is not an open log.
+pub(crate) struct Found {
+    pub number: u64,
+    pub path: PathBuf,
+    pub size: u64,
+    /// The LSN of its first record, if its header says that.
+    pub first_lsn: Option<Lsn>,
+}
+
+impl Found {
+    /// Whether the file goes on beyond `lsn`, which is not before its start.
+    pub fn goes_beyond(&self, lsn: Lsn) -> bool {
+        let from = self.first_lsn.map_or(lsn, |first| lsn - first);
+        self.size.saturating_sub(SEGMENT_HEADER as u64) > from
+    }
+}
+
+/// The segments in `dir`, ascending.
+pub(crate) fn find_segments(vfs: &dyn Vfs, dir: &Path) -> Result<Vec<Found>> {
+    let numbers = segment_numbers(vfs, dir)?.into_iter();
+    numbers
+        .map(|number| {
+            let path = segment_path(dir, number);
+            let file = vfs.open(&path, OpenMode::Open)?;
+            let size = file.size()?;
+            let first_lsn = match read_header(file.as_ref(), size, number)? {
+                Header::Starts(first_lsn) => Some(first_lsn),
+                Header::Missing | Header::Damaged => None,
+            };
+            Ok(Found {
+                number,
+                path,
+                size,
+                first_lsn,
+            })
+        })
+        .collect()
+}
+
 /// The checksum of a whole record: of everything but the checksum itself.
 fn record_crc(head: &[u8], payload: &[u8]) -> u32 {
     let crc = crc32c_append(crc32c(&head[..4]), &head[8..]);
@@ -316,58 +456,87 @@ fn encode_record(lsn: Lsn, kind: u8, payload: &[u8], keys: &KeyRing) -> Result<V
     Ok(out)
 }
 
-/// A record as it was read, and the LSN just past it.
-type Found = (Record, Lsn);
-
-/// A record as it is stored: its header, and its payload, maybe encrypted.
-type Stored = ([u8; RECORD_HEADER], Vec<u8>);
-
-/// Read the record at `pos` if its checksum is right and it has LSN `expect`.
-fn read_stored(file: &dyn VfsFile, size: u64, pos: u64, expect: Lsn) -> Result<Option<Stored>> {
-    if pos + RECORD_HEADER as u64 > size {
-        return Ok(None);
-    }
-    let mut head = [0u8; RECORD_HEADER];
-    file.read_exact_at(&mut head, pos)?;
-    let len = u32::from_le_bytes(head[0..4].try_into().expect("4 bytes"));
-    let crc = u32::from_le_bytes(head[4..8].try_into().expect("4 bytes"));
+/// The length that the header of a record with LSN `expect` gives the record,
+/// header included. `None`: no such record starts here.
+fn length_in(head: &[u8; RECORD_HEADER], expect: Lsn) -> Option<usize> {
+    let len = u32::from_le_bytes(head[0..4].try_into().expect("4 bytes")) as usize;
     let lsn = u64::from_le_bytes(head[8..16].try_into().expect("8 bytes"));
-    if lsn != expect || len == 0 || pos + RECORD_HEADER as u64 + u64::from(len) > size {
-        return Ok(None);
-    }
-    let mut payload = vec![0u8; len as usize];
-    file.read_exact_at(&mut payload, pos + RECORD_HEADER as u64)?;
-    if crc != record_crc(&head, &payload) {
-        return Ok(None);
-    }
-    Ok(Some((head, payload)))
-}
-
-/// Read the record at `pos` if it is valid and has LSN `expect`, and decrypt
-/// it.
-fn read_record(
-    file: &dyn VfsFile,
-    size: u64,
-    pos: u64,
-    expect: Lsn,
-    keys: &KeyRing,
-) -> Result<Option<Found>> {
-    let Some((head, payload)) = read_stored(file, size, pos, expect)? else {
-        return Ok(None);
-    };
-    let end = expect + (RECORD_HEADER + payload.len()) as u64;
-    Ok(Some((decrypt(&head, payload, keys)?, end)))
+    (len > 0 && lsn == expect).then_some(RECORD_HEADER + len)
 }
 
 /// The length of the record that `bytes` start with, if it is valid and has
-/// LSN `expect`. For salvage, which has the segment in memory.
+/// LSN `expect`.
 pub(crate) fn record_length(bytes: &[u8], expect: Lsn) -> Option<usize> {
     let head: &[u8; RECORD_HEADER] = bytes.first_chunk()?;
-    let len = u32::from_le_bytes(head[0..4].try_into().expect("4 bytes")) as usize;
     let crc = u32::from_le_bytes(head[4..8].try_into().expect("4 bytes"));
-    let lsn = u64::from_le_bytes(head[8..16].try_into().expect("8 bytes"));
-    let payload = bytes.get(RECORD_HEADER..)?.get(..len)?;
-    (len > 0 && lsn == expect && crc == record_crc(head, payload)).then_some(RECORD_HEADER + len)
+    let length = length_in(head, expect)?;
+    let payload = bytes.get(RECORD_HEADER..length)?;
+    (crc == record_crc(head, payload)).then_some(length)
+}
+
+/// Reads the records of a segment one after another, in pieces: most are far
+/// smaller than what a read of the file costs.
+struct Records<'a> {
+    file: &'a dyn VfsFile,
+    size: u64,
+    /// Where the next record starts, in the file and in the log.
+    at: u64,
+    lsn: Lsn,
+    /// What was read last, from position `from` of the file on.
+    piece: Vec<u8>,
+    from: u64,
+}
+
+impl<'a> Records<'a> {
+    /// From LSN `lsn` on, in the segment whose first record has `first_lsn`.
+    /// `None`: the file ends before.
+    fn new(file: &'a dyn VfsFile, size: u64, first_lsn: Lsn, lsn: Lsn) -> Option<Self> {
+        let at = (lsn - first_lsn).checked_add(SEGMENT_HEADER as u64)?;
+        (at <= size).then_some(Self {
+            file,
+            size,
+            at,
+            lsn,
+            piece: Vec::new(),
+            from: at,
+        })
+    }
+
+    /// The next `length` bytes of the file, which it has.
+    fn peek(&mut self, length: usize) -> Result<&[u8]> {
+        let start = usize::try_from(self.at - self.from).expect("within a piece");
+        if self.piece.len() < start + length {
+            let left = usize::try_from(self.size - self.at).unwrap_or(usize::MAX);
+            let wanted = length.max(PIECE).min(left);
+            self.piece.clear();
+            self.piece.try_reserve_exact(wanted).map_err(no_memory)?;
+            self.piece.resize(wanted, 0);
+            self.file.read_exact_at(&mut self.piece, self.at)?;
+            self.from = self.at;
+            return Ok(&self.piece[..length]);
+        }
+        Ok(&self.piece[start..][..length])
+    }
+
+    /// The next record as it is stored, if a valid one follows.
+    fn next(&mut self) -> Result<Option<&[u8]>> {
+        let left = self.size - self.at;
+        if left < RECORD_HEADER as u64 {
+            return Ok(None);
+        }
+        let lsn = self.lsn;
+        let head = self.peek(RECORD_HEADER)?.first_chunk().expect("its length");
+        let Some(length) = length_in(head, lsn).filter(|&length| length as u64 <= left) else {
+            return Ok(None);
+        };
+        if record_length(self.peek(length)?, lsn).is_none() {
+            return Ok(None);
+        }
+        let start = usize::try_from(self.at - self.from).expect("within a piece");
+        self.at += length as u64;
+        self.lsn += length as u64;
+        Ok(Some(&self.piece[start..][..length]))
+    }
 }
 
 /// The record in `stored`, all of its bytes ([`record_length`]).
@@ -401,18 +570,64 @@ fn decrypt(head: &[u8; RECORD_HEADER], mut payload: Vec<u8>, keys: &KeyRing) -> 
     Ok(Record { lsn, kind, payload })
 }
 
-/// Count non-zero bytes in `file[from..size]`.
-fn nonzero_bytes(file: &dyn VfsFile, from: u64, size: u64) -> Result<u64> {
-    let mut count = 0u64;
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut pos = from;
-    while pos < size {
-        let n = usize::try_from((size - pos).min(buf.len() as u64)).expect("bounded by buffer");
-        file.read_exact_at(&mut buf[..n], pos)?;
-        count += buf[..n].iter().filter(|&&b| b != 0).count() as u64;
-        pos += n as u64;
+/// Read `file[from..to]` in pieces, and hand out each with its position.
+fn read_pieces(
+    file: &dyn VfsFile,
+    from: u64,
+    to: u64,
+    mut each: impl FnMut(u64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let length = |at: u64| usize::try_from((to - at).min(PIECE as u64)).expect("a piece");
+    let mut piece = vec![0; length(from.min(to))];
+    let mut at = from;
+    while at < to {
+        let piece = &mut piece[..length(at)];
+        file.read_exact_at(piece, at)?;
+        each(at, piece)?;
+        at += piece.len() as u64;
+    }
+    Ok(())
+}
+
+fn nonzero(piece: &[u8]) -> u64 {
+    piece.iter().filter(|&&b| b != 0).count() as u64
+}
+
+/// Count the bytes from position `from` of the file on that are not zero. Most
+/// of a segment can be empty: what was never written is not read.
+fn nonzero_bytes(file: &dyn VfsFile, from: u64) -> Result<u64> {
+    let mut count = 0;
+    read_pieces(file, from, file.written_end()?, |_, piece| {
+        count += nonzero(piece);
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+/// Make everything from position `from` of the file on zeros again, durably.
+/// Returns how many bytes were something else.
+fn erase(file: &dyn VfsFile, from: u64) -> Result<u64> {
+    let zeros = vec![0; PIECE];
+    let mut count = 0;
+    read_pieces(file, from, file.written_end()?, |at, piece| {
+        let found = nonzero(piece);
+        if found > 0 {
+            file.write_all_at(&zeros[..piece.len()], at)?;
+        }
+        count += found;
+        Ok(())
+    })?;
+    if count > 0 {
+        file.sync_data()?;
     }
     Ok(count)
+}
+
+fn ends_early(segment: &Segment, from_lsn: Lsn) -> Error {
+    Error::Corruption(format!(
+        "the WAL ends in segment {}, before the checkpoint at LSN {from_lsn}",
+        segment.number
+    ))
 }
 
 impl Wal {
@@ -450,6 +665,7 @@ impl Wal {
                 sync_file,
                 number: 0,
                 offset: SEGMENT_HEADER as u64,
+                room: options.room(),
                 next_lsn: start_lsn,
                 segments: vec![Segment {
                     number: 0,
@@ -487,6 +703,7 @@ impl Wal {
             sync_times: Histogram::default(),
             appended: AtomicU64::new(0),
             holds: Mutex::new(BTreeMap::new()),
+            undeleted: Mutex::new(None),
         }
     }
 
@@ -501,43 +718,31 @@ impl Wal {
         mut apply: impl FnMut(Record) -> Result<Replay>,
     ) -> Result<(Self, WalRecovery)> {
         vfs.create_dir_all(dir)?;
-        let mut numbers: Vec<u64> = vfs
-            .list_dir(dir)?
-            .iter()
-            .filter_map(|name| parse_segment_name(name))
-            .collect();
-        numbers.sort_unstable();
-
-        // Read headers. A damaged header is only acceptable on the newest
-        // segment: a crash while it was being created.
         let mut segments: Vec<(Segment, Arc<dyn VfsFile>, u64)> = Vec::new();
-        for (i, &number) in numbers.iter().enumerate() {
+        // The newest ones may never have started. There can be two: one that
+        // started but was not synced, and one that was made ahead of it.
+        let mut never_started = Vec::new();
+        let mut lost = 0; // what is in those all the same
+        for number in segment_numbers(vfs.as_ref(), dir)?.into_iter().rev() {
             let path = segment_path(dir, number);
             let file: Arc<dyn VfsFile> = Arc::from(vfs.open(&path, OpenMode::Open)?);
             let size = file.size()?;
-            let mut head = [0u8; SEGMENT_HEADER];
-            let parsed = if size >= SEGMENT_HEADER as u64 {
-                file.read_exact_at(&mut head, 0)?;
-                parse_segment_header(&head)?
-            } else {
-                None
-            };
-            match parsed {
-                Some((n, first_lsn)) if n == number => {
+            match read_header(file.as_ref(), size, number)? {
+                Header::Starts(first_lsn) => {
                     segments.push((Segment { number, first_lsn }, file, size));
                 }
-                _ if i + 1 == numbers.len() => {
-                    drop(file);
-                    vfs.remove_file(&path)?;
-                    vfs.sync_dir(dir)?;
+                Header::Missing if segments.is_empty() => {
+                    lost += nonzero_bytes(file.as_ref(), SEGMENT_HEADER as u64)?;
+                    never_started.push(path);
                 }
                 _ => {
                     return Err(Error::Corruption(format!(
-                        "WAL segment {number} has a damaged header but newer segments exist"
+                        "the header of WAL segment {number} is damaged"
                     )));
                 }
             }
         }
+        segments.reverse();
 
         let mut report = WalRecovery {
             start_lsn: from_lsn,
@@ -545,6 +750,13 @@ impl Wal {
             ..WalRecovery::default()
         };
         if segments.is_empty() {
+            // Only before anything was ever written.
+            if from_lsn > 0 || lost > 0 {
+                return Err(Error::Corruption(format!(
+                    "the WAL has no segment to go on from the checkpoint at LSN {from_lsn}: its \
+                     files were deleted or damaged"
+                )));
+            }
             let wal = Self::create(vfs, dir, options, from_lsn, keys)?;
             return Ok((wal, report));
         }
@@ -557,79 +769,88 @@ impl Wal {
                 segments[0].0.first_lsn
             )));
         };
-        // Segments before `start` stay listed, so the next checkpoint deletes them.
-        let mut expect = segments[start].0.first_lsn;
-        let mut end = (start, SEGMENT_HEADER as u64);
+        // Segments before `start` stay listed, so the next checkpoint deletes
+        // them. In that one, what lies before the checkpoint does not matter
+        // any more, and is not read. But if something was in a segment without
+        // a header, make sure that it did not have the checkpoint in it: then
+        // the rest of the log ends before that.
+        let mut lsn = if lost == 0 {
+            from_lsn
+        } else {
+            segments[start].0.first_lsn
+        };
+        let mut last = start;
         let mut stopped = false;
-        for index in start..segments.len() {
-            let (segment, file, size) = &segments[index];
-            if segment.first_lsn != expect {
+        let mut durable = false;
+        for (index, (segment, file, size)) in segments.iter().enumerate().skip(start) {
+            if index > start && segment.first_lsn != lsn {
                 return Err(Error::Corruption(format!(
-                    "WAL segment {} starts at LSN {}, expected {expect}",
+                    "WAL segment {} starts at LSN {}, expected {lsn}",
                     segment.number, segment.first_lsn
                 )));
             }
-            let mut pos = SEGMENT_HEADER as u64;
-            while let Some((record, record_end)) =
-                read_record(file.as_ref(), *size, pos, expect, &keys)?
-            {
+            last = index;
+            let newest = index + 1 == segments.len();
+            let Some(mut records) = Records::new(file.as_ref(), *size, segment.first_lsn, lsn)
+            else {
+                return Err(ends_early(segment, from_lsn));
+            };
+            while let Some(stored) = records.next()? {
+                let record = open_stored(stored, &keys)?;
                 if record.lsn >= from_lsn {
+                    if newest && !durable {
+                        // The older segments were synced before this one started.
+                        file.sync_data()?;
+                        durable = true;
+                    }
                     if apply(record)? == Replay::Stop {
                         stopped = true;
                         break;
                     }
                     report.records += 1;
                 }
-                pos += record_end - expect;
-                expect = record_end;
+                lsn = records.lsn;
             }
-            end = (index, pos);
             if stopped {
                 break;
             }
-            if index + 1 < segments.len() {
-                // A newer segment exists, so this one was synced in full before
-                // it was created: anything but zeros here is real damage.
-                if nonzero_bytes(file.as_ref(), pos, *size)? > 0 {
-                    return Err(Error::Corruption(format!(
-                        "WAL damaged at LSN {expect} in segment {}, and newer segments exist",
-                        segment.number
-                    )));
-                }
+            if !newest && nonzero_bytes(file.as_ref(), records.at)? > 0 {
+                return Err(Error::Corruption(format!(
+                    "WAL damaged at LSN {lsn} in segment {}, and newer segments exist",
+                    segment.number
+                )));
             }
         }
+        if lsn < from_lsn {
+            return Err(ends_early(&segments[last].0, from_lsn));
+        }
 
-        let (index, pos) = end;
         if stopped {
-            for (segment, file, _) in segments.drain(index + 1..) {
+            for (segment, file, _) in segments.drain(last + 1..) {
                 drop(file);
                 vfs.remove_file(&segment_path(dir, segment.number))?;
             }
             vfs.sync_dir(dir)?;
         }
-        let (segment, file, size) = &segments[index];
-        report.end_lsn = expect;
-        let left = nonzero_bytes(file.as_ref(), pos, *size)?;
-        report.trailing_garbage = if stopped { 0 } else { left };
-        if left > 0 {
-            // Erase the torn tail, so a later recovery cannot misread it.
-            let zeros = vec![0u8; usize::try_from(*size - pos).unwrap_or(0)];
-            file.write_all_at(&zeros, pos)?;
-            file.sync_data()?;
+        for path in never_started {
+            // If this one cannot be deleted now, the segment that gets its
+            // number replaces it.
+            let _ = vfs.remove_file(&path);
         }
+        let (segment, file, size) = &segments[last];
+        let offset = SEGMENT_HEADER as u64 + (lsn - segment.first_lsn);
+        report.end_lsn = lsn;
+        // Erase the torn tail, so a later recovery cannot misread it.
+        let torn = erase(file.as_ref(), offset)?;
+        report.trailing_garbage = if stopped { 0 } else { torn + lost };
         let writer = Writer {
             file: Arc::clone(file),
             sync_file: sync_handle(vfs.as_ref(), dir, segment.number)?,
             number: segment.number,
-            offset: pos,
-            next_lsn: expect,
-            segments: segments
-                .iter()
-                .map(|(s, _, _)| Segment {
-                    number: s.number,
-                    first_lsn: s.first_lsn,
-                })
-                .collect(),
+            offset,
+            room: *size,
+            next_lsn: lsn,
+            segments: segments.iter().map(|(segment, _, _)| *segment).collect(),
             placed: BTreeSet::new(),
         };
         Ok((Self::assemble(vfs, dir, options, keys, writer), report))
@@ -675,7 +896,7 @@ impl Wal {
 
     fn check_failed(&self) -> Result<()> {
         match &lock(&self.sync_state).failed {
-            Some(msg) => Err(Error::Io(io::Error::other(msg.clone()))),
+            Some(why) => Err(refused(why)),
             None => Ok(()),
         }
     }
@@ -687,21 +908,20 @@ impl Wal {
              and recovered"
         );
         let mut s = lock(&self.sync_state);
-        s.failed = Some(msg.clone());
-        s.syncing = false;
+        s.failed.get_or_insert_with(|| msg.clone()); // the first is the cause
         self.synced.notify_all();
-        Error::Io(io::Error::other(msg))
+        refused(&msg)
     }
 
-    /// Append a record: [`Wal::place`] it and [`Wal::write`] it at once. Not
-    /// durable until [`Wal::sync`].
+    /// Append a record: [`Wal::place`] it and [`Pending::write`] it at once.
+    /// Not durable until [`Wal::sync`].
     pub fn append(&self, kind: u8, payload: &[u8]) -> Result<Appended> {
         let pending = self.place(kind, payload)?;
         let appended = Appended {
             lsn: pending.lsn,
             end: pending.end,
         };
-        self.write(pending)?;
+        pending.write()?;
         Ok(appended)
     }
 
@@ -709,13 +929,13 @@ impl Wal {
     /// where in the current segment it goes, and its bytes, so that a change
     /// of keys before it is written changes nothing. Records are placed one
     /// at a time (the engine holds its latch), and written in any order
-    /// ([`Wal::write`]); a sync makes durable only what lies before the first
-    /// record that is not written yet.
+    /// ([`Pending::write`]); a sync makes durable only what lies before the
+    /// first record that is not written yet.
     ///
-    /// A record too big for the room the segment was given is written here
-    /// at once: that write grows the file, which can fail for want of space,
-    /// and then the caller can still undo its changes.
-    pub fn place(&self, kind: u8, payload: &[u8]) -> Result<Pending> {
+    /// For a record that is too big for its segment, the file grows here, not
+    /// with the write: for want of space that can fail, and the caller can
+    /// still undo its changes now.
+    pub fn place(&self, kind: u8, payload: &[u8]) -> Result<Pending<'_>> {
         self.check_failed()?;
         let mut w = lock(&self.writer);
         let record = encode_record(w.next_lsn, kind, payload, &self.keys)?;
@@ -729,48 +949,24 @@ impl Wal {
             }
             self.rotate(&mut w)?;
         }
-        let room = self.options.segment_size.max(SEGMENT_HEADER as u64);
-        let bytes = if w.offset + length <= room {
-            let lsn = w.next_lsn;
-            w.placed.insert(lsn);
-            Some(record)
-        } else {
-            w.file.write_all_at(&record, w.offset)?;
-            self.appended.fetch_add(length, Ordering::Relaxed);
-            None
-        };
+        if w.offset + length > w.room {
+            let room = (w.offset + length).max(self.options.room());
+            w.file.set_len(room)?;
+            w.room = room;
+        }
         let pending = Pending {
+            wal: self,
             lsn: w.next_lsn,
             end: w.next_lsn + length,
             file: Arc::clone(&w.file),
             offset: w.offset,
-            bytes,
+            bytes: record,
+            settled: false,
         };
+        w.placed.insert(pending.lsn);
         w.offset += length;
         w.next_lsn += length;
         Ok(pending)
-    }
-
-    /// Write a record that [`Wal::place`] placed. If the write fails, the log
-    /// refuses all work from then on, as after a failed sync: its caller has
-    /// let its changes stand, and the log will never have them.
-    pub fn write(&self, pending: Pending) -> Result<()> {
-        let Some(bytes) = pending.bytes else {
-            return Ok(()); // written when it was placed
-        };
-        let result = pending.file.write_all_at(&bytes, pending.offset);
-        let failure = match &result {
-            // First: nobody waiting may take the gap for written.
-            Err(e) => Some(self.mark_failed("a write of the WAL", e)),
-            Ok(()) => {
-                self.appended
-                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                None
-            }
-        };
-        lock(&self.writer).placed.remove(&pending.lsn);
-        self.written.notify_all();
-        failure.map_or(Ok(()), Err)
     }
 
     /// Wait until every record before `end` is written to the operating
@@ -794,31 +990,54 @@ impl Wal {
     fn rotate(&self, w: &mut Writer) -> Result<()> {
         debug_assert!(w.placed.is_empty(), "what is placed is written first");
         self.sync_file(w.sync_file.as_ref())?;
-        {
-            let mut s = lock(&self.sync_state);
-            s.durable = s.durable.max(w.next_lsn);
-        }
-        let number = w.number + 1;
+        self.made_durable(&mut lock(&self.sync_state), w.next_lsn)?;
+        let (number, first_lsn) = (w.number + 1, w.next_lsn);
         let mut spare = lock(&self.spare);
-        (w.file, w.sync_file) = match spare.take().filter(|made| made.number == number) {
+        let started = match spare.take().filter(|made| made.number == number) {
             // The header becomes durable with the first sync of the segment,
-            // and with it its first records. Until then a crash leaves a
-            // segment whose header is not valid, which recovery deletes.
-            Some(made) => {
-                made.file
-                    .write_all_at(&segment_header(number, w.next_lsn), 0)?;
-                (made.file, made.sync_file)
-            }
-            None => self.create_segment(number, w.next_lsn)?,
+            // and with it its first records.
+            Some(made) => made
+                .file
+                .write_all_at(&segment_header(number, first_lsn), 0)
+                .map(|()| (made.file, made.sync_file))
+                .map_err(Error::from),
+            None => self.create_segment(number, first_lsn),
         };
+        let handles = started.map_err(|e| {
+            // The log goes on in the segment before. If this one had its
+            // header, recovery would find the log going on behind it, and take
+            // that for damage.
+            match self.remove_segment(number) {
+                Ok(()) => e,
+                Err(e) => self.mark_failed("starting a new log segment", &e),
+            }
+        })?;
+        (w.file, w.sync_file) = handles;
         self.current.store(number, Ordering::Release);
         drop(spare);
         w.number = number;
         w.offset = SEGMENT_HEADER as u64;
-        w.segments.push(Segment {
-            number,
-            first_lsn: w.next_lsn,
-        });
+        w.room = self.options.room();
+        w.segments.push(Segment { number, first_lsn });
+        Ok(())
+    }
+
+    /// Delete a segment's file, durably.
+    fn remove_segment(&self, number: u64) -> io::Result<()> {
+        match self.vfs.remove_file(&segment_path(&self.dir, number)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => self.vfs.sync_dir(&self.dir),
+        }
+    }
+
+    /// A sync that made everything before `upto` durable ended. That holds
+    /// only if none failed before it: the system may have dropped what a
+    /// failed one should have written, and the next one then succeeds.
+    fn made_durable(&self, s: &mut SyncState, upto: Lsn) -> Result<()> {
+        if let Some(why) = &s.failed {
+            return Err(refused(why));
+        }
+        s.durable = s.durable.max(upto);
         Ok(())
     }
 
@@ -829,39 +1048,56 @@ impl Wal {
         let target = target.min(self.next_lsn());
         let mut s = lock(&self.sync_state);
         loop {
-            if let Some(msg) = &s.failed {
-                return Err(Error::Io(io::Error::other(msg.clone())));
-            }
+            // Asked first: what is durable stays so, whatever failed since.
             if s.durable >= target {
                 return Ok(());
             }
-            if s.syncing {
-                s = self.synced.wait(s).unwrap_or_else(PoisonError::into_inner);
-                continue;
-            }
-            s.syncing = true;
-            drop(s);
-            // Only what is written can be synced: the records placed before
-            // `target` are written first (M7 design, step 1b).
-            let (file, upto) = {
-                let mut w = lock(&self.writer);
-                while w.written_upto() < target && self.failure().is_none() {
-                    w = self.written.wait(w).unwrap_or_else(PoisonError::into_inner);
-                }
-                (Arc::clone(&w.sync_file), w.written_upto())
+            s = if s.syncing {
+                self.synced.wait(s).unwrap_or_else(PoisonError::into_inner)
+            } else {
+                self.lead(s, target)?
             };
-            if let Some(why) = self.failure() {
-                let mut s = lock(&self.sync_state);
-                s.syncing = false;
-                self.synced.notify_all();
-                return Err(Error::Io(io::Error::other(why)));
-            }
-            self.sync_file(file.as_ref())?;
-            s = lock(&self.sync_state);
-            s.syncing = false;
-            s.durable = s.durable.max(upto);
-            self.synced.notify_all();
         }
+    }
+
+    /// Take the turn to sync, which one thread has at a time: sync the
+    /// current segment once every record before `target` is written.
+    fn lead<'a>(
+        &'a self,
+        mut s: MutexGuard<'a, SyncState>,
+        target: Lsn,
+    ) -> Result<MutexGuard<'a, SyncState>> {
+        s.syncing = true;
+        drop(s);
+        // Only what is written can be synced: the records placed before
+        // `target` are written first (M7 design, step 1b).
+        let (file, upto) = {
+            let mut w = lock(&self.writer);
+            while w.written_upto() < target && self.failure().is_none() {
+                w = self.written.wait(w).unwrap_or_else(PoisonError::into_inner);
+            }
+            (Arc::clone(&w.sync_file), w.written_upto())
+        };
+        let result = self
+            .check_failed()
+            .and_then(|()| self.sync_file(file.as_ref()));
+        let mut s = lock(&self.sync_state);
+        s.syncing = false;
+        self.synced.notify_all();
+        result?;
+        self.made_durable(&mut s, upto)?;
+        Ok(s)
+    }
+
+    /// Sync the current segment even if all of its records are durable: its
+    /// header may not be ([`Wal::rotate`]). After that, no sync of an older
+    /// segment is in progress either.
+    fn sync_current(&self) -> Result<()> {
+        let mut s = lock(&self.sync_state);
+        while s.syncing {
+            s = self.synced.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+        self.lead(s, 0).map(drop)
     }
 
     fn sync_file(&self, file: &dyn VfsFile) -> Result<()> {
@@ -881,83 +1117,95 @@ impl Wal {
         Ok(record.lsn)
     }
 
-    /// After a checkpoint at `lsn`: start a fresh segment and delete every
-    /// older one, none of which recovery needs any more, unless somebody else
-    /// does ([`Wal::hold`]).
+    /// After a checkpoint at `lsn`: delete every segment before it, and the
+    /// current one too, for which a fresh one starts. Those that somebody else
+    /// needs stay ([`Wal::hold`]).
     ///
     /// Call it while nothing can be appended (the store holds its writer
-    /// mutex). It first makes the whole log durable, which also waits out any
-    /// sync in flight; after that every sync returns at once, so none can
-    /// still be using a segment this deletes.
+    /// mutex). That something could not be deleted, or no new segment could
+    /// start because the disk is full, takes nothing from the checkpoint: see
+    /// [`Wal::undeleted`].
     pub fn remove_segments_before(&self, lsn: Lsn) -> Result<()> {
         self.check_failed()?;
-        self.sync(self.next_lsn())?;
-        let mut w = lock(&self.writer);
-        if lsn > w.next_lsn {
+        let end = self.next_lsn();
+        if lsn > end {
             return Err(Error::InvalidArgument(format!(
-                "checkpoint LSN {lsn} is past the end of the log ({})",
-                w.next_lsn
+                "checkpoint LSN {lsn} is past the end of the log ({end})"
             )));
         }
+        self.sync(end)?;
+        // First, so that a full disk has room for the new segment.
+        self.remove_segments_ending_before(lsn)?;
+        let mut w = lock(&self.writer);
         if w.offset > SEGMENT_HEADER as u64 {
-            self.rotate(&mut w)?;
-        }
-        // A segment can go once the next one starts where the log is still
-        // needed, or before.
-        let needed = lsn.min(self.held_from());
-        let old = w
-            .segments
-            .iter()
-            .skip(1)
-            .take_while(|next| next.first_lsn <= needed)
-            .count();
-        for _ in 0..old {
-            let number = w.segments[0].number;
-            self.vfs.remove_file(&segment_path(&self.dir, number))?;
-            w.segments.remove(0);
-        }
-        if old > 0 {
-            self.vfs.sync_dir(&self.dir)?;
+            let started = self.rotate(&mut w);
+            drop(w);
+            if let Err(e) = started {
+                self.check_failed()?; // more than a full disk
+                *lock(&self.undeleted) = Some(format!("no new segment could be started: {e}"));
+                return Ok(());
+            }
+            self.remove_segments_ending_before(lsn)?;
         }
         Ok(())
     }
 
     /// After a checkpoint that began at `lsn` and was saved: delete the
-    /// segments that end before it, unless somebody still needs them
-    /// ([`Wal::hold`]). Unlike [`Wal::remove_segments_before`], no segment is
-    /// started, so appends go on meanwhile; the segment that holds `lsn` stays
-    /// until a later checkpoint (M7 design, step 1).
+    /// segments that end before it, oldest first, unless somebody still needs
+    /// them ([`Wal::hold`]). Unlike [`Wal::remove_segments_before`], no segment
+    /// is started, so appends go on meanwhile; the segment that holds `lsn`
+    /// stays until a later checkpoint (M7 design, step 1).
+    ///
+    /// If one cannot be deleted, because another program reads it for example,
+    /// it stays with all after it, so that they remain one stretch of the log.
+    /// The next checkpoint tries again. See [`Wal::undeleted`].
     pub fn remove_segments_ending_before(&self, lsn: Lsn) -> Result<()> {
         self.check_failed()?;
-        // Waits out a sync in flight, like `remove_segments_before`.
-        self.sync(self.next_lsn())?;
-        let needed = lsn.min(self.held_from());
-        let old: Vec<u64> = {
-            let mut w = lock(&self.writer);
-            let count = w
-                .segments
-                .iter()
-                .skip(1)
-                .take_while(|next| next.first_lsn <= needed)
-                .count();
-            w.segments.drain(..count).map(|s| s.number).collect()
+        let mut undeleted = lock(&self.undeleted);
+        *undeleted = None;
+        // Asked with the writer locked: who holds the log from now on
+        // ([`Wal::hold`]) finds only segments that stay.
+        let oldest_is_over = |w: &Writer| {
+            let needed = lsn.min(self.held_from());
+            w.segments
+                .get(1)
+                .is_some_and(|next| next.first_lsn <= needed)
         };
-        for number in &old {
-            self.vfs.remove_file(&segment_path(&self.dir, *number))?;
+        if !oldest_is_over(&lock(&self.writer)) {
+            return Ok(());
         }
-        if !old.is_empty() {
-            self.vfs.sync_dir(&self.dir)?;
+        // The segment that stays needs its header, and no sync may be using
+        // one that goes.
+        self.sync_current()?;
+        loop {
+            let oldest = {
+                let mut w = lock(&self.writer);
+                if !oldest_is_over(&w) {
+                    return Ok(());
+                }
+                w.segments.remove(0)
+            };
+            if let Err(e) = self.remove_segment(oldest.number) {
+                let path = segment_path(&self.dir, oldest.number);
+                *undeleted = Some(format!("{} could not be deleted: {e}", path.display()));
+                lock(&self.writer).segments.insert(0, oldest);
+                return Ok(());
+            }
         }
-        Ok(())
+    }
+
+    /// Why log from before the last checkpoint is still there, if it should
+    /// not be.
+    #[must_use]
+    pub fn undeleted(&self) -> Option<String> {
+        lock(&self.undeleted).clone()
     }
 
     /// Make the next segment ahead, once the current one is half full: create
     /// its file, give it its size, and sync it and its folder (M7 design, step
     /// 1). Starting it then costs a header ([`Wal::rotate`]), and the engine's
-    /// latch is not held through those syncs. Its header stays empty until
-    /// then, so one that a crash leaves behind looks like a segment whose
-    /// creation was interrupted, which recovery deletes. A failure here only
-    /// means that the segment is made when it is needed, as before.
+    /// latch is not held through those syncs. A failure here only means that
+    /// the segment is made when it is needed.
     pub fn prepare_segment(&self) -> Result<()> {
         let (number, offset) = {
             let w = lock(&self.writer);
@@ -975,13 +1223,8 @@ impl Wal {
         }
         *spare = None;
         // Holding `spare`, no segment can start: nothing else makes this file.
-        let path = segment_path(&self.dir, number);
-        if self.vfs.exists(&path)? {
-            self.vfs.remove_file(&path)?; // what an attempt that failed left
-        }
         let made = (|| {
-            let file: Arc<dyn VfsFile> = Arc::from(self.vfs.open(&path, OpenMode::CreateNew)?);
-            file.set_len(self.options.segment_size.max(SEGMENT_HEADER as u64))?;
+            let file = segment_file(self.vfs.as_ref(), &self.dir, &self.options, number)?;
             file.sync_all()?;
             self.vfs.sync_dir(&self.dir)?;
             let sync_file = sync_handle(self.vfs.as_ref(), &self.dir, number)?;
@@ -997,7 +1240,8 @@ impl Wal {
                 Ok(())
             }
             Err(e) => {
-                let _ = self.vfs.remove_file(&path);
+                // It has no header, so it may stay if it must.
+                let _ = self.vfs.remove_file(&segment_path(&self.dir, number));
                 Err(e)
             }
         }
@@ -1026,6 +1270,24 @@ fn sync_handle(vfs: &dyn Vfs, dir: &Path, number: u64) -> Result<Arc<dyn VfsFile
     ))
 }
 
+/// Make the file of segment `number` at its full size, in place of one that
+/// never started: appends never change its size then, and need only their data
+/// synced.
+fn segment_file(
+    vfs: &dyn Vfs,
+    dir: &Path,
+    options: &WalOptions,
+    number: u64,
+) -> Result<Arc<dyn VfsFile>> {
+    let path = segment_path(dir, number);
+    if vfs.exists(&path)? {
+        vfs.remove_file(&path)?;
+    }
+    let file: Arc<dyn VfsFile> = Arc::from(vfs.open(&path, OpenMode::CreateNew)?);
+    file.set_len(options.room())?;
+    Ok(file)
+}
+
 fn create_segment(
     vfs: &dyn Vfs,
     dir: &Path,
@@ -1033,15 +1295,9 @@ fn create_segment(
     number: u64,
     first_lsn: Lsn,
 ) -> Result<Arc<dyn VfsFile>> {
-    let path = segment_path(dir, number);
-    if vfs.exists(&path)? {
-        vfs.remove_file(&path)?; // left over from a crash during creation
-    }
-    let file: Arc<dyn VfsFile> = Arc::from(vfs.open(&path, OpenMode::CreateNew)?);
+    let file = segment_file(vfs, dir, options, number)?;
+    // Only once it has its size, for which there may be no space.
     file.write_all_at(&segment_header(number, first_lsn), 0)?;
-    // Preallocate, so appends never change the file size and a data-only
-    // sync is enough.
-    file.set_len(options.segment_size.max(SEGMENT_HEADER as u64))?;
     file.sync_all()?;
     vfs.sync_dir(dir)?;
     Ok(file)
@@ -1054,9 +1310,9 @@ pub struct WalLog(pub Arc<Wal>);
 impl LogSync for WalLog {
     fn flush_to(&self, lsn: Lsn) -> io::Result<()> {
         // A page with LSN `lsn` was changed by the record starting at `lsn`, so
-        // the log must be durable past that point.
-        let target = (lsn + 1).min(self.0.next_lsn());
-        self.0.sync(target).map_err(|e| match e {
+        // the log must be durable past that point. (`sync` stops at the end
+        // of the log.)
+        self.0.sync(lsn.saturating_add(1)).map_err(|e| match e {
             Error::Io(e) => e,
             other => io::Error::other(other.to_string()),
         })

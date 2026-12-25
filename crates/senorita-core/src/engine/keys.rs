@@ -245,6 +245,12 @@ impl Engine {
                     // under the latch, start to end.
                     self.checkpoint_latched()?;
                     self.checkpoint_latched()?;
+                    if let Some(why) = self.store.wal().undeleted() {
+                        // Who gets at the files could still read it.
+                        return Err(Error::Io(std::io::Error::other(format!(
+                            "the log from before the change of keys is still there: {why}"
+                        ))));
+                    }
                     *at = Phase::Verify(0);
                 }
                 Ok(progress(next))

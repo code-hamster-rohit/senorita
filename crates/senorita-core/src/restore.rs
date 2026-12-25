@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::pager::{Lsn, PageId, page};
 use crate::store::{DATA_FILE, NEW_DATA_FILE, Store, WAL_DIR};
 use crate::vfs::{OpenMode, Vfs, VfsFile};
+use crate::wal::{Wal, find_segments, segment_path};
 
 /// How far to go on after the last backup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,16 +125,26 @@ fn apply_pages(vfs: &dyn Vfs, from: &Path, data: &dyn VfsFile) -> Result<()> {
     Ok(())
 }
 
-/// The segments in a folder: name and size.
-fn segments(vfs: &dyn Vfs, dir: &Path) -> Result<Vec<(String, u64)>> {
-    vfs.list_dir(dir)?
-        .into_iter()
-        .filter(|name| Path::new(name).extension().is_some_and(|e| e == "wal"))
-        .map(|name| {
-            let size = vfs.open(&dir.join(&name), OpenMode::Open)?.size()?;
-            Ok((name, size))
-        })
-        .collect()
+/// Collect the log for the new cluster in the folder `wal`: that of the last
+/// backup, and what the archive has beyond it. Returns whether there is any: a
+/// backup in which nothing was committed after its checkpoint has none.
+fn collect_log(vfs: &dyn Vfs, plan: &Plan<'_>, last: &Path, wal: &Path) -> Result<bool> {
+    let own = find_segments(vfs, &last.join(WAL_DIR))?;
+    // Where the backup ends, the archive goes on in the last segment that
+    // starts there or before. The backup can have a part of it.
+    let mut beyond = Vec::new();
+    if let Some(archive) = plan.archive {
+        beyond = find_segments(vfs, archive)?;
+        let starts_before = |lsn: Option<Lsn>| lsn.is_some_and(|lsn| lsn <= plan.end);
+        if let Some(at) = beyond.iter().rposition(|s| starts_before(s.first_lsn)) {
+            let ends_before = !beyond[at].goes_beyond(plan.end);
+            beyond.drain(..at + usize::from(ends_before));
+        }
+    }
+    for segment in own.iter().chain(&beyond) {
+        copy_file(vfs, &segment.path, &segment_path(wal, segment.number))?;
+    }
+    Ok(!own.is_empty() || !beyond.is_empty())
 }
 
 /// Make the cluster that `plan` describes in `target`, an empty or missing
@@ -167,24 +178,7 @@ pub fn restore(vfs: &Arc<dyn Vfs>, target: &Path, plan: &Plan<'_>) -> Result<Res
     // 2. The log: of the last backup, then what the archive has beyond it.
     let wal = target.join(WAL_DIR);
     files.create_dir_all(&wal)?;
-    let own = segments(files, &last.join(WAL_DIR))?;
-    let oldest = own
-        .first()
-        .map(|(name, _)| name.clone())
-        .unwrap_or_default();
-    for (name, _) in &own {
-        copy_file(files, &last.join(WAL_DIR).join(name), &wal.join(name))?;
-    }
-    if let Some(archive) = plan.archive {
-        for (name, size) in segments(files, archive)? {
-            // Names sort by number. The same segment can be longer there: it
-            // was still being written when the backup copied it.
-            let has = own.iter().find(|(own, _)| *own == name);
-            if name >= oldest && has.is_none_or(|(_, own)| size > *own) {
-                copy_file(files, &archive.join(&name), &wal.join(&name))?;
-            }
-        }
-    }
+    let has_log = collect_log(files, plan, last, &wal)?;
 
     // 3. The keys.
     for name in [KEY_FILE, KEY_BACKUP] {
@@ -194,6 +188,12 @@ pub fn restore(vfs: &Arc<dyn Vfs>, target: &Path, plan: &Plan<'_>) -> Result<Res
     }
     let page_size = plan.options.store.pager.page_size;
     let keys = keys::unlock(files, target, true, page_size, plan.key)?;
+    let ring = KeyRing::new(keys.as_ref());
+    if !has_log {
+        // A log that starts where the pages are.
+        let (vfs, ring) = (Arc::clone(vfs), Arc::clone(&ring));
+        Wal::create(vfs, &wal, plan.options.store.wal, plan.end, ring)?;
+    }
 
     // 4. Replay the log.
     let mut too_new = false;
@@ -210,12 +210,12 @@ pub fn restore(vfs: &Arc<dyn Vfs>, target: &Path, plan: &Plan<'_>) -> Result<Res
         stopped |= over;
         over
     };
-    let (store, recovery) = Store::open_until(
+    let (store, recovery) = Store::recover(
         Arc::clone(vfs),
         target,
         NEW_DATA_FILE,
         plan.options.store,
-        KeyRing::new(keys.as_ref()),
+        ring,
         &mut stop,
     )
     .map_err(|e| match e {

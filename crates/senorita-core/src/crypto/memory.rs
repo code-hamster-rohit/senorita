@@ -1,6 +1,6 @@
 //! Secrets in memory, and data that only this Windows account can decrypt.
 //!
-//! This is the only module of the crate with `unsafe` code: it calls Windows.
+//! The code is `unsafe` because it calls Windows.
 #![allow(unsafe_code)]
 
 use std::alloc::{Layout, handle_alloc_error};

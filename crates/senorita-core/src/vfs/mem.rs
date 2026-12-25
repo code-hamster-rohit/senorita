@@ -38,11 +38,16 @@ const SECTOR: u64 = 512;
 pub struct Faults {
     /// Fail this many upcoming syncs (`sync_data`, `sync_all`, `sync_dir`).
     pub fail_syncs: u32,
-    /// Fail this many upcoming writes.
+    /// Fail this many upcoming writes, half-way: some of the first sectors
+    /// are written.
     pub fail_writes: u32,
     /// Fail this many upcoming reads.
     pub fail_reads: u32,
-    /// Total bytes all files may hold; growing past it fails with `StorageFull`.
+    /// Fail this many upcoming removals of a file, as when another program
+    /// has it open.
+    pub fail_removes: u32,
+    /// Total bytes all files may hold; growing past it fails with
+    /// `StorageFull`. A write puts there what fits.
     pub space_limit: Option<u64>,
     /// Let this many more changes through (writes, syncs, creates, renames,
     /// removals), then fail every one. Followed by [`MemVfs::crash`], this is
@@ -433,25 +438,47 @@ impl State {
         Ok(())
     }
 
-    fn used_space(&self) -> u64 {
-        self.inodes.values().map(|i| i.current.len() as u64).sum()
+    fn length(&self, inode: u64) -> u64 {
+        self.inodes[&inode].current.len() as u64
     }
 
-    fn check_space(&self, inode: u64, new_len: u64) -> io::Result<()> {
-        if let Some(limit) = self.faults.space_limit {
-            let current = self
-                .inodes
-                .get(&inode)
-                .map_or(0, |i| i.current.len() as u64);
-            if new_len > current && self.used_space() - current + new_len > limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::StorageFull,
-                    "injected disk full",
-                ));
-            }
+    /// How long a file can be: as long as it is, or longer if there is space.
+    fn room(&self, inode: u64) -> u64 {
+        let Some(limit) = self.faults.space_limit else {
+            return u64::MAX;
+        };
+        let files = self.current_ns.files.values();
+        let others: u64 = files
+            .filter(|&&other| other != inode)
+            .map(|&other| self.length(other))
+            .sum();
+        limit.saturating_sub(others).max(self.length(inode))
+    }
+
+    fn write(&mut self, inode: u64, offset: u64, data: &[u8]) -> io::Result<()> {
+        let inode = self.inodes.get_mut(&inode).expect("open inode exists");
+        write_into(&mut inode.current, offset, data)?;
+        inode.pending.push(DataOp::Write {
+            offset,
+            data: data.to_vec(),
+        });
+        Ok(())
+    }
+
+    /// A write that fails on the way: whole sectors of it, up to position
+    /// `end` of the file, are written.
+    fn write_some(&mut self, inode: u64, offset: u64, data: &[u8], end: u64) -> io::Result<()> {
+        let sectors = (end / SECTOR * SECTOR).saturating_sub(offset);
+        let some = usize::try_from(sectors).map_or(data.len(), |n| n.min(data.len()));
+        if some > 0 {
+            self.write(inode, offset, &data[..some])?;
         }
         Ok(())
     }
+}
+
+fn disk_full() -> io::Error {
+    io::Error::new(io::ErrorKind::StorageFull, "injected disk full")
 }
 
 #[derive(Debug)]
@@ -519,34 +546,49 @@ impl VfsFile for MemFile {
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         self.through(&self.vfs.writes, |st| {
             st.change()?;
-            if st.faults.fail_writes > 0 {
-                st.faults.fail_writes -= 1;
-                return Err(io::Error::other("injected write failure"));
-            }
             let end = offset
                 .checked_add(buf.len() as u64)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
-            let current_len = st.inodes[&self.inode].current.len() as u64;
-            st.check_space(self.inode, end.max(current_len))?;
-            let inode = st.inodes.get_mut(&self.inode).expect("open inode exists");
-            write_into(&mut inode.current, offset, buf)?;
-            inode.pending.push(DataOp::Write {
-                offset,
-                data: buf.to_vec(),
-            });
-            Ok(())
+            let room = st.room(self.inode);
+            if st.faults.fail_writes > 0 {
+                st.faults.fail_writes -= 1;
+                let half = offset + buf.len() as u64 / 2;
+                st.write_some(self.inode, offset, buf, half.min(room))?;
+                return Err(io::Error::other("injected write failure"));
+            }
+            if end > room {
+                st.write_some(self.inode, offset, buf, room)?;
+                return Err(disk_full());
+            }
+            st.write(self.inode, offset, buf)
         })
     }
 
     fn size(&self) -> io::Result<u64> {
-        self.with_inode(|st| Ok(st.inodes[&self.inode].current.len() as u64))
+        self.with_inode(|st| Ok(st.length(self.inode)))
+    }
+
+    /// As early as it can be: whoever takes this for the end of a record that
+    /// ends with zeros is to be noticed.
+    fn written_end(&self) -> io::Result<u64> {
+        const ZEROS: [u8; 4096] = [0; 4096];
+        self.with_inode(|st| {
+            let mut content = st.inodes[&self.inode].current.as_slice();
+            while let Some(rest) = content.strip_suffix(&ZEROS) {
+                content = rest;
+            }
+            let last = content.iter().rposition(|&b| b != 0);
+            Ok(last.map_or(0, |last| last as u64 + 1))
+        })
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.with_inode(|st| {
             let new_len = to_usize(len)?;
             st.change()?;
-            st.check_space(self.inode, len)?;
+            if len > st.room(self.inode) {
+                return Err(disk_full());
+            }
             let inode = st.inodes.get_mut(&self.inode).expect("open inode exists");
             inode.current.resize(new_len, 0);
             inode.pending.push(DataOp::SetLen(len));
@@ -637,9 +679,17 @@ impl Vfs for MemVfs {
         let key = key(path)?;
         let mut st = self.state();
         st.change()?;
-        if st.current_ns.files.remove(&key).is_none() {
+        if !st.current_ns.files.contains_key(&key) {
             return Err(not_found("file"));
         }
+        if st.faults.fail_removes > 0 {
+            st.faults.fail_removes -= 1;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected sharing violation",
+            ));
+        }
+        st.current_ns.files.remove(&key);
         st.pending_ns.push(NsOp::Remove(key));
         Ok(())
     }

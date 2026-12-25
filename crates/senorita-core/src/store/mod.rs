@@ -133,22 +133,28 @@ impl Store {
         Ok(Self::assemble(pager, wal, dir))
     }
 
-    /// Open an existing store, replaying the WAL from the last checkpoint and
-    /// then checkpointing, so the store starts clean.
+    /// Open an existing store ([`Store::recover`]), and checkpoint, so that it
+    /// starts clean.
     pub fn open(
         vfs: Arc<dyn Vfs>,
         dir: &Path,
         options: StoreOptions,
         keys: Arc<KeyRing>,
     ) -> Result<(Self, Recovery)> {
-        Self::open_until(vfs, dir, DATA_FILE, options, keys, &mut |_, _| false)
+        let (store, report) = Self::recover(vfs, dir, DATA_FILE, options, keys, &mut |_, _| false)?;
+        store.checkpoint()?;
+        Ok((store, report))
     }
 
-    /// [`Store::open`], with another name for the data file, and for going
-    /// back in time: the log is replayed up to the first commit that `stop`
-    /// says yes to (given its LSN and what it makes of the meta state), and
-    /// what follows is erased.
-    pub fn open_until(
+    /// Open an existing store whose data file is `file`, and replay the log
+    /// from the last checkpoint on. For going back in time, only up to the
+    /// first commit that `stop` says yes to (given its LSN and what it makes
+    /// of the meta state); what follows is erased.
+    ///
+    /// The changes are in memory and in the log then. The caller checkpoints;
+    /// if that fails, on a full disk for instance, the store works all the
+    /// same.
+    pub fn recover(
         vfs: Arc<dyn Vfs>,
         dir: &Path,
         file: &str,
@@ -172,7 +178,6 @@ impl Store {
         if options.keep_log {
             *store.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(store.wal.hold(0));
         }
-        store.checkpoint()?;
         Ok((store, report))
     }
 
@@ -226,7 +231,8 @@ impl Store {
     }
 
     /// Write every committed page to the data file, record the checkpoint and
-    /// drop the WAL segments recovery no longer needs.
+    /// drop the WAL segments recovery no longer needs, if that is possible
+    /// ([`Wal::undeleted`]).
     ///
     /// Holding the writer mutex keeps appends out meanwhile, which
     /// [`Wal::remove_segments_before`] needs: transactions that appended
@@ -305,7 +311,7 @@ pub struct WriteTxn<'a> {
     done: bool,
 }
 
-impl WriteTxn<'_> {
+impl<'a> WriteTxn<'a> {
     #[must_use]
     pub fn pager(&self) -> &Arc<Pager> {
         &self.store.pager
@@ -336,15 +342,16 @@ impl WriteTxn<'_> {
     }
 
     /// [`WriteTxn::append`], but the record is only placed ([`Wal::place`]):
-    /// the caller writes it with [`Wal::write`] once it has let its own locks
-    /// go, so that a slow write holds up nobody else (M7 design, step 1b).
-    /// The changes stay from now on: if that write fails, the log refuses
+    /// the caller writes it with [`Pending::write`] once it has let its own
+    /// locks go, so that a slow write holds up nobody else (M7 design, step
+    /// 1b). The changes stay from now on: if that write fails, the log refuses
     /// all work until the store is opened again and recovered.
-    pub fn place(mut self) -> Result<Pending> {
+    pub fn place(mut self) -> Result<Pending<'a>> {
         self.done = true;
-        let pager = &self.store.pager;
+        let store = self.store;
+        let pager = &store.pager;
         let result =
-            encode_commit(pager).and_then(|payload| self.store.wal.place(KIND_COMMIT, &payload));
+            encode_commit(pager).and_then(|payload| store.wal.place(KIND_COMMIT, &payload));
         match result {
             Ok(pending) => {
                 pager.end_batch(Some(pending.lsn()));
