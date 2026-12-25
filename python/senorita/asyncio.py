@@ -13,6 +13,9 @@ What happens on the disk happens in threads, so the event loop is never held up.
 """
 
 from ._client.main import async_db as db
-from ._client.main import open_async_database as open  # in here, open() is not used otherwise
+from ._client.main import open_async_database
 
-__all__ = ["db", "open"]
+#: Not in ``__all__``: a star import would hide Python's own.
+open = open_async_database
+
+__all__ = ["db"]

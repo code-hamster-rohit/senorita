@@ -18,7 +18,6 @@ because a typing mistake in ``unique`` must not go unnoticed.
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import math
 import os
@@ -32,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import _logs as logs
 from .._codec import check_field_name
-from .._config import PACKAGE, Config, parse_duration, read_toml
+from .._config import PACKAGE, Config, errors_in, parse_duration, read_toml, similar
 from .._names import validate_collection_name, validate_database_name
 from ..errors import (
     CollectionNotFound,
@@ -104,7 +103,7 @@ class Setup:
         if not self.collections or name in self.collections:
             return
         if name not in self._meant:
-            self._meant[name] = _similar(name, self.collections)
+            self._meant[name] = similar(name, self.collections)
         meant = self._meant[name]
         if meant is not None:
             raise CollectionNotFound(
@@ -194,7 +193,7 @@ def read(file: Path | None, *, main: bool) -> tuple[Setup, Config]:
     if not isinstance(create, bool):
         raise ConfigurationError(f"{where}: create must be true or false")
     named = _text(where, "name", database.get("name", "main"))
-    with _in(where):
+    with errors_in(where):
         validate_database_name(named)
     collections = None
     if "collections" in sections:
@@ -205,32 +204,15 @@ def read(file: Path | None, *, main: bool) -> tuple[Setup, Config]:
     return Setup(file, database.get("folder"), named, create, collections), config
 
 
-@contextlib.contextmanager
-def _in(where: str) -> Iterator[None]:
-    """Errors name the place in the file."""
-    try:
-        yield
-    except (ValidationError, ConfigurationError) as error:
-        raise ConfigurationError(f"{where}: {error}") from None
-
-
 def _known_words(where: str, table: Iterable[str], known: tuple[str, ...]) -> None:
     for word in table:
         if word not in known:
-            meant = _similar(word, known, 0.6)
+            meant = similar(word, known, 0.6)
             guess = f" Did you mean {meant}?" if meant else ""
             raise ConfigurationError(
                 f"{where}: unknown word {shown(word)}.{guess} There are {', '.join(known[:-1])} "
                 f"and {known[-1]}"
             )
-
-
-def _similar(name: str, known: Iterable[str], cutoff: float = 0.8) -> str | None:
-    """The one of ``known`` that ``name`` is probably a typing mistake for."""
-    import difflib  # rarely needed, and slow to import
-
-    found = difflib.get_close_matches(name, known, 1, cutoff)
-    return found[0] if found else None
 
 
 def _text(where: str, word: str, value: object) -> str:
@@ -240,7 +222,7 @@ def _text(where: str, word: str, value: object) -> str:
 
 
 def _collection(where: str, name: str, table: object) -> CollectionSetup:
-    with _in(where):
+    with errors_in(where):
         validate_collection_name(name)
     if not isinstance(table, dict):
         raise ConfigurationError(f"{where} must be a section of its own")
@@ -248,7 +230,7 @@ def _collection(where: str, name: str, table: object) -> CollectionSetup:
     key = None
     if "key" in table:
         key = _text(where, "key", table["key"])
-        with _in(where):
+        with errors_in(where):
             check_field_name(key)
     lines: dict[_indexes.Fields, IndexLine] = {}
     for word in ("index", "unique"):
@@ -261,7 +243,7 @@ def _collection(where: str, name: str, table: object) -> CollectionSetup:
             'deleted: expire = { last_seen = "30m" }'
         )
     for path, after in _flat(expire):
-        with _in(f"{where}: expire"):
+        with errors_in(f"{where}: expire"):
             fields = _indexes.normalize_fields(path)
             seconds = parse_duration(after)
             if math.isinf(seconds):
@@ -289,7 +271,7 @@ def _indexed(where: str, word: str, value: object) -> Iterator[_indexes.Fields]:
                 f'{where}: {word} is a list of fields, such as {word} = ["price"]. A list in it '
                 f'is one index on several fields: {word} = [["city", "age"]]. Got {types_of(item)}'
             )
-        with _in(f"{where}: {word}"):
+        with errors_in(f"{where}: {word}"):
             order = [(p.removeprefix("-"), -1 if p.startswith("-") else 1) for p in paths]
             yield _indexes.normalize_fields(order)
 

@@ -1124,6 +1124,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<codec::Decoder>()?;
     m.add_function(wrap_pyfunction!(keys::encode_key, m)?)?;
     m.add_function(wrap_pyfunction!(ids::new_id, m)?)?;
+    m.add_function(wrap_pyfunction!(ids::uuid7, m)?)?;
     m.add_class::<matcher::Matcher>()?;
     m.add_function(wrap_pyfunction!(objects::use_classes, m)?)?;
     m.add_function(wrap_pyfunction!(objects::as_record, m)?)?;

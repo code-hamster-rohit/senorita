@@ -303,7 +303,7 @@ ALIASES = {
 }
 
 NAMES: dict[str, Any] = {
-    **{name: getattr(senorita, name) for name in senorita.__all__},
+    **{name: getattr(senorita, name) for name in (*senorita.__all__, "open")},
     "AggregationCursor": AggregationCursor,
     "AsyncAggregationCursor": AsyncAggregationCursor,
     "AsyncClusterEncryption": AsyncClusterEncryption,

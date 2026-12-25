@@ -12,7 +12,7 @@ Senorita's versions are `MAJOR.MINOR.PATCH`, as [semantic versioning](https://se
 
 ### What it covers
 
-- **The Python API:** every name in `senorita.__all__`, and the modules `senorita.ejson` and `senorita.errors`; what their classes, functions and methods take, return and raise, as the [API reference](api.md) says. `tests/api.txt` lists all of it, and a test fails when the code differs from that list.
+- **The Python API:** `senorita.open()`, every name in `senorita.__all__`, and the modules `senorita.asyncio`, `senorita.ejson` and `senorita.errors`; what their classes, functions and methods take, return and raise, as the [API reference](api.md) says. `tests/api.txt` lists all of it, and a test fails when the code differs from that list.
 - **The file formats:** everything in [format.md](format.md). A newer release reads every file that 1.0 or a later release wrote, and refuses a file that a newer release wrote in a form it does not know, with `IncompatibleFormatError`.
 - **Configuration:** the keys of `senorita.toml`, the matching environment variables (`SENORITA_<SECTION>__<KEY>`) and the fields of `senorita.Config`, with their meanings and defaults. A new default that changes behaviour is a change that this document covers.
 - **Errors:** the exception classes, their place in the hierarchy, and their numeric `code`.

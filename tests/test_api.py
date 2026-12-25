@@ -13,6 +13,7 @@ To change the API on purpose, write the file again and add a changelog entry::
 
 from __future__ import annotations
 
+import builtins
 import dataclasses
 import difflib
 import enum
@@ -34,6 +35,8 @@ from senorita._core import FieldsAsAttributes
 from senorita._query.builder import Field
 
 PINNED = Path(__file__).with_name("api.txt")
+#: Public, but not in ``__all__``: a star import must not hide Python's own.
+NOT_BY_STAR = {"open"}
 #: Public types that are not in ``senorita.__all__`` but come back from it.
 RETURNED = {
     "AggregationCursor": AggregationCursor,
@@ -179,7 +182,7 @@ def _name(name: str, obj: Any) -> list[str]:
 
 def listing() -> str:
     lines = ["# senorita"]
-    for name in sorted(senorita.__all__):
+    for name in sorted({*senorita.__all__, *NOT_BY_STAR}):
         lines += _name(name, getattr(senorita, name))
     lines.append("# returned by the above")
     for name, cls in sorted(RETURNED.items()):
@@ -187,7 +190,7 @@ def listing() -> str:
     for module in (senorita.asyncio, senorita.ejson, senorita.errors, senorita.storage):
         provisional = " (provisional)" if module is senorita.storage else ""
         lines.append(f"# {module.__name__}{provisional}")
-        for name in sorted(module.__all__):
+        for name in sorted({*module.__all__, *(NOT_BY_STAR & vars(module).keys())}):
             lines += _name(name, getattr(module, name))
     return "\n".join(lines) + "\n"
 
@@ -207,6 +210,11 @@ def test_the_public_api_is_the_pinned_one() -> None:
             "the public API changed. If that is on purpose, run "
             f"`python tests/test_api.py --write` and add a changelog entry:\n{diff}"
         )
+
+
+def test_a_star_import_hides_nothing_of_python() -> None:
+    for module in (senorita, senorita.asyncio, senorita.ejson, senorita.errors, senorita.storage):
+        assert not set(module.__all__) & {*vars(builtins), "asyncio"}
 
 
 def test_every_returned_type_is_reachable() -> None:

@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .._codec import decode_record, encode_record
-from .._ids import uuid7
+from .._core import uuid7
 from .._keys import tuple_key
 from ..errors import CorruptionError, IncompatibleFormatError
 from ..storage import Snapshot, TreeId, WriteBatch

@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import RFC_4122, UUID, uuid4
 
 import pytest
 
@@ -63,6 +63,20 @@ def test_new_ids_from_many_threads() -> None:
         made = list(pool.map(make, range(8)))
     assert all(ids == sorted(ids) for ids in made)
     assert len({i for ids in made for i in ids}) == 16_000
+
+
+def test_new_uuids() -> None:
+    start = time.time_ns() // 1_000_000
+    made = [senorita.uuid7() for _ in range(10_000)]
+    assert all(type(i) is UUID and i.version == 7 and i.variant == RFC_4122 for i in made)
+    assert made == sorted(set(made))
+    # The time comes first; many ids in one millisecond may take a few of the next.
+    assert start <= made[0].int >> 80 <= made[-1].int >> 80 < time.time_ns() // 1_000_000 + 1000
+
+    with ThreadPoolExecutor(8) as pool:
+        several = list(pool.map(lambda _: [senorita.uuid7() for _ in range(2000)], range(8)))
+    assert all(ids == sorted(ids) for ids in several)
+    assert len({i for ids in several for i in ids}) == 16_000
 
 
 # --- records without their key ---------------------------------------------------------------

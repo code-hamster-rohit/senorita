@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import datetime as dt
+import enum
 import io
+import json
 import math
 import uuid
+from collections import OrderedDict
+from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 import senorita
 from senorita import ejson
@@ -24,6 +30,99 @@ from .test_codec import records
 @given(records)
 def test_any_record_survives_a_round_trip(record: dict[str, Any]) -> None:
     assert ejson.loads(ejson.dumps(record)) == record
+
+
+class Color(enum.StrEnum):
+    RED = "red"
+
+
+class Old(str, enum.Enum):  # noqa: UP042 (its str() is another text than its value)
+    NAME = "name"
+
+
+class Size(int, enum.Enum):
+    HUGE = 2**70
+    SMALL = 5
+
+
+class Moment(dt.datetime):
+    pass
+
+
+def test_values_of_classes_of_the_program() -> None:
+    """What a model gives: they come out as the values that a record keeps of them."""
+    record = {
+        "color": Color.RED,
+        Old.NAME: Old.NAME,
+        "sizes": (Size.SMALL, Size.HUGE),
+        "at": [Moment(2026, 1, 2, tzinfo=dt.UTC), dt.datetime(999, 1, 2)],
+        "map": MappingProxyType({"a": OrderedDict(b=None)}),
+        "raw": [bytearray(b"\x00"), memoryview(b"\xff")],
+    }
+    assert ejson.dumps(record) == (
+        '{"color":"red","name":"name","sizes":[5,{"$bigint":"1180591620717411303424"}],'
+        '"at":[{"$date":"2026-01-02T00:00:00.000000Z"},{"$date":"0999-01-02T00:00:00.000000Z"}],'
+        '"map":{"a":{"b":null}},'
+        '"raw":[{"$binary":"AA=="},{"$binary":"/w=="}]}'
+    )
+
+
+TYPES = [
+    "2026-01-02T03:04:05Z",
+    "0123456789ABCDEF01234567",
+    "012345678901234567890123",
+    "AP8=",
+    "NaN",
+    "5",
+    5,
+    {"$date": "2026-01-02T03:04:05Z"},
+    {"$date": {"$numberLong": "5"}},
+    {"$oid": "0123456789ABCDEF01234567"},
+    {"$oid": "012345678901234567890123"},
+    {"$binary": {"base64": "AP8=", "subType": "00"}},
+    {"$float": "Infinity"},
+    {"$bigint": "5"},
+    {"a": {"$dateOnly": "2026-01-02"}, "b": {"$decimal": "1.50"}},
+]
+KINDS = sorted(ejson._OURS | ejson._MONGODB | {"$bogus", "$", "a", "b"})
+
+
+@given(
+    st.recursive(
+        st.sampled_from(TYPES),
+        lambda inner: (
+            st.lists(inner, max_size=3) | st.dictionaries(st.sampled_from(KINDS), inner, max_size=2)
+        ),
+        max_leaves=6,
+    ),
+    st.booleans(),
+)
+@example({"$decimal": {"$oid": "012345678901234567890123"}}, True)
+@example({"$decimal": {"$oid": "012345678901234567890123"}}, False)
+@example({"$date": {"$date": "2026-01-02T03:04:05Z"}}, False)
+def test_a_line_is_read_as_from_json_reads_it(value: Any, escaped: bool) -> None:
+    """``loads`` converts most lines while it reads them, which must change nothing."""
+    line = json.dumps({"value": value})
+    if escaped:
+        line = line.replace("$", "\\u0024")  # it says the same
+
+    def outcome(read: Callable[[], Any]) -> str:
+        try:
+            return repr(read())
+        except senorita.ValidationError:
+            return "refused"  # if several things are wrong, each way may name another one
+
+    want = outcome(lambda: ejson.from_json({"value": value}))
+    assert outcome(lambda: ejson.loads(line)) == want
+
+
+def test_bytes_and_deep_nesting() -> None:
+    assert ejson.loads(b'{"a": {"$dateOnly": "2026-01-02"}}') == {"a": dt.date(2026, 1, 2)}  # type: ignore[arg-type]
+    deep: Any = {}
+    for _ in range(100_000):
+        deep = {"a": deep}
+    with pytest.raises(senorita.ValidationError, match="nested too deeply"):
+        ejson.dumps(deep)
 
 
 def test_special_types() -> None:
@@ -56,7 +155,10 @@ def test_special_types() -> None:
         ("[1, 2]", "JSON object"),
         ('{"$date": "2026-01-01T00:00:00Z"}', "JSON object .* got datetime"),
         ('{"a": ' + "[" * 100_000 + "]" * 100_000 + "}", "nested too deeply"),
-        ('{"a": ' + "[" * 5_000 + "]" * 5_000 + "}", "nested too deeply"),
+        (
+            f'{{"_id": {{"$oid": "{"0" * 24}"}}, "a": {"[" * 5_000 + "]" * 5_000}}}',
+            "nested too deeply",
+        ),
         ('{"a": ' + "1" * 5_000 + "}", "too many digits"),
         ('{"a": {"$bigint": "' + "1" * 5_000 + '"}}', "\\$bigint"),
         ('{"a": NaN}', "bare NaN"),

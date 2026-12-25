@@ -1,6 +1,7 @@
 """Type stubs for the compiled extension (crates/senorita-python)."""
 
 import os
+import uuid
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from typing import Any, Literal
@@ -181,6 +182,9 @@ def encode_record(doc: object, max_size: int, max_depth: int, check_names: bool)
 
 def new_id() -> str:
     """See ``senorita.new_id``."""
+
+def uuid7() -> uuid.UUID:
+    """See ``senorita.uuid7``."""
 
 def encode_key(value: object) -> bytes | None:
     """``senorita._keys.encode_key`` in Rust: the key of a usual value, or

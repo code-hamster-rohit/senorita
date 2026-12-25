@@ -1,8 +1,9 @@
 """Validation of database and collection names.
 
-Database names become file names in M1 (``db/<name>.sdb``), so they are kept
-simple: ASCII letters, digits, ``_`` and ``-``, and never a reserved Windows
-device name such as ``CON`` or ``LPT1``.
+They are plain ASCII, so that they need no quotes in a log, in the setup file or
+in the metrics, and that nobody mistakes one for another that looks the same.
+Database names could name a file, too: no dots, and no device of Windows, such as
+``CON`` or ``LPT1``.
 """
 
 from __future__ import annotations

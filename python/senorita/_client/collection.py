@@ -26,8 +26,7 @@ from typing import (
 
 from .._codec import decode_record, encode_record
 from .._config import parse_duration
-from .._core import new_id
-from .._ids import uuid7
+from .._core import new_id, uuid7
 from .._keys import encode_key
 from .._query import (
     Condition,

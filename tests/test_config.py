@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -17,7 +18,7 @@ def test_parse_size(text: str | int, expected: int) -> None:
     assert parse_size(text) == expected
 
 
-@pytest.mark.parametrize("bad", ["", "12 parsecs", "-1", -1, True, 1.5])
+@pytest.mark.parametrize("bad", ["", "12 parsecs", "-1", -1, True, 1.5, 2**63, "9000000 TiB"])
 def test_parse_size_rejects(bad: object) -> None:
     with pytest.raises(ConfigurationError):
         parse_size(bad)  # type: ignore[arg-type]
@@ -98,9 +99,57 @@ def test_storage_bounds(bad: dict[str, int]) -> None:
         Config(**bad)  # type: ignore[arg-type]
 
 
-def test_size_strings_everywhere() -> None:
-    cfg = Config().with_overrides(cache_size="128MiB", page_size="8KiB")
-    assert (cfg.cache_size, cfg.page_size) == (128 * 2**20, 8192)
+def test_text_everywhere() -> None:
+    texts = {
+        "cache_size": "128MiB",
+        "page_size": "8KiB",
+        "max_txn_duration": "2m",
+        "backup_keep": "30d",
+        "max_in_values": "50",
+    }
+    for cfg in (Config().with_overrides(**texts), Config.load(**texts), Config(**texts)):  # type: ignore[arg-type]
+        assert (cfg.cache_size, cfg.page_size) == (128 * 2**20, 8192)
+        assert (cfg.max_txn_duration, cfg.backup_keep) == (120.0, 30 * 86400.0)
+        assert cfg.max_in_values == 50
+
+
+@pytest.mark.parametrize(
+    ("name", "bad", "message"),
+    [
+        ("cache_size", "much", "invalid size 'much'"),
+        ("cache_size", None, "invalid size None"),
+        ("cache_size", 2**64, "the size is too large"),
+        ("max_write_set", -1, "must not be negative"),
+        ("backup_keep", "forever", "invalid duration 'forever'"),
+        ("max_in_values", 2.5, "expected an integer, got 2.5"),
+        ("max_in_values", float("inf"), "expected an integer, got inf"),
+        ("max_nesting_depth", True, "expected an integer, got True"),
+    ],
+)
+def test_an_error_names_the_setting(tmp_path: Path, name: str, bad: Any, message: str) -> None:
+    for make in (Config, Config.load, Config().with_overrides):
+        with pytest.raises(ConfigurationError, match=f"^{name}: .*{message}"):
+            make(**{name: bad})
+    with pytest.raises(ConfigurationError, match=f"^{name}: .*{message}"):
+        senorita.open_cluster(tmp_path / "c", create=True, **{name: bad})
+    assert not (tmp_path / "c").exists()
+
+
+def test_an_error_names_where_the_setting_stands(tmp_path: Path) -> None:
+    toml = tmp_path / "senorita.toml"
+    toml.write_text('[storage]\ncache_size = "much"\n', encoding="utf-8")
+    with pytest.raises(ConfigurationError) as caught:
+        Config.load(toml)
+    assert str(caught.value).startswith(f"{toml}: [storage] cache_size: invalid size 'much'")
+    with pytest.raises(ConfigurationError, match=r"^SENORITA_STORAGE__CACHE_SIZE: invalid size"):
+        Config.load(env={"SENORITA_STORAGE__CACHE_SIZE": "much"})
+
+
+def test_a_sync_interval_which_never_ends() -> None:
+    assert Config(sync_interval=86_400.0).sync_interval == 86_400.0
+    for endless in (float("inf"), 1e300):
+        with pytest.raises(ConfigurationError, match="sync_interval is too long"):
+            Config(sync_interval=endless)
 
 
 def test_precedence_code_over_env_over_file(tmp_path: Path) -> None:
@@ -125,6 +174,21 @@ def test_future_options_warn_but_load(tmp_path: Path) -> None:
     assert cfg == Config()
 
 
+def test_a_misspelt_option_in_a_file(tmp_path: Path) -> None:
+    toml = tmp_path / "senorita.toml"
+    toml.write_text("[storage]\ncache_sise = 5\n", encoding="utf-8")
+    with pytest.warns(UserWarning, match=r"\[storage\].cache_sise .* Did you mean cache_size\?"):
+        Config.load(toml)
+
+
+def test_folders_in_a_file(tmp_path: Path) -> None:
+    toml = tmp_path / "senorita.toml"
+    toml.write_text('[backup]\nfolder = "~/backups"\nwal_archive = "log"\n', encoding="utf-8")
+    cfg = Config.load(toml)
+    assert cfg.backup_folder == str(Path.home() / "backups")
+    assert cfg.wal_archive == str(tmp_path / "log")
+
+
 def test_invalid_toml(tmp_path: Path) -> None:
     toml = tmp_path / "senorita.toml"
     toml.write_text("[limits\n", encoding="utf-8")
@@ -133,8 +197,11 @@ def test_invalid_toml(tmp_path: Path) -> None:
 
 
 def test_unknown_override() -> None:
-    with pytest.raises(ConfigurationError, match="unknown configuration option"):
-        Config.load(no_such_option=1)
+    for make in (Config.load, Config().with_overrides, senorita.open_cluster):
+        with pytest.raises(ConfigurationError, match=r"unknown configuration option 'xyz'$"):
+            make(xyz=1)
+        with pytest.raises(ConfigurationError, match=r"'cachesize'. Did you mean cache_size\?$"):
+            make(cachesize="1GiB")
 
 
 @pytest.mark.parametrize("depth", [0, 501])

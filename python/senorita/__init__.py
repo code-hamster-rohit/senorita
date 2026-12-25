@@ -25,9 +25,7 @@ in one folder::
         print(products.find_one(senorita.F.price < 1000))
 """
 
-from . import (
-    asyncio as asyncio,  # not in __all__: a star import would hide Python's own
-)
+from . import asyncio as asyncio
 from . import ejson
 from ._client import (
     AppliedMigration,
@@ -67,13 +65,11 @@ from ._client import (
     list_backups,
     open_async,
     open_cluster,
+    open_database,
     prune_backups,
     restore,
     salvage,
     verify_backup,
-)
-from ._client import (
-    open_database as open,  # inside the package, open() stays Python's own
 )
 from ._config import Config
 from ._ids import new_id, uuid7
@@ -83,6 +79,10 @@ from .errors import *  # noqa: F403
 from .errors import __all__ as _error_names
 
 __version__ = "1.0.0"
+
+#: Neither this nor ``asyncio`` is in ``__all__``: a star import would hide Python's
+#: own.
+open = open_database
 
 __all__ = [
     "ASC",
@@ -132,7 +132,6 @@ __all__ = [
     "list_backups",
     "literal",
     "new_id",
-    "open",
     "open_async",
     "open_cluster",
     "prune_backups",

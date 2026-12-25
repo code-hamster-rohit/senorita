@@ -21,6 +21,7 @@ from senorita._core import Matcher
 from senorita._query import compile_query
 from senorita.errors import InvalidOperation, ValidationError, WriteConflict
 from senorita.storage import CHUNK_BYTES, MemoryEngine, Snapshot, StorageEngine, WriteBatch
+from senorita.storage._pmap import SortedMap
 from senorita.storage.btree import BTreeEngine
 
 from .conftest import DISK_CONFIG
@@ -426,6 +427,48 @@ def test_closed_engine(engine: StorageEngine) -> None:
     snap.release()  # still allowed
 
 
+def test_memory_engine_leaves_nothing_of_a_commit_cut_short(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = MemoryEngine()
+    engine.commit(batch(put(1, b"a", b"old"), put(1, b"b", b"old"), put(2, b"x", b"old")), None)
+    before = engine.snapshot()
+    real = SortedMap.set
+
+    def ctrl_c(tree: SortedMap[bytes], key: bytes, value: bytes, owner: object) -> Any:
+        if key == b"b":
+            raise KeyboardInterrupt
+        return real(tree, key, value, owner)
+
+    monkeypatch.setattr(SortedMap, "set", ctrl_c)
+    with pytest.raises(KeyboardInterrupt):
+        engine.commit(
+            batch(
+                put(1, b"a", b"new"),
+                *(put(3, b"c", b"new"), put(3, b"d", b"new"), delete(3, b"d")),
+                drop(2),
+                put(1, b"b", b"new"),
+            ),
+            None,
+        )
+    monkeypatch.undo()
+    for snapshot in (before, engine.snapshot()):
+        assert contents(snapshot, 1) == [(b"a", b"old"), (b"b", b"old")]
+        assert contents(snapshot, 2) == [(b"x", b"old")]
+        assert contents(snapshot, 3) == []
+        snapshot.release()
+    engine.vacuum()  # it goes through what the commit had noted
+    # A batch that was built before it may have to be tried again, but no conflict is missed.
+    now = engine.snapshot().ts
+    engine.commit(batch(put(1, b"a", b"newer"), put(2, b"x", b"newer")), now)
+    engine.commit(batch(put(3, b"c", b"newer")), now)
+    for op in (put(1, b"a", b"x"), delete(2, b"x"), put(3, b"c", b"x")):
+        with pytest.raises(WriteConflict):
+            engine.commit(batch(op), now)
+    assert latest(engine, 1) == [(b"a", b"newer"), (b"b", b"old")]
+    assert (latest(engine, 2), latest(engine, 3)) == ([(b"x", b"newer")], [(b"c", b"newer")])
+
+
 def test_memory_engine_forgets_deletions_no_snapshot_needs() -> None:
     engine = MemoryEngine()
     for i in range(3000):
@@ -445,6 +488,9 @@ def test_memory_engine_forgets_deletions_no_snapshot_needs() -> None:
     engine.vacuum()
     assert b"k" not in engine._key_ts[1]
     assert not engine._dead
+    engine.commit(batch(put(1, b"k", b"v"), drop(1)), None)
+    engine.vacuum()
+    assert not engine._key_ts and not engine._tree_ts
 
 
 # --- a random model test ------------------------------------------------------------------

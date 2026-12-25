@@ -9,19 +9,28 @@ The file may also say where a program's database is and what its collections nee
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import re
 import tomllib
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from .errors import ConfigurationError
+from .errors import ConfigurationError, ValidationError
 
-__all__ = ["SETUP_SECTIONS", "Config", "parse_duration", "parse_size", "read_toml"]
+__all__ = [
+    "SETUP_SECTIONS",
+    "Config",
+    "errors_in",
+    "parse_duration",
+    "parse_size",
+    "read_toml",
+    "similar",
+]
 
 #: Sections of ``senorita.toml`` that are no settings of a cluster.
 SETUP_SECTIONS = ("database", "collections")
@@ -55,15 +64,25 @@ _DURATION_FIELDS = (
 )
 #: Durations that may be missing.
 _OPTIONAL_DURATIONS = ("backup_keep",)
+_COUNT_FIELDS = (
+    "max_nesting_depth",
+    "max_concurrent_ops",
+    "max_in_values",
+    "max_regex_length",
+)
 #: A shorter one is a mistake: ``every = 1`` is one second.
 _SHORTEST_PAUSE = 60.0
 _POSITIVE_FIELDS = (
+    "checkpoint_wal_size",
+    "max_write_set",
+    "max_record_size",
     "max_concurrent_ops",
     "sort_memory_limit",
     "max_in_values",
     "max_regex_length",
 )
 _DURABILITY_MODES = ("group", "relaxed")
+_LONGEST_SYNC_INTERVAL = 1e9
 #: A relative one in a file starts at the folder of the file.
 _PATH_FIELDS = ("wal_archive", "backup_folder")
 CIPHERS = ("aes-256-gcm", "xchacha20-poly1305")
@@ -85,22 +104,24 @@ _UNITS = {
     "gib": 2**30,
     "tib": 2**40,
 }
+#: The engine counts bytes with 64 bits.
+_LARGEST_SIZE = 2**63 - 1
 
 
 def parse_size(value: int | str) -> int:
     """Parse ``16MiB``, ``512KB``, ``1024`` or an int into a byte count."""
-    if isinstance(value, bool):
-        raise ConfigurationError(f"invalid size {value!r}")
-    if isinstance(value, int):
-        if value < 0:
-            raise ConfigurationError(f"size must not be negative: {value}")
-        return value
-    if isinstance(value, str):
-        match = _SIZE_RE.fullmatch(value)
-        if match:
-            number, unit = match.groups()
-            return int(number) * _UNITS[(unit or "B").lower()]
-    raise ConfigurationError(f"invalid size {value!r}; use e.g. 16MiB, 512KB or 1024")
+    if isinstance(value, int) and not isinstance(value, bool):
+        size = value
+    elif isinstance(value, str) and (match := _SIZE_RE.fullmatch(value)):
+        number, unit = match.groups()
+        size = int(number) * _UNITS[(unit or "B").lower()]
+    else:
+        raise ConfigurationError(f"invalid size {value!r}; use e.g. 16MiB, 512KB or 1024")
+    if size < 0:
+        raise ConfigurationError("a size must not be negative")
+    if size > _LARGEST_SIZE:
+        raise ConfigurationError("the size is too large")
+    return size
 
 
 _DURATION_RE = re.compile(r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?\s*", re.IGNORECASE)
@@ -129,12 +150,12 @@ def parse_duration(value: float | str) -> float:
 
 
 def _parse_int(value: Any) -> int:
-    if isinstance(value, bool):
-        raise ConfigurationError(f"expected an integer, got {value!r}")
-    try:
-        return int(value)
-    except TypeError, ValueError, OverflowError:  # OverflowError: inf (M7 design, step 6)
-        raise ConfigurationError(f"expected an integer, got {value!r}") from None
+    if not isinstance(value, bool):
+        with contextlib.suppress(TypeError, ValueError, OverflowError):  # inf: the last one
+            number = int(value)
+            if isinstance(value, str) or number == value:  # not 2.5
+                return number
+    raise ConfigurationError(f"expected an integer, got {value!r}")
 
 
 def _parse_bool(value: Any) -> bool:
@@ -155,6 +176,23 @@ def _parse_str(value: Any) -> str:
 
 def _parse_path(value: Any) -> str | None:
     return _parse_str(value) or None  # an empty text switches it off
+
+
+@contextlib.contextmanager
+def errors_in(where: str) -> Iterator[None]:
+    """Errors name the place that they come from, such as a line in a file."""
+    try:
+        yield
+    except (ConfigurationError, ValidationError) as error:
+        raise ConfigurationError(f"{where}: {error}") from None
+
+
+def similar(name: str, known: Iterable[str], cutoff: float = 0.8) -> str | None:
+    """The one of ``known`` that ``name`` is probably a typing mistake for."""
+    import difflib  # rarely needed, and slow to import
+
+    found = difflib.get_close_matches(name, known, 1, cutoff)
+    return found[0] if found else None
 
 
 # (section, key) in senorita.toml -> (Config field, parser)
@@ -293,6 +331,13 @@ class Config:
     redact_literals: bool = True
 
     def __post_init__(self) -> None:
+        for names, parse in _PARSERS:
+            for name in names:
+                value = getattr(self, name)
+                if value is None and name in _OPTIONAL_DURATIONS:
+                    continue
+                with errors_in(name):
+                    object.__setattr__(self, name, parse(value))
         if self.engine not in ENGINES:
             raise ConfigurationError(f"unknown engine {self.engine!r}; available: {ENGINES}")
         ps = self.page_size
@@ -304,20 +349,11 @@ class Config:
             raise ConfigurationError(f"cache_size must hold at least 64 pages ({64 * ps} bytes)")
         if self.wal_segment_size < 64 * 2**10:
             raise ConfigurationError("wal_segment_size must be at least 64KiB")
-        if self.checkpoint_wal_size <= 0:
-            raise ConfigurationError("checkpoint_wal_size must be positive")
-        if self.max_write_set <= 0:
-            raise ConfigurationError("max_write_set must be positive")
-        for name in _DURATION_FIELDS:
-            if not getattr(self, name) > 0:  # also refuses NaN
-                raise ConfigurationError(f"{name} must be positive")
-        if self.max_record_size <= 0:
-            raise ConfigurationError("max_record_size must be positive")
         for name in _POSITIVE_FIELDS:
             if getattr(self, name) < 1:
                 raise ConfigurationError(f"{name} must be at least 1")
-        if math.isinf(self.sync_interval):
-            raise ConfigurationError("sync_interval must not be infinite: nothing would be synced")
+        if self.sync_interval > _LONGEST_SYNC_INTERVAL:
+            raise ConfigurationError("sync_interval is too long: nothing would be synced")
         if not 1 <= self.max_nesting_depth <= _MAX_DEPTH_CAP:
             raise ConfigurationError(f"max_nesting_depth must be between 1 and {_MAX_DEPTH_CAP}")
         mode: str = self.durability  # any string, if the caller ignored the type
@@ -347,8 +383,6 @@ class Config:
                 f"backup_every must be at least {_SHORTEST_PAUSE:.0f} seconds: a number means "
                 'seconds, so write "1d" for a day, or "6h"'
             )
-        if self.backup_keep is not None and not self.backup_keep > 0:  # also refuses NaN
-            raise ConfigurationError("backup_keep must be positive")
         if self.encryption not in ("auto", "none", *CIPHERS):
             # Without the value: it may be a passphrase in the wrong place.
             raise ConfigurationError(
@@ -381,31 +415,37 @@ class Config:
         overrides: Mapping[str, Any],
     ) -> Config:
         """As :meth:`load`, with ``sections`` as ``read_toml(file)`` gave them."""
+        _check_names(overrides)
         values = {} if file is None else _from_file(sections, file)
         if env is not None:
             values.update(_from_env(env))
-        known = {f.name for f in fields(cls)}
-        for name, value in overrides.items():
-            if name not in known:
-                raise ConfigurationError(f"unknown configuration option {name!r}")
-            values[name] = value
-        return cls(**_sizes(values))
+        return cls(**{**values, **overrides})
 
     def with_overrides(self, **overrides: Any) -> Config:
         """A copy with other values for some of the settings. Sizes and durations
         may be text, such as ``"1GiB"`` or ``"30s"``."""
-        return replace(self, **_sizes(overrides)) if overrides else self
+        _check_names(overrides)
+        return replace(self, **overrides) if overrides else self
 
 
-def _sizes(values: dict[str, Any]) -> dict[str, Any]:
-    """Accept "16MiB"-style strings for sizes, and "60s"-style ones for durations."""
-    parsed = dict(values)
-    for k, v in values.items():
-        if k in _SIZE_FIELDS:
-            parsed[k] = parse_size(v)
-        elif k in _DURATION_FIELDS or (k in _OPTIONAL_DURATIONS and v is not None):
-            parsed[k] = parse_duration(v)
-    return parsed
+#: How the fields are read that can be given as text.
+_PARSERS: tuple[tuple[tuple[str, ...], Callable[[Any], Any]], ...] = (
+    (_SIZE_FIELDS, parse_size),
+    (_DURATION_FIELDS + _OPTIONAL_DURATIONS, parse_duration),
+    (_COUNT_FIELDS, _parse_int),
+)
+
+
+def _check_names(overrides: Mapping[str, Any]) -> None:
+    known = [f.name for f in fields(Config)]
+    for name in overrides:
+        if name not in known:
+            raise ConfigurationError(f"unknown configuration option {name!r}{_guess(name, known)}")
+
+
+def _guess(name: str, known: Iterable[str]) -> str:
+    meant = similar(name, known, 0.6)
+    return f". Did you mean {meant}?" if meant else ""
 
 
 def read_toml(path: Path) -> dict[str, dict[str, Any]]:
@@ -438,15 +478,18 @@ def _from_file(sections: Mapping[str, Mapping[str, Any]], path: Path) -> dict[st
             if entry is None:
                 # A file for a newer version still loads: what this one does not
                 # know is ignored, with a warning.
+                guess = _guess(key, [known for place, known in _SCHEMA if place == section])
                 warnings.warn(
-                    f"{path}: option [{section}].{key} is not supported in this version; ignored",
+                    f"{path}: option [{section}].{key} is not supported in this version; "
+                    f"ignored{guess}",
                     skip_file_prefixes=PACKAGE,
                 )
                 continue
             name, parser = entry
-            value = parser(raw)
+            with errors_in(f"{path}: [{section}] {key}"):
+                value = parser(raw)
             if name in _PATH_FIELDS and value is not None and not Path(value).is_absolute():
-                value = str(path.absolute().parent / value)
+                value = str(path.absolute().parent / Path(value).expanduser())
             values[name] = value
     return values
 
@@ -467,5 +510,6 @@ def _from_env(env: Mapping[str, str]) -> dict[str, Any]:
             )
             continue
         name, parser = entry
-        values[name] = parser(raw)
+        with errors_in(var):
+            values[name] = parser(raw)
     return values
