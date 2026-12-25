@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request takes the place of the run for the older one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Senorita supports Windows only, on the latest CPython and Rust (readme,
 # Supported platforms). A hung test fails its job within the timeout, and
 # pytest's faulthandler_timeout (pyproject.toml) prints every thread's stack.
@@ -154,3 +159,5 @@ jobs:
           architecture: ${{ matrix.runner == 'windows-11-arm' && 'arm64' || 'x64' }}
       - run: python -m pip install -e ".[dev]"
       - run: python -m pytest
+      # The bindings' own tests, in the interpreter that they are built for.
+      - run: cargo test -p senorita-python

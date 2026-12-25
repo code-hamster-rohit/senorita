@@ -8,8 +8,7 @@ Each target gets inputs in the form its harness reads (``fuzz/src``), made
 from the 1.0.0 compatibility fixtures (``tests/compat/1.0.0``) and from
 records that ``senorita`` encodes. Each file is named by the SHA-1 of its
 contents, as libFuzzer names what it adds, so running this again adds nothing
-twice. The long run starts from these, and ``cargo fuzz cmin`` keeps only the
-inputs that cover something the others do not.
+twice. The long run (``run.py``) starts from these.
 """
 
 from __future__ import annotations

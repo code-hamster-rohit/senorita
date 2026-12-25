@@ -203,18 +203,6 @@ def measure(args: argparse.Namespace, path: Path, encryption: Any, seed: int) ->
         out["vacuum_step_ms"] = quantiles(walls)
         out["vacuum_examined"] = statistics.mean(r["examined"] for _, _, r in steps)
         out["vacuum_removed"] = statistics.mean(r["removed"] for _, _, r in steps)
-        if "profile" in steps[0][2]:
-            # Times summed over a step's slices, but the longest hold of one.
-            phases = ("walk", "deletes", "directory", "append", "checkpoint", "longest_hold")
-            out["vacuum_phases_ms"] = {
-                phase: quantiles([r["profile"][i] for _, _, r in steps])
-                for i, phase in enumerate(phases)
-            }
-            counts = ("pages", "log_bytes", "cache_misses", "slices")
-            out["vacuum_counts"] = {
-                name: statistics.mean(r["profile_counts"][i] for _, _, r in steps)
-                for i, name in enumerate(counts[: len(steps[0][2]["profile_counts"])])
-            }
         # Which slow operations overlapped a vacuum step.
         during = sum(
             1 for start, took, _ in slow if any(s < start + took and start < e for s, e, _ in steps)

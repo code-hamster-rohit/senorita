@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from threading import get_ident
 from time import monotonic
 from types import CoroutineType
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Concatenate, Protocol, TypeVar, overload
 
 from .._codec import decode_record
 from .._keys import encode_key
@@ -409,6 +409,22 @@ def _missing(coll: Collection, key: object) -> NotFound:
     if isinstance(key, str) and any(sign in key for sign in ("<", ">", "==", " in ")):
         hint = '. (For a condition, put a t before the quotes: t"price < {limit}")'
     return NotFound(f"{coll.name} has no record with this key{hint}")
+
+
+class Changing[**P, R](Protocol):
+    """What ``@db.<collection>.update`` makes of a function. With the key of a record,
+    or the record, a call gives back what the function returns; with a condition or
+    a selection, the number of records."""
+
+    __name__: str
+    __wrapped__: Callable[Concatenate[Any, P], R]
+
+    @overload
+    def __call__(
+        self, records: Template | Condition | Records, /, *args: P.args, **kwargs: P.kwargs
+    ) -> int: ...
+    @overload
+    def __call__(self, key: Any, /, *args: P.args, **kwargs: P.kwargs) -> R: ...
 
 
 def changing(collection: Collection, function: Callable[..., Any]) -> Callable[..., Any]:

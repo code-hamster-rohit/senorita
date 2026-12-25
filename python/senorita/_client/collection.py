@@ -59,7 +59,7 @@ from ..errors import (
 )
 from ..storage import CHUNK_BYTES, Snapshot, TreeId, WriteBatch
 from . import _catalog, _indexes, _ndjson, _planner, _plans, _ttl
-from ._functions import changing, obey, rules_of, with_rule
+from ._functions import Changing, changing, obey, rules_of, with_rule
 from ._metrics import Timer
 from ._ndjson import ImportResult
 from ._texts import TextNotes
@@ -271,11 +271,9 @@ class Collection(Records):
         return record
 
     @overload
-    def update(
-        self, function: Callable[Concatenate[Any, P], R], /
-    ) -> Callable[Concatenate[Any, P], Any]: ...
+    def update(self, function: Callable[Concatenate[Any, P], R], /) -> Changing[P, R]: ...
     @overload
-    def update(self, /, *changes: Any, **values: Any) -> NoReturn: ...
+    def update(self, change: Template = ..., /, *changes: Any, **values: Any) -> NoReturn: ...
     def update(self, /, *changes: Any, **values: Any) -> Any:
         """For the line above a function that changes records::
 

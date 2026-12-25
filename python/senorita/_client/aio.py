@@ -46,7 +46,17 @@ from collections.abc import (
 )
 from time import monotonic
 from types import TracebackType
-from typing import Any, Concatenate, NoReturn, ParamSpec, Self, TypeVar, cast, overload
+from typing import (
+    Any,
+    Concatenate,
+    NoReturn,
+    ParamSpec,
+    Protocol,
+    Self,
+    TypeVar,
+    cast,
+    overload,
+)
 
 from .._config import Config
 from .._query import Condition
@@ -733,6 +743,23 @@ class AsyncGroups:
         return _async_repr(self._sync)
 
 
+class AsyncChanging[**P, R](Protocol):
+    """What ``@db.<collection>.update`` makes of a function here (see
+    :class:`~senorita._client._functions.Changing`)."""
+
+    __name__: str
+    __wrapped__: Callable[Concatenate[Any, P], Any]
+
+    @overload
+    def __call__(
+        self, records: Template | Condition | AsyncRecords, /, *args: P.args, **kwargs: P.kwargs
+    ) -> Coroutine[Any, Any, int]: ...
+    @overload
+    def __call__(
+        self, key: Any, /, *args: P.args, **kwargs: P.kwargs
+    ) -> Coroutine[Any, Any, R]: ...
+
+
 class AsyncCollection(AsyncRecords):
     """The async counterpart of :class:`Collection`::
 
@@ -784,10 +811,12 @@ class AsyncCollection(AsyncRecords):
 
     @overload
     def update(
-        self, function: Callable[Concatenate[Any, P], Any], /
-    ) -> Callable[Concatenate[Any, P], Coroutine[Any, Any, Any]]: ...
+        self, function: Callable[Concatenate[Any, P], Coroutine[Any, Any, R]], /
+    ) -> AsyncChanging[P, R]: ...
     @overload
-    def update(self, /, *changes: Any, **values: Any) -> NoReturn: ...
+    def update(self, function: Callable[Concatenate[Any, P], R], /) -> AsyncChanging[P, R]: ...
+    @overload
+    def update(self, change: Template = ..., /, *changes: Any, **values: Any) -> NoReturn: ...
     def update(self, /, *changes: Any, **values: Any) -> Any:
         """For the line above a function that changes records (see
         :meth:`Collection.update`)::

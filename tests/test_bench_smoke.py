@@ -72,6 +72,20 @@ def test_harness_runs_every_workload_on_every_system(
     assert "| Workload |" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("vacuum", ["on", "off"])
+def test_the_latency_program(tmp_path: Path, vacuum: str) -> None:
+    """It replaces a job of the maintenance thread, which may change."""
+    spec = importlib.util.spec_from_file_location("senorita_latency", BENCH.parent / "latency.py")
+    assert spec is not None and spec.loader is not None
+    latency = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(latency)
+    small = ["--records", "500", "--seconds", "1.5", "--readers", "1", "--writers", "1"]
+    [result] = latency.main([*small, "--vacuum", vacuum, "--dir", str(tmp_path)])
+    assert set(result["operations"]) == {"read_id", "query", "update"}
+    assert all(kind["count"] > 0 for kind in result["operations"].values())
+    assert (result["vacuum_steps"] > 0) is (vacuum == "on")
+
+
 def test_pgo_builds_add_their_flags_to_the_configured_ones(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -83,7 +97,7 @@ def test_pgo_builds_add_their_flags_to_the_configured_ones(
     spec.loader.exec_module(pgo)
     triple = "x86_64-pc-windows-msvc"
     name = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"
-    monkeypatch.setenv("RUSTFLAGS", "-C opt-level=0")  # would replace config.toml's flags
+    monkeypatch.setenv("RUSTFLAGS", "-C opt-level=0")  # would replace all others
     monkeypatch.setenv(name, "-C debuginfo=1")
     env = pgo.build_env(triple, "-Cprofile-use=C:/p/senorita.profdata", tmp_path)
     assert "RUSTFLAGS" not in env

@@ -347,9 +347,8 @@ TYPES = {
     "Cipher": "str",
     "_Opening": "Awaitable",
     "Callable[Concatenate[Any, P], R]": "Callable",
-    "Callable[Concatenate[Any, P], Any]": "Callable",
+    "Changing[P, R]": "Callable",
     "Callable[P, Coroutine[Any, Any, R]]": "Callable",
-    "Callable[Concatenate[Any, P], Coroutine[Any, Any, Any]]": "Callable",
     "Callable[P, R]": "Callable",
     "Rule": "Callable",
 }

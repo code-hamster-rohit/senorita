@@ -22,8 +22,8 @@ build on reads, inserts, scans and counts (M6 design, step 3). The editable
 development build (``pip install -e .``) is not affected.
 
 The flags go in ``CARGO_TARGET_<triple>_RUSTFLAGS``, which adds them to those
-of ``.cargo/config.toml``. A ``RUSTFLAGS`` variable would replace those, so it
-is left out of these builds. Both builds name their target: a build without
+of a ``.cargo/config.toml``, if somebody has one. A ``RUSTFLAGS`` variable would
+replace them all, so it is left out of these builds. Both builds name their target: a build without
 one hashes the crates differently, the functions get other names, and the
 profile would find little to apply to.
 """
@@ -125,15 +125,6 @@ def wheel(work: Path, triple: str, merged: Path, out: Path) -> Path:
     return Path(shutil.copy2(made, out / made.name))
 
 
-def test(work: Path, built: Path) -> None:
-    """Run the test suite against ``built``, installed in a new environment."""
-    venv = work / "venv"
-    run([sys.executable, "-m", "venv", str(venv)])
-    python = venv / "Scripts" / "python.exe"
-    run([str(python), "-m", "pip", "install", "--quiet", str(built), "pytest", "hypothesis"])
-    run([str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider"])
-
-
 def main(argv: list[str] | None = None) -> Path:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--out", type=Path, default=ROOT / "dist", help="where the wheel goes")
@@ -159,7 +150,8 @@ def main(argv: list[str] | None = None) -> Path:
         built = wheel(work, triple, merged, out)
         print(f"built {built}", flush=True)
         if args.test:
-            test(work, built)
+            # In a new environment, as the release workflow does it.
+            run([sys.executable, str(ROOT / ".github" / "scripts" / "test_wheel.py"), str(built)])
             print(f"the tests passed against {built.name}", flush=True)
     return built
 
