@@ -137,6 +137,9 @@ fn dpapi(data: &[u8], purpose: &[u8], decrypt: bool) -> io::Result<Zeroizing<Vec
         if done == 0 {
             return Err(io::Error::last_os_error());
         }
+        if output.pbData.is_null() {
+            return Ok(Zeroizing::new(Vec::new())); // nothing, of length 0
+        }
         let bytes = slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
         let copy = Zeroizing::new(bytes.to_vec());
         bytes.zeroize();

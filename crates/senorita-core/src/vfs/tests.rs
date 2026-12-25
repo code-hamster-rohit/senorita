@@ -1,5 +1,9 @@
+use std::fs;
 use std::io::ErrorKind;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use super::*;
 
@@ -62,6 +66,10 @@ fn conformance(vfs: &dyn Vfs, root: &Path) {
     vfs.create_dir_all(&p("db/sub")).unwrap();
     assert_eq!(vfs.list_dir(&p("db")).unwrap(), ["b", "c", "sub"]);
     vfs.sync_dir(&p("db")).unwrap();
+    assert_eq!(
+        vfs.sync_dir(&p("missing")).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
 
     vfs.remove_file(&p("db/c")).unwrap();
     assert!(!vfs.exists(&p("db/c")).unwrap());
@@ -100,8 +108,60 @@ fn os_lock_error_names_the_holder() {
 }
 
 #[test]
-fn os_sync_dir_accepts_current_directory() {
+fn an_os_lock_does_without_its_owner_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = OsVfs::new();
+    let path = dir.path().join("LOCK");
+    fs::create_dir(dir.path().join("LOCK.owner")).unwrap(); // so it cannot be written
+    let held = vfs.try_lock(&path, "pid 1").unwrap();
+    let err = vfs.try_lock(&path, "pid 2").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::WouldBlock);
+    drop(held);
+    vfs.try_lock(&path, "pid 3").unwrap();
+}
+
+#[test]
+fn os_sync_dir_flushes_the_directory() {
     OsVfs::new().sync_dir(Path::new("")).unwrap();
+    // `sync_dir` lets a file system pass that cannot do it. NTFS can.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("new"), b"").unwrap();
+    os::flush_dir(dir.path()).unwrap();
+}
+
+#[test]
+fn os_files_that_others_hold_for_a_moment_are_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = OsVfs::new();
+    let path = dir.path().join("held");
+    // As a virus scanner may: nobody else can open, rename or remove it.
+    let hold = || {
+        fs::write(&path, b"x").unwrap();
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap()
+    };
+    let hold_for_a_moment = || {
+        let held = hold();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(held);
+        })
+    };
+    let holder = hold_for_a_moment();
+    vfs.open(&path, OpenMode::Open).unwrap();
+    holder.join().unwrap();
+    let holder = hold_for_a_moment();
+    vfs.rename(&path, &dir.path().join("renamed")).unwrap();
+    holder.join().unwrap();
+    let holder = hold_for_a_moment();
+    vfs.remove_file(&path).unwrap();
+    holder.join().unwrap();
+    // Not for ever: a program may never let go.
+    let _held = hold();
+    assert!(vfs.open(&path, OpenMode::Open).is_err());
 }
 
 // --- crash simulation ---------------------------------------------------------------

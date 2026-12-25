@@ -13,7 +13,7 @@
 //!   changes survives. A rename is therefore atomic: after a crash the file
 //!   has either its old name or its new one.
 //!
-//! [`Faults`] injects failed syncs, failed writes and a full disk. File syncs
+//! [`Faults`] injects failed syncs, reads and writes, and a full disk. File syncs
 //! are counted ([`MemVfs::sync_count`]) and can be held
 //! ([`MemVfs::hold_syncs`]), to stop a commit inside its `fsync`.
 //!
@@ -40,6 +40,8 @@ pub struct Faults {
     pub fail_syncs: u32,
     /// Fail this many upcoming writes.
     pub fail_writes: u32,
+    /// Fail this many upcoming reads.
+    pub fail_reads: u32,
     /// Total bytes all files may hold; growing past it fails with `StorageFull`.
     pub space_limit: Option<u64>,
     /// Let this many more changes through (writes, syncs, creates, renames,
@@ -448,6 +450,10 @@ impl MemFile {
 impl VfsFile for MemFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         self.with_inode(|st| {
+            if st.faults.fail_reads > 0 {
+                st.faults.fail_reads -= 1;
+                return Err(io::Error::other("injected read failure"));
+            }
             let content = &st.inodes[&self.inode].current;
             let Ok(start) = usize::try_from(offset) else {
                 return Ok(0);

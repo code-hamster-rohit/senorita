@@ -240,7 +240,7 @@ pub fn restore(vfs: &Arc<dyn Vfs>, target: &Path, plan: &Plan<'_>) -> Result<Res
     // 5. From here on it goes its own way.
     pager.start_new_history()?;
     store.checkpoint()?;
-    give_name(files, target, &store)?;
+    give_name(files, target)?;
     let last_ts = pager.root(TIMESTAMP_SLOT);
     Ok(Restored {
         last_ts,

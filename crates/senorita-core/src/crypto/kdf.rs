@@ -1,5 +1,7 @@
 //! Keys made from passphrases and from other keys.
 
+use std::io;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -37,9 +39,10 @@ impl Cost {
     /// changed file must not make opening take all memory, or for ever.
     #[must_use]
     pub fn is_sane(self) -> bool {
-        (8..=4 * 1024 * 1024).contains(&self.memory)
-            && (1..=64).contains(&self.passes)
+        (1..=64).contains(&self.passes)
             && (1..=16).contains(&self.lanes)
+            // Argon2 needs 8 KiB for each lane.
+            && (8 * self.lanes..=4 * 1024 * 1024).contains(&self.memory)
     }
 }
 
@@ -49,7 +52,16 @@ pub fn from_passphrase(
     salt: &[u8; SALT_LEN],
     cost: Cost,
 ) -> Result<Secret<KEY_LEN>> {
-    let failed = |e: argon2::Error| Error::InvalidArgument(format!("cannot derive a key: {e}"));
+    let failed = |e: argon2::Error| match e {
+        argon2::Error::OutOfMemory => Error::Io(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!(
+                "not enough memory to make the key from the passphrase: it takes {} MiB",
+                cost.memory.div_ceil(1024)
+            ),
+        )),
+        e => Error::InvalidArgument(format!("cannot derive a key: {e}")),
+    };
     let params =
         Params::new(cost.memory, cost.passes, cost.lanes, Some(KEY_LEN)).map_err(failed)?;
     let mut key = [0; KEY_LEN];
@@ -121,6 +133,7 @@ mod tests {
                 lanes: 1000,
                 ..CHEAP
             },
+            Cost { lanes: 9, ..CHEAP }, // of 64 KiB, less than 8 for each
         ] {
             assert!(!cost.is_sane(), "{cost:?}");
         }

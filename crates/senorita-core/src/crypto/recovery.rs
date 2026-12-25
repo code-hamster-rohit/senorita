@@ -51,7 +51,7 @@ pub fn parse(text: &str) -> Result<Secret<RECOVERY_LEN>> {
             "the recovery key is mistyped: it has {LENGTH} letters and digits"
         ))
     };
-    let mut bits = [0u8; RECOVERY_LEN + 2];
+    let mut bits = Zeroizing::new([0u8; RECOVERY_LEN + 2]);
     let mut count = 0;
     for c in text.chars().filter(|c| !c.is_whitespace() && *c != '-') {
         let c = match c.to_ascii_uppercase() {
@@ -74,10 +74,11 @@ pub fn parse(text: &str) -> Result<Secret<RECOVERY_LEN>> {
     let (secret, check) = bits
         .split_first_chunk::<RECOVERY_LEN>()
         .expect("longer than the key");
-    let right = count == LENGTH && checksum(secret) == check;
-    let secret = Secret::new(*secret);
-    bits.zeroize();
-    if right { Ok(secret) } else { Err(mistyped()) }
+    if count == LENGTH && checksum(secret) == check {
+        Ok(Secret::new(*secret))
+    } else {
+        Err(mistyped())
+    }
 }
 
 #[cfg(test)]

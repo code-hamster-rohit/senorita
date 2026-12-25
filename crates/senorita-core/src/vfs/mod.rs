@@ -133,9 +133,17 @@ pub fn write_file_atomic(vfs: &dyn Vfs, path: &Path, data: &[u8]) -> io::Result<
 /// Read a whole file.
 pub fn read_file(vfs: &dyn Vfs, path: &Path) -> io::Result<Vec<u8>> {
     let file = vfs.open(path, OpenMode::Open)?;
-    let size = usize::try_from(file.size()?)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file too large for memory"))?;
-    let mut data = vec![0; size];
+    let size = usize::try_from(file.size()?).unwrap_or(usize::MAX);
+    let mut data = Vec::new();
+    // The files read whole are small, but this one may be damaged, and an
+    // allocation that fails ends the whole process.
+    data.try_reserve_exact(size).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("{} is too large for memory: {size} bytes", path.display()),
+        )
+    })?;
+    data.resize(size, 0);
     file.read_exact_at(&mut data, 0)?;
     Ok(data)
 }

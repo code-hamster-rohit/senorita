@@ -513,16 +513,14 @@ fn create_store(
         txn.commit()?;
     }
     store.checkpoint()?;
-    give_name(vfs.as_ref(), dir, &store)?;
+    give_name(vfs.as_ref(), dir)?;
     Ok(store)
 }
 
 /// The new data file is complete: give it its name, durably.
-pub(crate) fn give_name(vfs: &dyn Vfs, dir: &Path, store: &Store) -> Result<()> {
+pub(crate) fn give_name(vfs: &dyn Vfs, dir: &Path) -> Result<()> {
     vfs.rename(&dir.join(NEW_DATA_FILE), &dir.join(DATA_FILE))?;
-    vfs.sync_dir(dir)?;
-    // Windows makes a rename durable with the next sync on the volume.
-    store.pager().sync_file()
+    Ok(vfs.sync_dir(dir)?)
 }
 
 fn conflict(what: &str, ts: Ts, read_ts: Ts) -> Error {
