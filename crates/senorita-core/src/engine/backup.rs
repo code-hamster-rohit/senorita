@@ -20,11 +20,10 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use super::{Engine, Holder, TIME_SLOT, Ts, lock};
-use crate::crypto::KeySource;
-use crate::crypto::{KEY_BACKUP, KEY_FILE};
+use crate::crypto::{KEY_BACKUP, KEY_FILE, KeySource, Keys};
 use crate::error::{Error, Result};
 use crate::pager::{FIRST_DATA_PAGE, History, Lsn, PageId};
-use crate::store::{Copying, DATA_FILE, WAL_DIR};
+use crate::store::{DATA_FILE, WAL_DIR};
 use crate::vfs::{OpenMode, Vfs, VfsFile, write_file_atomic};
 use crate::wal::copy_log;
 
@@ -147,26 +146,6 @@ fn describe(vfs: &dyn Vfs, dir: &Path, name: String) -> Result<BackupFile> {
     })
 }
 
-/// A copy being made, and with it the old data keys that it may need.
-struct Copy<'a> {
-    engine: &'a Engine,
-    copying: Option<Copying>,
-}
-
-impl<'a> Copy<'a> {
-    fn start(engine: &'a Engine) -> Result<Self> {
-        let copying = Some(engine.store.start_copy()?);
-        Ok(Self { engine, copying })
-    }
-}
-
-impl Drop for Copy<'_> {
-    fn drop(&mut self) {
-        self.copying = None;
-        self.engine.forget_keys_of_copies();
-    }
-}
-
 impl Engine {
     /// Says which copies of the cluster belong together.
     #[must_use]
@@ -194,10 +173,7 @@ impl Engine {
                 dir.display()
             )));
         }
-        let keys_before = lock(&self.keys)
-            .as_ref()
-            .map(crate::crypto::Keys::duplicate);
-        if key.is_some() && keys_before.is_none() {
+        if key.is_some() && lock(&self.keys).is_none() {
             return Err(Error::InvalidArgument(
                 "a backup is encrypted if the cluster is, and this one is not: use \
                  cluster.encryption.enable() first"
@@ -211,8 +187,7 @@ impl Engine {
         // So that there is little log to copy. If the disk is full or worse,
         // the last checkpoint will do.
         let _ = self.checkpoint();
-        let copy = Copy::start(self)?;
-        let copying = copy.copying.as_ref().expect("until it is dropped");
+        let copying = self.store.start_copy()?;
         let saved = copying.saved;
         let pager = self.store.pager();
         let mut reader = pager.raw_reader(vfs, &self.dir.join(DATA_FILE))?;
@@ -240,15 +215,18 @@ impl Engine {
         let mut pages = 0;
         let mut stored = Vec::new();
         for id in FIRST_DATA_PAGE..saved.page_count {
-            let changed = match reader.read(id, &mut stored) {
+            let changed = match reader.read_on(id, saved.page_count, &mut stored) {
                 Ok(lsn) => lsn,
-                Err(Error::Corruption(why)) => {
-                    self.report_damage(&why);
-                    return Err(Error::Corruption(format!(
-                        "{why}. The backup was given up: try cluster.repair(), or bring what is \
-                         left into a new cluster with senorita.salvage()"
-                    )));
-                }
+                Err(Error::Corruption(why)) => match pager.damaged(id, why) {
+                    Error::Corruption(why) => {
+                        self.report_damage(&why);
+                        return Err(Error::Corruption(format!(
+                            "{why}. The backup was given up: try cluster.repair(), or bring what \
+                             is left into a new cluster with senorita.salvage()"
+                        )));
+                    }
+                    lost => return Err(lost),
+                },
                 Err(e) => return Err(e),
             };
             if since.is_none_or(|since| changed >= since) {
@@ -277,9 +255,10 @@ impl Engine {
             files.push(describe(vfs, dir, format!("{WAL_DIR}/{file}"))?);
         }
         // A data key may have been replaced since the first page was read, more
-        // than once even, or encryption was turned on.
-        let keys = self.keys_of_copy(keys_before.as_ref())?;
-        drop(copy);
+        // than once even, or encryption was turned on. The older keys are still
+        // there: no change of keys ends before the copy does (`keys.rs`).
+        let keys = lock(&self.keys).as_ref().map(Keys::duplicate);
+        drop(copying);
 
         let encrypted = keys.is_some();
         if let Some(mut keys) = keys {

@@ -14,7 +14,7 @@ fn dir() -> &'static Path {
     Path::new("cluster")
 }
 
-fn options() -> EngineOptions {
+pub(super) fn options() -> EngineOptions {
     EngineOptions {
         store: StoreOptions {
             pager: PagerOptions {
@@ -2053,7 +2053,7 @@ fn relaxed() -> EngineOptions {
     }
 }
 
-fn open_with(vfs: &MemVfs, options: EngineOptions) -> Engine {
+pub(super) fn open_with(vfs: &MemVfs, options: EngineOptions) -> Engine {
     let vfs = Arc::new(vfs.clone());
     Engine::open(vfs, dir(), options, true, "test", key().as_ref()).unwrap()
 }

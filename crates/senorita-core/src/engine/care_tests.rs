@@ -80,22 +80,26 @@ type Contents = BTreeMap<(TreeId, Vec<u8>), Vec<u8>>;
 /// Everything that was committed, by timestamp.
 type History = BTreeMap<Ts, Vec<Op>>;
 
+fn apply(contents: &mut Contents, ops: &[Op]) {
+    for op in ops {
+        match op {
+            Op::Put { tree, key, value } => {
+                contents.insert((*tree, key.clone()), value.clone());
+            }
+            Op::Delete { tree, key } => {
+                contents.remove(&(*tree, key.clone()));
+            }
+            Op::DropTree { tree } => contents.retain(|(t, _), _| t != tree),
+            Op::CreateTree { .. } | Op::Check { .. } => {}
+        }
+    }
+}
+
 /// The contents after every commit up to `ts`.
 fn model(history: &History, ts: Ts) -> Contents {
     let mut out = Contents::new();
     for ops in history.range(..=ts).map(|(_, ops)| ops) {
-        for op in ops {
-            match op {
-                Op::Put { tree, key, value } => {
-                    out.insert((*tree, key.clone()), value.clone());
-                }
-                Op::Delete { tree, key } => {
-                    out.remove(&(*tree, key.clone()));
-                }
-                Op::DropTree { tree } => out.retain(|(t, _), _| t != tree),
-                Op::CreateTree { .. } | Op::Check { .. } => {}
-            }
-        }
+        apply(&mut out, ops);
     }
     out
 }
@@ -700,18 +704,33 @@ fn backup_while(
     (engine, history.into_inner().unwrap(), result)
 }
 
-/// Enable encryption, or change the data key, and wait until it is done.
+/// Enable encryption, or change the data key, and go on with that until only
+/// the backup that is being made keeps it from ending.
 fn change_key(engine: &Engine, key: &KeyOptions) {
     if engine.encryption().is_none() {
         engine.enable_encryption(key).unwrap();
     } else {
         engine.rotate_data_key().unwrap();
     }
-    while !engine.reencrypt_step(64).unwrap().finished {}
+    for _ in 0..1000 {
+        let step = engine.reencrypt_step(64).unwrap();
+        assert!(!step.finished);
+        if step.waiting {
+            return;
+        }
+    }
+    panic!("it does not get further");
+}
+
+/// Nothing keeps the change of keys from ending any more.
+fn finish_change(engine: &Engine) {
+    assert!(engine.encryption().unwrap().rotating);
+    let steps = (0..1000).find(|_| engine.reencrypt_step(64).unwrap().finished);
+    assert!(steps.is_some() && !engine.encryption().unwrap().rotating);
 }
 
 #[test]
-fn a_backup_has_the_keys_that_came_and_went_while_it_was_made() {
+fn a_backup_has_the_keys_that_came_while_it_was_made() {
     let key = some_key(1);
     for start in both() {
         let vfs = MemVfs::new();
@@ -722,26 +741,24 @@ fn a_backup_has_the_keys_that_came_and_went_while_it_was_made() {
         let chain = [("backup", &report)];
         let (_, now) = restored(&vfs, "restored", &chain, None, None, Some(&key)).unwrap();
         assert!(now == model(&history, report.last_ts));
-        // The cluster itself needs only the last one.
-        assert!(!engine.encryption().unwrap().rotating);
-        assert!(lock(&engine.keys_for_copies).is_none());
+        // The cluster itself needs only the last one from now on.
+        finish_change(&engine);
     }
 }
 
 #[test]
-fn a_backup_that_was_given_up_needs_no_keys() {
+fn a_change_of_keys_ends_after_a_backup_that_was_given_up() {
     let vfs = MemVfs::new();
     let key = some_key(1);
     let (engine, _, result) = backup_while(&vfs, Some(&key), |engine, turn| {
         change_key(engine, &key);
-        assert!(lock(&engine.keys_for_copies).is_some());
         vfs.set_faults(Faults {
             fail_writes: u32::from(turn == 3), // the next one is the backup's
             ..Faults::default()
         });
     });
     assert!(matches!(result, Err(Error::Io(_))));
-    assert!(lock(&engine.keys_for_copies).is_none());
+    finish_change(&engine);
 }
 
 fn flip(vfs: &MemVfs, page: PageId, at: u64) {
@@ -865,6 +882,85 @@ fn compaction_shortens_the_file_while_the_cluster_is_used() {
         let engine = open(&vfs, key.as_ref());
         verify(&engine);
         assert!(contents(&engine) == model(&lock(&history), engine.last_ts()));
+    }
+}
+
+/// Tells the other threads to stop, also when this one fails.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn a_cluster_is_checked_while_it_is_used() {
+    for (seed, key) in (0..).zip(both()) {
+        let vfs = MemVfs::new();
+        let (engine, history, mut rng) = sparse(&vfs, key.as_ref(), seed);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    for _ in 0..5 {
+                        churn(&engine, &mut rng, &history);
+                    }
+                    match rng.below(40) {
+                        0 => engine.start_compaction(),
+                        1..5 => drop(engine.vacuum(50).unwrap()),
+                        5 => engine.checkpoint().unwrap(),
+                        6..20 => drop(engine.compact_step(16).unwrap()),
+                        _ => {}
+                    }
+                }
+            });
+            let _stop = Stop(&done);
+            let start = engine.visible_ts();
+            while engine.visible_ts() == start {
+                std::thread::yield_now();
+            }
+            let mut most = 0;
+            for _ in 0..4 {
+                let before = engine.visible_ts();
+                let trees = engine.check().unwrap();
+                let after = engine.visible_ts();
+                most = most.max(after - before);
+                while lock(&history)
+                    .last_key_value()
+                    .is_none_or(|(&ts, _)| ts < after)
+                {
+                    std::thread::yield_now();
+                }
+                // It counted the keys of one moment.
+                let trees: Vec<_> = trees.into_iter().filter(|&(_, keys)| keys > 0).collect();
+                let history = lock(&history);
+                let mut then = model(&history, before);
+                let same = (before..=after).any(|ts| {
+                    if ts > before {
+                        history
+                            .get(&ts)
+                            .into_iter()
+                            .for_each(|ops| apply(&mut then, ops));
+                    }
+                    let mut counts = BTreeMap::new();
+                    for (tree, _) in then.keys() {
+                        *counts.entry(*tree).or_insert(0) += 1;
+                    }
+                    counts.into_iter().eq(trees.iter().copied())
+                });
+                assert!(same, "{trees:?}");
+                drop(history);
+                assert_eq!(engine.check_space().unwrap().lost, 0);
+                for tree in TREES {
+                    engine.check_one(tree, None).unwrap();
+                }
+            }
+            assert!(most > 5, "commits go on during a check: {most}");
+        });
+        while !engine.compact_step(64).unwrap().finished {}
+        verify(&engine);
+        assert_eq!(engine.stats().snapshots, 0, "it released its own");
     }
 }
 
@@ -1023,6 +1119,16 @@ fn scrubbing_heals_pages_that_are_cached_and_reports_the_others() {
             let all = scrub_all(&engine);
             assert_eq!((all.healed, all.damaged), (vec![id], vec![]), "page {id}");
         }
+        // Between two steps, too: none reads what only the next one looks at.
+        engine.scrub_from(3).unwrap();
+        for id in 4..12 {
+            assert_eq!(
+                engine.scrub_step(1).unwrap().healed.len(),
+                usize::from(id > 4)
+            );
+            flip(&vfs, id, 100);
+        }
+        assert_eq!(scrub_all(&engine).healed, [11]);
         assert_eq!(engine.trouble(), None);
         engine.close().unwrap();
 
@@ -1041,6 +1147,60 @@ fn scrubbing_heals_pages_that_are_cached_and_reports_the_others() {
 }
 
 // --- a disk that misbehaves -----------------------------------------------------------------
+
+#[test]
+fn a_sector_that_the_disk_cannot_read_is_damage() {
+    let data = dir().join(DATA_FILE);
+    let bad = |result: Result<()>, what: &str| match result {
+        Err(Error::Corruption(why)) if why.contains(what) => {}
+        other => panic!("{other:?} instead of {what:?}"),
+    };
+    for key in both() {
+        let vfs = MemVfs::new();
+        let engine = open(&vfs, key.as_ref());
+        let op = |n: usize| Op::Put {
+            tree: 1,
+            key: format!("k{n}").into_bytes(),
+            value: vec![7; 900],
+        };
+        let ops: Vec<_> = (0..100).map(op).collect();
+        engine.commit(&ops, None).unwrap();
+        engine.checkpoint().unwrap();
+        let pages = engine.stats().page_count;
+        // A page that is written again gets another sector of the disk.
+        for id in 0..pages {
+            vfs.break_sector(&data, id * PS as u64);
+            let all = scrub_all(&engine);
+            assert_eq!((all.healed, all.damaged), (vec![id], vec![]), "page {id}");
+        }
+        assert_eq!(engine.trouble(), None);
+        engine.close().unwrap();
+
+        // There is no other copy of one that is not in the cache.
+        let engine = open(&vfs, key.as_ref());
+        let victim = pages - 1;
+        vfs.break_sector(&data, victim * PS as u64);
+        assert_eq!(scrub_all(&engine).damaged, [victim]);
+        assert!(matches!(engine.trouble(), Some(Trouble::Damage(_))));
+        let what = format!("the disk cannot read page {victim} any more");
+        bad(engine.check().map(|_| ()), &what);
+        bad(engine.backup(Path::new("b"), None, None).map(|_| ()), &what);
+        drop(engine);
+
+        // Nor of the log since the last checkpoint.
+        let vfs = MemVfs::new();
+        let engine = open(&vfs, key.as_ref());
+        engine.commit(&ops, None).unwrap();
+        drop(engine);
+        let log = dir().join(WAL_DIR);
+        let segment = log.join(&vfs.list_dir(&log).unwrap()[0]);
+        vfs.break_sector(&segment, 3 * 4096);
+        bad(
+            open_dir(&vfs, dir(), key.as_ref()).map(|_| ()),
+            "the disk cannot read a part of the log",
+        );
+    }
+}
 
 #[test]
 fn no_checkpoint_follows_a_failed_sync_of_the_data_file() {
@@ -1071,6 +1231,131 @@ fn no_checkpoint_follows_a_failed_sync_of_the_data_file() {
     verify(&engine);
     assert!(contents(&engine) == model(&lock(&history), engine.last_ts()));
     assert_eq!(engine.trouble(), None);
+}
+
+/// A cluster with more changed pages since its last checkpoint than fit in
+/// the cache.
+fn with_unsynced_pages(
+    vfs: &MemVfs,
+    key: Option<&KeyOptions>,
+    seed: u64,
+) -> (Engine, Mutex<History>, Rng) {
+    let options = EngineOptions {
+        checkpoint_wal_size: 1 << 40, // when the test says
+        ..options()
+    };
+    let engine = Engine::open(Arc::new(vfs.clone()), dir(), options, true, "test", key).unwrap();
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(seed);
+    for round in 0..300 {
+        if round == 200 {
+            engine.checkpoint().unwrap();
+        }
+        churn(&engine, &mut rng, &history);
+    }
+    (engine, history, rng)
+}
+
+#[test]
+fn what_the_disk_lost_is_an_error_and_never_an_old_answer() {
+    let lost = |e: Error| match e {
+        Error::Io(e) if e.to_string().contains("the disk does not have it") => 1,
+        e => panic!("{e}"),
+    };
+    for (seed, key) in (0..3).flat_map(|seed| both().map(|key| (seed, key))) {
+        let vfs = MemVfs::new();
+        let (engine, history, mut rng) = with_unsynced_pages(&vfs, key.as_ref(), seed);
+        if seed > 0 {
+            vfs.set_faults(Faults {
+                fail_syncs: 1,
+                ..Faults::default()
+            });
+            engine.checkpoint().unwrap_err();
+        }
+        vfs.lose_unsynced(&dir().join(DATA_FILE));
+
+        let (mut right, mut wrong) = (0, 0);
+        let mut now = model(&lock(&history), engine.visible_ts());
+        for round in 0..300 {
+            let tree = 1 + rng.below(4);
+            let name = format!("key-{:04}", rng.below(120)).into_bytes();
+            match engine.get(tree, &name, None) {
+                Ok(found) => {
+                    assert!(found.as_ref() == now.get(&(tree, name)));
+                    right += 1;
+                }
+                Err(e) => wrong += lost(e),
+            }
+            if round < 200 {
+                continue; // until surely one was noticed
+            }
+            let ops = random_ops(&mut rng);
+            match engine.commit(&ops, None) {
+                Ok(ts) => {
+                    apply(&mut now, &ops);
+                    lock(&history).insert(ts, ops);
+                }
+                Err(e) => wrong += lost(e),
+            }
+            if let Err(e) = engine.vacuum(20) {
+                wrong += lost(e);
+            }
+        }
+        assert!(right > 20 && wrong > 20, "{right} {wrong}");
+        assert!(matches!(engine.trouble(), Some(Trouble::FailedSync(_))));
+        engine.checkpoint().unwrap_err();
+
+        // The log has it all.
+        assert!(engine.close().unwrap().is_some());
+        vfs.crash(Crash::Random(seed));
+        let engine = open(&vfs, key.as_ref());
+        verify(&engine);
+        assert!(contents(&engine) == model(&lock(&history), engine.last_ts()));
+        assert_eq!(engine.trouble(), None);
+    }
+}
+
+#[test]
+fn a_lost_write_is_no_damage_for_who_reads_the_disk_itself() {
+    for key in both() {
+        let vfs = MemVfs::new();
+        let (engine, history, _) = with_unsynced_pages(&vfs, key.as_ref(), 7);
+        vfs.set_faults(Faults {
+            fail_syncs: 1,
+            ..Faults::default()
+        });
+        engine.checkpoint().unwrap_err();
+        vfs.lose_unsynced(&dir().join(DATA_FILE));
+
+        // Old versions do for a backup: its log has what came later.
+        let backup = engine.backup(Path::new("backup"), None, None).unwrap();
+        let chain = [("backup", &backup)];
+        let (_, now) = restored(&vfs, "restored", &chain, None, None, key.as_ref()).unwrap();
+        assert!(now == model(&lock(&history), backup.last_ts));
+
+        // Half a page does not.
+        let pager = engine.store.pager();
+        let end = pager.saved().unwrap().0.page_count;
+        let half = (FIRST_DATA_PAGE..end)
+            .find(|&id| matches!(pager.read(id), Err(Error::Io(_))))
+            .unwrap();
+        flip(&vfs, half, 900);
+        for err in [
+            engine.backup(Path::new("another"), None, None).unwrap_err(),
+            engine.scrub_step(u64::MAX).unwrap_err(),
+        ] {
+            assert!(matches!(err, Error::Io(_)), "{err}");
+            let why = format!("page {half} was written, but the disk does not have it");
+            assert!(err.to_string().contains(&why), "{err}");
+        }
+        assert!(matches!(engine.trouble(), Some(Trouble::FailedSync(_))));
+        assert_eq!(*lock(&engine.damage), None);
+
+        assert!(engine.close().unwrap().is_some());
+        let engine = open(&vfs, key.as_ref());
+        verify(&engine);
+        assert!(contents(&engine) == model(&lock(&history), engine.last_ts()));
+    }
 }
 
 #[test]
@@ -1468,6 +1753,12 @@ fn everything_at_once_loses_nothing() {
                 until_written(&|| {
                     let step = engine.scrub_step(3).unwrap();
                     assert_eq!((step.healed, step.damaged), (vec![], vec![]));
+                });
+            });
+            s.spawn(move || {
+                until_written(&|| {
+                    engine.check().unwrap();
+                    assert_eq!(engine.check_space().unwrap().lost, 0);
                 });
             });
             s.spawn(move || {

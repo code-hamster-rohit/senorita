@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! stored key   = escape(user key) + be64(u64::MAX - commit_ts)
-//! stored value = u8 kind (0 = value, 1 = tombstone) + value bytes
+//! stored value = u8 kind (0 = value, 1 = tombstone, 2 = the rest of a value
+//!                that vacuum is removing) + value bytes
 //! escape(k)    = k with 0x00 -> 0x00 0xFF, then the terminator 0x00 0x01
 //! ```
 //!
@@ -26,7 +27,7 @@
 use std::ops::Bound;
 use std::sync::Arc;
 
-use crate::btree::{BTree, ValueRef, Walk};
+use crate::btree::{Along, BTree, ValueRef, Walk};
 use crate::error::{Error, Result};
 use crate::pager::{PageId, Pager};
 
@@ -43,6 +44,9 @@ const TERMINATOR: [u8; 2] = [0x00, 0x01];
 const ESCAPED_ZERO: [u8; 2] = [0x00, 0xFF];
 const KIND_VALUE: u8 = 0;
 const KIND_TOMBSTONE: u8 = 1;
+/// A long value goes in steps ([`BTree::delete_run`]): this is the end of one
+/// that no snapshot can read any more. It is always in an overflow chain.
+pub(crate) const KIND_REST: u8 = 2;
 /// A scan that met this many versions of one key which it does not want looks
 /// for the end of them with a descent.
 const MANY: usize = 48;
@@ -488,6 +492,26 @@ impl VersionedTree {
         })
     }
 
+    /// Verify the tree and every version in it, after the stored key `after`
+    /// and until `enough`, which is asked after each leaf and each long value.
+    /// Hands the versions to `see`. Returns the stored key to go on after, or
+    /// `None` at the end.
+    pub(crate) fn check_part(
+        &self,
+        after: Option<&[u8]>,
+        see: &mut dyn FnMut(&Stored<'_>) -> Result<()>,
+        enough: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut along = Checked {
+            see,
+            enough,
+            key: Vec::new(),
+        };
+        self.tree
+            .check_part(after, &mut along)
+            .map(|(_, rest)| rest)
+    }
+
     /// Every stored version, grouped by user key, in key order, from the
     /// escaped key `from` on. Copied: for the tree directory.
     pub fn groups(&self, from: Option<&[u8]>) -> Result<Groups<'_>> {
@@ -738,9 +762,15 @@ impl Versions<'_> {
     /// The version that the walk is at.
     pub(crate) fn entry(&self) -> Result<Stored<'_>> {
         let (key, value) = self.walk.entry();
+        Stored::of(key, value)
+    }
+}
+
+impl<'a> Stored<'a> {
+    fn of(key: &'a [u8], value: ValueRef<'a>) -> Result<Self> {
         let (escaped, ts) = split_version(key)?;
         let payload = Payload::of(value)?;
-        Ok(Stored {
+        Ok(Self {
             key,
             escaped,
             version: Version {
@@ -749,6 +779,27 @@ impl Versions<'_> {
             },
             payload,
         })
+    }
+}
+
+/// Goes along with a check of the tree, and checks its versions.
+struct Checked<'a> {
+    see: &'a mut dyn FnMut(&Stored<'_>) -> Result<()>,
+    enough: &'a mut dyn FnMut() -> bool,
+    /// The user key, made here to see that it can be.
+    key: Vec<u8>,
+}
+
+impl Along for Checked<'_> {
+    fn entry(&mut self, key: &[u8], value: ValueRef<'_>) -> Result<()> {
+        let stored = Stored::of(key, value)?;
+        self.key.clear();
+        unescape_into(stored.escaped, &mut self.key)?;
+        (self.see)(&stored)
+    }
+
+    fn enough(&mut self, _: &[u8]) -> bool {
+        (self.enough)()
     }
 }
 

@@ -265,7 +265,7 @@ Queries that are not slow yet, but read many records again and again to find a f
 |---|---|---|
 | `disk full` | Less than `min_free_space` is left | Make room. Writing starts again by itself |
 | `damage` | A page or record failed its checksum | See below |
-| `failed sync` | The disk did not confirm a write, so nothing more can be promised | Restart the application: opening recovers the cluster from its log. Then look at the disk |
+| `failed sync` | The disk did not confirm a write, or lost one, so nothing more can be promised | Restart the application: opening recovers the cluster from its log. Then look at the disk |
 
 ### Something is damaged
 

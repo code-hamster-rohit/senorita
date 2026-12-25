@@ -109,8 +109,9 @@ class BTreeEngine:
     def rotate_master_key(self, provider: str, secret: bytes | None) -> str | None: ...
     def rotate_data_key(self) -> None: ...
     def enable_encryption(self, provider: str, secret: bytes | None, cipher: str) -> None: ...
-    def reencrypt_step(self, budget: int) -> tuple[int, int, bool]:
-        """Returns (pages looked at, all pages, whether it is finished)."""
+    def reencrypt_step(self, budget: int) -> tuple[int, int, bool, bool]:
+        """Returns (pages looked at, all pages, whether it is finished, whether
+        it only waits for a backup or the archive, which need the old log)."""
     def trouble(self) -> tuple[str, str] | None:
         """Why the cluster should not be written to: "damage" or "failed sync",
         and the message."""

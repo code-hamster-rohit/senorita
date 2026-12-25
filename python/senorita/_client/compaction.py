@@ -14,7 +14,7 @@ __all__ = ["CompactReport"]
 
 #: Versions that one step of vacuum looks at.
 VACUUM_BUDGET = 10_000
-#: Pages that one step of a compaction moves. Commits wait meanwhile.
+#: Pages that one step of a compaction moves.
 COMPACT_PAGES = 64
 
 

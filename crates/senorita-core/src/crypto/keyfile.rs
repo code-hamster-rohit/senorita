@@ -522,26 +522,6 @@ impl Keys {
         Ok(())
     }
 
-    /// Take over the data keys of `other` that are missing here, for what they
-    /// still protect. Both belong to the same cluster.
-    pub fn adopt(&mut self, other: &Self) -> Result<()> {
-        for key in &other.data {
-            if self.data.iter().any(|known| known.number == key.number) {
-                continue;
-            }
-            let context = data_context(&self.cluster_id, key.number);
-            self.data.push(DataKey {
-                number: key.number,
-                retiring: true,
-                key: Secret::new(*key.key.expose()),
-                wrapped: Wrapped::new(&self.master, &context, &key.key)?,
-                sealer: Arc::clone(&key.sealer),
-            });
-        }
-        self.has_plaintext |= other.has_plaintext;
-        Ok(())
-    }
-
     /// Accept data without encryption for now: the cluster is being encrypted.
     pub fn allow_plaintext(&mut self) {
         self.has_plaintext = true;

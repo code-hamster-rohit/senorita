@@ -12,10 +12,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::{Engine, Holder, PATIENCE, TreeId, dir_key, lock, parse_root, tree_number};
-use crate::btree::BTree;
+use crate::btree::{BTree, Deleted};
 use crate::error::{Error, Result};
 use crate::mvcc::{
-    self, Fate, Garbage, Group, SUFFIX_LEN, StoredVersion, Ts, Version, garbage_from,
+    self, Fate, Garbage, Group, KIND_REST, SUFFIX_LEN, StoredVersion, Ts, Version, garbage_from,
 };
 use crate::pager::{PageId, SPACE_SLOT};
 use crate::wal::Pending;
@@ -27,12 +27,12 @@ use crate::wal::Pending;
 const CHUNK: usize = if cfg!(test) { 7 } else { 256 };
 
 /// A slice stops at the first point where it may, once it has worked this
-/// long: after a chunk, or between two trees.
-const SLICE_TIME: Duration = Duration::from_micros(500);
+/// long.
+pub(super) const SLICE_TIME: Duration = Duration::from_micros(500);
 
-/// The most pages a slice changes. Its log record holds them all, and is
-/// written while the slice holds the latch.
-const SLICE_PAGES: usize = 16;
+/// The most pages a slice changes. Its log record holds them all, and is made
+/// while the slice holds the latch.
+pub(super) const SLICE_PAGES: usize = 16;
 
 /// Where an unfinished pass resumes.
 #[derive(Clone, Debug)]
@@ -216,9 +216,16 @@ impl Work<'_> {
             || (self.report.examined > 0 && self.started.elapsed() >= SLICE_TIME)
     }
 
+    /// Whether to end a chunk early, of which `seen` entries were looked at:
+    /// if their pages have to come from the disk, a chunk takes far longer
+    /// than a slice may. The first entries are always for free.
+    fn late(&self, seen: usize) -> bool {
+        seen % 4 == 3 && self.started.elapsed() >= SLICE_TIME
+    }
+
     /// The transaction changed as many pages as it may. Asked before every
     /// single removal: a chunk of them can change many pages, and the slice's
-    /// log record, written under the latch, holds them all.
+    /// log record, made under the latch, holds them all.
     fn pages_full(&self) -> bool {
         self.engine.store.pager().batch_len() >= self.page_budget
     }
@@ -309,7 +316,7 @@ impl Work<'_> {
             let mut keys = Vec::new();
             {
                 let mut walk = tree.walk(Bound::Unbounded, Bound::Unbounded, false)?;
-                while keys.len() < CHUNK && walk.advance()? {
+                while keys.len() < CHUNK && !self.late(keys.len()) && walk.advance()? {
                     keys.push(walk.entry().0.to_vec());
                 }
             }
@@ -366,7 +373,10 @@ impl Work<'_> {
             last => Bound::Excluded(last),
         };
         let mut versions = tree.versions(from)?;
-        for _ in 0..CHUNK {
+        for seen in 0..CHUNK {
+            if self.late(seen) {
+                break;
+            }
             if !versions.advance()? {
                 at.garbage.extend(at.hiding.take());
                 at.finished = true;
@@ -396,11 +406,15 @@ impl Work<'_> {
     fn delete(&mut self, tree: &BTree, garbage: &mut Vec<Vec<u8>>) -> Result<bool> {
         let mut done = 0;
         while done < garbage.len() && !self.pages_full() {
-            let gone = tree.delete_run(&garbage[done..])?;
-            self.report.removed += gone as u64;
-            // One that is not there any more counts as done: since the last
-            // slice, the tree can have been dropped and made again.
-            done += gone.max(1);
+            match tree.delete_run(&garbage[done..], self.page_budget, KIND_REST)? {
+                Deleted::Keys(gone) => {
+                    self.report.removed += gone as u64;
+                    // One that is not there any more counts as done: since the
+                    // last slice, the tree can have been dropped and made again.
+                    done += gone.max(1);
+                }
+                Deleted::Shorter => {} // and this slice is full
+            }
         }
         garbage.drain(..done);
         Ok(garbage.is_empty())
@@ -409,9 +423,10 @@ impl Work<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{commit, open, put};
+    use super::super::Op;
+    use super::super::tests::{commit, open, open_with, options, put};
     use super::*;
-    use crate::vfs::MemVfs;
+    use crate::vfs::{Crash, MemVfs};
 
     #[test]
     fn a_place_in_a_tree_that_is_gone_says_nothing_about_the_next_one() {
@@ -459,5 +474,81 @@ mod tests {
         assert!((3..=5).contains(&changed), "{changed} pages");
         assert!(!stopped.at.garbage.is_empty(), "the rest of the chunk");
         txn.rollback();
+    }
+
+    #[test]
+    fn a_slice_looks_at_the_clock_before_the_end_of_a_chunk() {
+        let engine = open(&MemVfs::new(), true).unwrap();
+        for n in 0..20 {
+            commit(
+                &engine,
+                &[put(1, "hot", &n.to_string()), put(2, "cold", "x")],
+            );
+        }
+        commit(&engine, &[Op::DropTree { tree: 1 }]);
+        let _w = engine.exclusive(Holder::Vacuum);
+        // First in a dropped tree, then in one that is there.
+        for (tree, stays) in [(1, 20), (2, 20)] {
+            let txn = engine.store.begin().unwrap();
+            let mut work = Work {
+                engine: &engine,
+                oldest: engine.visible_ts(),
+                budget: u64::MAX,
+                page_budget: 16,
+                started: Instant::now() - SLICE_TIME, // its time is over already
+                report: VacuumReport::default(),
+                dir_deletes: Vec::new(),
+                forgotten: Vec::new(),
+            };
+            let at = Place::default();
+            let stopped = work.pass(Some(Cursor { tree, at })).unwrap();
+            assert_eq!(stopped.expect("there is more to do").tree, tree);
+            // Not a whole chunk, but something.
+            let report = work.report;
+            assert!((1..CHUNK as u64).contains(&report.examined), "{report:?}");
+            assert!(report.removed < stays);
+            txn.rollback();
+        }
+    }
+
+    #[test]
+    fn a_long_value_goes_in_slices_with_a_crash_between_them() {
+        let vfs = MemVfs::new();
+        let long = "long".repeat(60_000); // 59 pages
+        let engine = open(&vfs, true).unwrap();
+        let stays = put(3, "c", &long);
+        commit(&engine, &[put(1, "a", &long), put(2, "b", &long), stays]);
+        commit(&engine, &[put(1, "a", "new"), Op::DropTree { tree: 2 }]);
+        drop(engine);
+        // Its pages would not fit into this cache.
+        let mut small = options();
+        small.store.pager.cache_pages = 48;
+        let mut slices = 0;
+        loop {
+            let engine = open_with(&vfs, small);
+            let before = engine.check_space().unwrap();
+            let (report, record) = engine.vacuum_slice(u64::MAX).unwrap();
+            record.map(Pending::write).transpose().unwrap();
+            engine.check().unwrap();
+            let after = engine.check_space().unwrap();
+            let freed = after.free - before.free;
+            assert!(freed <= 2 * SLICE_PAGES as u64, "{freed} pages at once");
+            assert_eq!(after.lost, 0);
+            assert_eq!(engine.get(1, b"a", None).unwrap(), Some(b"new".to_vec()));
+            let other = engine.get(3, b"c", None).unwrap();
+            assert_eq!(other.as_deref(), Some(long.as_bytes()));
+            slices += 1;
+            if report.finished {
+                break;
+            }
+            if slices % 2 == 0 {
+                commit(&engine, &[put(4, "durable", "now")]);
+            }
+            drop(engine);
+            vfs.crash(Crash::Random(slices));
+        }
+        assert!(slices >= 2 * 59 / SLICE_PAGES as u64, "{slices}");
+        let engine = open(&vfs, false).unwrap();
+        assert!(engine.check_space().unwrap().free >= 2 * 59);
     }
 }

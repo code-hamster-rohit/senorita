@@ -390,8 +390,8 @@ class AsyncClusterEncryption:
     async def _finish(self) -> None:
         """Step by step, so it neither keeps a thread nor delays a cancelled
         caller. After a cancellation, the cluster goes on in the background."""
-        while not await self._cluster._run(self._sync._step):
-            await asyncio.sleep(PAUSE)
+        while (pause := await self._cluster._run(self._sync._step)) is not None:
+            await asyncio.sleep(pause)
 
     def __repr__(self) -> str:
         return _async_repr(self._sync)

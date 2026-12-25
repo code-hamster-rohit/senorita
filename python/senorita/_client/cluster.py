@@ -531,8 +531,7 @@ class Cluster:
         This checks the structure of every tree (key order, page links, overflow
         chains) and that the catalog fits the trees. ``deep=True`` also reads
         every page from the disk, accounts for every page, and compares every
-        index with the records. Other threads can go on, but commits may have
-        to wait for a while.
+        index with the records. Reads and writes go on meanwhile.
 
         ``strict=False`` never raises for damage: the summary has ``ok`` and the
         list of ``problems``.

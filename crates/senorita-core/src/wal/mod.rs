@@ -49,7 +49,7 @@ use crate::crypto::{KeyRing, NONCE_LEN, Place, Stamp, TAG_LEN};
 use crate::error::{Error, Result};
 use crate::metrics::Histogram;
 use crate::pager::{LogSync, Lsn};
-use crate::vfs::{OpenMode, Vfs, VfsFile};
+use crate::vfs::{OpenMode, Vfs, VfsFile, unreadable};
 
 mod archive;
 pub use archive::{Archive, Hold, copy_log};
@@ -371,10 +371,14 @@ enum Header {
     Starts(Lsn),
 }
 
+fn bad_log(e: io::Error) -> Error {
+    unreadable(e, "a part of the log")
+}
+
 fn read_header(file: &dyn VfsFile, size: u64, number: u64) -> Result<Header> {
     let mut head = [0u8; SEGMENT_HEADER];
     if size >= SEGMENT_HEADER as u64 {
-        file.read_exact_at(&mut head, 0)?;
+        file.read_exact_at(&mut head, 0).map_err(bad_log)?;
     }
     if head == [0; SEGMENT_HEADER] {
         return Ok(Header::Missing);
@@ -519,7 +523,9 @@ impl<'a> Records<'a> {
             self.piece.clear();
             self.piece.try_reserve_exact(wanted).map_err(no_memory)?;
             self.piece.resize(wanted, 0);
-            self.file.read_exact_at(&mut self.piece, self.at)?;
+            self.file
+                .read_exact_at(&mut self.piece, self.at)
+                .map_err(bad_log)?;
             self.from = self.at;
             return Ok(&self.piece[..length]);
         }
@@ -590,7 +596,7 @@ fn read_pieces(
     let mut at = from;
     while at < to {
         let piece = &mut piece[..length(at)];
-        file.read_exact_at(piece, at)?;
+        file.read_exact_at(piece, at).map_err(bad_log)?;
         each(at, piece)?;
         at += piece.len() as u64;
     }

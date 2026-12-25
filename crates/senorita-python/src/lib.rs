@@ -707,13 +707,14 @@ impl PyEngine {
     }
 
     /// Write up to `budget` more pages with the active data key. Returns
-    /// (pages looked at, all pages, whether nothing needs an older key now).
-    fn reencrypt_step(&self, py: Python<'_>, budget: usize) -> PyResult<(u64, u64, bool)> {
+    /// (pages looked at, all pages, whether nothing needs an older key now,
+    /// whether all that is left is old log that a backup or the archive needs).
+    fn reencrypt_step(&self, py: Python<'_>, budget: usize) -> PyResult<(u64, u64, bool, bool)> {
         let engine = self.engine()?;
         let step = py
             .detach(|| engine.reencrypt_step(budget))
             .map_err(|e| raise(&engine, e))?;
-        Ok((step.done, step.total, step.finished))
+        Ok((step.done, step.total, step.finished, step.waiting))
     }
 
     // --- looking after the cluster ---------------------------------------------------

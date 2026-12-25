@@ -3,7 +3,7 @@
 //! * Keys sort by plain byte comparison; Senorita's key encoding
 //!   (`senorita.keys`) makes that order match value order.
 //! * The root page id never changes, except when a compaction moves the root
-//!   ([`BTree::move_pages`]), so a tree is identified by its root.
+//!   (`BTree::move_leaf`), so a tree is identified by its root.
 //! * Inserts split full nodes by bytes; deletes merge an underfull node into a
 //!   sibling when both fit in one page.
 //! * Values too large for a leaf live in overflow chains.
@@ -33,12 +33,15 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::error::{Error, Result};
 use crate::pager::{PageId, PageMut, PageRef, PageType, Pager};
 
+mod check;
 mod node;
 mod overflow;
 mod relocate;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use check::Along;
+pub use check::TreeStats;
 pub(crate) use node::ValueRef;
 use node::{Cells, LEAF_CELL_FIXED, LeafCell, NODE_HEADER, Node, Run, SLOT};
 pub use relocate::Progress;
@@ -56,6 +59,15 @@ const MAX_DEPTH: usize = 64;
 /// A path from the root: each internal page and the pointer index taken.
 type Path = Vec<(PageId, usize)>;
 
+/// What [`BTree::delete_run`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deleted {
+    /// It deleted this many keys. 0: the first one does not exist.
+    Keys(usize),
+    /// Nothing yet, but the value of the first key is shorter now.
+    Shorter,
+}
+
 /// Where a descent goes.
 #[derive(Clone, Copy)]
 enum To<'k> {
@@ -63,16 +75,6 @@ enum To<'k> {
     Key(&'k [u8]),
     First,
     Last,
-}
-
-/// Shape of a tree, from [`BTree::check`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TreeStats {
-    pub depth: usize,
-    pub entries: u64,
-    pub leaf_pages: u64,
-    pub internal_pages: u64,
-    pub overflow_pages: u64,
 }
 
 /// An ordered map from byte keys to byte values, stored in pages.
@@ -731,30 +733,38 @@ impl BTree {
 
     /// Delete `key`. Returns `true` if it existed.
     pub fn delete(&self, key: &[u8]) -> Result<bool> {
-        Ok(self.delete_run(&[key])? == 1)
+        Ok(self.delete_run(&[key], usize::MAX, 0)? == Deleted::Keys(1))
     }
 
     /// Delete the first of `keys`, and those after it for as long as each is in
-    /// the same leaf. Returns how many were deleted: 0 if the first one does
-    /// not exist. Whoever deletes many keys calls this until all are gone, and
-    /// can stop in between: a run changes few pages, because it also ends after
-    /// a value that had an overflow chain.
+    /// the same leaf. Whoever deletes many keys calls this until all are gone,
+    /// and can stop in between: a run changes few pages. It ends after a value
+    /// that had an overflow chain, and a chain of more than `most` pages does
+    /// not go at once: its value only loses the first `most`, and begins with
+    /// the byte `mark` from then on ([`Deleted::Shorter`]).
     ///
     /// In place: the slots of the cells leave the leaf, and their bytes become
     /// zeros. Then the leaf is merged with a sibling if it became underfull.
-    pub fn delete_run<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<usize> {
+    pub fn delete_run<K: AsRef<[u8]>>(&self, keys: &[K], most: usize, mark: u8) -> Result<Deleted> {
         let Some(first) = keys.first().map(AsRef::as_ref) else {
-            return Ok(0);
+            return Ok(Deleted::Keys(0));
         };
+        let long = |&(len, _): &(u32, PageId)| overflow::pages_for(&self.pager, len) > most;
         let _w = self.write_lock();
-        let (leaf_id, found) = {
+        let (leaf_id, mut i, chain) = {
             let page = self.descend(To::Key(first), None)?;
-            let found = Cells::new(page.body(), page.id())?.search(first)?;
-            (page.id(), found)
+            let cells = Cells::new(page.body(), page.id())?;
+            let Ok(i) = cells.search(first)? else {
+                return Ok(Deleted::Keys(0));
+            };
+            (page.id(), i, cells.leaf_cell(i)?.chain)
         };
-        let Ok(mut i) = found else {
-            return Ok(0);
-        };
+        if let Some(chain) = chain.filter(long)
+            && let Some(rest) = overflow::free_front(&self.pager, chain, most, mark)?
+        {
+            node::set_chain(self.write(leaf_id)?.body_mut(), i, rest, leaf_id)?;
+            return Ok(Deleted::Shorter);
+        }
         let mut gone = 0;
         let (chain, size) = {
             let mut page = self.write(leaf_id)?;
@@ -764,9 +774,10 @@ impl BTree {
                 gone += 1;
                 let next = keys.get(gone).filter(|_| chain.is_none());
                 let Some(next) = next else { break chain };
-                match Cells::new(body, leaf_id)?.search(next.as_ref())? {
-                    Ok(at) => i = at,
-                    Err(_) => break None,
+                let cells = Cells::new(body, leaf_id)?;
+                match cells.search(next.as_ref())? {
+                    Ok(at) if !cells.leaf_cell(at)?.chain.as_ref().is_some_and(long) => i = at,
+                    _ => break None,
                 }
             };
             let cells = Cells::new(body, leaf_id)?;
@@ -780,7 +791,7 @@ impl BTree {
             self.descend(To::Key(first), Some(&mut path))?;
             self.rebalance(path, leaf_id, size)?;
         }
-        Ok(gone)
+        Ok(Deleted::Keys(gone))
     }
 
     /// Node `id`, at the end of `path`, needs only `size` bytes of its page
@@ -1032,89 +1043,6 @@ impl BTree {
             self.pager.free(id)?;
         }
         Ok(())
-    }
-
-    // --- integrity -------------------------------------------------------------------
-
-    /// Verify the whole tree: key order, separator bounds, equal leaf depth,
-    /// sibling links and overflow chains.
-    pub fn check(&self) -> Result<TreeStats> {
-        let _r = self.read_lock();
-        let mut stats = TreeStats::default();
-        let mut last = (0, 0);
-        self.check_node(self.root, None, None, 1, &mut stats, &mut last)?;
-        match last {
-            (_, 0) => Ok(stats),
-            (leaf, next) => Err(Error::Corruption(format!(
-                "B+tree page {leaf}: the last leaf says that {next} comes after it"
-            ))),
-        }
-    }
-
-    /// Check node `id` and all below it. `last`: the leaf before it, and the
-    /// one that this leaf names as the next (0, 0 at the first).
-    fn check_node(
-        &self,
-        id: PageId,
-        lo: Option<&[u8]>,
-        hi: Option<&[u8]>,
-        depth: usize,
-        stats: &mut TreeStats,
-        last: &mut (PageId, PageId),
-    ) -> Result<()> {
-        let bad = |what: &str| Error::Corruption(format!("B+tree page {id}: {what}"));
-        let in_bounds = |key: &[u8]| lo.is_none_or(|l| key >= l) && hi.is_none_or(|h| key < h);
-        // A damaged tree can have a loop, and every level takes some stack.
-        if depth > MAX_DEPTH + 1 {
-            return Err(bad(&format!("deeper than {MAX_DEPTH} levels")));
-        }
-        let page = self.pager.read(id)?;
-        if page.page_type() == PageType::BTreeLeaf {
-            let cells = Cells::new(page.body(), id)?;
-            cells.check(PageType::BTreeLeaf)?;
-            if stats.depth == 0 {
-                stats.depth = depth;
-            } else if stats.depth != depth {
-                let others = stats.depth;
-                return Err(bad(&format!("leaf at depth {depth}, others at {others}")));
-            }
-            // The links follow the order of the leaves in the tree.
-            let (before, named) = std::mem::replace(last, (id, cells.link()));
-            if cells.prev() != before || (before != 0 && named != id) {
-                return Err(bad(&format!(
-                    "it comes after leaf {before}, which names {named} as the next one, \
-                     and it names {} as the one before",
-                    cells.prev()
-                )));
-            }
-            stats.leaf_pages += 1;
-            stats.entries += cells.len() as u64;
-            for i in 0..cells.len() {
-                let cell = cells.leaf_cell(i)?;
-                if !in_bounds(cell.key(page.body())) {
-                    return Err(bad("key outside its parent's separator range"));
-                }
-                if let Some((len, first)) = cell.chain {
-                    stats.overflow_pages += overflow::check_chain(&self.pager, first, len)? as u64;
-                }
-            }
-            return Ok(());
-        }
-        drop(page);
-        let (entries, rightmost) = self.load_internal(id)?;
-        if entries.is_empty() {
-            return Err(bad("internal node without separators"));
-        }
-        stats.internal_pages += 1;
-        let mut low = lo;
-        for (key, child) in &entries {
-            if !in_bounds(key) {
-                return Err(bad("separator outside its parent's range"));
-            }
-            self.check_node(*child, low, Some(key), depth + 1, stats, last)?;
-            low = Some(key);
-        }
-        self.check_node(rightmost, low, hi, depth + 1, stats, last)
     }
 }
 

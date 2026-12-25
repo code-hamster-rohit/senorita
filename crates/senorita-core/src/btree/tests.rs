@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
 
 use super::node::Value;
 use super::*;
+use crate::pager::page::read_u64;
 use crate::pager::{Pager, PagerOptions};
 use crate::vfs::{Crash, MemVfs};
 
@@ -53,13 +54,84 @@ impl Rng {
     }
 }
 
+/// Goes along with a check, stops when it is told to, and remembers what it saw.
+#[derive(Default)]
+struct Seen<'a> {
+    keys: Vec<Vec<u8>>,
+    pages: HashSet<PageId>,
+    /// Pages that came again though no part began there.
+    twice: Vec<PageId>,
+    stop: Option<&'a mut dyn FnMut() -> bool>,
+}
+
+impl Along for Seen<'_> {
+    fn page(&mut self, id: PageId, again: bool) -> Result<()> {
+        if !self.pages.insert(id) && !again {
+            self.twice.push(id);
+        }
+        Ok(())
+    }
+
+    fn entry(&mut self, key: &[u8], _: ValueRef<'_>) -> Result<()> {
+        self.keys.push(key.to_vec());
+        Ok(())
+    }
+
+    fn enough(&mut self, key: &[u8]) -> bool {
+        assert_eq!(self.keys.last().map(Vec::as_slice), Some(key));
+        self.stop.as_mut().is_some_and(|stop| stop())
+    }
+}
+
+/// Check the tree in one go, and in parts as small as they get. Both must see
+/// the same. It is damage, too, if a page is in the tree twice.
+fn checked(tree: &BTree) -> Result<TreeStats> {
+    let whole = tree.check();
+    let mut always = || true;
+    let mut seen = Seen {
+        stop: Some(&mut always),
+        ..Seen::default()
+    };
+    let mut after: Option<Vec<u8>> = None;
+    let parts = loop {
+        match tree.check_part(after.as_deref(), &mut seen) {
+            Ok((_, None)) => break Ok(()),
+            Ok((_, last)) => {
+                assert!(last > after, "every part gets further");
+                assert_eq!(last.as_ref(), seen.keys.last());
+                after = last;
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    match (&whole, &parts) {
+        (Ok(stats), Ok(())) => {
+            assert!(seen.keys.is_sorted());
+            assert_eq!(seen.keys.len() as u64, stats.entries);
+            if let Some(id) = seen.twice.first() {
+                return Err(Error::Corruption(format!("page {id} comes twice")));
+            }
+            let pages = stats.leaf_pages + stats.internal_pages + stats.overflow_pages;
+            assert_eq!(seen.pages.len() as u64, pages);
+        }
+        (Err(_), Err(_)) => {}
+        _ => panic!("at once: {whole:?}, in parts: {parts:?}"),
+    }
+    let end = tree.pager.page_count();
+    assert!(
+        seen.pages.iter().all(|&id| id < end),
+        "no page that is not there"
+    );
+    whole
+}
+
 #[test]
 fn empty_tree() {
     let (_vfs, tree) = new_tree(16);
     assert_eq!(tree.get(b"x").unwrap(), None);
     assert!(!tree.delete(b"x").unwrap());
     assert!(all(&tree).is_empty());
-    let stats = tree.check().unwrap();
+    let stats = checked(&tree).unwrap();
     assert_eq!((stats.depth, stats.entries, stats.leaf_pages), (1, 0, 1));
 }
 
@@ -80,7 +152,7 @@ fn insert_get_replace_delete() {
             (b"a".to_vec(), b"one".to_vec())
         ]
     );
-    tree.check().unwrap();
+    checked(&tree).unwrap();
 }
 
 #[test]
@@ -89,7 +161,7 @@ fn many_sequential_inserts_split_into_a_deep_tree() {
     for i in 0..20_000u32 {
         tree.insert(&i.to_be_bytes(), &[7u8; 40]).unwrap();
     }
-    let stats = tree.check().unwrap();
+    let stats = checked(&tree).unwrap();
     assert_eq!(stats.entries, 20_000);
     assert!(stats.depth >= 3, "{stats:?}");
     for i in (0..20_000u32).step_by(997) {
@@ -110,12 +182,12 @@ fn deleting_everything_collapses_to_one_leaf_and_frees_pages() {
     for i in 0..5000u32 {
         tree.insert(&i.to_be_bytes(), &[1u8; 60]).unwrap();
     }
-    let grown = tree.check().unwrap();
+    let grown = checked(&tree).unwrap();
     assert!(grown.depth > 1);
     for i in 0..5000u32 {
         assert!(tree.delete(&i.to_be_bytes()).unwrap());
     }
-    let stats = tree.check().unwrap();
+    let stats = checked(&tree).unwrap();
     assert_eq!((stats.depth, stats.entries, stats.leaf_pages), (1, 0, 1));
     assert_eq!(
         pager.free_count() + 1, // + the root
@@ -132,7 +204,7 @@ fn large_values_use_overflow_chains_and_are_freed() {
     tree.insert(b"big", &big).unwrap();
     tree.insert(b"small", b"x").unwrap();
     assert_eq!(tree.get(b"big").unwrap().unwrap(), big);
-    let stats = tree.check().unwrap();
+    let stats = checked(&tree).unwrap();
     assert!(stats.overflow_pages >= 12, "{stats:?}");
 
     tree.insert(b"big", b"now small").unwrap(); // replacing frees the chain
@@ -142,7 +214,7 @@ fn large_values_use_overflow_chains_and_are_freed() {
     assert_eq!(pager.free_count(), 0);
     assert!(tree.delete(b"big").unwrap());
     assert_eq!(pager.free_count() as usize, stats.overflow_pages as usize);
-    assert_eq!(tree.check().unwrap().overflow_pages, 0);
+    assert_eq!(checked(&tree).unwrap().overflow_pages, 0);
 }
 
 /// Found by fuzzing (M7 design, step 6): 4 GiB were allocated because a leaf
@@ -164,10 +236,10 @@ fn a_wrong_length_of_a_chain_is_damage() {
             Err(Error::Corruption(said)) => assert!(said.contains(why), "{len}: {said}"),
             other => panic!("{len}: {:?}", other.map(|data| data.len())),
         }
-        let checked = overflow::check_chain(&tree.pager, first, len);
+        let checked = overflow::check_chain(&tree.pager, first, len, &mut |_| Ok(()));
         says(checked, &format!("holds 50000 bytes, the leaf says {len}"));
     }
-    let pages = overflow::check_chain(&tree.pager, first, 50_000).unwrap();
+    let pages = overflow::check_chain(&tree.pager, first, 50_000, &mut |_| Ok(())).unwrap();
     assert_eq!(
         pages,
         50_000usize.div_ceil(4096 - overflow::OVERFLOW_HEADER - 80)
@@ -191,7 +263,7 @@ fn key_size_limit() {
         key[max - 1] = i;
         tree.insert(&key, &[i; 3000]).unwrap();
     }
-    assert!(tree.check().unwrap().depth >= 4);
+    assert!(checked(&tree).unwrap().depth >= 4);
 }
 
 #[test]
@@ -295,7 +367,7 @@ fn random_operations_match_a_btreemap() {
                 }
             }
             if step % 500 == 499 {
-                let stats = tree.check().unwrap();
+                let stats = checked(&tree).unwrap();
                 assert_eq!(
                     stats.entries as usize,
                     model.len(),
@@ -326,7 +398,7 @@ fn tree_survives_flush_reopen_and_crash() {
 
     let pager = Arc::new(Pager::open(&vfs, Path::new("t.sdb"), PagerOptions::default()).unwrap());
     let tree = BTree::open(Arc::clone(&pager), pager.root(0)).unwrap();
-    assert_eq!(tree.check().unwrap().entries, 3000);
+    assert_eq!(checked(&tree).unwrap().entries, 3000);
     assert_eq!(
         tree.get(&1234u32.to_be_bytes()).unwrap().unwrap(),
         1234u32.to_le_bytes().repeat(10)
@@ -376,7 +448,7 @@ fn corrupt_node_is_reported_not_panicked() {
     let mut entries = tree.iter().unwrap();
     assert!(matches!(entries.next(), Some(Err(Error::Corruption(_)))));
     assert!(entries.next().is_none());
-    assert!(matches!(tree.check(), Err(Error::Corruption(_))));
+    assert!(matches!(checked(&tree), Err(Error::Corruption(_))));
 }
 
 #[test]
@@ -388,7 +460,7 @@ fn seek_finds_the_first_key_from_somewhere_on() {
         tree.insert(&key, &[7u8; 40]).unwrap();
         model.insert(key, ());
     }
-    assert!(tree.check().unwrap().leaf_pages > 20); // many leaf boundaries to cross
+    assert!(checked(&tree).unwrap().leaf_pages > 20); // many leaf boundaries to cross
     let mut rng = Rng(5);
     for _ in 0..3000 {
         let from = u32::try_from(rng.below(6100))
@@ -430,7 +502,7 @@ fn concurrent_readers_with_a_writer() {
             }
         });
     });
-    assert_eq!(tree.check().unwrap().entries, 4000);
+    assert_eq!(checked(&tree).unwrap().entries, 4000);
 }
 
 #[test]
@@ -464,7 +536,7 @@ fn deletes_keep_every_inner_node_whole() {
             tree.insert(&key, &value).unwrap();
             model.insert(key, value);
         }
-        tree.check().unwrap();
+        checked(&tree).unwrap();
         let mut keys: Vec<Vec<u8>> = model.keys().cloned().collect();
         // Delete in a random order, checking the whole tree each time.
         while !keys.is_empty() {
@@ -586,7 +658,7 @@ fn a_lonely_inner_node_borrows_even_if_its_parent_must_split() {
             layout.push(keys.inner(false, &[false]));
         }
         build(&tree, &layout);
-        assert_eq!(tree.check().unwrap().depth, 3);
+        assert_eq!(checked(&tree).unwrap().depth, 3);
         let mut model: Vec<Vec<u8>> = layout.iter().flatten().flatten().cloned().collect();
         // A key of `c` goes, so its two leaves merge.
         let c = if borrow_from_right {
@@ -597,7 +669,7 @@ fn a_lonely_inner_node_borrows_even_if_its_parent_must_split() {
         let gone = layout[c][1][1].clone();
         assert!(tree.delete(&gone).unwrap());
         model.retain(|k| *k != gone);
-        assert_eq!(tree.check().unwrap().depth, 4, "the root split");
+        assert_eq!(checked(&tree).unwrap().depth, 4, "the root split");
         let found: Vec<Vec<u8>> = all(&tree).into_iter().map(|(k, _)| k).collect();
         assert_eq!(found, model);
     }
@@ -695,7 +767,7 @@ fn keys_in_order_fill_their_pages() {
         for key in &keys {
             assert!(!tree.insert(&key.to_be_bytes(), &[7; 40]).unwrap());
         }
-        let stats = tree.check().unwrap();
+        let stats = checked(&tree).unwrap();
         assert_eq!(stats.entries as usize, keys.len(), "{name}");
         let percent = fullness(&tree);
         assert!(full.contains(&percent), "{name}: {percent}% full");
@@ -739,7 +811,7 @@ fn a_separator_is_as_short_as_it_can_be() {
         let key = format!("{i:05}{}", "x".repeat(300));
         tree.insert(key.as_bytes(), b"v").unwrap();
     }
-    let stats = tree.check().unwrap();
+    let stats = checked(&tree).unwrap();
     assert_eq!((stats.depth, stats.entries), (2, 2000), "{stats:?}");
 }
 
@@ -859,19 +931,23 @@ fn a_split_tells_the_page_of_the_new_cell_about_the_run() {
 fn a_run_of_deletes_matches_deleting_one_by_one() {
     for seed in 0..seeds(12) {
         let (_vfs, tree) = new_tree(64);
+        let in_page = tree.pager.body_size() - overflow::OVERFLOW_HEADER;
         let mut rng = Rng(seed);
+        // Each value, and whether it is in an overflow chain.
         let mut model = BTreeMap::new();
         for n in 0..1500u32 {
             let key = (n * 2).to_be_bytes().to_vec();
-            let len = if rng.below(25) == 0 {
-                6000
+            let large = rng.below(25) == 0;
+            let len = if large {
+                1500 + number(&mut rng, 30_000)
             } else {
                 number(&mut rng, 120)
             };
             let value = rng.bytes(len);
             tree.insert(&key, &value).unwrap();
-            model.insert(key, value);
+            model.insert(key, (value, large));
         }
+        let mut shortened = 0;
         let leaf_of = |key: &[u8]| tree.descend(To::Key(key), None).unwrap().id();
         while !model.is_empty() {
             // Some keys after one another; now and then one that is not there.
@@ -882,36 +958,90 @@ fn a_run_of_deletes_matches_deleting_one_by_one() {
                 .map(|n| u32::try_from(n).unwrap().to_be_bytes().to_vec())
                 .collect();
             let places: Vec<PageId> = keys.iter().map(|key| leaf_of(key)).collect();
-            let gone = tree.delete_run(&keys).unwrap();
-            let removed: Vec<Vec<u8>> = keys[..gone]
-                .iter()
-                .map(|key| model.remove(key).expect("it was there"))
-                .collect();
-            let large = |value: &Vec<u8>| value.len() == 6000;
-            // It stopped for a reason, and never went on past one.
-            assert!(removed.iter().rev().skip(1).all(|value| !large(value)));
-            assert!(places[..gone].windows(2).all(|pair| pair[0] == pair[1]));
-            if let Some(next) = keys.get(gone) {
-                assert!(
-                    !model.contains_key(next)
-                        || removed.last().is_some_and(large)
-                        || places[gone] != places[gone - 1],
-                    "seed {seed}: {gone} of {} were deleted",
-                    keys.len()
-                );
+            // The first pages of a long chain go, and then the others.
+            let pages = 1 + number(&mut rng, 6);
+            let long = |(value, large): &(Vec<u8>, bool)| *large && value.len() > pages * in_page;
+            match tree.delete_run(&keys, pages, 0xAB).unwrap() {
+                Deleted::Shorter => {
+                    let first = model.get_mut(&keys[0]).expect("it was there");
+                    assert!(long(first));
+                    first.0.drain(..pages * in_page);
+                    first.0[0] = 0xAB;
+                    shortened += 1;
+                }
+                Deleted::Keys(gone) => {
+                    let removed: Vec<(Vec<u8>, bool)> = keys[..gone]
+                        .iter()
+                        .map(|key| model.remove(key).expect("it was there"))
+                        .collect();
+                    // It stopped for a reason, and never went on past one.
+                    assert!(!removed.iter().any(long));
+                    assert!(removed.iter().rev().skip(1).all(|(_, large)| !large));
+                    assert!(places[..gone].windows(2).all(|pair| pair[0] == pair[1]));
+                    if let Some(next) = keys.get(gone) {
+                        assert!(
+                            model.get(next).is_none_or(long)
+                                || removed.last().is_some_and(|(_, large)| *large)
+                                || places[gone] != places[gone - 1],
+                            "seed {seed}: {gone} of {} were deleted",
+                            keys.len()
+                        );
+                    }
+                }
             }
             if rng.below(10) == 0 {
-                assert_eq!(tree.check().unwrap().entries as usize, model.len());
-                assert_eq!(all(&tree), model.clone().into_iter().collect::<Vec<_>>());
+                let entries = model
+                    .iter()
+                    .map(|(key, (value, _))| (key.clone(), value.clone()));
+                assert_eq!(all(&tree), entries.collect::<Vec<_>>());
+                let stats = checked(&tree).unwrap();
+                assert_eq!(stats.entries as usize, model.len());
+                let chains = model.values().filter(|(_, large)| *large);
+                let pages: usize = chains.map(|(value, _)| value.len().div_ceil(in_page)).sum();
+                assert_eq!(stats.overflow_pages as usize, pages, "what went is free");
             }
         }
-        let stats = tree.check().unwrap();
+        assert!(shortened > 20, "{shortened}");
+        let stats = checked(&tree).unwrap();
         assert_eq!(
             (stats.depth, stats.entries, stats.overflow_pages),
             (1, 0, 0)
         );
-        assert_eq!(tree.delete_run::<&[u8]>(&[]).unwrap(), 0);
+        let nothing = tree.delete_run::<&[u8]>(&[], 1, 0).unwrap();
+        assert_eq!(nothing, Deleted::Keys(0));
     }
+}
+
+#[test]
+fn a_long_value_whose_chain_ends_too_early_can_be_deleted() {
+    let (_vfs, tree) = new_tree(64);
+    tree.insert(b"key", &[7; 50_000]).unwrap();
+    let pages = |tree: &BTree| {
+        let leaf = tree.leaf(tree.root()).unwrap();
+        let cells = Cells::new(leaf.body(), leaf.id()).unwrap();
+        let (_, mut next) = cells.leaf_cell(0).unwrap().chain.unwrap();
+        let mut ids = Vec::new();
+        while next != 0 {
+            ids.push(next);
+            next = read_u64(tree.pager.read(next).unwrap().body(), 0);
+        }
+        ids
+    };
+    let ids = pages(&tree);
+    assert!(ids.len() > 10);
+    // The chain has only five pages, whatever the leaf says.
+    tree.pager.write(ids[4]).unwrap().body_mut()[..8].fill(0);
+    assert_eq!(pages(&tree), ids[..5]);
+    let free = tree.pager.free_count();
+    for left in [3, 1] {
+        let gone = tree.delete_run(&[b"key"], 2, 0xAB).unwrap();
+        assert_eq!(gone, Deleted::Shorter);
+        assert_eq!(pages(&tree).len(), left);
+    }
+    let gone = tree.delete_run(&[b"key"], 2, 0xAB).unwrap();
+    assert_eq!(gone, Deleted::Keys(1));
+    assert_eq!(tree.pager.free_count(), free + 5);
+    assert_eq!(tree.check().unwrap().entries, 0);
 }
 
 #[test]
@@ -955,7 +1085,7 @@ fn a_leaf_that_takes_its_neighbours_cells_keeps_its_own_where_they_are() {
         let after = body(&tree, ids[taking]);
         assert_eq!(after[start..], before[start..], "last: {last}");
         assert_ne!(after[..start], before[..start]);
-        tree.check().unwrap();
+        checked(&tree).unwrap();
         for key in &keys[keys.len() - left..] {
             assert_eq!(tree.get(key).unwrap().unwrap(), [7; 40]);
         }
@@ -1035,7 +1165,7 @@ fn small_tree() -> (MemVfs, BTree, Vec<PageId>) {
     for i in 0..300u32 {
         tree.insert(&i.to_be_bytes(), &[7; 40]).unwrap();
     }
-    assert_eq!(tree.check().unwrap().depth, 2);
+    assert_eq!(checked(&tree).unwrap().depth, 2);
     let ids = leaves(&tree);
     assert!(ids.len() > 3);
     (vfs, tree, ids)
@@ -1065,7 +1195,7 @@ fn a_node_that_is_its_own_child_is_damage() {
             rightmost,
         };
         tree.store(root, &node).unwrap();
-        says(tree.check(), "");
+        says(checked(&tree), "");
         let key: &[u8] = if pointer == 0 { b"a" } else { b"z" };
         says(tree.get(key), "deeper than 64 levels");
         says(tree.insert(key, b""), "deeper than 64 levels");
@@ -1086,13 +1216,13 @@ fn a_node_that_is_its_own_child_is_damage() {
         top = tree.allocate(&node).unwrap();
     }
     let tree = BTree::open(Arc::clone(&tree.pager), top).unwrap();
-    says(tree.check(), "deeper than 64 levels");
+    says(checked(&tree), "deeper than 64 levels");
 }
 
 #[test]
 fn wrong_links_between_leaves_are_damage() {
     let (_vfs, tree, ids) = small_tree();
-    let good = tree.check().unwrap();
+    let good = checked(&tree).unwrap();
     assert_eq!(good.leaf_pages as usize, ids.len());
     let link = |id, prev, next| node::set_links(tree.write(id).unwrap().body_mut(), prev, next);
     let last = ids.len() - 1;
@@ -1104,9 +1234,9 @@ fn wrong_links_between_leaves_are_damage() {
         (last, None, Some(ids[0]), (None, Some(0))),
     ] {
         link(ids[leaf], prev, next);
-        says(tree.check(), "leaf");
+        says(checked(&tree), "leaf");
         link(ids[leaf], right.0, right.1);
-        assert_eq!(tree.check().unwrap(), good);
+        assert_eq!(checked(&tree).unwrap(), good);
     }
 }
 
@@ -1239,7 +1369,7 @@ fn a_key_too_long_for_the_nodes_above_is_damage() {
         rightmost: second,
     };
     tree.store(tree.root(), &node).unwrap();
-    tree.check().unwrap();
+    checked(&tree).unwrap();
     // Keys for the first leaf that differ only at their end, until it must be
     // split.
     let refused = (0..100u32).find_map(|i| {
@@ -1325,7 +1455,7 @@ fn damage_gives_an_answer_or_an_error() {
             };
             tree.insert(&key, &vec![1; len]).unwrap();
         }
-        assert!(tree.check().unwrap().depth >= 3);
+        assert!(checked(&tree).unwrap().depth >= 3);
         for _ in 0..=rng.below(3) {
             damage(&tree, &mut rng);
         }
@@ -1334,7 +1464,7 @@ fn damage_gives_an_answer_or_an_error() {
             Err(Error::Corruption(_)) => refused += 1,
             Err(other) => panic!("seed {seed}: {other}"),
         };
-        done(tree.check().map(|_| ()));
+        done(checked(&tree).map(|_| ()));
         for _ in 0..80 {
             let (a, b) = (key(&mut rng), key(&mut rng));
             done(match rng.below(12) {
@@ -1347,7 +1477,7 @@ fn damage_gives_an_answer_or_an_error() {
                     tree.insert(&a, &vec![2; len]).map(|_| ())
                 }
                 4..=6 => tree.delete(&a).map(|_| ()),
-                7 => tree.delete_run(&[a, b]).map(|_| ()),
+                7 => tree.delete_run(&[a, b], 1, 2).map(|_| ()),
                 8 => tree.get(&a).map(|_| ()),
                 9 => tree.seek(&a, |_, _| Ok(())).map(|_| ()),
                 10 => {
@@ -1358,15 +1488,115 @@ fn damage_gives_an_answer_or_an_error() {
                 _ => {
                     let from = (rng.below(2) == 0).then_some(a);
                     let limit = 10 + rng.below(30);
-                    let (mut looks, mut moved) = (20, 0);
-                    tree.move_pages(from.clone(), limit, 50, &mut looks, &mut moved)
-                        .and(tree.visit_pages(from.as_deref(), 1000, &mut |_| ()))
+                    tree.move_leaf(from.as_deref(), limit, &mut 0, &mut || false)
                         .map(|_| ())
                 }
             });
         }
-        done(tree.check().map(|_| ()));
+        done(checked(&tree).map(|_| ()));
         done(tree.destroy());
     }
     assert!(refused > 100, "most of the damage was seen: {refused}");
+}
+
+#[test]
+fn a_check_goes_on_in_a_tree_that_changed_meanwhile() {
+    for seed in 0..seeds(20) {
+        let (_vfs, tree) = new_tree(512);
+        let mut rng = Rng(seed);
+        // Some entries stay as they are, and others come and go around them.
+        let key = |number: u64, stays: bool| {
+            let mut key = number.to_be_bytes().to_vec();
+            key.push(u8::from(stays));
+            key
+        };
+        let value = |rng: &mut Rng| {
+            let len = if rng.below(20) == 0 {
+                9000
+            } else {
+                rng.below(300)
+            };
+            rng.bytes(len as usize)
+        };
+        let mut stays = Vec::new();
+        for i in 0..400 {
+            stays.push(key(i * 1000, true));
+            tree.insert(&stays[i as usize], &value(&mut rng)).unwrap();
+        }
+        let mut others: Vec<Vec<u8>> = Vec::new();
+        let mut stopping = Rng(seed + 1000);
+        let mut stop = || stopping.below(3) == 0;
+        let mut seen = Seen {
+            stop: Some(&mut stop),
+            ..Seen::default()
+        };
+        let mut after = None;
+        let mut parts = 0;
+        loop {
+            (_, after) = tree.check_part(after.as_deref(), &mut seen).unwrap();
+            parts += 1;
+            if after.is_none() {
+                break;
+            }
+            // Many come at one place, so that leaves split, or many go.
+            let place = rng.below(400_000);
+            for _ in 0..rng.below(40) {
+                let key = key(place + rng.below(3000), false);
+                tree.insert(&key, &value(&mut rng)).unwrap();
+                others.push(key);
+            }
+            if rng.below(2) == 0 {
+                for _ in 0..rng.below(1 + others.len() as u64) {
+                    let at = rng.below(others.len() as u64) as usize;
+                    tree.delete(&others.swap_remove(at)).unwrap();
+                }
+            }
+        }
+        assert!(parts > 5, "{parts}");
+        assert!(seen.keys.is_sorted_by(|a, b| a < b), "no key comes twice");
+        let seen: Vec<_> = seen.keys.into_iter().filter(|key| key[8] == 1).collect();
+        assert!(seen == stays, "seed {seed}");
+        checked(&tree).unwrap();
+    }
+}
+
+#[test]
+fn a_chain_that_two_values_share_comes_by_twice() {
+    let (_vfs, tree, ids) = small_tree();
+    for i in [3u32, 200] {
+        tree.insert(&i.to_be_bytes(), &[i as u8; 20_000]).unwrap();
+    }
+    checked(&tree).unwrap();
+    // Point the second value to the pages of the first one.
+    let mut chain = None;
+    for id in leaves(&tree) {
+        let Node::Leaf {
+            mut entries,
+            prev,
+            next,
+        } = tree.load(id).unwrap()
+        else {
+            panic!("a leaf");
+        };
+        for (_, value) in &mut entries {
+            if let Value::Overflow { first, .. } = value {
+                *first = *chain.get_or_insert(*first);
+            }
+        }
+        tree.store(
+            id,
+            &Node::Leaf {
+                entries,
+                prev,
+                next,
+            },
+        )
+        .unwrap();
+    }
+    assert!(!ids.is_empty());
+    let stats = tree.check().unwrap(); // its structure is fine
+    assert!(stats.overflow_pages > 0);
+    let mut seen = Seen::default();
+    tree.check_part(None, &mut seen).unwrap();
+    assert_eq!(seen.twice.len() as u64, stats.overflow_pages / 2);
 }

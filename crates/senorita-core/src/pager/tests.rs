@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -789,6 +790,142 @@ fn a_sync_of_the_file_holds_up_no_read_and_no_write_of_a_page() {
     assert!(pager.stats().writes > 60);
 }
 
+const LOST: &str = "was written, but the disk does not have it";
+
+/// Change each of the pages once more, with an LSN of its own.
+fn change(pager: &Pager, ids: &[PageId], value: u8) {
+    for &id in ids {
+        let mut page = pager.write(id).unwrap();
+        page.body_mut()[8] = value;
+        page.set_lsn(u64::from(value) * 1000 + id);
+    }
+}
+
+/// The pages that the disk does not have as they were written. The others are
+/// right.
+fn lost(pager: &Pager, ids: &[PageId], value: u8) -> Vec<PageId> {
+    let read = |&&id: &&PageId| match pager.read(id) {
+        Ok(page) => {
+            assert_eq!(page.body()[8], value, "page {id}");
+            false
+        }
+        Err(e) => {
+            assert!(matches!(e, Error::Io(_)), "{e}");
+            assert!(e.to_string().contains(LOST), "{e}");
+            true
+        }
+    };
+    ids.iter().filter(read).copied().collect()
+}
+
+#[test]
+fn a_page_whose_write_was_lost_is_not_read_in_an_old_version() {
+    // The system says that a page is written once it has the bytes itself. If
+    // the disk does not take them, it may go back to what the disk has.
+    for sync_fails in [false, true] {
+        let vfs = MemVfs::new();
+        let (pager, ids) = with_sixty_pages(&vfs);
+        change(&pager, &ids, 1);
+        if sync_fails {
+            vfs.set_faults(Faults {
+                fail_syncs: 1,
+                ..Faults::default()
+            });
+            pager.flush().unwrap_err();
+        }
+        vfs.lose_unsynced(db());
+        // What is in the cache goes on, and what is written from now on.
+        change(&pager, &ids[55..], 2);
+        assert_eq!(lost(&pager, &ids[55..], 2), []);
+        let gone = lost(&pager, &ids[..55], 1);
+        assert!((44..=55).contains(&gone.len()), "{gone:?}");
+        change(&pager, &ids[55..], 3);
+        assert_eq!(lost(&pager, &ids[55..], 3), []);
+
+        // A checkpoint would throw away the log that still has those pages.
+        let why = pager.failure().unwrap();
+        assert_eq!(why.contains("a sync of the data file failed"), sync_fails);
+        assert_eq!(why.contains(LOST), !sync_fails);
+        let err = pager.flush().unwrap_err();
+        assert!(err.to_string().contains(&why), "{err}");
+        let start = pager.begin_checkpoint(5000).unwrap();
+        pager.save_checkpoint(&start).unwrap_err();
+        drop(pager);
+        let pager = Pager::open(&vfs, db(), opts(16)).unwrap();
+        assert_eq!(pager.checkpoint_lsn(), 0);
+    }
+}
+
+#[test]
+fn nothing_is_synced_any_more_after_a_failed_sync() {
+    let vfs = MemVfs::new();
+    let (pager, ids) = with_sixty_pages(&vfs);
+    change(&pager, &ids, 1);
+    let start = pager.begin_checkpoint(5000).unwrap();
+    vfs.set_faults(Faults {
+        fail_syncs: 1,
+        ..Faults::default()
+    });
+    pager.sync_file().unwrap_err();
+    change(&pager, &ids, 2);
+    let syncs = vfs.sync_count();
+    for again in [
+        pager.sync_file(),
+        pager.flush(),
+        pager.save_checkpoint(&start),
+    ] {
+        let err = again.unwrap_err();
+        assert!(err.to_string().contains("injected fsync failure"), "{err}");
+    }
+    assert_eq!(vfs.sync_count(), syncs);
+    // Nothing was lost this time, and nothing is said to be.
+    assert_eq!(lost(&pager, &ids, 2), []);
+}
+
+#[test]
+fn a_page_that_the_disk_has_spoiled_is_damage_once_it_was_synced() {
+    let vfs = MemVfs::new();
+    let (pager, ids) = with_sixty_pages(&vfs);
+    let spoil = |id: PageId| corrupt(&vfs, id * PS as u64 + 100, &[0xEE; 700]);
+    change(&pager, &ids, 1);
+    pager.flush().unwrap();
+    spoil(ids[3]);
+    let err = pager.read(ids[3]).err().unwrap();
+    assert!(matches!(err, Error::Corruption(_)), "{err}");
+    let err = pager.damaged(ids[3], "why".into());
+    assert!(matches!(err, Error::Corruption(why) if why == "why"));
+    assert_eq!(pager.failure(), None);
+
+    // Written since: the log has it.
+    change(&pager, &ids[4..], 2);
+    spoil(ids[4]);
+    let err = pager.damaged(ids[4], "why".into());
+    assert!(err.to_string().contains(LOST), "{err}");
+    assert_eq!(lost(&pager, &ids[4..5], 2), [ids[4]]);
+    assert!(pager.failure().unwrap().contains(LOST));
+}
+
+#[test]
+fn a_loss_that_is_noticed_during_a_sync_stops_the_checkpoint() {
+    let vfs = MemVfs::new();
+    let (pager, ids) = with_sixty_pages(&vfs);
+    change(&pager, &ids, 1);
+    let start = pager.begin_checkpoint(5000).unwrap();
+    vfs.hold_syncs();
+    std::thread::scope(|s| {
+        let checkpoint = s.spawn(|| pager.save_checkpoint(&start));
+        assert!(until(1, || vfs.held_syncs()));
+        vfs.lose_unsynced(db());
+        assert_eq!(lost(&pager, &ids[..1], 1), [ids[0]]);
+        vfs.release_syncs();
+        let err = checkpoint.join().unwrap().unwrap_err();
+        assert!(err.to_string().contains(LOST), "{err}");
+    });
+    drop(pager);
+    let pager = Pager::open(&vfs, db(), opts(16)).unwrap();
+    assert_eq!(pager.checkpoint_lsn(), 0, "the log is needed from there");
+}
+
 #[test]
 fn pages_are_read_side_by_side() {
     let vfs = MemVfs::new();
@@ -1039,4 +1176,311 @@ fn a_large_batch_does_not_keep_all_of_its_memory() {
         pager.end_batch(Some(u64::from(round)));
         assert_eq!(lock(&pager.batch).spare.len(), SPARE_IMAGES);
     }
+}
+
+/// Whether this failed because of damage that says `what`.
+fn damage<T: std::fmt::Debug>(result: Result<T>, what: &str) {
+    match result {
+        Err(Error::Corruption(why)) if why.contains(what) => {}
+        other => panic!("{other:?} instead of {what:?}"),
+    }
+}
+
+#[test]
+fn a_census_accounts_for_every_page() {
+    let pager = Pager::create(&MemVfs::new(), db(), opts(64)).unwrap();
+    let ids = fill(&pager, 10);
+    let (free, used) = ids.split_at(3);
+    for &id in free {
+        pager.free(id).unwrap();
+    }
+    let all = |census: &Census<'_>, used: &[PageId]| {
+        for &id in used {
+            census.found(id, false).unwrap();
+        }
+        assert!(census.look_at_free_list(&mut || false).unwrap());
+        let sum = census.sum().unwrap();
+        (sum.used, sum.free, sum.lost)
+    };
+    let census = pager.start_census();
+    assert_eq!(all(&census, used), (2 + 7, 3, 0)); // with the two meta pages
+    census.found(used[0], true).unwrap();
+    damage(census.found(used[0], false), "two places");
+    damage(
+        census.found(1, false).and(census.found(1, false)),
+        "two places",
+    );
+    drop(census);
+    assert_eq!(all(&pager.start_census(), &used[1..]), (2 + 6, 3, 1));
+    // A tree has a page that is on the list.
+    let census = pager.start_census();
+    census.found(free[1], false).unwrap();
+    damage(census.look_at_free_list(&mut || false), "two places");
+    drop(census);
+    // A tree has a page that the file does not have.
+    let census = pager.start_census();
+    census.found(pager.page_count(), false).unwrap();
+    damage(census.sum(), "behind the end");
+    drop(census);
+    // The list has fewer pages than it should, or more.
+    let count = lock(&pager.meta).free_count;
+    for (wrong, what) in [(count - 1, "goes on after"), (count + 1, "not free")] {
+        lock(&pager.meta).free_count = wrong;
+        let said = pager.start_census().look_at_free_list(&mut || false);
+        assert!(
+            matches!(said, Err(Error::Corruption(_))),
+            "{what}: {said:?}"
+        );
+    }
+}
+
+#[test]
+fn a_census_looks_at_the_free_list_while_it_changes() {
+    let pager = Pager::create(&MemVfs::new(), db(), opts(64)).unwrap();
+    let ids = fill(&pager, 6);
+    for &id in ids.iter().rev() {
+        pager.free(id).unwrap(); // the list is in their order
+    }
+    let one = || true;
+    let end = |census: &Census<'_>| {
+        let mut steps = 1;
+        while !census.look_at_free_list(&mut one.clone()).unwrap() {
+            steps += 1;
+            assert!(steps < 100);
+        }
+        steps
+    };
+    let batch = |change: &dyn Fn(), keep: bool| {
+        pager.begin_batch().unwrap();
+        change();
+        pager.end_batch(keep.then_some(1));
+    };
+    let taken = Cell::new(0);
+    let take = || {
+        taken.set(pager.allocate(PageType::Raw).unwrap().id());
+        taken.get()
+    };
+
+    // Pages that it has seen go, and others come before them.
+    let census = pager.start_census();
+    assert!(!census.look_at_free_list(&mut one.clone()).unwrap());
+    batch(&|| assert_eq!(take(), ids[0]), true);
+    assert_eq!(end(&census), 6, "five are left");
+    assert_eq!(
+        census.sum().unwrap(),
+        SpaceUse {
+            used: 3,
+            free: 5,
+            lost: 0
+        }
+    );
+    batch(&|| pager.free(ids[0]).unwrap(), true);
+    assert_eq!(
+        census.sum().unwrap(),
+        SpaceUse {
+            used: 2,
+            free: 6,
+            lost: 0
+        }
+    );
+    drop(census);
+
+    // The next one that it wants to see goes, and comes back elsewhere.
+    for keep in [true, false] {
+        let census = pager.start_census();
+        assert!(!census.look_at_free_list(&mut one.clone()).unwrap());
+        batch(
+            &|| {
+                let taken = [take(), take()];
+                for id in taken {
+                    pager.free(id).unwrap();
+                }
+            },
+            keep,
+        );
+        assert_eq!(end(&census), 7, "all six again");
+        assert_eq!(
+            census.sum().unwrap(),
+            SpaceUse {
+                used: 2,
+                free: 6,
+                lost: 0
+            }
+        );
+    }
+
+    // A page of a tree that was rolled back is no page of the tree.
+    let census = pager.start_census();
+    batch(&|| assert!(take() > 0), false);
+    assert_eq!(census.sum().unwrap().used, 2);
+    // A page that one tree gave back, and another one took.
+    batch(&|| assert!(take() > 0), true);
+    let id = taken.get();
+    census.found(id, false).unwrap();
+    batch(&|| pager.free(id).unwrap(), true);
+    batch(&|| assert_eq!(take(), id), true);
+    census.found(id, false).unwrap();
+    damage(census.found(id, false), "two places");
+}
+
+#[test]
+fn a_census_begins_again_when_there_is_a_new_free_list() {
+    let pager = Pager::create(&MemVfs::new(), db(), opts(64)).unwrap();
+    let ids = fill(&pager, 12);
+    // The last pages are free, too, and the second one of the list is there.
+    let (used, last) = (&ids[5..9], ids[10]);
+    for id in [
+        ids[11], ids[9], ids[1], ids[4], ids[3], ids[2], last, ids[0],
+    ] {
+        pager.free(id).unwrap();
+    }
+    let census = pager.start_census();
+    for &id in used {
+        census.found(id, false).unwrap();
+    }
+    assert!(!census.look_at_free_list(&mut || true).unwrap());
+    // A compaction finds nothing to move, and cuts the last pages off.
+    pager.learn_space();
+    for &id in used {
+        pager.mark_used(id);
+    }
+    pager.begin_batch().unwrap();
+    pager.unlist_free_pages();
+    pager.end_batch(Some(1));
+    pager.allocate_from_map();
+    assert!(census.look_at_free_list(&mut || true).unwrap());
+    pager.begin_batch().unwrap();
+    assert!(pager.cut(8).unwrap());
+    pager.end_batch(Some(2));
+    pager.forget_space();
+    assert!(last >= pager.page_count());
+    while !census.look_at_free_list(&mut || true).unwrap() {}
+    assert_eq!(
+        census.sum().unwrap(),
+        SpaceUse {
+            used: 2 + 4,
+            free: 5,
+            lost: 0
+        }
+    );
+}
+
+#[test]
+fn a_file_that_was_cut_is_shortened_once_nobody_needs_its_end() {
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(64)).unwrap();
+    let ids = fill(&pager, 12);
+    pager.flush().unwrap();
+    let pages = || {
+        let file = vfs.open(db(), OpenMode::Open).unwrap();
+        file.size().unwrap() / PS as u64
+    };
+    let long = pages();
+    assert_eq!(long, pager.page_count());
+    // A compaction has moved everything to the front, and cuts the rest off.
+    pager.learn_space();
+    for &id in &ids[..4] {
+        pager.mark_used(id);
+    }
+    pager.unlist_free_pages();
+    pager.allocate_from_map();
+    pager.begin_batch().unwrap();
+    assert!(pager.cut(8).unwrap());
+    pager.end_batch(Some(1));
+    pager.forget_space();
+    let short = pager.page_count();
+    assert_eq!(short, long - 8);
+    // The last checkpoint counts them all, and recovery would start there.
+    pager.trim().unwrap();
+    assert_eq!(pages(), long);
+    assert!(pager.has_excess());
+    let checkpoint = |save: bool| {
+        let begun = pager.begin_checkpoint(1).unwrap();
+        for i in 0..begun.pages() {
+            if let Some(copy) = pager.checkpoint_copy(&begun, i) {
+                pager.checkpoint_write(copy).unwrap();
+            }
+        }
+        if save {
+            pager.save_checkpoint(&begun).unwrap();
+        }
+    };
+    checkpoint(true);
+    // By now there are new pages, and the disk has them.
+    let new = fill(&pager, 3);
+    assert_eq!(new[0], short);
+    checkpoint(false);
+    pager.trim().unwrap();
+    assert_eq!(pages(), short + 3);
+    assert!(!pager.has_excess());
+    let mut reader = pager.raw_reader(&vfs, db()).unwrap();
+    for id in 0..pager.page_count() {
+        reader.read(id, &mut Vec::new()).unwrap();
+    }
+}
+
+#[test]
+fn a_page_that_is_being_written_is_read_again() {
+    let vfs = MemVfs::new();
+    let (pager, ids) = with_sixty_pages(&vfs);
+    let mut reader = pager.raw_reader(&vfs, db()).unwrap();
+    let mut stored = Vec::new();
+    let spoil = |spoil_reads| {
+        vfs.set_faults(Faults {
+            spoil_reads,
+            ..Faults::default()
+        });
+    };
+    spoil(2);
+    reader.read(ids[0], &mut stored).unwrap();
+    assert_eq!(vfs.faults().spoil_reads, 0);
+    spoil(2); // of these, the first one reads ahead
+    let id = ids[AHEAD as usize / 2]; // the wrong byte is in the middle of it
+    for id in ids[0]..=id {
+        reader.read_on(id, pager.page_count(), &mut stored).unwrap();
+    }
+    assert_eq!(vfs.faults().spoil_reads, 0);
+    // Some time or other, it is damage.
+    spoil(u32::MAX);
+    damage(reader.read(ids[0], &mut stored), "page");
+}
+
+#[test]
+fn pages_that_are_read_ahead_are_as_they_are_on_the_disk() {
+    let vfs = MemVfs::new();
+    let pager = Pager::create(&vfs, db(), opts(64)).unwrap();
+    let ids = fill(&pager, 20);
+    pager.flush().unwrap();
+    let end = pager.page_count();
+    let mut reader = pager.raw_reader(&vfs, db()).unwrap();
+    let mut alone = pager.raw_reader(&vfs, db()).unwrap();
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for id in 0..end {
+        let lsn = reader.read_on(id, end, &mut a).unwrap();
+        assert_eq!(lsn, alone.read(id, &mut b).unwrap());
+        assert!(a == b, "page {id}");
+    }
+    // One of them cannot be read, and those beside it can.
+    let bad = ids[7];
+    vfs.break_sector(db(), bad * PS as u64);
+    for id in 0..end {
+        let read = reader.read_on(id, end, &mut a);
+        if id == bad {
+            damage(read, "the disk cannot read page");
+        } else {
+            read.unwrap();
+        }
+    }
+    damage(alone.read(bad, &mut b), "the disk cannot read page");
+    // It changes on the disk: whoever begins again sees it.
+    let file = vfs.open(db(), OpenMode::Open).unwrap();
+    file.write_all_at(&[7; PS], bad * PS as u64).unwrap();
+    damage(reader.read_on(bad, bad + 1, &mut a), "page");
+    file.write_all_at(&[7; PS], ids[8] * PS as u64).unwrap();
+    damage(reader.read_on(ids[8], end, &mut a), "page");
+    for _ in 0..2 {
+        reader.read_on(ids[9], end, &mut a).unwrap();
+    }
+    file.write_all_at(&[7; PS], ids[9] * PS as u64).unwrap();
+    damage(reader.read_on(ids[9], end, &mut a), "page");
 }

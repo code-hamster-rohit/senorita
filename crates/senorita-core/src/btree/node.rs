@@ -676,13 +676,19 @@ pub(crate) fn set_links(body: &mut [u8], prev: Option<PageId>, next: Option<Page
     }
 }
 
-/// Let the value of leaf cell `i`, whose overflow chain begins somewhere else
-/// now, name the new first page.
-pub(crate) fn set_chain(body: &mut [u8], i: usize, first: PageId, id: PageId) -> Result<()> {
+/// Let the value of leaf cell `i`, whose overflow chain changed, name its new
+/// length and its new first page.
+pub(crate) fn set_chain(
+    body: &mut [u8],
+    i: usize,
+    (len, first): (u32, PageId),
+    id: PageId,
+) -> Result<()> {
     let cell = Cells::new(body, id)?.leaf_cell(i)?;
     if cell.chain.is_none() {
         return Err(corrupt(id, "a value without an overflow chain"));
     }
+    body[cell.at + 3..cell.at + 7].copy_from_slice(&len.to_le_bytes());
     write_u64(body, cell.value_at(), first);
     Ok(())
 }
@@ -1141,21 +1147,22 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_that_moved_gets_its_new_first_page() {
+    fn a_chain_that_changed_gets_its_new_length_and_first_page() {
         let mut want = entries(3);
         want[1].1 = Value::Overflow {
             len: 90_000,
             first: 77,
         };
         let mut body = leaf_body(&want);
-        set_chain(&mut body, 1, 78, ID).unwrap();
+        set_chain(&mut body, 1, (80_000, 78), ID).unwrap();
         want[1].1 = Value::Overflow {
-            len: 90_000,
+            len: 80_000,
             first: 78,
         };
         assert_eq!(decoded(&body), want);
         // Its bytes would become a page number.
-        refused(set_chain(&mut body, 0, 79, ID), "without an overflow chain");
+        let result = set_chain(&mut body, 0, (70_000, 79), ID);
+        refused(result, "without an overflow chain");
         assert_eq!(decoded(&body), want);
     }
 

@@ -171,10 +171,13 @@ Every B+tree of a cluster holds versions of keys, not keys. A commit adds a vers
 stored key   = escape(key) + be64(2^64 − 1 − commit timestamp)
 stored value = 0x00 + value        a value
              = 0x01                a tombstone: the key was deleted
+             = 0x02 + bytes        the end of a value that vacuum is removing
 escape(k)    = k with every 0x00 written as 0x00 0xFF, then 0x00 0x01
 ```
 
 Escaping makes stored keys prefix-free, so the suffix never changes the order of two keys, and the range `[lo, hi)` of keys is the range `[escape(lo), escape(hi))` of stored keys. The inverted timestamp puts the versions of a key newest first. A tombstone is one byte, so it is always in the leaf.
+
+Vacuum removes a value of many overflow pages in steps, with a commit after each. Each step frees the first pages of the chain; the leaf then names the next page and the length that is left, and that page's data begins with 0x02. No reader comes to such a version, because a newer one hides it.
 
 Commit timestamps are 1, 2, 3, and so on; 0 means "before the first commit". Root slot 1 holds the last one given.
 
@@ -182,7 +185,7 @@ Trees are numbered. A tree's pages name an owner number in their header: the tre
 
 A reader refuses (`CorruptionError`):
 - a stored key without its terminator, with an escape other than `0x00 0xFF`, or shorter than its suffix;
-- a stored value that is empty, or whose kind is not 0 or 1;
+- a stored value that is empty, or whose kind is not 0 or 1 when it is read;
 - a tombstone longer than one byte.
 
 ### 2.7 The tree directory

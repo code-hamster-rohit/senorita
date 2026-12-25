@@ -61,9 +61,10 @@ impl Engine {
                 break;
             }
             let id = *at;
+            let last = end.min(id + (pages - out.checked)); // of this step
             *at += 1;
             out.checked += 1;
-            match reader.read(id, &mut stored) {
+            match reader.read_on(id, last, &mut stored) {
                 Ok(_) => {}
                 Err(Error::Corruption(_)) => self.heal(reader, id, &mut out)?,
                 Err(e) => return Err(e),
@@ -92,10 +93,13 @@ impl Engine {
         }
         match reader.read(id, &mut stored) {
             Ok(_) => out.healed.push(id),
-            Err(Error::Corruption(why)) => {
-                self.report_damage(&why);
-                out.damaged.push(id);
-            }
+            Err(Error::Corruption(why)) => match pager.damaged(id, why) {
+                Error::Corruption(why) => {
+                    self.report_damage(&why);
+                    out.damaged.push(id);
+                }
+                lost => return Err(lost),
+            },
             Err(e) => return Err(e),
         }
         Ok(())

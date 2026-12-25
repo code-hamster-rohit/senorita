@@ -33,7 +33,6 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
@@ -45,15 +44,16 @@ use crate::btree::BTree;
 use crate::crypto::{KEY_FILE, KeyRing, Keys};
 use crate::error::{Error, Result};
 use crate::metrics::Summary;
-use crate::mvcc::{self, SUFFIX_LEN, Step, VersionedTree};
+use crate::mvcc::{self, SUFFIX_LEN, VersionedTree};
 use crate::pager::{History, Lsn, PageId, Pager, PoolStats, SPACE_SLOT};
 use crate::store::{DATA_FILE, NEW_DATA_FILE, Recovery, Store, StoreOptions, WAL_DIR};
 use crate::vfs::{Vfs, VfsLock};
 use crate::wal::Archive;
 
 pub use crate::mvcc::Ts;
+pub use crate::pager::SpaceUse;
 pub use backup::{BackupFile, BackupReport, hex};
-pub use compact::{Compacted, Space};
+pub use compact::Compacted;
 pub use keys::{EncryptionInfo, KeyOptions, Reencryption};
 pub use latch::{HOLDERS, Holder, LatchStats};
 pub use reader::{Found, HOLD, Limits, Reader, Rows, Span, Want};
@@ -63,6 +63,9 @@ pub use vacuum::VacuumReport;
 pub(crate) mod backup;
 #[cfg(test)]
 mod care_tests;
+mod check;
+#[cfg(test)]
+mod check_tests;
 mod compact;
 /// The same tests again, on encrypted files.
 #[cfg(test)]
@@ -78,6 +81,7 @@ mod scrub;
 #[cfg(test)]
 mod tests;
 mod vacuum;
+mod walk;
 
 use flusher::Flusher;
 use latch::{Exclusive, LatchTimes};
@@ -273,8 +277,8 @@ pub struct Checkpoints {
 pub enum Trouble {
     /// Something stored is damaged. Writing could make it worse.
     Damage(String),
-    /// A sync failed, so nothing can be made durable until the cluster is
-    /// opened again.
+    /// A sync failed, or the disk does not have what was written to it, so
+    /// nothing can be made durable until the cluster is opened again.
     FailedSync(String),
 }
 
@@ -386,12 +390,11 @@ pub struct Engine {
     /// The keys of an encrypted cluster, and what the store uses of them.
     keys: Mutex<Option<Keys>>,
     ring: Arc<KeyRing>,
-    /// Data keys that were forgotten while a backup ran: it may have copied
-    /// what they protect.
-    keys_for_copies: Mutex<Option<Keys>>,
     /// Where re-encrypting after a change of the data key goes on.
     reencrypt_at: Mutex<keys::Phase>,
     compaction: Mutex<Option<compact::Compaction>>,
+    /// Held while the space is accounted for ([`Engine::check_space`]).
+    census: Mutex<()>,
     scrubber: Mutex<Option<scrub::Scrubber>>,
     archive: Mutex<Option<Archive>>,
     checkpoints: Mutex<Checkpoints>,
@@ -647,9 +650,9 @@ impl Engine {
             dir: dir.to_path_buf(),
             keys: Mutex::new(keys),
             ring,
-            keys_for_copies: Mutex::new(None),
             reencrypt_at: Mutex::new(keys::Phase::START),
             compaction: Mutex::new(compaction),
+            census: Mutex::new(()),
             scrubber: Mutex::new(None),
             archive: Mutex::new(None),
             checkpoints: Mutex::new(Checkpoints {
@@ -1201,10 +1204,9 @@ impl Engine {
     }
 
     /// Checkpoint, for a caller that holds the latch: the whole checkpoint
-    /// happens under it. For those that must shorten the file, write both
-    /// meta pages or start a new log; every other checkpoint is
-    /// [`Engine::checkpoint_unlatched`]. The caller took its turn before the
-    /// latch.
+    /// happens under it. For those that must have every page written, or start
+    /// a new log; every other checkpoint is [`Engine::checkpoint_unlatched`].
+    /// The caller took its turn before the latch.
     fn run_checkpoint(&self, _turn: &mut Turn) -> Result<()> {
         let start = Instant::now();
         let result = self.store.checkpoint();
@@ -1278,7 +1280,12 @@ impl Engine {
                 return Err(e);
             }
         }
-        self.store.finish_checkpoint(&begun)
+        self.store.finish_checkpoint(&begun)?;
+        if pager.has_excess() {
+            let _w = self.exclusive(Holder::Checkpoint);
+            self.store.trim()?;
+        }
+        Ok(())
     }
 
     /// A checkpoint: what recovery needs moves from the log to the data
@@ -1290,11 +1297,12 @@ impl Engine {
     }
 
     /// A checkpoint under the latch, start to end, which also starts a new
-    /// log segment: re-encryption needs that.
-    fn checkpoint_latched(&self) -> Result<()> {
+    /// log segment: re-encryption needs that. Returns where that one begins.
+    fn checkpoint_latched(&self) -> Result<Lsn> {
         let mut turn = lock(&self.checkpointing);
         let _w = self.exclusive(Holder::Checkpoint);
-        self.run_checkpoint(&mut turn)
+        self.run_checkpoint(&mut turn)?;
+        Ok(self.store.wal().next_lsn())
     }
 
     /// Checkpoint if the last one is at least `age` ago and something was
@@ -1393,71 +1401,6 @@ impl Engine {
 
     // --- integrity and statistics ----------------------------------------------------
 
-    /// Verify every tree, including every version of every key and dropped
-    /// trees that vacuum has not freed yet. Returns the trees that exist at
-    /// the newest visible timestamp, with their number of keys.
-    pub fn check(&self) -> Result<Vec<(TreeId, u64)>> {
-        let _r = read(&self.latch);
-        let last = self.last_ts();
-        let visible = self.visible_ts();
-        let directory = self.directory()?;
-        directory.btree().check()?;
-        let mut roots = HashSet::new();
-        let mut out = Vec::new();
-        for group in directory.groups(None)? {
-            let group = group?;
-            let tree = tree_number(&group.escaped)?;
-            // The version visible at `visible`: the first one at or before it.
-            let mut visible_root: Option<Option<PageId>> = None;
-            for stored in group.versions {
-                let ts = stored.version.ts;
-                check_version_ts(ts, last, || format!("the directory entry of tree {tree}"))?;
-                let root = if stored.version.tombstone {
-                    None
-                } else {
-                    let root = parse_root(&stored.value, tree)?;
-                    if !roots.insert(root) {
-                        return Err(Error::Corruption(format!(
-                            "two directory entries share root page {root}"
-                        )));
-                    }
-                    self.check_tree(root, last)?;
-                    Some(root)
-                };
-                if visible_root.is_none() && ts <= visible {
-                    visible_root = Some(root);
-                }
-            }
-            if let Some(Some(root)) = visible_root {
-                out.push((tree, self.tree(root)?.count(visible)?));
-            }
-        }
-        Ok(out)
-    }
-
-    /// The trees that exist as of `ts`.
-    pub fn trees(&self, ts: Option<Ts>) -> Result<Vec<TreeId>> {
-        let _r = read(&self.latch);
-        let ts = self.read_ts(ts)?;
-        let directory = self.directory()?;
-        directory.btree().check()?;
-        let mut scan = directory.scan(None, None, false, ts)?;
-        let mut trees = Vec::new();
-        while scan.advance()? != Step::End {
-            trees.push(tree_number(scan.entry()?.0)?);
-        }
-        Ok(trees)
-    }
-
-    /// Verify one tree as of `ts`, with every version of every key in it.
-    pub fn check_one(&self, tree: TreeId, ts: Option<Ts>) -> Result<()> {
-        let _r = read(&self.latch);
-        match self.root_at(tree, self.read_ts(ts)?)? {
-            Some(root) => self.check_tree(root, self.last_ts()),
-            None => Ok(()),
-        }
-    }
-
     /// Do without the free list from now on, because it is damaged: the pages
     /// on it are lost until a compaction finds them.
     pub fn give_up_free_list(&self) -> Result<()> {
@@ -1465,22 +1408,6 @@ impl Engine {
         let txn = self.store.begin()?;
         txn.pager().unlist_free_pages();
         txn.append()?;
-        Ok(())
-    }
-
-    fn check_tree(&self, root: PageId, last: Ts) -> Result<()> {
-        let tree = self.tree(root)?;
-        tree.btree().check()?;
-        let mut versions = tree.versions(Bound::Unbounded)?;
-        let mut key = Vec::new();
-        while versions.advance()? {
-            let stored = versions.entry()?;
-            key.clear();
-            mvcc::unescape_into(stored.escaped, &mut key)?;
-            check_version_ts(stored.version.ts, last, || {
-                format!("a version in the tree rooted at page {root}")
-            })?;
-        }
         Ok(())
     }
 
@@ -1545,15 +1472,4 @@ impl Engine {
     pub fn close(self) -> Result<Option<Error>> {
         self.finish()
     }
-}
-
-/// A version must carry a commit timestamp that was actually handed out.
-fn check_version_ts(ts: Ts, last: Ts, what: impl FnOnce() -> String) -> Result<()> {
-    if ts == 0 || ts > last {
-        return Err(Error::Corruption(format!(
-            "{} has commit timestamp {ts}, but the last commit is {last}",
-            what()
-        )));
-    }
-    Ok(())
 }

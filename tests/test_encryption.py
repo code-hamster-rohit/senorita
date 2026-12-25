@@ -11,6 +11,7 @@ import asyncio
 import base64
 import ctypes
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -31,8 +32,10 @@ from senorita import (
     F,
     InvalidOperation,
     NoRecoveryKeyWarning,
+    StorageError,
     UnencryptedClusterWarning,
 )
+from senorita._client.encryption import PAUSE, ClusterEncryption
 
 from .conftest import DISK_CONFIG
 from .test_redaction import MARKER, check, logged
@@ -491,7 +494,7 @@ def test_an_interrupted_change_goes_on_in_the_background(tmp_path: Path, enablin
             cluster.encryption._start_enabling(ENV)
         else:
             cluster.encryption._start_rotation()
-        assert not cluster.encryption._step()  # 64 pages
+        assert cluster.encryption._step() == PAUSE  # 64 pages, and there are more
         assert cluster.encryption.status()["rotating"]
     if enabling:
         with pytest.raises(EncryptionKeyError):  # it needs the key from the first moment on
@@ -501,6 +504,32 @@ def test_an_interrupted_change_goes_on_in_the_background(tmp_path: Path, enablin
         assert cluster.stats()["maintenance_error"] is None
         verify(cluster, 3_000)
     assert files_with(path, MARKER) == []
+
+
+def test_a_change_of_keys_waits_until_the_archive_has_the_old_log(tmp_path: Path) -> None:
+    path, archive = tmp_path / "c", tmp_path / "archive"
+    config = PLAIN.with_overrides(wal_archive=str(archive))
+    with new(path, "none", config=config) as cluster:
+        fill(cluster)
+        cluster.encryption.enable(ENV)
+        # At once: neither a checkpoint nor closing the cluster has to come first.
+        assert files_with(path, MARKER) == []
+        assert files_with(archive, MARKER) != []  # what was copied before stays readable
+        verify(cluster)
+
+        # An archive that does not work would keep it waiting for ever.
+        shutil.move(archive, tmp_path / "away")
+        archive.write_text("a file in its place", encoding="utf-8")
+        cluster["db"]["more"].insert_one({"_id": 1})
+        wait_until(lambda: cluster.health()["archive_error"] is not None)
+        with pytest.raises(StorageError, match="the archive does not have it yet"):
+            cluster.encryption.rotate_data_key()
+        assert cluster.encryption.status()["rotating"]
+        verify(cluster)
+        archive.unlink()
+        shutil.move(tmp_path / "away", archive)
+        wait_until(lambda: not cluster.encryption.status()["rotating"])
+        assert cluster.health()["maintenance_error"] is None
 
 
 def test_encrypting_an_existing_cluster(tmp_path: Path) -> None:
@@ -584,10 +613,21 @@ async def test_the_async_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert files_with(path, MARKER) == []
 
 
+def _endless(step: Callable[..., float | None]) -> Callable[..., float | None]:
+    """As ``step``, but whoever waits for the end takes an hour for a pause."""
+
+    def slow(self: ClusterEncryption, *, awaited: bool = True) -> float | None:
+        pause = step(self, awaited=awaited)
+        return 3_600 if awaited else pause
+
+    return slow
+
+
 async def test_a_cancelled_change_goes_on_in_the_background(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("senorita._client.aio.PAUSE", 3_600)  # so it never ends by itself
+    # So it never ends by itself: a step in the background gets a pause, too.
+    monkeypatch.setattr(ClusterEncryption, "_step", _endless(ClusterEncryption._step))
     opening = senorita.open_async(tmp_path / "c", create=True, config=CONFIG, encryption=ENV)
     async with opening as cluster:
         for start in range(0, 5_000, 1_000):

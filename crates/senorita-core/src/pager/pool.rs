@@ -163,7 +163,7 @@ struct Counters {
 /// Hashes page ids with one multiplication. The table is asked for every page
 /// that anything reads, and the default hash took a quarter of that time.
 #[derive(Default)]
-struct PageHasher(u64);
+pub(super) struct PageHasher(u64);
 
 impl Hasher for PageHasher {
     fn finish(&self) -> u64 {
@@ -180,7 +180,7 @@ impl Hasher for PageHasher {
     }
 }
 
-type ByPage = BuildHasherDefault<PageHasher>;
+pub(super) type ByPage = BuildHasherDefault<PageHasher>;
 
 struct State {
     map: HashMap<PageId, usize, ByPage>,

@@ -16,9 +16,8 @@ pub enum Holder {
     /// A commit: its checks, its changes and its log record. The wait for
     /// the sync comes after the latch.
     Commit,
-    /// A checkpoint of its own: after a commit, from the maintenance job, or
-    /// asked for. Vacuum, compaction and re-encryption also checkpoint when
-    /// one is due, inside their own hold.
+    /// A checkpoint: only where it begins, and where it makes the file shorter;
+    /// all of it if a new log has to be started.
     Checkpoint,
     /// A step of vacuum.
     Vacuum,

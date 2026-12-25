@@ -248,10 +248,18 @@ impl Store {
         let lsn = self.wal.next_lsn();
         self.pager.set_checkpoint_lsn(lsn);
         self.pager.flush()?;
-        if !self.is_copied() {
-            self.pager.trim()?;
-        }
+        self.trim()?;
         self.wal.remove_segments_before(lsn)
+    }
+
+    /// Shorten the data file to the pages that it needs, unless it is being
+    /// copied. After a checkpoint; the caller holds the engine's latch alone,
+    /// and no other checkpoint runs.
+    pub fn trim(&self) -> Result<()> {
+        if self.is_copied() {
+            return Ok(()); // the next checkpoint does it
+        }
+        self.pager.trim()
     }
 
     /// Begin a checkpoint at the end of the log ([`Pager::begin_checkpoint`]).

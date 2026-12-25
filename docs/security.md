@@ -81,7 +81,7 @@ All of these work while the cluster is in use.
 
 The last row keeps them out of everything you write from then on. The copy they have stays readable to them.
 
-`rotate_data_key()` and `enable()` write everything again, about twice the size of the data, and need free space for the log meanwhile (up to `checkpoint_wal_size`, 1 GiB). The others take no noticeable time.
+`rotate_data_key()` and `enable()` write everything again, about twice the size of the data, and need free space for the log meanwhile (up to `checkpoint_wal_size`, 1 GiB). When they return, nothing on the disk needs the old key any more, or is readable without a key. So if a backup is being made, which needs the log from before, they wait until it is complete. The others take no noticeable time.
 
 ### What stays readable without a key
 

@@ -43,6 +43,9 @@ pub struct Faults {
     pub fail_writes: u32,
     /// Fail this many upcoming reads.
     pub fail_reads: u32,
+    /// Give this many upcoming reads a wrong byte, as when somebody writes
+    /// there just then.
+    pub spoil_reads: u32,
     /// Fail this many upcoming removals of a file, as when another program
     /// has it open.
     pub fail_removes: u32,
@@ -302,10 +305,18 @@ impl MemVfs {
     /// Let every read fail from now on that touches byte `at` of the file at
     /// `path`, or another one of its sector.
     pub fn break_sector(&self, path: &Path, at: u64) {
-        let mut st = self.state();
-        let inode = st.current_ns.files[&key(path).expect("a path of the tests")];
         let sector = at / SECTOR * SECTOR;
-        st.inodes.entry(inode).or_default().bad.push(sector);
+        self.state().inode_at(path).bad.push(sector);
+    }
+
+    /// Drop what was written to the file at `path` since its last sync, as a
+    /// system may do if the disk does not take it. Who has the file open goes
+    /// on with what the disk has.
+    pub fn lose_unsynced(&self, path: &Path) {
+        let mut st = self.state();
+        let inode = st.inode_at(path);
+        inode.current.clone_from(&inode.durable);
+        inode.pending.clear();
     }
 
     /// Replace the fault settings.
@@ -440,6 +451,11 @@ impl State {
         }
     }
 
+    fn inode_at(&mut self, path: &Path) -> &mut Inode {
+        let inode = self.current_ns.files[&key(path).expect("a path of the tests")];
+        self.inodes.entry(inode).or_default()
+    }
+
     fn take_sync_fault(&mut self) -> io::Result<()> {
         self.change()?;
         if self.faults.fail_syncs > 0 {
@@ -544,7 +560,7 @@ impl VfsFile for MemFile {
             let inode = &st.inodes[&self.inode];
             let end = offset.saturating_add(buf.len() as u64);
             if inode.bad.iter().any(|&at| at < end && offset < at + SECTOR) {
-                return Err(io::Error::other("injected bad sector"));
+                return Err(io::Error::from_raw_os_error(23)); // ERROR_CRC
             }
             let content = &inode.current;
             let Ok(start) = usize::try_from(offset) else {
@@ -555,6 +571,10 @@ impl VfsFile for MemFile {
             }
             let n = buf.len().min(content.len() - start);
             buf[..n].copy_from_slice(&content[start..start + n]);
+            if st.faults.spoil_reads > 0 {
+                st.faults.spoil_reads -= 1;
+                buf[n / 2] ^= 1;
+            }
             Ok(n)
         })
     }
@@ -576,7 +596,11 @@ impl VfsFile for MemFile {
                 st.write_some(self.inode, offset, buf, room)?;
                 return Err(disk_full());
             }
-            st.write(self.inode, offset, buf)
+            st.write(self.inode, offset, buf)?;
+            // The disk takes another sector for one that is written anew.
+            let inode = st.inodes.entry(self.inode).or_default();
+            inode.bad.retain(|&at| at < offset || at + SECTOR > end);
+            Ok(())
         })
     }
 

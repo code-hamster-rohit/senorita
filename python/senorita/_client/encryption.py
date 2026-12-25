@@ -32,7 +32,13 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from .._config import CIPHERS, KEY_PROVIDERS, Config
-from ..errors import ConfigurationError, EncryptionKeyError, InvalidOperation, shown
+from ..errors import (
+    ConfigurationError,
+    EncryptionKeyError,
+    InvalidOperation,
+    StorageError,
+    shown,
+)
 
 if TYPE_CHECKING:
     from .cluster import Cluster
@@ -53,6 +59,8 @@ _URL_SAFE = str.maketrans("-_", "+/")
 #: commits get their turn.
 _PAGES_PER_STEP = 64
 PAUSE = 0.001
+#: The pause if a backup that is being made, or the archive, needs the old log.
+_WAIT = 0.05
 
 Passphrase = str | bytes | bytearray
 Cipher = Literal["auto", "aes-256-gcm", "xchacha20-poly1305"]
@@ -252,12 +260,12 @@ class ClusterEncryption:
         """Encrypt everything again with a new key. Returns when it is done.
 
         Writes about twice the size of the data. Reads and writes go on
-        meanwhile. If the program ends before it is done, the next one to open
-        the cluster goes on with it, in the background.
+        meanwhile. The log from before goes last: a backup that is being made
+        needs it until its end. If the program ends before it is done, the next
+        one to open the cluster goes on with it, in the background.
         """
         self._start_rotation()
-        while not self._step():
-            time.sleep(PAUSE)
+        self._finish()
 
     def enable(self, encryption: Encryption) -> None:
         """Encrypt a cluster that is not encrypted yet. Returns when it is done;
@@ -267,8 +275,7 @@ class ClusterEncryption:
         keeps old blocks until it needs them.
         """
         self._start_enabling(encryption)
-        while not self._step():
-            time.sleep(PAUSE)
+        self._finish()
 
     def _start_rotation(self) -> None:
         self._engine(encrypted=True).rotate_data_key()
@@ -280,17 +287,33 @@ class ClusterEncryption:
         )
         self._given = encryption
 
-    def _step(self) -> bool:
-        """Some re-encrypting; whether none is left."""
-        _, _, finished = self._engine().reencrypt_step(_PAGES_PER_STEP)
-        return bool(finished)
+    def _finish(self) -> None:
+        while (pause := self._step()) is not None:
+            time.sleep(pause)
+
+    def _step(self, *, awaited: bool = True) -> float | None:
+        """Some re-encrypting. Returns the pause until the next step, and
+        ``None`` if it is done. ``awaited``: a caller waits for the end."""
+        _, _, finished, waiting = self._engine().reencrypt_step(_PAGES_PER_STEP)
+        if finished:
+            return None
+        if not waiting:
+            return PAUSE
+        why = self._cluster._maintenance.archive_error
+        if awaited and why is not None:
+            raise StorageError(
+                "all data is encrypted with the new key, but the log from before is still on the "
+                f"disk, because the archive does not have it yet, and does not work: {why}. Once "
+                "it does, the rest happens in the background"
+            )
+        return _WAIT
 
     def _go_on(self, seconds: float) -> None:
         """Go on for a while with what an earlier program left unfinished."""
         if not self.enabled or not self.status()["rotating"]:
             return
         end = time.monotonic() + seconds
-        while not self._step() and time.monotonic() < end:
+        while self._step(awaited=False) == PAUSE and time.monotonic() < end:
             time.sleep(PAUSE)
 
     @staticmethod

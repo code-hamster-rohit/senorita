@@ -459,3 +459,18 @@ fn a_file_can_refuse_to_go() {
     assert!(vfs.exists(&path("a")).unwrap());
     vfs.remove_file(&path("a")).unwrap();
 }
+
+#[test]
+fn a_disk_that_cannot_read_a_sector_is_damage_and_other_errors_are_not() {
+    let error = |code| unreadable(std::io::Error::from_raw_os_error(code), "page 7");
+    for code in [23, 27, 323] {
+        let Error::Corruption(why) = error(code) else {
+            panic!("{code} is damage");
+        };
+        assert!(why.contains("cannot read page 7"), "{why}");
+    }
+    // No permission, a share that went away, a device that did not answer.
+    for code in [5, 59, 1117] {
+        assert!(matches!(error(code), Error::Io(_)), "{code}");
+    }
+}
