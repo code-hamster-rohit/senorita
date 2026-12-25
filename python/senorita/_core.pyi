@@ -54,10 +54,26 @@ class BTreeEngine:
         reverse: bool,
         limit: int,
         max_bytes: int,
-        ts: int | None = None,
-    ) -> tuple[list[tuple[bytes, bytes]], bool]:
-        """``scan``, stopping once the entries read hold ``max_bytes``.
-        Returns (entries, whether it stopped early)."""
+        ts: int,
+    ) -> tuple[list[tuple[bytes, bytes]], bytes | None]:
+        """The first entries: up to ``limit``, fewer if they hold ``max_bytes`` or
+        take long to find. Returns (entries, where the rest begins or ``None``)."""
+    def select(
+        self,
+        tree: int,
+        lo: bytes | None,
+        hi: bytes | None,
+        reverse: bool,
+        limit: int,
+        max_bytes: int,
+        looks: int,
+        matcher: Matcher | None,
+        docs: bool,
+        records: int | None,
+        ts: int,
+    ) -> tuple[list[tuple[bytes, bytes]], list[int] | None, int, int, bytes | None]:
+        """``chunk`` without the entries that ``matcher`` rules out: see
+        ``Snapshot.select`` in ``storage/base.py``."""
     def get_many(
         self,
         tree: int,
@@ -65,18 +81,8 @@ class BTreeEngine:
         ts: int | None = None,
         max_bytes: int | None = None,
     ) -> list[bytes | None]:
-        """With ``max_bytes``, covers only the first keys once their values
-        hold that much (at least one)."""
-    def index_fetch(
-        self,
-        index: int,
-        primary: int,
-        ranges: list[tuple[bytes | None, bytes | None]],
-        reverse: bool,
-        dedupe: bool,
-        limit: int | None = None,
-        ts: int | None = None,
-    ) -> tuple[list[tuple[bytes, bytes]], int]: ...
+        """The values of the first keys, at least one: it stops once they hold
+        ``max_bytes``, or if they take long to read."""
     def count(self, tree: int, ts: int | None = None) -> int: ...
     def count_from(
         self, tree: int, start: bytes | None, budget: int, ts: int | None = None

@@ -21,11 +21,25 @@ import threading
 from collections import deque
 from collections.abc import Callable, Iterator
 from itertools import islice
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 from ..errors import InvalidOperation, TransactionExpired, ValidationError, WriteConflict
 from ._pmap import SortedMap
-from .base import Check, CreateTree, Delete, DropTree, Entry, Put, TreeId, WriteBatch
+from .base import (
+    Check,
+    CreateTree,
+    Delete,
+    DropTree,
+    Entry,
+    Put,
+    Selected,
+    TreeId,
+    WriteBatch,
+    select_from_chunk,
+)
+
+if TYPE_CHECKING:
+    from .._core import Matcher
 
 __all__ = ["MemoryEngine"]
 
@@ -98,6 +112,32 @@ class _Snapshot:
             return rows, None
         last = rows[-1][0]
         return rows, last if reverse else last + b"\x00"  # the smallest key after it
+
+    def select(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+        looks: int,
+        matcher: Matcher | None = None,
+        docs: bool = True,
+        records: TreeId | None = None,
+    ) -> Selected:
+        return select_from_chunk(
+            self,
+            tree,
+            lo,
+            hi,
+            reverse=reverse,
+            limit=limit,
+            looks=looks,
+            matcher=matcher,
+            docs=docs,
+            records=records,
+        )
 
     def count(self, tree: TreeId, check: Callable[[], None] | None = None) -> int:
         t = self._tree(tree)

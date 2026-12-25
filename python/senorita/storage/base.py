@@ -22,9 +22,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, Self, runtime_checkable
 
 from ..errors import ResourceLimitExceeded
+
+if TYPE_CHECKING:
+    from .._core import Matcher
 
 __all__ = [
     "CHUNK_BYTES",
@@ -33,16 +36,20 @@ __all__ = [
     "Delete",
     "DropTree",
     "Put",
+    "Selected",
     "Snapshot",
     "StorageEngine",
     "TreeId",
     "WriteBatch",
     "WriteOp",
+    "select_from_chunk",
 ]
 
 TreeId = int
 Entry = tuple[bytes, bytes]
 """A key and its value."""
+Selected = tuple[list[Entry], list[int] | None, int, int, bytes | None]
+"""What ``Snapshot.select`` returns."""
 
 #: A chunk of entries ends once it holds this much (see ``Snapshot.chunk``),
 #: so reading a collection of big records takes no more memory than others.
@@ -185,8 +192,8 @@ class Snapshot(Protocol):
         ...
 
     def get_many(self, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
-        """The values of the first ``keys``: all of them, or fewer once those
-        read hold ``CHUNK_BYTES``, but at least one."""
+        """The values of the first ``keys``: all of them, or fewer if they are
+        big (``CHUNK_BYTES``) or take long to read, but at least one."""
         ...
 
     def scan(
@@ -211,10 +218,39 @@ class Snapshot(Protocol):
         reverse: bool = False,
         limit: int,
     ) -> tuple[list[Entry], bytes | None]:
-        """The first entries, about ``limit`` of them, or fewer if they are
-        big (``CHUNK_BYTES``), and where the next chunk starts: pass that as
-        ``lo``, or as ``hi`` when ``reverse``. ``None`` means this was the
-        last one. A chunk can be empty without being the last."""
+        """The first entries, about ``limit`` of them, or fewer if they are big
+        (``CHUNK_BYTES``) or take long to find, and where the next chunk starts:
+        pass that as ``lo``, or as ``hi`` when ``reverse``. ``None`` means this
+        was the last one. A chunk can be empty without being the last."""
+        ...
+
+    def select(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+        looks: int,
+        matcher: Matcher | None = None,
+        docs: bool = True,
+        records: TreeId | None = None,
+    ) -> Selected:
+        """A ``chunk`` without the entries that ``matcher`` rules out, which the
+        engine need not even copy. It looks at about ``looks`` of them at most,
+        and finds ``limit`` at most.
+
+        With ``records``, ``tree`` is an index: the value of each entry is the
+        key of a record in that tree. These records are searched instead, in
+        the order of the index.
+
+        Returns ``(entries, picks, sure, examined, resume)``. ``examined``
+        entries were looked at, and ``picks`` says for each one returned which of
+        them it is: ``i`` if it matches, ``~i`` if the Python predicate has to
+        decide. ``None`` instead of a list, without a matcher: it has to decide
+        them all. Without ``docs``, those that match are not returned but only
+        counted: ``sure``. ``resume`` is as for ``chunk``."""
         ...
 
     def count(self, tree: TreeId, check: Callable[[], None] | None = None) -> int:
@@ -239,6 +275,54 @@ class Snapshot(Protocol):
     def __enter__(self) -> Self: ...
 
     def __exit__(self, *exc: object) -> None: ...
+
+
+def select_from_chunk(
+    view: Snapshot,
+    tree: TreeId,
+    lo: bytes | None,
+    hi: bytes | None,
+    *,
+    reverse: bool,
+    limit: int,
+    looks: int,
+    matcher: Matcher | None,
+    docs: bool,
+    records: TreeId | None,
+) -> Selected:
+    """``Snapshot.select`` made of ``chunk`` and ``get_many``, for a view that has
+    its entries as Python objects: only the matcher runs in the engine."""
+    # With a matcher, look at more than ``limit``: few may match.
+    most = limit if matcher is None else max(limit, looks // 16)
+    entries, resume = view.chunk(tree, lo, hi, reverse=reverse, limit=most)
+    rows: list[Entry | None] = [*entries]
+    if records is not None and entries:
+        keys = [key for _, key in entries]
+        values = view.get_many(records, keys)
+        # A snapshot has the record of each entry; if one is missing, pass over it.
+        rows = [
+            None if value is None else (key, value)
+            for key, value in zip(keys, values, strict=False)
+        ]
+    if matcher is None:
+        picks = [~i for i, row in enumerate(rows) if row is not None]
+    else:
+        picks = matcher.select(rows)
+    if 0 < limit <= len(picks):
+        del picks[limit:]
+        examined = max(picks[-1], ~picks[-1]) + 1
+    else:
+        examined = len(rows)
+    if examined < len(entries):  # the others are for the next part
+        last = entries[examined - 1][0]
+        resume = last if reverse else last + b"\x00"
+    sure = 0
+    if not docs:
+        unsure = [pick for pick in picks if pick < 0]
+        sure = len(picks) - len(unsure)
+        picks = unsure
+    found = [row for pick in picks if (row := rows[max(pick, ~pick)]) is not None]
+    return found, None if matcher is None else picks, sure, examined, resume
 
 
 @runtime_checkable

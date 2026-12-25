@@ -6,6 +6,7 @@
 //! `Corruption`, `Format` or `Key` ([`refused`]); anything else, and any
 //! panic, is a finding.
 
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -147,7 +148,8 @@ pub fn data_file(data: &[u8]) {
 /// Target 2: one page image as the root of a tree. It goes into a new data
 /// file the way recovery puts a page from the log, so no checksum stands
 /// before the node decoder. The first byte chooses a leaf or an internal node,
-/// then comes a key to search for, then the page.
+/// then comes a key to search for, then the page. The tree is read, and then
+/// changed with that key: no change may panic either, whatever the page holds.
 pub fn node(data: &[u8]) {
     let mut input = Input::new(data);
     let kind = if input.flag() {
@@ -164,9 +166,34 @@ pub fn node(data: &[u8]) {
     let Some(tree) = check("open", BTree::open(Arc::clone(&pager), id)) else {
         return;
     };
-    check("check", tree.check());
+    let sound = check("check", tree.check()).is_some();
     check("get", tree.get(&probe));
-    check("first_in", tree.first_in(&probe, &[0xFF; 16]));
+    for reverse in [false, true] {
+        let (from, to) = (Bound::Included(&probe[..]), Bound::Unbounded);
+        if let Some(entries) = check("range", tree.range(from, to, reverse)) {
+            // Wrong links can lead in a circle, so it may not end.
+            for entry in entries.take(1000) {
+                if check("next", entry).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    check("delete", tree.delete(&probe));
+    for len in [0, 100, PAGE] {
+        let value = vec![0xAB; len];
+        let done = check("insert", tree.insert(&probe, &value));
+        if sound {
+            done.expect("a sound tree takes it");
+            tree.check().expect("and stays sound");
+            assert_eq!(tree.get(&probe).expect("a sound tree"), Some(value));
+        }
+    }
+    let done = check("delete", tree.delete(&probe));
+    if sound {
+        assert_eq!(done, Some(true));
+        tree.check().expect("still sound");
+    }
 }
 
 /// Target 3: a log segment, opened and read record by record.

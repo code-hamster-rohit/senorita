@@ -6,8 +6,8 @@
 //! between. Moving a page is complete in itself (its copy, the pointer to it
 //! and its neighbours' links), so it may also stop between two pages.
 
-use super::node::Cells;
-use super::{BTree, Node, Path, Value, overflow, set_pointer};
+use super::node::{self, Cells};
+use super::{BTree, Path, To, overflow};
 use crate::error::{Error, Result};
 use crate::pager::page::{read_u64, write_u64};
 use crate::pager::{PageId, PageType};
@@ -28,33 +28,20 @@ impl BTree {
     /// first one, and the key where the next leaf starts, if there is one.
     fn leaf_at(&self, key: Option<&[u8]>) -> Result<(Path, PageId, Option<Vec<u8>>)> {
         let mut path = Path::new();
+        let leaf = self
+            .descend(key.map_or(To::First, To::Key), Some(&mut path))?
+            .id();
+        // The nearest separator after the way: the one lowest in the tree.
         let mut next = None;
-        let mut id = self.root;
-        for _ in 0..=64 {
+        for &(id, index) in path.iter().rev() {
             let page = self.pager.read(id)?;
-            match page.page_type() {
-                PageType::BTreeLeaf => return Ok((path, id, next)),
-                PageType::BTreeInternal => {
-                    let cells = Cells::new(page.body(), id)?;
-                    let (index, child) = match key {
-                        Some(key) => cells.child_for(key)?,
-                        None if cells.len() == 0 => (0, cells.link()),
-                        None => (0, cells.internal(0)?.1),
-                    };
-                    if index < cells.len() {
-                        next = Some(cells.internal(index)?.0.to_vec());
-                    }
-                    path.push((id, index));
-                    id = child;
-                }
-                other => {
-                    return Err(Error::Corruption(format!(
-                        "B+tree page {id}: expected a B+tree page, found {other:?}"
-                    )));
-                }
+            let cells = Cells::new(page.body(), id)?;
+            if index < cells.len() {
+                next = Some(cells.internal(index)?.0.to_vec());
+                break;
             }
         }
-        Err(Error::Corruption("B+tree is deeper than 64 levels".into()))
+        Ok((path, leaf, next))
     }
 
     /// Hand every page of the tree to `visit`, from the leaf of `from` on
@@ -95,7 +82,7 @@ impl BTree {
         let cells = Cells::new(page.body(), leaf)?;
         let mut chains = Vec::new();
         for i in 0..cells.len() {
-            if let (_, Value::Overflow { first, .. }) = cells.leaf_entry(i)? {
+            if let Some((_, first)) = cells.leaf_cell(i)?.chain {
                 chains.push((i, first));
             }
         }
@@ -166,19 +153,23 @@ impl BTree {
         let Some(new) = self.copy_below(id, limit)? else {
             return Ok(None);
         };
-        if let Node::Leaf { prev, next, .. } = self.load(new)? {
-            if prev != 0 {
-                self.relink(prev, None, Some(new))?;
+        let (prev, next) = {
+            let page = self.pager.read(new)?;
+            let cells = Cells::new(page.body(), new)?;
+            match page.page_type() {
+                PageType::BTreeLeaf => (cells.prev(), cells.link()),
+                _ => (0, 0), // internal nodes have no neighbours
             }
-            if next != 0 {
-                self.relink(next, Some(new), None)?;
-            }
+        };
+        if prev != 0 {
+            self.relink(prev, None, Some(new))?;
+        }
+        if next != 0 {
+            self.relink(next, Some(new), None)?;
         }
         match above {
             Some((above, index)) => {
-                let mut node = self.load(above)?;
-                set_pointer(&mut node, index, new);
-                self.store(above, &node)?;
+                node::set_child(self.write(above)?.body_mut(), index, new, above)?;
             }
             None => self.root = new,
         }
@@ -226,15 +217,7 @@ impl BTree {
                 };
                 match before {
                     Some(before) => write_u64(self.pager.write(before)?.body_mut(), 0, new),
-                    None => {
-                        let mut node = self.load(leaf)?;
-                        if let Node::Leaf { entries, .. } = &mut node
-                            && let Value::Overflow { first, .. } = &mut entries[index].1
-                        {
-                            *first = new;
-                        }
-                        self.store(leaf, &node)?;
-                    }
+                    None => node::set_chain(self.write(leaf)?.body_mut(), index, new, leaf)?,
                 }
                 self.pager.free(id)?;
                 *moved += 1;

@@ -293,7 +293,7 @@ Whatever helped: find out why it happened before you trust the disk again.
 | `ConfigurationError`: there is no database in this folder, or no Senorita cluster at this place | The folder is mistyped, its disk is missing, or the database was never created |
 | Another `ConfigurationError` | A mistake in `senorita.toml`. The message names the line's key, and what is allowed there |
 | `EncryptionKeyError` | The key is missing or wrong. With the keyring provider: another Windows account, or another machine. Use the recovery key |
-| `CorruptionError` | The catalog or the log is damaged. Restore or salvage, as above |
+| `CorruptionError` | The catalog or the log is damaged, or the files in `wal/` were deleted: they belong to the data. Restore or salvage, as above |
 | `IncompatibleFormatError` | A newer version of Senorita wrote the files |
 
 After a crash or a power cut there is nothing to do: opening replays the log, and says in the log file how many commits it recovered.

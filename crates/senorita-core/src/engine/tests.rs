@@ -42,12 +42,12 @@ fn key() -> Option<KeyOptions> {
     })
 }
 
-fn open(vfs: &MemVfs, create: bool) -> Result<Engine> {
+pub(super) fn open(vfs: &MemVfs, create: bool) -> Result<Engine> {
     let vfs = Arc::new(vfs.clone());
     Engine::open(vfs, dir(), options(), create, "test", key().as_ref())
 }
 
-fn put(tree: TreeId, key: &str, value: &str) -> Op {
+pub(super) fn put(tree: TreeId, key: &str, value: &str) -> Op {
     Op::Put {
         tree,
         key: key.as_bytes().to_vec(),
@@ -63,7 +63,7 @@ fn del(tree: TreeId, key: &str) -> Op {
 }
 
 /// Commit without a conflict check.
-fn commit(engine: &Engine, ops: &[Op]) -> Ts {
+pub(super) fn commit(engine: &Engine, ops: &[Op]) -> Ts {
     engine.commit(ops, None).unwrap()
 }
 
@@ -92,10 +92,10 @@ fn get(engine: &Engine, tree: TreeId, key: &str, ts: Option<Ts>) -> Option<Strin
 fn stored_versions(engine: &Engine) -> u64 {
     let directory = engine.directory().unwrap();
     let mut total = directory.btree().check().unwrap().entries;
-    for group in directory.groups(Bound::Unbounded).unwrap() {
+    for group in directory.groups(None).unwrap() {
         for stored in group.unwrap().versions {
             if !stored.version.tombstone {
-                let root = parse_root(&directory.payload(stored.value).unwrap(), 0).unwrap();
+                let root = parse_root(&stored.value, 0).unwrap();
                 total += engine.tree(root).unwrap().btree().check().unwrap().entries;
             }
         }
@@ -198,7 +198,7 @@ fn scan_limit() {
     );
 }
 
-/// The whole tree read with [`Reader::chunk`], each chunk with a new reader.
+/// The whole tree read with [`Reader::read`], each part with a new reader.
 fn read_in_chunks(
     engine: &Engine,
     tree: TreeId,
@@ -206,35 +206,58 @@ fn read_in_chunks(
     limit: usize,
     max_bytes: usize,
     ts: Option<Ts>,
-) -> Rows {
-    let (mut lo, mut hi): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
-    let mut all = Vec::new();
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let span = Span {
+        tree,
+        reverse,
+        ts,
+        ..Span::default()
+    };
+    // Few versions at a time: some parts find nothing, and are not the last.
+    let limits = Limits {
+        rows: limit,
+        bytes: max_bytes,
+        versions: 100,
+        ..Limits::NONE
+    };
+    read_in_parts(engine, span, limits, |_| Want::Copy).0
+}
+
+type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// [`Reader::read`] again and again, until nothing is left. Returns the
+/// entries, in the order of the read, and the number of parts.
+fn read_in_parts(
+    engine: &Engine,
+    span: Span<'_>,
+    limits: Limits,
+    want: impl Fn(&[u8]) -> Want,
+) -> (Pairs, usize) {
+    let (mut all, mut parts) = (Vec::new(), 0);
+    let mut begins: Option<Vec<u8>> = None;
     loop {
-        let (rows, more) = engine
+        let (mut found, mut part) = (Found::default(), span);
+        if let Some(begins) = &begins {
+            let side = if part.reverse {
+                &mut part.hi
+            } else {
+                &mut part.lo
+            };
+            *side = Some(begins);
+        }
+        let rest = engine
             .reader()
-            .chunk(
-                tree,
-                lo.as_deref(),
-                hi.as_deref(),
-                reverse,
-                limit,
-                max_bytes,
-                ts,
-            )
+            .read(&part, &limits, &mut found, &want)
             .unwrap();
-        assert!(rows.len() <= limit);
-        let last = rows.last().map(|(key, _)| key.clone());
-        all.extend(rows);
-        if !more {
-            return all;
+        assert!(found.rows.len() <= limits.rows.max(1));
+        assert!(found.wanted >= found.rows.len());
+        all.extend(found.rows.to_vec());
+        parts += 1;
+        if rest.is_none() {
+            return (all, parts);
         }
-        let mut last = last.expect("a chunk that stops early holds an entry");
-        if reverse {
-            hi = Some(last);
-        } else {
-            last.push(0); // the smallest key after it
-            lo = Some(last);
-        }
+        assert!(begins != rest, "no progress");
+        begins = rest;
     }
 }
 
@@ -265,11 +288,21 @@ fn chunks_stop_at_a_size() {
     commit(&engine, &ops);
     commit(&engine, &[put(1, "k5", &"w".repeat(50_000))]); // an overflow chain
     let chunk = |lo: &str, limit, max_bytes| {
-        let (rows, more) = engine
+        let span = Span {
+            tree: 1,
+            lo: Some(lo.as_bytes()),
+            ..Span::default()
+        };
+        let limits = Limits {
+            rows: limit,
+            bytes: max_bytes,
+            ..Limits::NONE
+        };
+        let mut found = Found::default();
+        let rest = engine
             .reader()
-            .chunk(1, Some(lo.as_bytes()), None, false, limit, max_bytes, None)
-            .unwrap();
-        (rows.len(), more)
+            .read(&span, &limits, &mut found, |_| Want::Copy);
+        (found.rows.len(), rest.unwrap().is_some())
     };
     assert_eq!(chunk("k0", 100, 2500), (3, true)); // one entry past the size, at most
     assert_eq!(chunk("k0", 2, 2500), (2, true));
@@ -278,7 +311,7 @@ fn chunks_stop_at_a_size() {
     assert_eq!(chunk("k8", 2, 2500), (2, true)); // may be the end: the next one is empty
     assert_eq!(chunk("k9x", 100, 2500), (0, false));
     assert_eq!(chunk("k0", 100, 0), (1, true)); // always at least one
-    assert_eq!(chunk("k0", 0, 2500), (0, true));
+    assert_eq!(chunk("k0", 0, 2500), (1, true));
     let whole = engine.scan(1, None, None, false, None, None).unwrap();
     assert_eq!(read_in_chunks(&engine, 1, false, 4, 2500, None), whole);
 
@@ -287,7 +320,10 @@ fn chunks_stop_at_a_size() {
         .map(|k| k.as_bytes().to_vec())
         .collect();
     let lengths = |keys: &[Vec<u8>], max_bytes| -> Vec<Option<usize>> {
-        let values = engine.reader().get_many(1, keys, max_bytes, None).unwrap();
+        let values = engine
+            .reader()
+            .get_many(1, keys, max_bytes, Duration::MAX, None)
+            .unwrap();
         values.into_iter().map(|v| v.map(|v| v.len())).collect()
     };
     assert_eq!(
@@ -319,7 +355,7 @@ fn counting_in_slices_lets_commits_in() {
         .count_from(1, None, 1, Some(snapshot.ts))
         .unwrap();
     // A slice never ends inside a key: all 30 versions of "busy" are one key.
-    assert_eq!((first, next.as_deref()), (1, Some(b"k00".as_slice())));
+    assert_eq!((first, next.as_deref()), (1, Some(b"busy\0".as_slice())));
     // Commits between two slices change nothing for this snapshot.
     commit(
         &engine,
@@ -374,7 +410,7 @@ fn a_waiting_commit_goes_before_the_next_read_of_a_series() {
 }
 
 #[test]
-fn get_many_and_index_fetch() {
+fn get_many_and_records_by_index() {
     let vfs = MemVfs::new();
     let engine = open(&vfs, true).unwrap();
     // Primary tree 1, and index tree 2 whose values are primary keys.
@@ -394,47 +430,79 @@ fn get_many_and_index_fetch() {
     }
     commit(&engine, &ops);
 
-    let got = engine
-        .get_many(1, &[b"b".to_vec(), b"zzz".to_vec(), b"a".to_vec()], None)
-        .unwrap();
+    let many = |tree, keys: &[&[u8]]| {
+        let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.to_vec()).collect();
+        let values = engine.get_many(tree, &keys, usize::MAX, Duration::MAX, None);
+        values.unwrap()
+    };
+    let got = many(1, &[b"b", b"zzz", b"a"]);
     assert_eq!(
         got,
         [Some(b"rec-b".to_vec()), None, Some(b"rec-a".to_vec())]
     );
-    assert_eq!(engine.get_many(9, &[b"a".to_vec()], None).unwrap(), [None]);
+    assert_eq!(many(9, &[b"a"]), [None]);
 
-    let range = |lo: &str, hi: &str| (Some(lo.as_bytes().to_vec()), Some(hi.as_bytes().to_vec()));
-    let pks = |rows: Vec<(Vec<u8>, Vec<u8>)>| -> Vec<String> {
-        rows.into_iter()
-            .map(|(pk, _)| String::from_utf8(pk).unwrap())
-            .collect()
+    let read = |lo: &str, hi: &str, reverse, rows| {
+        let span = Span {
+            tree: 2,
+            lo: Some(lo.as_bytes()),
+            hi: Some(hi.as_bytes()),
+            reverse,
+            records: Some(1),
+            ts: None,
+        };
+        let limits = Limits {
+            rows,
+            ..Limits::NONE
+        };
+        let mut found = Found::default();
+        let mut shown = Vec::new();
+        let rest = engine
+            .reader()
+            .read(&span, &limits, &mut found, |record| {
+                shown.push(record.to_vec());
+                Want::Copy
+            })
+            .unwrap();
+        let records: Vec<_> = found
+            .rows
+            .iter()
+            .map(|(_, record)| record.to_vec())
+            .collect();
+        assert_eq!(records, shown);
+        let keys = found.rows.iter().map(|(key, record)| {
+            assert_eq!(record, [b"rec-", key].concat());
+            String::from_utf8(key.to_vec()).unwrap()
+        });
+        (keys.collect::<Vec<_>>(), rest)
     };
-    let fetch = |ranges: &[KeyRange], reverse, dedupe, limit| {
-        engine
-            .index_fetch(2, 1, ranges, reverse, dedupe, limit, None)
-            .unwrap()
-    };
-    let both = [range("x", "y"), range("y", "z")];
-    let (rows, examined) = fetch(&both, false, false, None);
+    let all = usize::MAX;
+    assert_eq!(read("x", "z", false, all).0, ["a", "b", "a", "c"]);
+    assert_eq!(read("x", "z", true, all).0, ["c", "a", "b", "a"]);
+    assert_eq!(read("x", "y", false, all).0, ["a", "b"]);
+    // An entry without its record is passed over: only damage makes one.
+    assert_eq!(read("y|b", "{", false, all), (vec!["c".to_string()], None));
+    // It goes on in the index, not in the records.
+    let (keys, rest) = read("x", "z", false, 3);
+    assert_eq!(keys, ["a", "b", "a"]);
+    assert_eq!(rest.as_deref(), Some(b"y|a\0".as_slice()));
     assert_eq!(
-        (pks(rows), examined),
-        (vec!["a".into(), "b".into(), "a".into(), "c".into()], 4)
+        read("x", "z", true, 1).1.as_deref(),
+        Some(b"y|c".as_slice())
     );
-    assert_eq!(pks(fetch(&both, false, true, None).0), ["a", "b", "c"]); // deduplicated
-    // Ranges and entries reversed.
-    assert_eq!(pks(fetch(&both, true, false, None).0), ["c", "a", "b", "a"]);
-    let (rows, examined) = fetch(&[range("z", "{")], false, false, None);
-    assert_eq!((rows.len(), examined), (0, 1)); // the dangling entry is skipped
-    assert_eq!(
-        engine
-            .index_fetch(7, 1, &[(None, None)], false, false, None, None)
-            .unwrap()
-            .0
-            .len(),
-        0
-    );
-    // The limit counts returned records, after de-duplication.
-    assert_eq!(pks(fetch(&both, false, true, Some(2)).0), ["a", "b"]);
+    // Without the index, or without the records, there is nothing.
+    for (tree, records) in [(7, 1), (2, 7)] {
+        let span = Span {
+            tree,
+            records: Some(records),
+            ..Span::default()
+        };
+        let mut found = Found::default();
+        let rest = engine
+            .reader()
+            .read(&span, &Limits::NONE, &mut found, |_| Want::Copy);
+        assert_eq!((rest.unwrap(), found.wanted), (None, 0));
+    }
 }
 
 #[test]
@@ -678,15 +746,24 @@ fn snapshots_read_one_moment() {
     assert_eq!(engine.count(1, then).unwrap(), 2);
     assert_eq!(
         engine
-            .get_many(1, &[b"b".to_vec(), b"c".to_vec()], then)
+            .get_many(
+                1,
+                &[b"b".to_vec(), b"c".to_vec()],
+                usize::MAX,
+                Duration::MAX,
+                then
+            )
             .unwrap(),
         [Some(b"b1".to_vec()), None]
     );
-    let (rows, _) = engine
-        .index_fetch(2, 1, &[(None, None)], false, false, None, then)
-        .unwrap();
+    let by_index = Span {
+        tree: 2,
+        records: Some(1),
+        ts: then,
+        ..Span::default()
+    };
     assert_eq!(
-        rows,
+        read_in_parts(&engine, by_index, Limits::NONE, |_| Want::Copy).0,
         [
             (b"a".to_vec(), b"a1".to_vec()),
             (b"b".to_vec(), b"b1".to_vec())
@@ -1051,7 +1128,9 @@ fn concurrent_transfers_keep_every_snapshot_consistent() {
                     loop {
                         let snap = engine.snapshot();
                         let keys = [from.to_be_bytes().to_vec(), to.to_be_bytes().to_vec()];
-                        let got = engine.get_many(1, &keys, Some(snap.ts)).unwrap();
+                        let got = engine
+                            .get_many(1, &keys, usize::MAX, Duration::MAX, Some(snap.ts))
+                            .unwrap();
                         let (a, b) = (
                             balance(got[0].as_ref().unwrap()),
                             balance(got[1].as_ref().unwrap()),
@@ -1274,7 +1353,9 @@ fn random_batches_snapshots_vacuum_and_crashes_match_a_model() {
                     let mut ops = Vec::new();
                     for _ in 0..rng.next() % 12 + 1 {
                         let tree = rng.next() % 4;
-                        let key = format!("{:03}", rng.next() % 200).into_bytes();
+                        // Three of the keys are written all the time.
+                        let keys = if rng.next().is_multiple_of(3) { 3 } else { 200 };
+                        let key = format!("{:03}", rng.next() % keys).into_bytes();
                         match rng.next() % 11 {
                             0 => ops.push(Op::DropTree { tree }),
                             1..=2 => ops.push(Op::Delete { tree, key }),
@@ -1508,6 +1589,348 @@ fn vacuum_holds_the_latch_in_slices() {
     assert_eq!(get(&engine, 1, "k1999", None), Some(format!("{:0100}", 1)));
     engine.check().unwrap();
     assert_eq!(stored_versions(&engine), 1 + 2000);
+}
+
+/// M7 design, step 8: vacuum collected all versions of a key at once, however
+/// many there were, while everybody else waited for the latch.
+#[test]
+fn a_key_with_many_versions_is_vacuumed_in_parts() {
+    let vfs = MemVfs::new();
+    let mut engine = open(&vfs, true).unwrap();
+    commit(&engine, &[put(1, "a", "first"), put(1, "z", "last")]);
+    let mut snapshot = None;
+    for n in 0..600 {
+        commit(&engine, &[put(1, "hot", &n.to_string())]);
+        if n == 400 {
+            snapshot = Some(engine.snapshot());
+        }
+    }
+    let snapshot = snapshot.unwrap();
+    let hot = |engine: &Engine, ts| get(engine, 1, "hot", ts);
+    let (mut calls, mut removed) = (0, 0);
+    loop {
+        // One look at a few versions, then somebody writes the key again.
+        let report = engine.vacuum(1).unwrap();
+        assert!(report.examined < 10, "{report:?}");
+        removed += report.removed;
+        calls += 1;
+        let now = format!("later {calls}");
+        commit(&engine, &[put(1, "hot", &now)]);
+        assert_eq!(hot(&engine, None), Some(now));
+        assert_eq!(hot(&engine, Some(snapshot.ts)).unwrap(), "400");
+        if report.finished {
+            break;
+        }
+    }
+    assert!(calls > 600 / 10, "{calls}");
+    assert_eq!(removed, 400, "those before the snapshot's");
+    engine.check().unwrap();
+
+    // Now the key is deleted. Until its last version is gone, something must
+    // hide the others: from readers, and after a crash, which may or may not
+    // take some of vacuum's work with it.
+    engine.release(snapshot.id);
+    commit(&engine, &[del(1, "hot")]);
+    let mut slices = 0;
+    loop {
+        let report = engine.vacuum(1).unwrap();
+        slices += 1;
+        assert_eq!(hot(&engine, None), None, "after {slices} slices");
+        assert_eq!(keys(&engine, 1), ["a", "z"]);
+        if report.finished {
+            break;
+        }
+        if slices <= 60 && slices % 5 == 0 {
+            if slices % 2 == 0 {
+                commit(&engine, &[put(1, "a", "again")]); // its sync covers vacuum's work
+            }
+            drop(engine);
+            vfs.crash(Crash::Random(slices));
+            engine = open(&vfs, false).unwrap();
+            engine.check().unwrap();
+            assert_eq!(hot(&engine, None), None, "after a crash");
+        }
+    }
+    vacuum_all(&engine);
+    assert_eq!(stored_versions(&engine), 1 + 2);
+    engine.check().unwrap();
+}
+
+/// A tree 1 with 1,000 records, of which every tenth begins with a plus, an
+/// index 2 that has them in the opposite order, a tree 3 of large values, and an
+/// index 4 of these.
+fn records_with_an_index() -> (MemVfs, Engine) {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    let ops: Vec<Op> = (0..1000)
+        .flat_map(|n: usize| {
+            let sign = if n.is_multiple_of(10) { "+" } else { "-" };
+            let key = format!("{n:04}");
+            [
+                put(1, &key, &format!("{sign}{n:099}")),
+                put(2, &format!("{:04}", 1000 - n), &key),
+            ]
+        })
+        .collect();
+    commit(&engine, &ops);
+    let ops: Vec<Op> = (0..20)
+        .flat_map(|n| {
+            let key = format!("{n:04}");
+            [put(3, &key, &"w".repeat(9000)), put(4, &key, &key)]
+        })
+        .collect();
+    commit(&engine, &ops);
+    (vfs, engine)
+}
+
+/// Copy the values that begin with a plus.
+fn plus(value: &[u8]) -> Want {
+    if value[0] == b'+' {
+        Want::Copy
+    } else {
+        Want::No
+    }
+}
+
+#[test]
+fn a_read_stops_at_each_of_its_limits() {
+    let (_vfs, engine) = records_with_an_index();
+    let all = engine.scan(1, None, None, false, None, None).unwrap();
+    let mut wanted = all.clone();
+    wanted.retain(|(_, value)| value[0] == b'+');
+    assert_eq!((all.len(), wanted.len()), (1000, 100));
+    let none = Limits::NONE;
+    let at_once = Limits {
+        time: Duration::ZERO,
+        ..none
+    };
+    for (index, reverse) in [(false, false), (false, true), (true, false), (true, true)] {
+        let span = Span {
+            tree: if index { 2 } else { 1 },
+            records: index.then_some(1),
+            reverse,
+            ..Span::default()
+        };
+        // Through the index, they come in the opposite order.
+        let mut want = wanted.clone();
+        if index != reverse {
+            want.reverse();
+        }
+        let read = |limits| read_in_parts(&engine, span, limits, plus);
+        assert_eq!(read(none), (want.clone(), 1));
+        // Only what is wanted counts as a row, or as bytes of one: an entry has
+        // 104 of them.
+        assert_eq!(read(Limits { rows: 7, ..none }), (want.clone(), 15));
+        assert_eq!(
+            read(Limits {
+                bytes: 1040,
+                ..none
+            }),
+            (want.clone(), 11)
+        );
+        assert_eq!(
+            read(Limits {
+                bytes: 1041,
+                ..none
+            }),
+            (want.clone(), 10)
+        );
+        // All that it looked at counts as a version, and as time.
+        let (rows, parts) = read(Limits {
+            versions: 128,
+            ..none
+        });
+        assert_eq!(rows, want);
+        assert!((8..=9).contains(&parts), "{parts}");
+        let (rows, parts) = read(Limits {
+            versions: 10,
+            ..none
+        });
+        assert_eq!(rows, want);
+        let most = if index { 16 } else { 10 }; // two looks at the limit, or one
+        assert!((1000 / most..=1000 / most + 1).contains(&parts), "{parts}");
+        let (rows, parts) = read(at_once);
+        assert_eq!(rows, want);
+        let pauses = if index { 1000 / 8 } else { 1000 / 64 };
+        assert!((pauses - 1..=pauses + 1).contains(&parts), "{parts}");
+        // Whatever the limits are, each read gets one step further.
+        for (rows, bytes, versions) in [(0, 0, 0), (1, 1, 1), (3, 500, 2)] {
+            let limits = Limits {
+                rows,
+                bytes,
+                versions,
+                ..at_once
+            };
+            assert_eq!(read(limits).0, want);
+        }
+        // Those that are only counted are rows, too.
+        let counted = |value: &[u8]| match value {
+            [b'+', .., b'0', b'0'] => Want::Copy,
+            [b'+', ..] => Want::Count,
+            _ => Want::No,
+        };
+        let (rows, parts) = read_in_parts(&engine, span, Limits { rows: 7, ..none }, counted);
+        assert_eq!((rows.len(), parts), (10, 15));
+        let mut found = Found::default();
+        let rest = engine.reader().read(&span, &none, &mut found, counted);
+        assert_eq!(
+            (rest.unwrap(), found.rows.len(), found.wanted),
+            (None, 10, 100)
+        );
+    }
+    // Nobody wants the large values, but reading them takes time.
+    for (tree, records) in [(3, None), (4, Some(3))] {
+        let span = Span {
+            tree,
+            records,
+            ..Span::default()
+        };
+        let nothing = |limits| read_in_parts(&engine, span, limits, |_| Want::No);
+        assert_eq!(nothing(at_once), (Vec::new(), 21));
+        assert_eq!(nothing(none), (Vec::new(), 1));
+    }
+    // Keys that were deleted: nothing to show, yet a read ends after some of
+    // them, and says where the next one begins.
+    let ops: Vec<Op> = (100..900).map(|n| del(1, &format!("{n:04}"))).collect();
+    commit(&engine, &ops);
+    let left: Vec<_> = [&all[..100], &all[900..]].concat();
+    for reverse in [false, true] {
+        let mut got = read_in_chunks(&engine, 1, reverse, 1000, usize::MAX, None);
+        if reverse {
+            got.reverse();
+        }
+        assert_eq!(got, left);
+    }
+}
+
+#[test]
+fn a_read_in_parts_finds_what_one_read_finds() {
+    let (_vfs, engine) = records_with_an_index();
+    let snapshot = engine.snapshot();
+    commit(
+        &engine,
+        &[put(1, "0005", "+later"), del(1, "0010"), del(2, "0500")],
+    );
+    for (index, reverse) in [(false, false), (false, true), (true, false), (true, true)] {
+        let span = Span {
+            tree: if index { 2 } else { 1 },
+            records: index.then_some(1),
+            reverse,
+            ts: Some(snapshot.ts),
+            ..Span::default()
+        };
+        let (want, _) = read_in_parts(&engine, span, Limits::NONE, plus);
+        assert_eq!(want.len(), 100);
+        // Between any two entries it may have to stop, because its time is up.
+        let slow = |value: &[u8]| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_micros(20) {
+                std::hint::spin_loop();
+            }
+            plus(value)
+        };
+        let mut found = Found::default();
+        let rest = engine.read_on(&span, &Limits::NONE, &mut found, slow);
+        assert_eq!((rest.unwrap(), found.rows.to_vec()), (None, want.clone()));
+        // The limits hold for all parts together.
+        for limits in [
+            Limits {
+                rows: 30,
+                ..Limits::NONE
+            },
+            Limits {
+                bytes: 3000,
+                ..Limits::NONE
+            },
+            Limits {
+                versions: 300,
+                ..Limits::NONE
+            },
+            Limits {
+                time: Duration::from_millis(3),
+                ..Limits::NONE
+            },
+        ] {
+            let mut found = Found::default();
+            let rest = engine.read_on(&span, &limits, &mut found, slow).unwrap();
+            let rest = rest.expect("it stops before the end");
+            let got = found.rows.to_vec();
+            assert!(got.len() <= 40, "{limits:?}: {}", got.len());
+            assert!(got[..] == want[..got.len()] && !got.is_empty());
+            // And it goes on from there.
+            let mut more = span;
+            *(if reverse { &mut more.hi } else { &mut more.lo }) = Some(&rest);
+            let mut found = Found::default();
+            let end = engine.read_on(&more, &Limits::NONE, &mut found, plus);
+            assert_eq!(end.unwrap(), None);
+            assert_eq!([got, found.rows.to_vec()].concat(), want);
+        }
+    }
+}
+
+#[test]
+fn many_point_reads_in_parts() {
+    let (_vfs, engine) = records_with_an_index();
+    let keys: Vec<Vec<u8>> = (0..3000)
+        .map(|n| format!("{:04}", n * 7 % 1500).into_bytes())
+        .collect();
+    let all = engine
+        .get_many(1, &keys, usize::MAX, Duration::MAX, None)
+        .unwrap();
+    assert_eq!(all.len(), keys.len());
+    for (key, value) in keys.iter().zip(&all) {
+        assert_eq!(*value, engine.get(1, key, None).unwrap());
+    }
+    // However little time there is, some are read each time.
+    for time in [Duration::ZERO, Duration::from_micros(300)] {
+        let (mut values, mut parts) = (Vec::new(), 0);
+        while values.len() < keys.len() {
+            let left = &keys[values.len()..];
+            let part = engine.get_many(1, left, usize::MAX, time, None).unwrap();
+            assert!(!part.is_empty() && part.len() <= left.len());
+            values.extend(part);
+            parts += 1;
+        }
+        assert!(values == all && parts > 1, "{parts} parts");
+    }
+    // It stops at a size over all parts: 100 bytes a value, and none for the
+    // keys that are not there.
+    let some = engine
+        .get_many(1, &keys, 25_000, Duration::MAX, None)
+        .unwrap();
+    assert_eq!(some.iter().flatten().count(), 250);
+    assert_eq!(some[..], all[..some.len()]);
+}
+
+#[test]
+fn commits_do_not_wait_for_a_long_read() {
+    let (_vfs, engine) = records_with_an_index();
+    let snapshot = engine.snapshot();
+    let reading = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let long = s.spawn(|| {
+            let span = Span {
+                tree: 1,
+                ts: Some(snapshot.ts),
+                ..Span::default()
+            };
+            let mut found = Found::default();
+            let rest = engine.read_on(&span, &Limits::NONE, &mut found, |_| {
+                reading.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_micros(200)); // half a second or more in all
+                Want::Count
+            });
+            assert_eq!((rest.unwrap(), found.wanted), (None, 1000));
+        });
+        wait_until("it reads", || reading.load(Ordering::Acquire));
+        let mut commits = 0;
+        while !long.is_finished() {
+            commit(&engine, &[put(1, "0500", "new")]);
+            commits += 1;
+        }
+        long.join().unwrap();
+        assert!(commits >= 5, "{commits} commits while it read");
+    });
 }
 
 #[test]
@@ -1835,7 +2258,7 @@ fn a_checkpoint_writes_every_new_page_also_if_it_changed_since() {
     let vfs = MemVfs::new();
     let engine = open(&vfs, true).unwrap();
     let write_all = |value: &str| {
-        let ops: Vec<Op> = (0..400)
+        let ops: Vec<Op> = (0..800)
             .map(|i| put(1, &format!("k{i:03}"), value))
             .collect();
         commit(&engine, &ops);
@@ -1872,7 +2295,7 @@ fn a_checkpoint_writes_every_new_page_also_if_it_changed_since() {
     drop(engine);
     vfs.crash(Crash::LoseUnsynced);
     let engine = open(&vfs, false).unwrap();
-    assert_eq!(keys(&engine, 1).len(), 400);
+    assert_eq!(keys(&engine, 1).len(), 800);
     assert_eq!(
         get(&engine, 1, "k123", None).as_deref(),
         Some("during the next")

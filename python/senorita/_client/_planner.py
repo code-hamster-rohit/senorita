@@ -18,9 +18,13 @@ order, records with equal sort keys are regrouped into ``_id`` order, which is
 what a full scan with a stable sort produces. Without ``sort()`` the order is
 unspecified (``_id`` order for full scans, index order otherwise).
 
+The engine looks at the records of a scan where they lie, with a matcher made
+of the filter (M6 design, step 5), and hands over only those that match, or
+those that the matcher cannot decide about.
+
 Every query runs on a :class:`~senorita._query.limits.Budget`: its time is
-checked for each record examined, and a sort may hold only so much. Reads come
-in chunks that stay small however big the records are.
+checked every few records, and a sort may hold only so much. Reads come in
+chunks that stay small however big the records are.
 """
 
 from __future__ import annotations
@@ -33,7 +37,7 @@ import sys
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from itertools import batched, islice
+from itertools import batched, islice, repeat
 from operator import itemgetter
 from time import monotonic
 from typing import Any, Literal
@@ -41,7 +45,7 @@ from typing import Any, Literal
 from .._codec import NaivePolicy, decode_record
 from .._core import Decoder, Matcher, as_record
 from .._keys import K_LIST, K_NAN, K_NULL, K_POS_INF, encode_key, invert
-from .._query import Predicate, compile_sort, filter_spec
+from .._query import Predicate, always, compile_sort, filter_spec
 from .._query.limits import Budget
 from .._query.operators import Literal as LiteralValue
 from .._query.operators import Trusted, operators_in, unwrap
@@ -56,6 +60,7 @@ __all__ = [
     "Bounds",
     "Explain",
     "Plan",
+    "count_matches",
     "execute",
     "extract_bounds",
     "plan_query",
@@ -379,6 +384,8 @@ class Plan:
     #: Records with equal sort keys already arrive in primary-key order, so no
     #: regrouping is needed (and a limited read may stop at exactly the limit).
     ties_in_pk_order: bool = False
+    #: Several entries of the index can lead to one record.
+    repeats: bool = False
     bounds: dict[str, Any] = field(default_factory=dict)
     candidates: list[dict[str, Any]] = field(default_factory=list)
 
@@ -538,6 +545,9 @@ def _index_plan(
         provides_sort=order is not None,
         reverse=bool(order),
         ties_in_pk_order=in_pk_order,
+        # A record with an array has an entry for each element, but only one with
+        # the same values for all fields.
+        repeats=spec.multikey and (free > 0 or combos > 1),
         bounds=bounds,
     )
 
@@ -587,7 +597,7 @@ def plan_query(
         planned = _index_plan(chosen, found, sort_fields, lists)
         if planned is not None:
             return planned[1]
-        return Plan(kind="IXSCAN", index=chosen)
+        return Plan(kind="IXSCAN", index=chosen, repeats=chosen.multikey)
 
     keys = id_keys(found, key)
     if keys is not None:
@@ -612,18 +622,129 @@ def plan_query(
 # --- execution --------------------------------------------------------------------------
 
 
+Accept = Callable[[bytes, dict[str, Any]], bool]
+"""Whether a record (primary key, decoded record) belongs in the result."""
+
+#: Matches read from the engine at a time: the first, and the most.
+_FIRST, _MOST = 64, 4096
+#: How many records it looks at for them: the first time, and the most.
+_LOOKS, _MOST_LOOKS = 1024, 2**18
+#: Fewer records by their keys do not gain from a matcher.
+_FEW = 4
+#: ``Matcher.verdicts``: the record does not match, it does, the predicate decides.
+_NO, _YES, _UNSURE = 0, 1, 2
+
+
+class _Parts:
+    """What the engine finds in the ranges of ``plan``, part by part: the entries
+    that ``matcher`` does not rule out, their picks, the matches that were only
+    counted, and how many records it looked at (see ``Snapshot.select``).
+
+    Parts are small at first, so a reader who stops early has not paid for much
+    more than it took. Each reads the same snapshot, so they fit together.
+    """
+
+    __slots__ = ("_batch", "_budget", "_docs", "_matcher", "_plan", "_tree", "_view", "most")
+
+    def __init__(
+        self,
+        view: Snapshot,
+        tree: TreeId,
+        plan: Plan,
+        matcher: Matcher | None,
+        budget: Budget,
+        most: int | None,
+        batch: int | None = None,
+        docs: bool = True,
+    ) -> None:
+        self._view = view
+        self._tree = tree
+        self._plan = plan
+        self._matcher = matcher
+        self._budget = budget
+        self._batch = batch
+        self._docs = docs
+        #: How many matches the reader still wants (``None``: all).
+        self.most = most
+
+    def __iter__(self) -> Iterator[tuple[list[tuple[bytes, bytes]], Iterable[int], int, int]]:
+        budget, index = self._budget, self._plan.index
+        tree, records = (self._tree, None) if index is None else (index.tree, self._tree)
+        size, looks = self._batch or _FIRST, _LOOKS
+        for lo, hi, reverse in self._plan.ranges:
+            while True:
+                if monotonic() > budget.deadline:
+                    raise budget.out_of_time()
+                limit = size if self.most is None else min(size, self.most)
+                rows, picks, sure, examined, resume = self._view.select(
+                    tree,
+                    lo,
+                    hi,
+                    reverse=reverse,
+                    limit=limit,
+                    looks=max(looks, limit),
+                    matcher=self._matcher,
+                    docs=self._docs,
+                    records=records,
+                )
+                yield rows, range(-1, ~len(rows), -1) if picks is None else picks, sure, examined
+                if resume is None:
+                    break
+                if reverse:
+                    hi = resume
+                else:
+                    lo = resume
+                if self._batch is None:
+                    size = min(2 * size, _MOST)
+                if len(rows) + sure < limit:
+                    looks = min(4 * looks, _MOST_LOOKS)
+
+
+def _scanned(
+    parts: _Parts,
+    by_index: bool,
+    accept: Accept | None,
+    rest: Accept | None,
+    stats: Explain,
+    budget: Budget,
+    decode: Decode,
+) -> Iterator[Match]:
+    """The accepted ones of ``parts``. A record counts as examined once those
+    before it were, and those after a match only if the reader goes on."""
+    for rows, picks, _, examined in parts:
+        before, found = stats.records_examined, 0
+        for some in batched(zip(picks, rows, strict=True), _CHECK_EVERY, strict=False):
+            if monotonic() > budget.deadline:
+                raise budget.out_of_time()
+            for pick, (pk, raw) in some:
+                doc = decode(raw)
+                if pick >= 0:
+                    check = rest
+                else:
+                    pick, check = ~pick, accept
+                if check is None or check(pk, doc):
+                    found += 1
+                    stats.records_examined = before + pick + 1
+                    if by_index:
+                        stats.keys_examined = stats.records_examined
+                    yield pk, raw, doc
+        stats.records_examined = before + examined
+        if by_index:
+            stats.keys_examined = stats.records_examined
+        if parts.most is not None:
+            parts.most -= found
+
+
 def _scan_chunks(
     view: Snapshot,
     tree: TreeId,
     lo: bytes | None,
     hi: bytes | None,
     reverse: bool,
-    batch: int | None = None,
+    batch: int | None,
 ) -> Iterator[list[tuple[bytes, bytes]]]:
-    """Scan in growing chunks, so a ``limit`` stops early without reading
-    everything: 64 entries, doubling up to 4,096, or ``batch`` each time.
-    Every chunk reads the same snapshot, so they fit together."""
-    size = batch or 64
+    """The entries of a range in growing chunks, as ``_Parts`` reads them."""
+    size = batch or _FIRST
     while True:
         rows, resume = view.chunk(tree, lo, hi, reverse=reverse, limit=size)
         if rows:
@@ -635,172 +756,74 @@ def _scan_chunks(
         else:
             lo = resume
         if batch is None:
-            size = min(size * 2, 4096)
+            size = min(size * 2, _MOST)
 
 
-Accept = Callable[[bytes, dict[str, Any]], bool]
-"""Whether a record (primary key, decoded record) belongs in the result."""
+def _keys(view: Snapshot, plan: Plan, stats: Explain, batch: int | None) -> Iterator[list[bytes]]:
+    """The primary keys that ``plan`` leads to, each of them once."""
+    index = plan.index
+    if index is None:
+        yield plan.keys or []
+        return
+    seen: set[bytes] = set()
+    for lo, hi, reverse in plan.ranges:
+        for entries in _scan_chunks(view, index.tree, lo, hi, reverse, batch):
+            stats.keys_examined += len(entries)
+            fresh = [pk for pk in dict.fromkeys(pk for _, pk in entries) if pk not in seen]
+            seen.update(fresh)
+            yield fresh
 
 
-def _fetch(view: Snapshot, tree: TreeId, keys: list[bytes]) -> Iterator[bytes | None]:
-    """The values of ``keys``, in order. Each ``get_many`` may stop at a size
-    and leave the rest for the next."""
-    start = 0
-    while start < len(keys):
-        values = view.get_many(tree, keys[start : start + 4096])
-        yield from values
-        start += len(values)
-
-
-def _source(
+def _by_keys(
     view: Snapshot,
     tree: TreeId,
     plan: Plan,
-    accept: Accept,
+    accept: Accept | None,
+    rest: Accept | None,
+    matcher_of: Callable[[], Matcher | None] | None,
     stats: Explain,
     budget: Budget,
-    matcher_of: Callable[[], Matcher | None] | None = None,
-    rest: Accept | None = None,
-    docs: bool = True,
-    decode: Decode = decode_record,
-    batch: int | None = None,
+    decode: Decode,
+    docs: bool,
+    batch: int | None,
+    most: int | None,
 ) -> Iterator[Match]:
-    """Accepted records, in the plan's read order, read lazily, each decoded
-    with ``decode``.
-
-    ``matcher_of`` gives the matcher of stored records for the filter of
-    ``accept`` (M6 design, step 5), which answers for most records without
-    decoding them. A record it says matches needs only ``rest``: what
-    ``accept`` asks besides the filter (``None``: nothing). It is asked for
-    when there are enough records at once to gain from it. Without ``docs``,
-    such a record comes undecoded: its record is ``UNREAD``.
-    """
-    if plan.kind == "IDHACK":
-        keys = plan.keys or []
-        for pk, raw in zip(keys, _fetch(view, tree, keys), strict=True):
-            if monotonic() > budget.deadline:
-                raise budget.out_of_time()
-            stats.keys_examined += 1
-            if raw is not None:
-                stats.records_examined += 1
-                doc = decode(raw)
-                if accept(pk, doc):
-                    yield pk, raw, doc
-        return
-    if plan.kind == "COLLSCAN":
-        for lo, hi, reverse in plan.ranges:
-            for rows in _scan_chunks(view, tree, lo, hi, reverse, batch):
-                matcher = matcher_of() if matcher_of and len(rows) > _FEW else None
-                if matcher is not None:
-                    yield from _selected(rows, matcher, accept, rest, stats, budget, docs, decode)
-                    continue
-                for few in batched(rows, _CHECK_EVERY, strict=False):
-                    if monotonic() > budget.deadline:
-                        raise budget.out_of_time()
-                    for pk, raw in few:
-                        stats.records_examined += 1
-                        doc = decode(raw)
-                        if accept(pk, doc):
-                            yield pk, raw, doc
-        return
-    index = plan.index
-    assert index is not None
-    seen: set[bytes] | None = set() if index.multikey else None
-    for lo, hi, reverse in plan.ranges:
-        for entries in _scan_chunks(view, index.tree, lo, hi, reverse, batch):
-            pks = [pk for _, pk in entries]
-            # A multikey index can list a record several times: fetch it once.
-            fresh = pks if seen is None else [pk for pk in dict.fromkeys(pks) if pk not in seen]
-            records = _fetch(view, tree, fresh)  # in the order the loops below ask for them
-            matcher = matcher_of() if matcher_of and len(fresh) > _FEW else None
-            if matcher is None:
-                for some in batched(pks, _CHECK_EVERY, strict=False):
-                    if monotonic() > budget.deadline:
-                        raise budget.out_of_time()
-                    for pk in some:
-                        stats.keys_examined += 1
-                        if seen is not None:
-                            if pk in seen:
-                                continue
-                            seen.add(pk)
-                        raw = next(records)
-                        if raw is None:
-                            continue  # an index entry without its record: never in a snapshot
-                        stats.records_examined += 1
-                        doc = decode(raw)
-                        if accept(pk, doc):
-                            yield pk, raw, doc
-                continue
-            # The same, with the matcher's answer for each record fetched.
-            raws = list(records)
-            verdicts = matcher.verdicts(raws)
-            fetched = 0
-            for some in batched(pks, _CHECK_EVERY, strict=False):
+    """The accepted ones of the records whose keys ``plan`` gives, or finds in an
+    index that can have several entries for one record. Without ``docs``, those
+    that match for sure come undecoded: their record is ``UNREAD``."""
+    size = batch or (_FIRST if most is None else min(_FIRST, most))
+    for keys in _keys(view, plan, stats, batch):
+        matcher = matcher_of() if matcher_of is not None and len(keys) > _FEW else None
+        start = 0
+        while start < len(keys):
+            some = keys[start : start + size]
+            raws = view.get_many(tree, some)  # it can stop before the last one
+            start += len(raws)
+            if plan.index is None:
+                stats.keys_examined += len(raws)
+            if batch is None:
+                size = min(2 * size, _MOST)
+            verdicts = repeat(_UNSURE) if matcher is None else matcher.verdicts(raws)
+            for few in batched(zip(some, raws, verdicts, strict=False), _CHECK_EVERY, strict=False):
                 if monotonic() > budget.deadline:
                     raise budget.out_of_time()
-                for pk in some:
-                    stats.keys_examined += 1
-                    if seen is not None:
-                        if pk in seen:
-                            continue
-                        seen.add(pk)
-                    raw = raws[fetched]
-                    verdict = verdicts[fetched]
-                    fetched += 1
+                for pk, raw, verdict in few:
                     if raw is None:
                         continue
                     stats.records_examined += 1
                     if verdict == _NO:
                         continue
-                    if verdict == _YES and rest is None and not docs:
+                    check = accept if verdict == _UNSURE else rest
+                    if check is None and not docs:
                         yield pk, raw, UNREAD
                         continue
                     doc = decode(raw)
-                    if verdict == _UNSURE:
-                        if accept(pk, doc):
-                            yield pk, raw, doc
-                    elif rest is None or rest(pk, doc):
+                    if check is None or check(pk, doc):
                         yield pk, raw, doc
 
 
-#: ``Matcher.verdicts``: the record does not match, it does, the predicate decides.
-_NO, _YES, _UNSURE = 0, 1, 2
-#: Fewer records at once do not gain from the matcher.
-_FEW = 8
-#: The record of a match that was counted, not decoded (``execute(docs=False)``).
+#: The record of a match that was counted, not decoded (``count_matches``).
 UNREAD: dict[str, Any] = {}
-
-
-def _selected(
-    rows: list[tuple[bytes, bytes]],
-    matcher: Matcher,
-    accept: Accept,
-    rest: Accept | None,
-    stats: Explain,
-    budget: Budget,
-    docs: bool,
-    decode: Decode,
-) -> Iterator[Match]:
-    """The ``rows`` of one chunk that the filter accepts (see ``_source``).
-    They count as examined up to the last one looked at, as one by one."""
-    if monotonic() > budget.deadline:
-        raise budget.out_of_time()
-    counted = 0
-    for n, pick in enumerate(matcher.select(rows), 1):
-        if n % _CHECK_EVERY == 0 and monotonic() > budget.deadline:
-            raise budget.out_of_time()
-        sure = pick >= 0
-        i = pick if sure else ~pick
-        stats.records_examined += i + 1 - counted
-        counted = i + 1
-        pk, raw = rows[i]
-        if sure and rest is None and not docs:
-            yield pk, raw, UNREAD
-            continue
-        doc = decode(raw)
-        if (rest is None or rest(pk, doc)) if sure else accept(pk, doc):
-            yield pk, raw, doc
-    stats.records_examined += len(rows) - counted
 
 
 Shape = Literal["dict", "record"]
@@ -948,7 +971,6 @@ def execute(
     *,
     alive: Predicate | None = None,
     matcher_of: Callable[[], Matcher | None] | None = None,
-    docs: bool = True,
     decode: Decode = decode_record,
     batch: int | None = None,
 ) -> Generator[Match]:
@@ -956,14 +978,13 @@ def execute(
 
     ``pred`` is the filter. ``alive``, if given, must accept a record too
     (records that expire). ``matcher_of`` gives the matcher of stored records
-    for the same filter as ``pred`` (see ``_source``). ``docs=False``: the
-    caller counts the matches, and needs no records (no sort either).
-    ``decode`` (from ``decoding``): makes each record of its bytes.
+    for the same filter as ``pred``. ``decode`` (from ``decoding``) makes each
+    record of its bytes.
 
     ``after`` (keyset pagination) keeps only records whose (sort key, primary
     key) comes after it; ``sort_fields`` must be set when it is given.
 
-    ``batch``: entries read from the engine at a time (``batch_size()`` of a
+    ``batch``: matches read from the engine at a time (``batch_size()`` of a
     cursor); by default 64, doubling up to 4,096.
     """
     stats = stats if stats is not None else explain_of(plan, sort_fields)
@@ -973,17 +994,8 @@ def execute(
     if after is not None:
         assert key is not None, "pagination needs a sort"
         plan = _seek(plan, sort_fields, after[1])
-    rest = None if after is None and alive is None else _rest_of(alive, key, after)
-    if rest is None:
-
-        def accept(pk: bytes, doc: dict[str, Any]) -> bool:
-            return pred(doc)
-
-    else:
-
-        def accept(pk: bytes, doc: dict[str, Any]) -> bool:
-            return pred(doc) and rest(pk, doc)
-
+    rest = _rest_of(alive, key, after)
+    accept = _accepting(pred, rest)
     stop = skip + limit if limit else None
     in_memory_sort = key is not None and not plan.provides_sort
     regroup = (
@@ -992,8 +1004,16 @@ def execute(
         and plan.kind == "IXSCAN"
         and not plan.ties_in_pk_order
     )
-    assert docs or key is None, "a sort needs the records"
-    source = _source(view, tree, plan, accept, stats, budget, matcher_of, rest, docs, decode, batch)
+    most = None if in_memory_sort or regroup else stop
+    source: Iterator[Match]
+    if plan.kind == "IDHACK" or plan.repeats:
+        source = _by_keys(
+            view, tree, plan, accept, rest, matcher_of, stats, budget, decode, True, batch, most
+        )
+    else:
+        matcher = None if matcher_of is None else matcher_of()
+        parts = _Parts(view, tree, plan, matcher, budget, most, batch)
+        source = _scanned(parts, plan.index is not None, accept, rest, stats, budget, decode)
     if in_memory_sort:
         assert key is not None
         result: Iterator[Match] = iter(_sorted(source, key, stop, budget)[skip:])
@@ -1005,6 +1025,71 @@ def execute(
     for match in result:
         stats.returned += 1
         yield match
+
+
+#: It matches every record.
+_EVERY = Matcher(("and", []))
+
+
+def count_matches(
+    view: Snapshot,
+    tree: TreeId,
+    plan: Plan,
+    pred: Predicate,
+    skip: int,
+    limit: int | None,
+    budget: Budget,
+    *,
+    alive: Predicate | None = None,
+    matcher_of: Callable[[], Matcher | None] | None = None,
+    decode: Decode = decode_record,
+) -> int:
+    """How many records ``execute`` finds. Those that match for sure are counted
+    where they lie."""
+    stats = explain_of(plan)
+    if budget.stats is None:
+        budget.stats = stats
+    rest = _rest_of(alive, None, None)
+    accept = _accepting(pred, rest)
+    stop = skip + limit if limit else None
+    found = 0
+    if plan.kind == "IDHACK" or plan.repeats:
+        matches = _by_keys(
+            view, tree, plan, accept, rest, matcher_of, stats, budget, decode, False, None, stop
+        )
+        found = sum(1 for _ in islice(matches, stop))
+    else:
+        by_index = plan.index is not None
+        matcher = _EVERY if pred is always else None if matcher_of is None else matcher_of()
+        parts = _Parts(view, tree, plan, matcher, budget, stop, docs=rest is not None)
+        if rest is not None:
+            matches = _scanned(parts, by_index, accept, rest, stats, budget, decode)
+            found = sum(1 for _ in islice(matches, stop))
+        else:
+            for rows, _, sure, examined in parts:
+                found += sure
+                for some in batched(rows, _CHECK_EVERY, strict=False):
+                    if monotonic() > budget.deadline:
+                        raise budget.out_of_time()
+                    found += sum(1 for _, raw in some if pred(decode(raw)))
+                stats.records_examined += examined
+                if by_index:
+                    stats.keys_examined = stats.records_examined
+                if stop is not None:
+                    parts.most = stop - found
+                    if not parts.most:
+                        break
+    stats.returned = max(found - skip, 0)
+    return stats.returned
+
+
+def _accepting(pred: Predicate, rest: Accept | None) -> Accept | None:
+    """What a record needs: to match the filter, and ``rest``. ``None``: nothing."""
+    if pred is always:
+        return rest
+    if rest is None:
+        return lambda pk, doc: pred(doc)
+    return lambda pk, doc: pred(doc) and rest(pk, doc)
 
 
 def _rest_of(

@@ -45,7 +45,7 @@ use crate::btree::BTree;
 use crate::crypto::{KEY_FILE, KeyRing, Keys};
 use crate::error::{Error, Result};
 use crate::metrics::Summary;
-use crate::mvcc::{self, SUFFIX_LEN, VersionedTree};
+use crate::mvcc::{self, SUFFIX_LEN, Step, VersionedTree};
 use crate::pager::{History, Lsn, PageId, Pager, PoolStats, SPACE_SLOT};
 use crate::store::{DATA_FILE, NEW_DATA_FILE, Recovery, Store, StoreOptions, WAL_DIR};
 use crate::vfs::{Vfs, VfsLock};
@@ -56,6 +56,7 @@ pub use backup::{BackupFile, BackupReport, hex};
 pub use compact::{Compacted, Space};
 pub use keys::{EncryptionInfo, KeyOptions, Reencryption};
 pub use latch::{HOLDERS, Holder, LatchStats};
+pub use reader::{Found, HOLD, Limits, Reader, Rows, Span, Want};
 pub use scrub::Scrubbed;
 pub use vacuum::VacuumReport;
 
@@ -72,6 +73,7 @@ pub(crate) mod keys;
 #[cfg(test)]
 mod keys_tests;
 mod latch;
+mod reader;
 mod scrub;
 #[cfg(test)]
 mod tests;
@@ -82,10 +84,6 @@ use latch::{Exclusive, LatchTimes};
 
 pub type TreeId = u64;
 pub type SnapshotId = u64;
-/// A key range `[lo, hi)`; `None` means unbounded.
-pub type KeyRange = (Option<Vec<u8>>, Option<Vec<u8>>);
-/// Key/value pairs read from a tree.
-pub type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 pub const LOCK_FILE: &str = "LOCK";
 /// Optional configuration file a cluster directory may hold (Python reads it).
 pub const CONFIG_FILE: &str = "senorita.toml";
@@ -756,16 +754,11 @@ impl Engine {
         if let Some(&entry) = lock(&self.directory_cache).get(&tree) {
             return Ok(entry);
         }
-        let directory = self.directory()?;
-        let entry = match directory.newest(&dir_key(tree))? {
+        let entry = match self.directory()?.newest_value(&dir_key(tree))? {
             None => NO_TREE,
-            Some((version, _)) if version.tombstone => DirEntry {
-                ts: version.ts,
-                root: None,
-            },
-            Some((version, value)) => DirEntry {
-                ts: version.ts,
-                root: Some(parse_root(&directory.payload(value)?, tree)?),
+            Some((ts, value)) => DirEntry {
+                ts,
+                root: value.map(|root| parse_root(&root, tree)).transpose()?,
             },
         };
         lock(&self.directory_cache).insert(tree, entry);
@@ -879,34 +872,9 @@ impl Engine {
         reverse: bool,
         limit: Option<usize>,
         ts: Option<Ts>,
-    ) -> Result<Rows> {
-        self.reader().scan(tree, lo, hi, reverse, limit, ts)
-    }
-
-    /// [`Reader::get_many`] as soon as the latch is free, without a size limit.
-    pub fn get_many(
-        &self,
-        tree: TreeId,
-        keys: &[Vec<u8>],
-        ts: Option<Ts>,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
-        self.reader().get_many(tree, keys, usize::MAX, ts)
-    }
-
-    /// [`Reader::index_fetch`] as soon as the latch is free.
-    #[allow(clippy::too_many_arguments)]
-    pub fn index_fetch(
-        &self,
-        index: TreeId,
-        primary: TreeId,
-        ranges: &[KeyRange],
-        reverse: bool,
-        dedupe: bool,
-        limit: Option<usize>,
-        ts: Option<Ts>,
-    ) -> Result<(Rows, u64)> {
-        self.reader()
-            .index_fetch(index, primary, ranges, reverse, dedupe, limit, ts)
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let rows = self.reader().scan(tree, lo, hi, reverse, limit, ts)?;
+        Ok(rows.to_vec())
     }
 
     /// [`Reader::count`] as soon as the latch is free.
@@ -1085,7 +1053,7 @@ impl Engine {
                 continue;
             }
             if let Some(versions) = versions
-                && let Some((newest, _)) = versions.newest(key)?
+                && let Some(newest) = versions.newest(key)?
                 && newest.ts > read_ts
             {
                 let what = format!("a key this batch writes in tree {tree} was written");
@@ -1147,7 +1115,7 @@ impl Engine {
                         let versions = self.tree_to_write(*tree, root)?;
                         if versions
                             .newest(key)?
-                            .is_some_and(|(newest, _)| !newest.tombstone)
+                            .is_some_and(|newest| !newest.tombstone)
                         {
                             versions.put_tombstone(key, commit_ts)?;
                         }
@@ -1436,7 +1404,7 @@ impl Engine {
         directory.btree().check()?;
         let mut roots = HashSet::new();
         let mut out = Vec::new();
-        for group in directory.groups(Bound::Unbounded)? {
+        for group in directory.groups(None)? {
             let group = group?;
             let tree = tree_number(&group.escaped)?;
             // The version visible at `visible`: the first one at or before it.
@@ -1447,7 +1415,7 @@ impl Engine {
                 let root = if stored.version.tombstone {
                     None
                 } else {
-                    let root = parse_root(&directory.payload(stored.value)?, tree)?;
+                    let root = parse_root(&stored.value, tree)?;
                     if !roots.insert(root) {
                         return Err(Error::Corruption(format!(
                             "two directory entries share root page {root}"
@@ -1473,16 +1441,12 @@ impl Engine {
         let ts = self.read_ts(ts)?;
         let directory = self.directory()?;
         directory.btree().check()?;
-        directory
-            .scan(None, None, false, ts)?
-            .map(|row| {
-                let key = row?
-                    .0
-                    .try_into()
-                    .map_err(|_| Error::Corruption("directory key is not a tree number".into()))?;
-                Ok(TreeId::from_be_bytes(key))
-            })
-            .collect()
+        let mut scan = directory.scan(None, None, false, ts)?;
+        let mut trees = Vec::new();
+        while scan.advance()? != Step::End {
+            trees.push(tree_number(scan.entry()?.0)?);
+        }
+        Ok(trees)
     }
 
     /// Verify one tree as of `ts`, with every version of every key in it.
@@ -1507,14 +1471,15 @@ impl Engine {
     fn check_tree(&self, root: PageId, last: Ts) -> Result<()> {
         let tree = self.tree(root)?;
         tree.btree().check()?;
-        for group in tree.groups(Bound::Unbounded)? {
-            let group = group?;
-            mvcc::unescape(&group.escaped)?;
-            for stored in &group.versions {
-                check_version_ts(stored.version.ts, last, || {
-                    format!("a version in the tree rooted at page {root}")
-                })?;
-            }
+        let mut versions = tree.versions(Bound::Unbounded)?;
+        let mut key = Vec::new();
+        while versions.advance()? {
+            let stored = versions.entry()?;
+            key.clear();
+            mvcc::unescape_into(stored.escaped, &mut key)?;
+            check_version_ts(stored.version.ts, last, || {
+                format!("a version in the tree rooted at page {root}")
+            })?;
         }
         Ok(())
     }
@@ -1579,193 +1544,6 @@ impl Engine {
     /// is safe too, as after a crash.
     pub fn close(self) -> Result<Option<Error>> {
         self.finish()
-    }
-}
-
-/// Reads under one shared hold of the structure latch: no commit, vacuum or
-/// checkpoint changes pages while it lives. Get one from [`Engine::reader`]
-/// or [`Engine::try_reader`], and drop it soon: commits wait for it.
-pub struct Reader<'a> {
-    engine: &'a Engine,
-    _latch: RwLockReadGuard<'a, ()>,
-}
-
-impl Reader<'_> {
-    /// The value of `key` in `tree`.
-    pub fn get(&self, tree: TreeId, key: &[u8], ts: Option<Ts>) -> Result<Option<Vec<u8>>> {
-        let engine = self.engine;
-        let ts = engine.read_ts(ts)?;
-        match engine.root_at(tree, ts)? {
-            Some(root) => engine.tree(root)?.get(key, ts),
-            None => Ok(None),
-        }
-    }
-
-    /// Entries with `lo <= key < hi` (each bound optional), at most `limit`
-    /// of them.
-    pub fn scan(
-        &self,
-        tree: TreeId,
-        lo: Option<&[u8]>,
-        hi: Option<&[u8]>,
-        reverse: bool,
-        limit: Option<usize>,
-        ts: Option<Ts>,
-    ) -> Result<Rows> {
-        let limit = limit.unwrap_or(usize::MAX);
-        Ok(self.chunk(tree, lo, hi, reverse, limit, usize::MAX, ts)?.0)
-    }
-
-    /// [`Reader::scan`], stopping once the entries read hold `max_bytes`:
-    /// however big the values are, a chunk holds at most one entry more than
-    /// that. Also returns whether it stopped early, so that entries may be
-    /// left after the last one returned.
-    #[allow(clippy::too_many_arguments)]
-    pub fn chunk(
-        &self,
-        tree: TreeId,
-        lo: Option<&[u8]>,
-        hi: Option<&[u8]>,
-        reverse: bool,
-        limit: usize,
-        max_bytes: usize,
-        ts: Option<Ts>,
-    ) -> Result<(Rows, bool)> {
-        let engine = self.engine;
-        let ts = engine.read_ts(ts)?;
-        let mut rows = Vec::new();
-        if limit == 0 {
-            return Ok((rows, true));
-        }
-        let Some(root) = engine.root_at(tree, ts)? else {
-            return Ok((rows, false));
-        };
-        let tree = engine.tree(root)?;
-        let mut bytes = 0;
-        for row in tree.scan(lo, hi, reverse, ts)? {
-            let row = row?;
-            bytes += row.0.len() + row.1.len();
-            rows.push(row);
-            if rows.len() >= limit || bytes >= max_bytes {
-                return Ok((rows, true));
-            }
-        }
-        Ok((rows, false))
-    }
-
-    /// Several point reads at one timestamp, in the order of `keys`. Stops
-    /// once the values read hold `max_bytes`, after at least one key: the
-    /// result then covers only the first keys.
-    pub fn get_many(
-        &self,
-        tree: TreeId,
-        keys: &[Vec<u8>],
-        max_bytes: usize,
-        ts: Option<Ts>,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
-        let engine = self.engine;
-        let ts = engine.read_ts(ts)?;
-        let Some(root) = engine.root_at(tree, ts)? else {
-            return Ok(vec![None; keys.len()]);
-        };
-        let tree = engine.tree(root)?;
-        let mut values = Vec::new();
-        let mut bytes = 0;
-        for key in keys {
-            let value = tree.get(key, ts)?;
-            bytes += value.as_ref().map_or(0, Vec::len);
-            values.push(value);
-            if bytes >= max_bytes {
-                break;
-            }
-        }
-        Ok(values)
-    }
-
-    /// Read index entries in `ranges` and fetch the record each one points
-    /// to, all at one timestamp. Index values are primary keys.
-    ///
-    /// Ranges are `[lo, hi)` and visited in order (reversed when `reverse`).
-    /// With `dedupe`, a record reached by several entries (a multikey index)
-    /// is returned once. At most `limit` records are returned. Returns the
-    /// records and the number of index entries examined.
-    #[allow(clippy::too_many_arguments)]
-    pub fn index_fetch(
-        &self,
-        index: TreeId,
-        primary: TreeId,
-        ranges: &[KeyRange],
-        reverse: bool,
-        dedupe: bool,
-        limit: Option<usize>,
-        ts: Option<Ts>,
-    ) -> Result<(Rows, u64)> {
-        let engine = self.engine;
-        let limit = limit.unwrap_or(usize::MAX);
-        let ts = engine.read_ts(ts)?;
-        let (Some(index_root), Some(primary_root)) =
-            (engine.root_at(index, ts)?, engine.root_at(primary, ts)?)
-        else {
-            return Ok((Vec::new(), 0));
-        };
-        let index = engine.tree(index_root)?;
-        let primary = engine.tree(primary_root)?;
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        let mut examined = 0u64;
-        let ordered: Box<dyn Iterator<Item = &KeyRange>> = if reverse {
-            Box::new(ranges.iter().rev())
-        } else {
-            Box::new(ranges.iter())
-        };
-        'ranges: for (lo, hi) in ordered {
-            for entry in index.scan(lo.as_deref(), hi.as_deref(), reverse, ts)? {
-                let (_, pk) = entry?;
-                examined += 1;
-                if dedupe && !seen.insert(pk.clone()) {
-                    continue;
-                }
-                if let Some(raw) = primary.get(&pk, ts)? {
-                    out.push((pk, raw));
-                    if out.len() >= limit {
-                        break 'ranges;
-                    }
-                }
-            }
-        }
-        Ok((out, examined))
-    }
-
-    /// Number of keys in `tree`. Walks every version, reading no values.
-    pub fn count(&self, tree: TreeId, ts: Option<Ts>) -> Result<u64> {
-        let engine = self.engine;
-        let ts = engine.read_ts(ts)?;
-        match engine.root_at(tree, ts)? {
-            Some(root) => engine.tree(root)?.count(ts),
-            None => Ok(0),
-        }
-    }
-
-    /// Part of [`Reader::count`]: the keys from `from` on, until about
-    /// `budget` versions were examined. Also returns the key to go on from,
-    /// or `None` at the end.
-    ///
-    /// Counting a big tree takes long, and commits wait while a reader lives:
-    /// count it in slices, each with a reader from [`Engine::next_reader`], at
-    /// one registered `ts`.
-    pub fn count_from(
-        &self,
-        tree: TreeId,
-        from: Option<&[u8]>,
-        budget: usize,
-        ts: Option<Ts>,
-    ) -> Result<(u64, Option<Vec<u8>>)> {
-        let engine = self.engine;
-        let ts = engine.read_ts(ts)?;
-        match engine.root_at(tree, ts)? {
-            Some(root) => engine.tree(root)?.count_from(from, budget, ts),
-            None => Ok((0, None)),
-        }
     }
 }
 

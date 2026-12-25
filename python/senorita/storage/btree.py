@@ -13,9 +13,10 @@ timestamp with the engine, and every read through it sees the database as of
 that timestamp. Every commit is one durable, atomic WAL transaction.
 
 Queries stream: the planner reads a snapshot in growing chunks, and stops
-as soon as it has what it needs. ``get_many`` batches point reads. Both stop
-at a size, so big records do not fill the memory, and a count runs in slices,
-because commits wait while the engine reads.
+as soon as it has what it needs. ``select`` looks for the records of a query
+where they lie, and copies only those; ``get_many`` batches point reads. All
+stop at a size, so big records do not fill the memory, and long reads run in
+parts, because commits wait while the engine reads.
 """
 
 from __future__ import annotations
@@ -37,12 +38,14 @@ from .base import (
     DropTree,
     Entry,
     Put,
+    Selected,
     TreeId,
     WriteBatch,
 )
 
 if TYPE_CHECKING:
     from .._client.encryption import Encryption
+    from .._core import Matcher
 
 __all__ = ["BTreeEngine"]
 
@@ -91,11 +94,24 @@ class _Snapshot:
         reverse: bool = False,
         limit: int,
     ) -> tuple[list[Entry], bytes | None]:
-        rows, more = self._live().chunk(tree, lo, hi, reverse, limit, CHUNK_BYTES, self.ts)
-        if not more:
-            return rows, None
-        last = rows[-1][0]
-        return rows, last if reverse else last + b"\x00"  # the smallest key after it
+        return self._live().chunk(tree, lo, hi, reverse, limit, CHUNK_BYTES, self.ts)
+
+    def select(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+        looks: int,
+        matcher: Matcher | None = None,
+        docs: bool = True,
+        records: TreeId | None = None,
+    ) -> Selected:
+        return self._live().select(
+            tree, lo, hi, reverse, limit, CHUNK_BYTES, looks, matcher, docs, records, self.ts
+        )
 
     def count(self, tree: TreeId, check: Callable[[], None] | None = None) -> int:
         total = 0

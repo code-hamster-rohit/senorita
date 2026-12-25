@@ -127,7 +127,8 @@ A node is a slotted page. Its body:
 |---|---|---|
 | 0 | 2 | number of cells `n` |
 | 2 | 2 | where the cell area starts |
-| 4 | 4 | reserved, zero |
+| 4 | 2 | a hint for writers: the slot after that of the last insert (0: none) |
+| 6 | 2 | a hint for writers: how many inserts in a row, up to that one, went right after the one before (`i16`; negative: right before it) |
 | 8 | 8 | leaf: the next leaf (0: none). Internal node: the rightmost child |
 | 16 | 8 | leaf: the previous leaf (0: none). Internal node: 0 |
 | 24 | `2n` | slot array: the offset of each cell in the body, in key order |
@@ -135,16 +136,19 @@ A node is a slotted page. Its body:
 
 A leaf cell: `u16 key length | u8 flags | u32 value length | key | value`. Flag bit 0 says that the value is in an overflow chain (section 2.5). The value field then holds the `u64` id of the chain's first page, and the value length is the length of the whole value. No other flag bit is defined.
 
-An internal cell: `u16 key length | u64 child | key`. The child holds the keys below the cell's key, and at or above the key of the cell before. The rightmost child holds the rest.
+An internal cell: `u16 key length | u64 child | key`. The child holds the keys below the cell's key, and at or above the key of the cell before. The rightmost child holds the rest. The cell's key need not be one of the tree's: a writer takes the shortest beginning of the right side's first key that is greater than the left side's last.
 
 The keys of a node increase strictly in slot order. Cells are found only through the slot array, so they may lie anywhere after it, in any order, with free space between them that is zero. A write puts a new cell into the free space beside the slot array, and leaves a hole where it removes one, until the node is written whole again.
+
+The two hints say where a node is being filled in the order of its keys, so that it is split there and its pages stay full. They may be wrong: a reader ignores them, and a writer may leave both at zero.
 
 A value is stored in the leaf if its cell (with its slot) takes at most a quarter of the space after the node header, `(P − 80 − 24) / 4` bytes. A larger one goes to an overflow chain. Keys are at most that size minus 17 bytes: about a quarter of a page.
 
 A reader refuses a node (`CorruptionError`) if:
-- the slot array overlaps the cell area;
-- a slot points outside the body or into the slot array;
+- the slot array overlaps the cell area, or that begins outside the body;
+- a slot points outside the cell area;
 - a cell runs past the end of the body;
+- two cells overlap;
 - a leaf cell has a flag other than bit 0;
 - the keys do not increase strictly;
 - the page is not of type 3 or 4 where a node is expected.

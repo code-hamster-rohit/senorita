@@ -63,8 +63,14 @@ fn walk(
     Ok(pages)
 }
 
-/// Read a whole value; `len` is the length recorded in the leaf.
-pub(crate) fn read_chain(pager: &Pager, first: PageId, len: u32) -> Result<Vec<u8>> {
+/// Read a value; `len` is the length recorded in the leaf. If a `mark` is
+/// given, the value must begin with that byte, and comes without it.
+pub(crate) fn read_chain(
+    pager: &Pager,
+    first: PageId,
+    len: u32,
+    mut mark: Option<u8>,
+) -> Result<Vec<u8>> {
     let len = len as usize;
     // The leaf may be damaged, and an allocation that fails ends the whole
     // process: ask for no more than the file can hold, and be told if there
@@ -79,28 +85,51 @@ pub(crate) fn read_chain(pager: &Pager, first: PageId, len: u32) -> Result<Vec<u
             &format!("the leaf says that its chain holds {len} bytes"),
         ));
     }
-    walk(pager, first, |_, chunk| {
-        if chunk.len() > len - data.len() {
+    let mut held = 0;
+    walk(pager, first, |_, mut chunk| {
+        if chunk.len() > len - held {
             return Err(corrupt(
                 first,
                 &format!("the chain holds more than the {len} bytes that the leaf says"),
             ));
         }
+        held += chunk.len();
+        if let (Some(wanted), Some((&found, rest))) = (mark, chunk.split_first()) {
+            if found != wanted {
+                return Err(corrupt(first, &format!("a value that begins with {found}")));
+            }
+            (mark, chunk) = (None, rest);
+        }
         data.extend_from_slice(chunk);
         Ok(())
     })?;
-    if data.len() != len {
-        return Err(corrupt(
-            first,
-            &format!("the chain holds {} bytes, the leaf says {len}", data.len()),
-        ));
+    check_length(first, held, len)?;
+    if mark.is_some() {
+        return Err(corrupt(first, "an empty value"));
     }
     Ok(data)
 }
 
-/// Number of pages in a chain (for integrity checks).
-pub(crate) fn chain_pages(pager: &Pager, first: PageId) -> Result<usize> {
-    walk(pager, first, |_, _| Ok(()))
+fn check_length(first: PageId, held: usize, len: usize) -> Result<()> {
+    if held == len {
+        return Ok(());
+    }
+    Err(corrupt(
+        first,
+        &format!("the chain holds {held} bytes, the leaf says {len}"),
+    ))
+}
+
+/// Check a whole chain: it must hold the `len` bytes that its leaf says.
+/// Returns its number of pages.
+pub(crate) fn check_chain(pager: &Pager, first: PageId, len: u32) -> Result<usize> {
+    let mut held = 0;
+    let pages = walk(pager, first, |_, chunk| {
+        held += chunk.len();
+        Ok(())
+    })?;
+    check_length(first, held, len as usize)?;
+    Ok(pages)
 }
 
 /// Hand every page of a chain to `visit`. Returns how many there are.

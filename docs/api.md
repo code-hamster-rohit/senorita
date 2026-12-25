@@ -2495,8 +2495,10 @@ The interface between the client and a storage engine, for engines of one's own.
 - `DropTree`: Delete a tree with all its keys, if it is there.
 - `MemoryEngine`: The trees in memory, as sorted maps. They are gone once it is closed.
 - `Put`: Write `value` under `key`.
+- `Selected`: Built-in immutable sequence.
 - `Snapshot`: The database as of commit timestamp `ts`.
 - `StorageEngine`: Where a cluster keeps its trees. See the module for what one must promise.
 - `TreeId`: The number of a tree: an `int`.
 - `WriteBatch`: An ordered list of writes that an engine applies atomically: all or nothing.
 - `WriteOp`: What a batch can hold: `Put`, `Delete`, `CreateTree`, `DropTree` or `Check`.
+- `select_from_chunk`: `Snapshot.select` made of `chunk` and `get_many`, for a view that has its entries as Python objects: only the matcher runs in the engine.

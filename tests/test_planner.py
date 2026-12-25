@@ -12,6 +12,7 @@ import pytest
 import senorita
 from senorita import ASC, DESC, F, trusted
 from senorita._client._planner import _after, fixed_beginning
+from senorita._query import compile_filter
 
 from ._operators import mark
 
@@ -301,6 +302,62 @@ def test_many_values_in_descending_order(coll: senorita.Collection) -> None:
     assert [d["_id"] for d in found] == [*range(1, 30, 3), 0, 3]
     stats = coll.find(F.city.in_(["Pune", "Goa"]), sort=[("city", DESC)], limit=12).explain()
     assert (stats.reverse, stats.records_examined) == (True, 12)
+
+
+def test_no_more_is_read_than_asked_for(coll: senorita.Collection) -> None:
+    """The engine looks for the matches itself, and stops at the last one needed."""
+    coll.insert_many(
+        [{"_id": i, "k": i % 100, "n": i, "t": [i % 100, i % 7 + 200]} for i in range(3000)]
+    )
+    coll.create_index("k")
+    coll.create_index("t")
+    rare = {"n": trusted({"$in": [250, 1250, 2950]})}
+    since = {"k": 7, "n": trusted({"$gte": 1000})}  # 107, 207 and so on in between
+    for spec, skip, limit, plan, examined, returned in (
+        (rare, 0, 1, "COLLSCAN", 251, 1),
+        (rare, 0, 2, "COLLSCAN", 1251, 2),
+        (rare, 1, 1, "COLLSCAN", 1251, 1),
+        (rare, 0, 3, "COLLSCAN", 2951, 3),
+        (rare, 0, 4, "COLLSCAN", 3000, 3),
+        (rare, 0, 0, "COLLSCAN", 3000, 3),  # no limit
+        ({}, 5, 2, "COLLSCAN", 7, 2),
+        (since, 0, 1, "IXSCAN", 11, 1),
+        (since, 2, 3, "IXSCAN", 15, 3),
+        (since, 0, 0, "IXSCAN", 30, 20),
+        ({"t": 7}, 0, 1, "IXSCAN", 1, 1),  # one entry for each record: no need to compare them
+        ({"t": 7}, 0, 0, "IXSCAN", 30, 30),
+        ({"_id": trusted({"$in": list(range(500))})}, 0, 3, "IDHACK", 3, 3),
+    ):
+        stats = coll.find(spec, skip=skip, limit=limit).explain()
+        assert (stats.plan, stats.records_examined, stats.returned) == (plan, examined, returned)
+        assert stats.keys_examined == (0 if plan == "COLLSCAN" else examined)
+        found = coll.find(spec, skip=skip, limit=limit).to_list()
+        assert len(found) == returned
+    # A sort in memory needs them all.
+    assert coll.find(rare, sort="t", limit=1).explain().records_examined == 3000
+
+
+def test_a_record_with_several_entries_comes_once(coll: senorita.Collection) -> None:
+    coll.insert_many([{"_id": i, "t": [i % 3, 5, i % 4 + 10], "n": i % 2} for i in range(600)])
+    coll.create_index("t")
+    coll.create_index([("t", ASC), ("n", ASC)])
+    ids = list(range(600))
+    for spec in (
+        {"t": trusted({"$in": [0, 1, 2, 5]})},
+        {"t": trusted({"$gte": 0})},
+        {"t": trusted({"$gte": 0}), "n": 1},
+        {"t": 5, "n": trusted({"$gte": 0})},
+        {"t": 5, "n": 1},
+    ):
+        pred = compile_filter(spec)
+        want = [i for i in ids if pred({"t": [i % 3, 5, i % 4 + 10], "n": i % 2})]
+        for hint in ("t_1", "t_1_n_1"):
+            cursor = coll.find(spec, hint=hint)
+            assert cursor.explain().winning_index == hint
+            assert sorted(d["_id"] for d in cursor) == want, (spec, hint)
+            some = coll.find(spec, hint=hint, limit=100).to_list()
+            assert len({d["_id"] for d in some}) == min(100, len(want))
+        assert coll.count(spec) == len(want)
 
 
 # --- differential: indexes must never change results ---------------------------------------

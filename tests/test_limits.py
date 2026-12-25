@@ -8,6 +8,7 @@ import io
 import math
 import random
 import time
+import tracemalloc
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -16,11 +17,13 @@ import pytest
 
 import senorita
 from senorita import F, ResourceLimitExceeded, ValidationError, trusted
-from senorita._query import compile_filter, compile_update
+from senorita._core import Matcher
+from senorita._query import compile_filter, compile_query, compile_update
 from senorita._query.limits import size_of
 from senorita.storage import CHUNK_BYTES, Snapshot, btree
 
 from .conftest import DISK_CONFIG
+from .test_engine import selected
 
 Call = Callable[[senorita.Collection, Any], Any]
 
@@ -245,16 +248,40 @@ def test_big_records_are_read_a_few_at_a_time(tmp_path: Path) -> None:
             assert [d["_id"] for d in coll.find(filter)] == list(range(12))
 
 
+@pytest.mark.parametrize("spec", [{"g": 1}, {"t": trusted({"$in": [1, 2]})}, {"pad": "x"}, {}])
+def test_big_records_do_not_fill_the_memory(tmp_path: Path, spec: dict[str, Any]) -> None:
+    """However they are found: 40 MiB of them, of which only a few are in memory."""
+    config = DISK_CONFIG.with_overrides(cache_size="64MiB")
+    with senorita.open_cluster(tmp_path / "c", create=True, config=config) as cluster:
+        coll = cluster["db"]["c"]
+        blob = b"x" * 2**20
+        for i in range(40):
+            coll.insert_one({"_id": i, "g": 1, "t": [1, 2, i], "pad": "x", "blob": blob})
+        coll.create_index("g")
+        coll.create_index("t")
+        tracemalloc.start()
+        try:
+            assert [d["_id"] for d in coll.find(spec, ["_id"])] == list(range(40))
+            assert coll.count(spec) == 40
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 3 * CHUNK_BYTES
+
+
 def test_chunks_join_up_to_the_whole_scan(cluster: senorita.Cluster) -> None:
     """On every kind of view: both engines, and a transaction's own writes on top."""
     rng = random.Random(5)
     coll = cluster["db"]["c"]
-    coll.insert_many([{"_id": i} for i in range(0, 400, 2)])
+    coll.insert_many([{"_id": i, "k": i * 7 % 10} for i in range(0, 400, 2)])
+    coll.create_index("k")
+    matcher = Matcher(compile_query({"k": trusted({"$in": [1, 4, 7]})}, senorita.Config())[1])
 
     def check(view: Snapshot) -> None:
-        tree = coll._tree(view)
-        assert tree is not None
-        whole = list(view.scan(tree))
+        layout = coll._layout(view)
+        assert layout is not None
+        tree, index = layout.tree, layout.specs[0].tree
+        records = dict(whole := list(view.scan(tree)))
         for reverse in (False, True):
             for _ in range(6):
                 lo, hi = (None, None) if rng.random() < 0.3 else sorted(rng.sample(whole, 2))
@@ -268,6 +295,27 @@ def test_chunks_join_up_to_the_whole_scan(cluster: senorita.Cluster) -> None:
                         break
                     at[1 if reverse else 0] = resume
                 assert rows == list(view.scan(tree, *bounds, reverse=reverse))
+            for source in (tree, index):
+                read = [
+                    (pk, records[pk]) if source == index else (key, pk)
+                    for key, pk in view.scan(source, reverse=reverse)
+                ]
+                want = [(pk, raw) for pk, raw in read if matcher.matches(raw)]
+                assert 0 < len(want) < len(read)
+                for docs in (False, True):
+                    rows, picks, sure, examined = selected(
+                        view,
+                        source,
+                        limit=rng.randint(1, 90),
+                        looks=rng.choice([16, 1024]),
+                        reverse=reverse,
+                        matcher=matcher,
+                        docs=docs,
+                        records=None if source == tree else tree,
+                    )
+                    assert (sure, examined) == (0 if docs else len(want), len(read))
+                    assert rows == (want if docs else [])
+                    assert picks == ([read.index(row) for row in want] if docs else [])
         assert view.count(tree) == len(whole)
 
     with cluster._snapshot() as view:
@@ -275,7 +323,7 @@ def test_chunks_join_up_to_the_whole_scan(cluster: senorita.Cluster) -> None:
     txn = cluster.transaction()
     mine = txn["db"]["c"]
     mine.delete_many((F._id > 100) & (F._id < 260))  # whole chunks of nothing
-    mine.insert_many([{"_id": i} for i in range(1, 400, 4)])
+    mine.insert_many([{"_id": i, "k": i % 10} for i in range(1, 400, 4)])
     with getattr(txn, "_target", txn)._read() as view:
         check(view)
     txn.rollback()

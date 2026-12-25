@@ -752,6 +752,7 @@ class Put()
     field tree: TreeId
     field key: bytes
     field value: bytes
+Selected: GenericAlias
 class Snapshot(Protocol)
     def __enter__(self) -> 'Self'
     def __exit__(self, *exc: 'object') -> 'None'
@@ -764,6 +765,7 @@ class Snapshot(Protocol)
     def release(self) -> 'None'
     property released
     def scan(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int | None' = None) -> 'Iterator[Entry]'
+    def select(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int', looks: 'int', matcher: 'Matcher | None' = None, docs: 'bool' = True, records: 'TreeId | None' = None) -> 'Selected'
     property ts
 class StorageEngine(Protocol)
     def __init__(self, *args, **kwargs)
@@ -787,3 +789,4 @@ class WriteBatch()
     attribute size: member_descriptor
     attribute writes: member_descriptor
 WriteOp: Union
+def select_from_chunk(view: 'Snapshot', tree: 'TreeId', lo: 'bytes | None', hi: 'bytes | None', *, reverse: 'bool', limit: 'int', looks: 'int', matcher: 'Matcher | None', docs: 'bool', records: 'TreeId | None') -> 'Selected'

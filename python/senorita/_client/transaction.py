@@ -30,6 +30,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
+from functools import partial
 from itertools import islice
 from types import TracebackType
 from typing import TYPE_CHECKING, Protocol, Self, TypeVar
@@ -42,14 +43,17 @@ from ..storage import (
     CreateTree,
     Delete,
     DropTree,
+    Selected,
     Snapshot,
     TreeId,
     WriteBatch,
+    select_from_chunk,
 )
 from ..storage._pmap import SortedMap
 from . import _catalog
 
 if TYPE_CHECKING:
+    from .._core import Matcher
     from .cluster import Cluster
     from .database import Database
 
@@ -410,6 +414,33 @@ class _TxnView:
             lo, hi = (resume, hi) if reverse else (lo, resume)
         overlay = list(writes.entries.scan(lo, hi, reverse))
         return list(_merge(iter(base), overlay, reverse)), resume
+
+    def select(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+        looks: int,
+        matcher: Matcher | None = None,
+        docs: bool = True,
+        records: TreeId | None = None,
+    ) -> Selected:
+        written = self._tree(tree) is not None or records in self._writes
+        select = partial(select_from_chunk, self) if written else self._snapshot.select
+        return select(
+            tree,
+            lo,
+            hi,
+            reverse=reverse,
+            limit=limit,
+            looks=looks,
+            matcher=matcher,
+            docs=docs,
+            records=records,
+        )
 
     def count(self, tree: TreeId, check: Callable[[], None] | None = None) -> int:
         writes = self._tree(tree)

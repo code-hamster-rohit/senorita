@@ -47,6 +47,7 @@ from .text import Template, condition, refuse_text
 __all__ = [
     "Node",
     "Predicate",
+    "always",
     "compile_filter",
     "compile_query",
     "element_filter",
@@ -299,7 +300,7 @@ def compile_query(
     predicate it stands for, so the two cannot disagree. ``fields``, if
     given, gets the top-level fields that the predicate reads."""
     if spec is None:
-        return _always, ("and", [])
+        return always, ("and", [])
     return _Compiler(config, fields=fields).filter(spec, 0)
 
 
@@ -319,13 +320,14 @@ def knows_something(node: Node) -> bool:
     return kind in ("and", "or") and any(knows_something(sub) for sub in node[1])
 
 
-def _always(doc: Mapping[str, Any]) -> bool:
+def always(doc: Mapping[str, Any]) -> bool:
+    """The predicate of an empty filter."""
     return True
 
 
 def _all_of(preds: list[Predicate]) -> Predicate:
     if not preds:
-        return _always
+        return always
     if len(preds) == 1:
         return preds[0]
     if len(preds) == 2:

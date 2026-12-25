@@ -556,7 +556,8 @@ impl Salvage {
             return Vec::new();
         };
         (0..cells.len())
-            .filter_map(|i| cells.leaf_entry(i).ok())
+            .filter_map(|i| cells.leaf(i).ok())
+            .map(|(key, value)| (key.to_vec(), value.to_value()))
             .collect()
     }
 

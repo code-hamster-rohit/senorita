@@ -19,7 +19,7 @@ The extension's targets (`record`, `fields`, `matcher`, `keys`) compile its `cod
 | Target | Its input |
 |---|---|
 | `data_file` | a data file |
-| `node` | a flag (leaf or internal), a key to search for, and a page |
+| `node` | a flag (leaf or internal), a key to look for, to write and to delete, and a page |
 | `wal_segment` | a log segment |
 | `store` | steps on a store: commits, checkpoints, records of the input's making; then a crash |
 | `delta` | a flag, a checksum, the runs of a delta, and a page |

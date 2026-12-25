@@ -14,7 +14,6 @@
 //!
 //! Every step holds the structure latch for a few milliseconds at most.
 
-use std::ops::Bound;
 use std::sync::Arc;
 
 use super::{DIRECTORY_OWNER, DIRECTORY_SLOT, Engine, dir_key, lock, owner_of, read, root_value};
@@ -149,7 +148,7 @@ impl Engine {
         };
         let directory = self.directory()?;
         let from = mvcc::escape(&dir_key(number));
-        for group in directory.groups(Bound::Included(&from))? {
+        for group in directory.groups(Some(&from))? {
             let group = group?;
             let found = tree_number(&group.escaped)?;
             for stored in group.versions {
@@ -157,7 +156,7 @@ impl Engine {
                 if stored.version.tombstone || (found == number && created > ts) {
                     continue;
                 }
-                let root = parse_root(&directory.payload(stored.value)?, found)?;
+                let root = parse_root(&stored.value, found)?;
                 let spot = Spot::Tree {
                     number: found,
                     ts: created,

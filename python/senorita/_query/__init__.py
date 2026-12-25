@@ -4,6 +4,7 @@ from .builder import Condition, F
 from .filter import (
     Node,
     Predicate,
+    always,
     compile_filter,
     compile_query,
     filter_key,
@@ -35,6 +36,7 @@ __all__ = [
     "Predicate",
     "Trusted",
     "Updater",
+    "always",
     "compile_filter",
     "compile_projection",
     "compile_query",

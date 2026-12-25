@@ -37,7 +37,7 @@ use crate::pattern::PyRegex;
 const NUMBER: u8 = K_POS;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Truth {
+pub(crate) enum Truth {
     No,
     Yes,
     Unknown,
@@ -480,7 +480,7 @@ struct Path {
 
 /// What looking at records needs, kept from one record to the next.
 #[derive(Default)]
-struct Scratch {
+pub(crate) struct Scratch {
     /// Where the value of each of `Matcher::firsts` is in the record.
     top: Vec<Option<usize>>,
     found: Vec<Option<Found>>,
@@ -909,7 +909,7 @@ impl Matcher {
     /// The answer for one stored record. One pass over its fields checks it
     /// as the decoder would (anything else: the predicate decides, and
     /// decoding raises), and notes where the fields that the filter reads are.
-    fn verdict(&self, data: &[u8], scratch: &mut Scratch) -> Truth {
+    pub(crate) fn verdict(&self, data: &[u8], scratch: &mut Scratch) -> Truth {
         if data.first() != Some(&FORMAT_VERSION) || data.get(1) != Some(&T_DICT) {
             return Truth::Unknown;
         }

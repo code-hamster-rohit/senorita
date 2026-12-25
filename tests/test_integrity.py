@@ -303,11 +303,27 @@ def lost_records(got: Contents, want: Contents) -> int:
     return sum(len(r) for r in want.values()) - sum(len(r) for r in got.values())
 
 
+def test_a_cluster_whose_log_was_deleted_says_so(tmp_path: Path) -> None:
+    """There may have been commits in it, which would be gone without a word."""
+    path = tmp_path / "c"
+    with create(path) as cluster:
+        fill(cluster, 200)
+        want = contents(cluster)
+    for name in (path / "wal").iterdir():
+        name.unlink()
+    with pytest.raises(CorruptionError, match="were deleted or damaged") as caught:
+        create(path)
+    assert any("senorita.salvage()" in note for note in caught.value.__notes__)
+    report = salvage(path, tmp_path / "s")
+    assert (report.lost, contents_of(tmp_path / "s")) == (0, want)
+
+
 def test_any_damaged_page_can_be_dealt_with(tmp_path: Path) -> None:
     """Exit criterion 2: whatever page is damaged, ``repair()`` or ``salvage()``
     brings back every record that the damage did not touch."""
     good = tmp_path / "good"
-    with create(good) as cluster:
+    segment = 2**20  # copied for each page
+    with create(good, wal_segment_size=segment) as cluster:
         fill(cluster, 200)
         want = contents(cluster)
         with cluster._snapshot() as view:
@@ -315,7 +331,10 @@ def test_any_damaged_page_can_be_dealt_with(tmp_path: Path) -> None:
             assert meta is not None
             files = int(meta["tree"])  # one leaf, and a chain of pages for each record
     for name in (good / "wal").iterdir():
-        name.unlink()  # it still has a copy of everything
+        # The log still has a copy of everything, from before the checkpoint.
+        # What lies there is not read any more: only the segment's header is.
+        header = name.read_bytes()[:32]
+        name.write_bytes(header + bytes(name.stat().st_size - len(header)))
     layout = pages(good)
     repaired = salvaged = 0
     for page in range(2, len(layout)):
@@ -323,7 +342,7 @@ def test_any_damaged_page_can_be_dealt_with(tmp_path: Path) -> None:
         shutil.copytree(good, path)
         damage(path, page)
         try:
-            with create(path) as cluster:
+            with create(path, wal_segment_size=segment) as cluster:
                 fixed = cluster.repair().ok
                 if fixed:
                     assert contents(cluster) == want

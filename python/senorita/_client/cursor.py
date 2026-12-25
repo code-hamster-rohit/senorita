@@ -23,7 +23,17 @@ from .._query.shape import Projection
 from ..errors import InvalidOperation, TransactionExpired, ValidationError, shown, types_of
 from . import _paging
 from ._indexes import IndexSpec
-from ._planner import Explain, Match, Plan, Shape, SortFields, decoding, execute, explain_of
+from ._planner import (
+    Explain,
+    Match,
+    Plan,
+    Shape,
+    SortFields,
+    count_matches,
+    decoding,
+    execute,
+    explain_of,
+)
 
 if TYPE_CHECKING:
     from ._maintenance import Lease
@@ -372,26 +382,27 @@ class Cursor(Results):
 
     def _count(self) -> int:
         """How many records the query finds (``Collection.count``, whose clock
-        runs already). Those the matcher says match are not decoded."""
+        runs already)."""
         with self._collection._ctx._read() as snapshot:
             planned = self._plan(snapshot)
             if planned is None:
                 return 0
-            plan, tree, alive, _ = planned
-            found = execute(
+            plan, tree, alive, expiring = planned
+            # Of a record that is decoded, only what the filter reads.
+            nothing = Projection(dict, frozenset(), True, True)
+            decode, _ = decoding(nothing, self._query.fields, None, expiring)
+            return count_matches(
                 snapshot,
                 tree,
                 plan,
                 self._query.pred,
-                None,
                 self._skip,
                 self._limit,
                 self._budget,
                 alive=alive,
                 matcher_of=self._query.matcher,
-                docs=False,
+                decode=decode,
             )
-            return sum(1 for _ in found)
 
     def _each(self) -> Generator[dict[str, Any]]:
         """The records, for a reader who loops over them and has no other use for

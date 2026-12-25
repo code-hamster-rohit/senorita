@@ -1232,6 +1232,63 @@ fn a_damaged_dropped_tree_does_not_stop_vacuum() {
     assert!(contents(&engine) == kept);
 }
 
+/// A key that lies where no search looks cannot be deleted: a dropped tree would
+/// never become empty, and vacuum would find the same keys for ever.
+#[test]
+fn a_tree_whose_keys_a_search_does_not_find_does_not_stop_vacuum() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, None);
+    for tree in [1, 2] {
+        for round in 0..2 {
+            let ops: Vec<_> = (0..150)
+                .map(|n| Op::Put {
+                    tree,
+                    key: format!("k{n:04}").into_bytes(),
+                    value: vec![round; 600],
+                })
+                .collect();
+            for some in ops.chunks(30) {
+                engine.commit(some, None).unwrap();
+            }
+        }
+    }
+    // In both trees, two separators become the same: a search passes over the
+    // leaf between them.
+    let pager = engine.store.pager();
+    for tree in [1, 2] {
+        let root = (FIRST_DATA_PAGE..pager.page_count()).find(|&id| {
+            let page = pager.read(id).unwrap();
+            page.page_type() == crate::pager::PageType::BTreeInternal
+                && page.owner() == owner_of(tree)
+        });
+        let mut page = pager.write(root.unwrap()).unwrap();
+        let (before, after) = {
+            let cells = crate::btree::raw::Cells::new(page.body(), 0).unwrap();
+            let keys: Vec<Vec<u8>> = (3..cells.len())
+                .map(|i| cells.internal(i).unwrap().0.to_vec())
+                .collect();
+            let same = keys.windows(2).find(|two| two[0].len() == two[1].len());
+            let two = same.expect("some neighbours have the same length");
+            (two[0].clone(), two[1].clone())
+        };
+        let body = page.body_mut();
+        let at = body.windows(after.len()).position(|bytes| bytes == after);
+        body[at.unwrap()..][..after.len()].copy_from_slice(&before);
+    }
+    engine.commit(&[Op::DropTree { tree: 1 }], None).unwrap();
+    let (mut calls, mut abandoned) = (0, 0);
+    loop {
+        let report = engine.vacuum(50).unwrap();
+        abandoned += report.abandoned;
+        calls += 1;
+        assert!(calls < 200, "it goes on for ever");
+        if report.finished {
+            break;
+        }
+    }
+    assert_eq!(abandoned, 1, "the dropped one");
+}
+
 // --- everything at once ---------------------------------------------------------------------
 
 /// A disk that takes its time for a write or a sync now and then, so that

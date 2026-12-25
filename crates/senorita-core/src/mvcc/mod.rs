@@ -17,12 +17,16 @@
 //! * **Deletes** write a tombstone version. A tombstone is one byte, so it is
 //!   always inline and is recognised without reading an overflow chain.
 //! * Old versions go only when vacuum removes them, once no snapshot can read
-//!   them ([`garbage_from`]).
+//!   them ([`Garbage`]).
+//!
+//! Reads look at stored versions where they lie in their leaves (M7 design,
+//! step 8): a scan copies no key and no value, and a key with thousands of
+//! versions costs it a descent or two, not a walk over all of them.
 
 use std::ops::Bound;
 use std::sync::Arc;
 
-use crate::btree::{BTree, RawRange, RawValue};
+use crate::btree::{BTree, ValueRef, Walk};
 use crate::error::{Error, Result};
 use crate::pager::{PageId, Pager};
 
@@ -39,6 +43,9 @@ const TERMINATOR: [u8; 2] = [0x00, 0x01];
 const ESCAPED_ZERO: [u8; 2] = [0x00, 0xFF];
 const KIND_VALUE: u8 = 0;
 const KIND_TOMBSTONE: u8 = 1;
+/// A scan that met this many versions of one key which it does not want looks
+/// for the end of them with a descent.
+const MANY: usize = 48;
 
 fn malformed(what: &str) -> Error {
     Error::Corruption(format!("malformed versioned entry: {what}"))
@@ -60,6 +67,11 @@ pub fn stored_len(key: &[u8]) -> usize {
 #[must_use]
 pub fn escape(key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(stored_len(key));
+    escape_into(key, &mut out);
+    out
+}
+
+fn escape_into(key: &[u8], out: &mut Vec<u8>) {
     let mut parts = key.split(|&b| b == 0);
     if let Some(first) = parts.next() {
         out.extend_from_slice(first);
@@ -69,12 +81,17 @@ pub fn escape(key: &[u8]) -> Vec<u8> {
         out.extend_from_slice(part);
     }
     out.extend_from_slice(&TERMINATOR);
-    out
 }
 
 /// The user key behind an escaped key.
 pub fn unescape(escaped: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(escaped.len());
+    unescape_into(escaped, &mut out)?;
+    Ok(out)
+}
+
+/// [`unescape`], added to `out`.
+pub(crate) fn unescape_into(escaped: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let mut rest = escaped;
     loop {
         let zero = rest
@@ -87,7 +104,7 @@ pub fn unescape(escaped: &[u8]) -> Result<Vec<u8>> {
                 out.push(0);
                 rest = &rest[zero + 2..];
             }
-            Some(0x01) if zero + 2 == rest.len() => return Ok(out),
+            Some(0x01) if zero + 2 == rest.len() => return Ok(()),
             _ => return Err(malformed("bad escape sequence in a key")),
         }
     }
@@ -98,8 +115,12 @@ pub fn unescape(escaped: &[u8]) -> Result<Vec<u8>> {
 pub fn version_key(escaped: &[u8], ts: Ts) -> Vec<u8> {
     let mut out = Vec::with_capacity(escaped.len() + SUFFIX_LEN);
     out.extend_from_slice(escaped);
-    out.extend_from_slice(&(Ts::MAX - ts).to_be_bytes());
+    out.extend_from_slice(&suffix(ts));
     out
+}
+
+fn suffix(ts: Ts) -> [u8; SUFFIX_LEN] {
+    (Ts::MAX - ts).to_be_bytes()
 }
 
 /// Split a stored key into its escaped user key and commit timestamp.
@@ -116,31 +137,41 @@ pub fn split_version(stored: &[u8]) -> Result<(&[u8], Ts)> {
     Ok((escaped, Ts::MAX - inverted))
 }
 
-fn encode_value(value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + value.len());
-    out.push(KIND_VALUE);
-    out.extend_from_slice(value);
-    out
+/// What a stored value is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Payload<B> {
+    /// A value.
+    Bytes(B),
+    /// A value in an overflow chain, which begins at page `first`. `len` counts
+    /// the kind byte, too.
+    Chain { len: u32, first: PageId },
+    /// The key was deleted.
+    Tombstone,
 }
 
-/// Whether a stored value is a tombstone. Values in overflow chains are
-/// long, so never tombstones; [`read_payload`] checks their kind byte.
-fn is_tombstone(value: &RawValue) -> Result<bool> {
-    match value.inline() {
-        None | Some([KIND_VALUE, ..]) => Ok(false),
-        Some([KIND_TOMBSTONE]) => Ok(true),
-        Some(_) => Err(malformed("unknown version kind")),
+impl<'a> Payload<&'a [u8]> {
+    fn of(value: ValueRef<'a>) -> Result<Self> {
+        match value {
+            ValueRef::Inline([KIND_VALUE, bytes @ ..]) => Ok(Self::Bytes(bytes)),
+            ValueRef::Inline([KIND_TOMBSTONE]) => Ok(Self::Tombstone),
+            ValueRef::Inline(_) => Err(malformed("unknown version kind")),
+            // Long, so never a tombstone. Its kind byte is checked when it is
+            // read.
+            ValueRef::Overflow { len, first } => Ok(Self::Chain { len, first }),
+        }
     }
-}
 
-/// The bytes of a value version (its kind byte removed).
-fn read_payload(tree: &BTree, value: RawValue) -> Result<Vec<u8>> {
-    let mut bytes = tree.read_raw(value)?;
-    if bytes.first() != Some(&KIND_VALUE) {
-        return Err(malformed("expected a value version"));
+    fn to_owned(self) -> Payload<Vec<u8>> {
+        match self {
+            Self::Bytes(bytes) => Payload::Bytes(bytes.to_vec()),
+            Self::Chain { len, first } => Payload::Chain { len, first },
+            Self::Tombstone => Payload::Tombstone,
+        }
     }
-    bytes.remove(0);
-    Ok(bytes)
+
+    fn is_tombstone(self) -> bool {
+        matches!(self, Self::Tombstone)
+    }
 }
 
 /// When a version was committed, and whether it is a tombstone.
@@ -150,14 +181,14 @@ pub struct Version {
     pub tombstone: bool,
 }
 
-/// One stored version, as vacuum and integrity checks see it.
+/// One stored version, copied: for the tree directory, which is small.
 #[derive(Clone, Debug)]
 pub struct StoredVersion {
     /// The stored key: escaped user key plus version suffix.
     pub key: Vec<u8>,
     pub version: Version,
-    /// The stored value, unread.
-    pub value: RawValue,
+    /// Empty if it is a tombstone.
+    pub value: Vec<u8>,
 }
 
 /// Every version of one user key, newest first.
@@ -168,21 +199,58 @@ pub struct Group {
     pub versions: Vec<StoredVersion>,
 }
 
-/// Which versions of one key vacuum may delete: `versions[cut..]` for the
-/// returned `cut`. `versions` are newest first, and `oldest` is the oldest
-/// timestamp any snapshot may read at.
+/// What vacuum may do with a version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fate {
+    Stay,
+    Go,
+    /// It hides older versions, and nothing else will once it is gone: they
+    /// must go before it.
+    GoLast,
+}
+
+/// Which versions of one key vacuum may delete: asked for each of them, newest
+/// first. `oldest` is the oldest timestamp any snapshot may read at.
 ///
 /// Every version newer than `oldest` stays, and so does the newest one at or
-/// before it: that is what a read at `oldest` sees. If that one is a
-/// tombstone with nothing newer, no snapshot can see the key at all, so every
-/// version goes.
+/// before it: that is what a read at `oldest` sees. If that one is a tombstone
+/// with nothing newer, no snapshot can see the key at all, so every version
+/// goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Garbage {
+    /// A version newer than `oldest` was there.
+    newer: bool,
+    /// The one that a read at `oldest` sees was there: the rest is older.
+    found: bool,
+}
+
+impl Garbage {
+    pub(crate) fn fate(&mut self, version: Version, oldest: Ts) -> Fate {
+        if self.found {
+            return Fate::Go;
+        }
+        if version.ts > oldest {
+            self.newer = true;
+            return Fate::Stay;
+        }
+        self.found = true;
+        if version.tombstone && !self.newer {
+            Fate::GoLast
+        } else {
+            Fate::Stay
+        }
+    }
+}
+
+/// The versions of one key that vacuum may delete: `versions[cut..]` for the
+/// returned `cut`. `versions` are all of them, newest first ([`Garbage`]).
 #[must_use]
 pub fn garbage_from(versions: &[Version], oldest: Ts) -> usize {
-    match versions.iter().position(|v| v.ts <= oldest) {
-        None => versions.len(),
-        Some(0) if versions[0].tombstone => 0,
-        Some(keep) => keep + 1,
-    }
+    let mut rule = Garbage::default();
+    versions
+        .iter()
+        .position(|&version| rule.fate(version, oldest) != Fate::Stay)
+        .unwrap_or(versions.len())
 }
 
 /// A B+tree whose entries are versions of user keys.
@@ -238,53 +306,117 @@ impl VersionedTree {
         self.tree
     }
 
-    /// The first stored version of `escaped` committed at or before `ts`.
-    fn first_version(&self, escaped: &[u8], ts: Ts) -> Result<Option<(Vec<u8>, RawValue)>> {
-        let from = version_key(escaped, ts);
-        let to = version_key(escaped, 0);
-        self.tree.first_in(&from, &to)
+    /// Look at the newest version of `key` committed at or before `ts`, where
+    /// it lies: its timestamp, and what it holds. `None` if there is none.
+    fn look<R>(
+        &self,
+        key: &[u8],
+        ts: Ts,
+        read: impl FnOnce(Ts, Payload<&[u8]>) -> R,
+    ) -> Result<Option<R>> {
+        let mut from = Vec::with_capacity(stored_len(key));
+        escape_into(key, &mut from);
+        let escaped = from.len();
+        from.extend_from_slice(&suffix(ts));
+        let found = self.tree.seek(&from, |stored, value| {
+            // If the key has no such version, this is one of another key.
+            if stored.len() != from.len() || stored[..escaped] != from[..escaped] {
+                return Ok(None);
+            }
+            let (_, ts) = split_version(stored)?;
+            Ok(Some(read(ts, Payload::of(value)?)))
+        })?;
+        Ok(found.flatten())
     }
 
     /// The value of `key` as of `ts`: its newest version committed at or
     /// before `ts`, unless that is a tombstone.
     pub fn get(&self, key: &[u8], ts: Ts) -> Result<Option<Vec<u8>>> {
-        match self.first_version(&escape(key), ts)? {
-            Some((_, value)) if !is_tombstone(&value)? => {
-                Ok(Some(read_payload(&self.tree, value)?))
-            }
-            _ => Ok(None),
+        match self.look(key, ts, |_, payload| payload.to_owned())? {
+            Some(payload) => self.value(payload),
+            None => Ok(None),
         }
     }
 
-    /// The newest version of `key`, whatever its timestamp, with its value
-    /// unread ([`VersionedTree::payload`] reads it).
-    pub fn newest(&self, key: &[u8]) -> Result<Option<(Version, RawValue)>> {
-        let Some((stored, value)) = self.first_version(&escape(key), Ts::MAX)? else {
-            return Ok(None);
+    /// Hand the value of `key` as of `ts` to `read`, where it lies in its leaf,
+    /// or read from its overflow chain, and whether it is in one. `None` if the
+    /// key has none.
+    pub(crate) fn with_value<R>(
+        &self,
+        key: &[u8],
+        ts: Ts,
+        read: impl FnOnce(&[u8], bool) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let mut read = Some(read);
+        let mut show = |value: &[u8], large| match read.take() {
+            Some(read) => read(value, large).map(Some),
+            None => Ok(None),
         };
-        let (_, ts) = split_version(&stored)?;
-        let tombstone = is_tombstone(&value)?;
-        Ok(Some((Version { ts, tombstone }, value)))
+        let mut chain = None;
+        let shown = self.look(key, ts, |_, payload| match payload {
+            Payload::Bytes(value) => show(value, false),
+            Payload::Chain { len, first } => {
+                chain = Some((len, first)); // read once the leaf is free
+                Ok(None)
+            }
+            Payload::Tombstone => Ok(None),
+        })?;
+        match chain {
+            Some((len, first)) => show(&self.tree.read_marked(len, first, KIND_VALUE)?, true),
+            None => shown.unwrap_or(Ok(None)),
+        }
     }
 
-    /// The bytes of a value version from [`VersionedTree::newest`] or
-    /// [`VersionedTree::groups`].
-    pub fn payload(&self, value: RawValue) -> Result<Vec<u8>> {
-        read_payload(&self.tree, value)
+    /// The newest version of `key`, whatever its timestamp.
+    pub fn newest(&self, key: &[u8]) -> Result<Option<Version>> {
+        self.look(key, Ts::MAX, |ts, payload| Version {
+            ts,
+            tombstone: payload.is_tombstone(),
+        })
+    }
+
+    /// [`VersionedTree::newest`]: its timestamp and its value, `None` if it is
+    /// a tombstone.
+    pub fn newest_value(&self, key: &[u8]) -> Result<Option<(Ts, Option<Vec<u8>>)>> {
+        match self.look(key, Ts::MAX, |ts, payload| (ts, payload.to_owned()))? {
+            Some((ts, payload)) => Ok(Some((ts, self.value(payload)?))),
+            None => Ok(None),
+        }
+    }
+
+    /// The value of a version, read from its chain if it is in one. `None` for
+    /// a tombstone.
+    fn value(&self, payload: Payload<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+        match payload {
+            Payload::Bytes(bytes) => Ok(Some(bytes)),
+            Payload::Chain { len, first } => {
+                self.tree.read_marked(len, first, KIND_VALUE).map(Some)
+            }
+            Payload::Tombstone => Ok(None),
+        }
     }
 
     /// Write a version of `key` holding `value`, committed at `ts`. A second
     /// write of the key at the same `ts` replaces the first.
     pub fn put(&self, key: &[u8], ts: Ts, value: &[u8]) -> Result<()> {
-        self.tree
-            .insert(&version_key(&escape(key), ts), &encode_value(value))?;
-        Ok(())
+        self.write(key, ts, KIND_VALUE, value)
     }
 
     /// Write a tombstone version of `key`, committed at `ts`.
     pub fn put_tombstone(&self, key: &[u8], ts: Ts) -> Result<()> {
-        self.tree
-            .insert(&version_key(&escape(key), ts), &[KIND_TOMBSTONE])?;
+        self.write(key, ts, KIND_TOMBSTONE, &[])
+    }
+
+    fn write(&self, key: &[u8], ts: Ts, kind: u8, value: &[u8]) -> Result<()> {
+        // The stored key and the stored value, one after the other.
+        let mut stored = Vec::with_capacity(stored_len(key) + 1 + value.len());
+        escape_into(key, &mut stored);
+        stored.extend_from_slice(&suffix(ts));
+        let cut = stored.len();
+        stored.push(kind);
+        stored.extend_from_slice(value);
+        let (key, value) = stored.split_at(cut);
+        self.tree.insert(key, value)?;
         Ok(())
     }
 
@@ -293,9 +425,9 @@ impl VersionedTree {
         self.tree.delete(stored_key)
     }
 
-    /// The keys with `lo <= key < hi` (each bound optional) as of `ts`, and
-    /// their values, in key order (descending when `reverse`).
-    pub fn scan(
+    /// Walk over the keys with `lo <= key < hi` (each bound optional) that have
+    /// a value as of `ts`, in key order (descending when `reverse`).
+    pub(crate) fn scan(
         &self,
         lo: Option<&[u8]>,
         hi: Option<&[u8]>,
@@ -304,19 +436,22 @@ impl VersionedTree {
     ) -> Result<Scan<'_>> {
         let lo = lo.map(escape);
         let hi = hi.map(escape);
-        let range = self.tree.range_raw(
+        let walk = self.tree.walk(
             lo.as_deref().map_or(Bound::Unbounded, Bound::Included),
             hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
             reverse,
         )?;
         Ok(Scan {
             tree: &self.tree,
-            range,
+            walk,
             ts,
             reverse,
-            current: Vec::new(),
-            candidate: None,
-            done: false,
+            current: Held::default(),
+            done: Held::default(),
+            same: 0,
+            looked: 0,
+            pause: usize::MAX,
+            waiting: false,
         })
     }
 
@@ -325,190 +460,322 @@ impl VersionedTree {
         Ok(self.count_from(None, usize::MAX, ts)?.0)
     }
 
-    /// Part of [`VersionedTree::count`]: the keys from `from` on (`None`:
-    /// from the first). Stops at the first new key after examining `budget`
-    /// versions, and returns that key: pass it as `from` to go on counting.
+    /// Part of [`VersionedTree::count`]: the keys from `from` on (`None`: from
+    /// the first). Stops between two keys, once it has looked at `budget`
+    /// versions, and returns where to go on: pass that as `from`.
     pub fn count_from(
         &self,
         from: Option<&[u8]>,
         budget: usize,
         ts: Ts,
     ) -> Result<(u64, Option<Vec<u8>>)> {
-        let from = from.map(escape);
+        let mut scan = self.scan(from, None, false, ts)?.pausing(budget);
         let mut count = 0;
-        // The key being read; empty until the first one (an escaped key never
-        // is: it ends with the terminator). `decided` once its visible
-        // version, the newest one at or before `ts`, was seen.
-        let mut current = Vec::new();
-        let mut decided = false;
-        let range = self.tree.range_raw(
-            from.as_deref().map_or(Bound::Unbounded, Bound::Included),
-            Bound::Unbounded,
-            false,
-        )?;
-        for (examined, entry) in range.enumerate() {
-            let (stored, value) = entry?;
-            let (escaped, version_ts) = split_version(&stored)?;
-            if escaped != current.as_slice() {
-                if examined >= budget {
-                    return Ok((count, Some(unescape(escaped)?)));
-                }
-                current.clear();
-                current.extend_from_slice(escaped);
-                decided = false;
-            }
-            if decided || version_ts > ts {
-                continue;
-            }
-            decided = true;
-            if !is_tombstone(&value)? {
-                count += 1;
+        loop {
+            match scan.advance()? {
+                Step::Entry => count += 1,
+                Step::Pause => return Ok((count, Some(scan.rest()?))),
+                Step::End => return Ok((count, None)),
             }
         }
-        Ok((count, None))
     }
 
-    /// Every stored version, grouped by user key, in key order. `from` bounds
-    /// the escaped user keys: `Included(e)` starts at `e`, `Excluded(e)` just
-    /// after it.
-    pub fn groups(&self, from: Bound<&[u8]>) -> Result<Groups<'_>> {
-        let lo = match from {
-            Bound::Unbounded => Bound::Unbounded,
-            Bound::Included(escaped) => Bound::Included(escaped.to_vec()),
-            // Past the stored key of its oldest possible version.
-            Bound::Excluded(escaped) => Bound::Excluded(version_key(escaped, 0)),
-        };
-        let range = self
-            .tree
-            .range_raw(lo.as_ref().map(Vec::as_slice), Bound::Unbounded, false)?;
+    /// Walk over every stored version from the stored key `from` on: key by
+    /// key, the versions of each newest first.
+    pub(crate) fn versions(&self, from: Bound<&[u8]>) -> Result<Versions<'_>> {
+        Ok(Versions {
+            walk: self.tree.walk(from, Bound::Unbounded, false)?,
+        })
+    }
+
+    /// Every stored version, grouped by user key, in key order, from the
+    /// escaped key `from` on. Copied: for the tree directory.
+    pub fn groups(&self, from: Option<&[u8]>) -> Result<Groups<'_>> {
         Ok(Groups {
-            range,
+            tree: self,
+            versions: self.versions(from.map_or(Bound::Unbounded, Bound::Included))?,
             pending: None,
+            done: false,
         })
     }
 }
 
-/// The keys visible at one timestamp, from [`VersionedTree::scan`]. Yields
-/// `(user key, value)`.
-pub struct Scan<'t> {
+/// What [`Scan::advance`] came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// A key that has a value: see [`Scan::entry`].
+    Entry,
+    /// Nothing, but it has looked at so many versions that the caller may want
+    /// to stop here ([`Scan::rest`]), or go on.
+    Pause,
+    End,
+}
+
+/// A key, and the version of it that is visible.
+#[derive(Debug, Default)]
+struct Held {
+    /// Escaped; empty before the first one (an escaped key never is: it ends
+    /// with the terminator).
+    key: Vec<u8>,
+    /// Backwards only: the newest visible version so far. If it is in the leaf,
+    /// its bytes are in `bytes`.
+    payload: Option<Payload<()>>,
+    bytes: Vec<u8>,
+}
+
+/// A walk over the keys visible at one timestamp, from [`VersionedTree::scan`].
+/// Pages stay pinned and the tree locked while it lives, so it stops now and
+/// then ([`Scan::pausing`]) to ask whether it should go on.
+pub(crate) struct Scan<'t> {
     tree: &'t BTree,
-    range: RawRange<'t>,
+    walk: Walk<'t>,
     ts: Ts,
     reverse: bool,
-    /// The escaped key being decided; empty before the first one.
-    current: Vec<u8>,
-    /// Reverse scans: the newest version at or before `ts` seen so far for
-    /// `current`.
-    candidate: Option<RawValue>,
-    done: bool,
+    /// The key whose versions the walk is at.
+    current: Held,
+    /// Backwards only: the key before that one, which is decided.
+    done: Held,
+    /// How many versions of the current key came that are not wanted.
+    same: usize,
+    /// How many versions it looked at since the last pause, and how many it may.
+    looked: usize,
+    pause: usize,
+    /// The walk is at the first version of a new key, not looked at yet.
+    waiting: bool,
 }
 
 impl Scan<'_> {
-    fn emit(&self, escaped: &[u8], value: RawValue) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-        if is_tombstone(&value)? {
-            return Ok(None);
-        }
-        Ok(Some((unescape(escaped)?, read_payload(self.tree, value)?)))
+    /// Let it pause between two keys, whenever it has looked at `versions` of
+    /// them since the last time.
+    pub(crate) fn pausing(mut self, versions: usize) -> Self {
+        self.pause = versions.max(1);
+        self
     }
 
-    /// Versions arrive newest first: skip the ones newer than `ts`; the first
-    /// one left is visible, and the key's remaining versions are older.
-    fn forward(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-        while let Some(entry) = self.range.next() {
-            let (stored, value) = entry?;
-            let (escaped, ts) = split_version(&stored)?;
-            if ts > self.ts || escaped == self.current.as_slice() {
-                continue;
-            }
-            self.current.clear();
-            self.current.extend_from_slice(escaped);
-            if let Some(item) = self.emit(escaped, value)? {
-                return Ok(Some(item));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Versions arrive oldest first: the visible one is the last at or before
-    /// `ts`, known only when the key's versions end.
-    fn backward(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-        loop {
-            let Some(entry) = self.range.next() else {
-                let Some(value) = self.candidate.take() else {
-                    return Ok(None);
-                };
-                let escaped = std::mem::take(&mut self.current);
-                return self.emit(&escaped, value);
-            };
-            let (stored, value) = entry?;
-            let (escaped, ts) = split_version(&stored)?;
-            if escaped == self.current.as_slice() {
-                if ts <= self.ts {
-                    self.candidate = Some(value);
-                }
-                continue;
-            }
-            let finished = self.candidate.take();
-            let previous = std::mem::replace(&mut self.current, escaped.to_vec());
-            if ts <= self.ts {
-                self.candidate = Some(value);
-            }
-            if let Some(value) = finished
-                && let Some(item) = self.emit(&previous, value)?
-            {
-                return Ok(Some(item));
-            }
-        }
-    }
-}
-
-impl Iterator for Scan<'_> {
-    type Item = Result<(Vec<u8>, Vec<u8>)>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let item = if self.reverse {
+    /// Go to the next key that has a value.
+    pub(crate) fn advance(&mut self) -> Result<Step> {
+        if self.reverse {
             self.backward()
         } else {
             self.forward()
         }
-        .transpose();
-        if !matches!(item, Some(Ok(_))) {
-            self.done = true;
+    }
+
+    /// The versions of a key arrive newest first: skip the ones newer than
+    /// `ts`; the first one left is visible, and the key's remaining versions
+    /// are older.
+    fn forward(&mut self) -> Result<Step> {
+        // Whether the current key's visible version was there. It was if the
+        // last step ended with an entry; a pause comes only before a new key.
+        let mut decided = !self.waiting;
+        loop {
+            if !std::mem::take(&mut self.waiting) && !self.walk.advance()? {
+                return Ok(Step::End);
+            }
+            let (stored, value) = self.walk.entry();
+            let (escaped, ts) = split_version(stored)?;
+            if escaped == self.current.key.as_slice() {
+                self.looked += 1;
+                if decided || ts > self.ts {
+                    self.same += 1;
+                    if self.same >= MANY {
+                        self.same = 0;
+                        // Behind its last version, or to the visible one.
+                        let next = if decided {
+                            Bound::Excluded(version_key(escaped, 0))
+                        } else {
+                            Bound::Included(version_key(escaped, self.ts))
+                        };
+                        self.walk.skip_to(next)?;
+                    }
+                    continue;
+                }
+            } else {
+                if self.looked >= self.pause {
+                    self.looked = 0;
+                    self.waiting = true;
+                    return Ok(Step::Pause);
+                }
+                self.looked += 1;
+                self.same = 0;
+                self.current.key.clear();
+                self.current.key.extend_from_slice(escaped);
+                decided = false;
+                if ts > self.ts {
+                    continue;
+                }
+            }
+            decided = true;
+            if !Payload::of(value)?.is_tombstone() {
+                return Ok(Step::Entry);
+            }
         }
-        item
+    }
+
+    /// The versions of a key arrive oldest first: the visible one is the last
+    /// at or before `ts`, known only when the key's versions end. So each one
+    /// is copied when it comes: the walk may leave its page before that.
+    fn backward(&mut self) -> Result<Step> {
+        loop {
+            if !std::mem::take(&mut self.waiting) && !self.walk.advance()? {
+                // The last key is decided now, unless there is none any more.
+                if self.current.key.is_empty() {
+                    return Ok(Step::End);
+                }
+                return Ok(match self.decide() {
+                    true => Step::Entry,
+                    false => Step::End,
+                });
+            }
+            let (stored, value) = self.walk.entry();
+            let (escaped, ts) = split_version(stored)?;
+            if escaped != self.current.key.as_slice() {
+                self.waiting = true; // for the next round
+                if !self.current.key.is_empty() {
+                    if self.decide() {
+                        return Ok(Step::Entry);
+                    }
+                    continue;
+                }
+                if self.looked >= self.pause {
+                    self.looked = 0;
+                    return Ok(Step::Pause);
+                }
+                self.waiting = false;
+                self.same = 0;
+                self.current.key.extend_from_slice(escaped);
+            }
+            self.looked += 1;
+            self.same += 1;
+            if ts <= self.ts {
+                self.current.payload = Some(match Payload::of(value)? {
+                    Payload::Bytes(bytes) => {
+                        self.current.bytes.clear();
+                        self.current.bytes.extend_from_slice(bytes);
+                        Payload::Bytes(())
+                    }
+                    Payload::Chain { len, first } => Payload::Chain { len, first },
+                    Payload::Tombstone => Payload::Tombstone,
+                });
+            }
+            if self.same < MANY {
+                continue;
+            }
+            let next = if ts > self.ts {
+                // Before its first version: all those to come are newer.
+                Bound::Excluded(version_key(escaped, Ts::MAX))
+            } else if self.same == MANY {
+                // To the visible one, the newest that may be read.
+                let from = version_key(escaped, self.ts);
+                let visible = self.walk.seek(&from, |stored, _| Ok(stored.to_vec()))?;
+                Bound::Included(visible.unwrap_or(from))
+            } else {
+                continue; // that one comes now
+            };
+            self.walk.skip_to(next)?;
+        }
+    }
+
+    /// Backwards: the current key is complete. Returns whether it has a value.
+    fn decide(&mut self) -> bool {
+        std::mem::swap(&mut self.current, &mut self.done);
+        self.current.key.clear();
+        self.current.payload = None;
+        !matches!(self.done.payload, None | Some(Payload::Tombstone))
+    }
+
+    /// The key that [`Step::Entry`] came to, escaped, and its value.
+    pub(crate) fn entry(&self) -> Result<(&[u8], Payload<&[u8]>)> {
+        if !self.reverse {
+            let (stored, value) = self.walk.entry();
+            return Ok((split_version(stored)?.0, Payload::of(value)?));
+        }
+        let payload = match self.done.payload {
+            Some(Payload::Bytes(())) => Payload::Bytes(self.done.bytes.as_slice()),
+            Some(Payload::Chain { len, first }) => Payload::Chain { len, first },
+            _ => Payload::Tombstone,
+        };
+        Ok((&self.done.key, payload))
+    }
+
+    /// Read a value that is in an overflow chain ([`Payload::Chain`]).
+    pub(crate) fn read_chain(&self, len: u32, first: PageId) -> Result<Vec<u8>> {
+        self.tree.read_marked(len, first, KIND_VALUE)
+    }
+
+    /// Where the rest of the range begins, after a key or a pause: the lower
+    /// bound for a new scan of it, or the upper one if this goes backwards.
+    pub(crate) fn rest(&self) -> Result<Vec<u8>> {
+        if self.reverse {
+            return unescape(&self.done.key);
+        }
+        let mut key = unescape(&self.current.key)?;
+        key.push(0); // the smallest key after it
+        Ok(key)
+    }
+}
+
+/// A walk over stored versions, from [`VersionedTree::versions`].
+pub(crate) struct Versions<'t> {
+    walk: Walk<'t>,
+}
+
+/// A stored version where it lies.
+pub(crate) struct Stored<'a> {
+    /// The stored key: escaped user key plus version suffix.
+    pub(crate) key: &'a [u8],
+    pub(crate) escaped: &'a [u8],
+    pub(crate) version: Version,
+    payload: Payload<&'a [u8]>,
+}
+
+impl Versions<'_> {
+    /// Go to the next version. Returns `false` if there is none.
+    pub(crate) fn advance(&mut self) -> Result<bool> {
+        self.walk.advance()
+    }
+
+    /// The version that the walk is at.
+    pub(crate) fn entry(&self) -> Result<Stored<'_>> {
+        let (key, value) = self.walk.entry();
+        let (escaped, ts) = split_version(key)?;
+        let payload = Payload::of(value)?;
+        Ok(Stored {
+            key,
+            escaped,
+            version: Version {
+                ts,
+                tombstone: payload.is_tombstone(),
+            },
+            payload,
+        })
     }
 }
 
 /// Stored versions grouped by user key, from [`VersionedTree::groups`].
 pub struct Groups<'t> {
-    range: RawRange<'t>,
+    tree: &'t VersionedTree,
+    versions: Versions<'t>,
     /// The first version of the next group, already read.
     pending: Option<(Vec<u8>, StoredVersion)>,
+    done: bool,
 }
 
 impl Groups<'_> {
     fn read(&mut self) -> Result<Option<(Vec<u8>, StoredVersion)>> {
-        let Some(entry) = self.range.next() else {
+        if !self.versions.advance()? {
             return Ok(None);
+        }
+        let stored = self.versions.entry()?;
+        let version = StoredVersion {
+            key: stored.key.to_vec(),
+            version: stored.version,
+            value: self
+                .tree
+                .value(stored.payload.to_owned())?
+                .unwrap_or_default(),
         };
-        let (key, value) = entry?;
-        let (escaped, ts) = split_version(&key)?;
-        let escaped = escaped.to_vec();
-        let version = Version {
-            ts,
-            tombstone: is_tombstone(&value)?,
-        };
-        Ok(Some((
-            escaped,
-            StoredVersion {
-                key,
-                version,
-                value,
-            },
-        )))
+        Ok(Some((stored.escaped.to_vec(), version)))
     }
 
     fn next_group(&mut self) -> Result<Option<Group>> {
@@ -536,6 +803,11 @@ impl Iterator for Groups<'_> {
     type Item = Result<Group>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.next_group().transpose()
+        if self.done {
+            return None;
+        }
+        let item = self.next_group().transpose();
+        self.done = !matches!(item, Some(Ok(_)));
+        item
     }
 }

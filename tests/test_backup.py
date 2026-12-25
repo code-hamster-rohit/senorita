@@ -81,7 +81,7 @@ def test_full_and_incremental_backups(tmp_path: Path, kind: str) -> None:
         # Vacuum in the background would change pages between the backups, and
         # an incremental one holds what changed: only the test changes them here.
         cluster._maintenance.stop()
-        fill(cluster)
+        fill(cluster, count=900)
         cluster["shop"]["orders"].create_index("total")
         for n in range(4):
             info = cluster.backup(folder / f"b{n}", incremental=n > 0)

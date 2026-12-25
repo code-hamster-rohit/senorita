@@ -26,8 +26,8 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use senorita_core::Error;
 use senorita_core::crypto::{Cipher, Cost, KeySource, Secret, Zeroizing};
 use senorita_core::engine::{
-    ArchiveStart, Durability, Engine, EngineOptions, Holder, KeyOptions, KeyRange, Op, Reader,
-    Trouble, hex,
+    ArchiveStart, Durability, Engine, EngineOptions, Found, HOLD, Holder, KeyOptions, Limits, Op,
+    Reader, Span, Trouble, Want, hex,
 };
 use senorita_core::metrics::{Histogram, Summary};
 use senorita_core::pager::PagerOptions;
@@ -38,6 +38,7 @@ use senorita_core::vfs::{OsVfs, Vfs};
 use senorita_core::wal::WalOptions;
 
 use crate::errors::senorita_error;
+use crate::matcher::{Matcher, Scratch, Truth};
 
 /// mimalloc serves the allocations of the Rust code (M6 design, step 3): pages,
 /// keys, records and log records. Python's objects keep Python's allocator.
@@ -146,6 +147,37 @@ fn read<T: Send>(
     py.detach(|| read(&engine.reader()))
 }
 
+/// A search looks at up to this many versions with the GIL held: that takes
+/// about 100 microseconds.
+const SMALL_SEARCH: usize = 1024;
+
+/// How long a call goes on reading without the GIL before it returns to Python,
+/// which may want to stop: the operation's time can be up.
+const LONGEST: Duration = Duration::from_millis(20);
+
+/// Go through the entries of `span`: with the GIL held if `small` and the
+/// structure latch is free right now, and then not for long; otherwise with the
+/// GIL released, in parts between which commits get in. `span.ts` is a
+/// snapshot's, so that all parts read the same.
+fn read_span(
+    py: Python<'_>,
+    engine: &Engine,
+    small: bool,
+    span: &Span<'_>,
+    limits: Limits,
+    found: &mut Found,
+    want: impl FnMut(&[u8]) -> Want + Send,
+) -> senorita_core::Result<Option<Vec<u8>>> {
+    if small && let Some(reader) = engine.try_reader() {
+        let limits = Limits {
+            time: HOLD,
+            ..limits
+        };
+        return reader.read(span, &limits, found, want);
+    }
+    py.detach(|| engine.read_on(span, &limits, found, want))
+}
+
 fn parse_durability(name: &str) -> PyResult<Durability> {
     match name {
         "group" => Ok(Durability::Group),
@@ -222,13 +254,24 @@ fn small_limit(limit: Option<usize>) -> bool {
     limit.is_some_and(|n| n <= SMALL_READ)
 }
 
-fn bytes_list<'py>(py: Python<'py>, rows: Vec<(Vec<u8>, Vec<u8>)>) -> PyResult<Bound<'py, PyList>> {
+fn bytes_list<'py, 'a>(
+    py: Python<'py>,
+    rows: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+) -> PyResult<Bound<'py, PyList>> {
     let items = rows
-        .into_iter()
-        .map(|(k, v)| PyTuple::new(py, [PyBytes::new(py, &k), PyBytes::new(py, &v)]))
+        .map(|(k, v)| PyTuple::new(py, [PyBytes::new(py, k), PyBytes::new(py, v)]))
         .collect::<PyResult<Vec<_>>>()?;
     PyList::new(py, items)
 }
+
+/// What `BTreeEngine.select` returns.
+type Selected<'py> = (
+    Bound<'py, PyList>,
+    Option<Bound<'py, PyList>>,
+    usize,
+    i64,
+    Option<Bound<'py, PyBytes>>,
+);
 
 #[pymethods]
 impl PyEngine {
@@ -332,12 +375,13 @@ impl PyEngine {
             r.scan(tree, lo, hi, reverse, limit, ts)
         })
         .map_err(|e| raise(&engine, e))?;
-        bytes_list(py, rows)
+        bytes_list(py, rows.iter())
     }
 
-    /// Like `scan`, stopping once the entries read hold `max_bytes` (at most
-    /// one entry more than that). Returns (entries, whether it stopped early).
-    #[pyo3(signature = (tree, lo, hi, reverse, limit, max_bytes, ts = None))]
+    /// The first entries with lo <= key < hi, up to `limit` of them: fewer if
+    /// they hold `max_bytes` (the last one can be larger), or take too long to
+    /// find. Returns (entries, where the rest begins, or None at the end).
+    #[pyo3(signature = (tree, lo, hi, reverse, limit, max_bytes, ts))]
     #[allow(clippy::too_many_arguments)]
     fn chunk<'py>(
         &self,
@@ -348,18 +392,112 @@ impl PyEngine {
         reverse: bool,
         limit: usize,
         max_bytes: usize,
-        ts: Option<u64>,
-    ) -> PyResult<(Bound<'py, PyList>, bool)> {
+        ts: u64,
+    ) -> PyResult<(Bound<'py, PyList>, Option<Bound<'py, PyBytes>>)> {
         let engine = self.engine()?;
-        let (rows, more) = read(py, &engine, limit <= SMALL_READ, |r| {
-            r.chunk(tree, lo, hi, reverse, limit, max_bytes, ts)
+        let span = Span {
+            tree,
+            lo,
+            hi,
+            reverse,
+            records: None,
+            ts: Some(ts),
+        };
+        let limits = Limits {
+            rows: limit,
+            bytes: max_bytes,
+            // It can meet many versions that nobody sees any more.
+            versions: limit.max(SMALL_READ).saturating_mul(16),
+            time: LONGEST,
+        };
+        let mut found = Found::default();
+        let small = limit <= SMALL_READ;
+        let rest = read_span(py, &engine, small, &span, limits, &mut found, |_| {
+            Want::Copy
         })
         .map_err(|e| raise(&engine, e))?;
-        Ok((bytes_list(py, rows)?, more))
+        let rest = rest.map(|key| PyBytes::new(py, &key));
+        Ok((bytes_list(py, found.rows.iter())?, rest))
     }
 
-    /// Several point reads at one timestamp; missing keys give None. With
-    /// `max_bytes`, stops once the values hold that much, after at least one
+    /// A `chunk` without the entries that `matcher` rules out, which are not
+    /// even copied. With `records`, `tree` is an index, and what counts are not
+    /// its entries but the records that they lead to, in that tree. Looks at
+    /// about `looks` versions.
+    ///
+    /// Returns (entries, picks, sure, examined, where the rest begins or None).
+    /// `examined` entries were looked at. `picks` says for each one returned
+    /// which of them it is: `i` if it matches, `~i` if the Python predicate has
+    /// to decide; it is None without a matcher, when that decides them all.
+    /// Without `docs`, those that match are only counted (`sure`).
+    #[pyo3(signature = (tree, lo, hi, reverse, limit, max_bytes, looks, matcher, docs, records, ts))]
+    #[allow(clippy::too_many_arguments)]
+    fn select<'py>(
+        &self,
+        py: Python<'py>,
+        tree: u64,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        reverse: bool,
+        limit: usize,
+        max_bytes: usize,
+        looks: usize,
+        matcher: Option<&Bound<'py, Matcher>>,
+        docs: bool,
+        records: Option<u64>,
+        ts: u64,
+    ) -> PyResult<Selected<'py>> {
+        let engine = self.engine()?;
+        let span = Span {
+            tree,
+            lo,
+            hi,
+            reverse,
+            records,
+            ts: Some(ts),
+        };
+        let limits = Limits {
+            rows: limit,
+            bytes: max_bytes,
+            versions: looks,
+            time: LONGEST,
+        };
+        let matcher = matcher.map(Bound::get);
+        let mut scratch = Scratch::default();
+        let (mut found, mut picks, mut examined) = (Found::default(), Vec::new(), 0i64);
+        let want = |value: &[u8]| {
+            let this = examined;
+            examined += 1;
+            let Some(matcher) = matcher else {
+                return Want::Copy;
+            };
+            match matcher.verdict(value, &mut scratch) {
+                Truth::No => Want::No,
+                Truth::Yes if !docs => Want::Count,
+                Truth::Yes => {
+                    picks.push(this);
+                    Want::Copy
+                }
+                Truth::Unknown => {
+                    picks.push(!this);
+                    Want::Copy
+                }
+            }
+        };
+        let small = looks <= SMALL_SEARCH;
+        let rest = read_span(py, &engine, small, &span, limits, &mut found, want)
+            .map_err(|e| raise(&engine, e))?;
+        Ok((
+            bytes_list(py, found.rows.iter())?,
+            matcher.map(|_| PyList::new(py, picks)).transpose()?,
+            found.wanted - found.rows.len(),
+            examined,
+            rest.map(|key| PyBytes::new(py, &key)),
+        ))
+    }
+
+    /// Several point reads at one timestamp; missing keys give None. Stops
+    /// once the values hold `max_bytes`, or takes too long, after at least one
     /// key: the list is then shorter than `keys`.
     #[pyo3(signature = (tree, keys, ts = None, max_bytes = None))]
     fn get_many<'py>(
@@ -371,39 +509,17 @@ impl PyEngine {
         max_bytes: Option<usize>,
     ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
         let engine = self.engine()?;
-        let small = keys.len() <= SMALL_READ;
         let max_bytes = max_bytes.unwrap_or(usize::MAX);
-        let values = read(py, &engine, small, |r| {
-            r.get_many(tree, &keys, max_bytes, ts)
-        })
+        let reader = (keys.len() <= SMALL_READ).then(|| engine.try_reader());
+        let values = match reader.flatten() {
+            Some(reader) => reader.get_many(tree, &keys, max_bytes, HOLD, ts),
+            None => py.detach(|| engine.get_many(tree, &keys, max_bytes, LONGEST, ts)),
+        }
         .map_err(|e| raise(&engine, e))?;
         Ok(values
             .into_iter()
             .map(|v| v.map(|v| PyBytes::new(py, &v)))
             .collect())
-    }
-
-    /// Index ranges plus the records they point to (at most `limit`), at one
-    /// timestamp. Returns ([(primary key, record)], index entries examined).
-    #[pyo3(signature = (index, primary, ranges, reverse, dedupe, limit = None, ts = None))]
-    #[allow(clippy::too_many_arguments)]
-    fn index_fetch<'py>(
-        &self,
-        py: Python<'py>,
-        index: u64,
-        primary: u64,
-        ranges: Vec<KeyRange>,
-        reverse: bool,
-        dedupe: bool,
-        limit: Option<usize>,
-        ts: Option<u64>,
-    ) -> PyResult<(Bound<'py, PyList>, u64)> {
-        let engine = self.engine()?;
-        let (rows, examined) = read(py, &engine, small_limit(limit), |r| {
-            r.index_fetch(index, primary, &ranges, reverse, dedupe, limit, ts)
-        })
-        .map_err(|e| raise(&engine, e))?;
-        Ok((bytes_list(py, rows)?, examined))
     }
 
     #[pyo3(signature = (tree, ts = None))]
@@ -993,7 +1109,13 @@ impl PySalvage {
         let unsure = rescued.unsure.iter().map(|k| PyBytes::new(py, k));
         let unsure = unsure.collect();
         Ok((
-            bytes_list(py, rescued.rows)?,
+            bytes_list(
+                py,
+                rescued
+                    .rows
+                    .iter()
+                    .map(|(k, v)| (k.as_slice(), v.as_slice())),
+            )?,
             rescued.lost,
             rescued.done,
             unsure,
