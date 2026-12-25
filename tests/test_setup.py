@@ -383,6 +383,69 @@ def test_the_environment_goes_before_the_file(
         program.db.products.count()
 
 
+def test_a_mistake_is_looked_for_where_it_is(
+    program: Program, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In the file, although the environment says something else, and the other way
+    round."""
+    monkeypatch.setenv("SENORITA_DATABASE__FOLDER", ":memory:")
+    for line in ("create = 'no'", "name = 'a/b'", "name = 5"):
+        program.says(f"[database]\n{line}\n")
+        with pytest.raises(ConfigurationError, match=r"senorita.toml: \[database\]: "):
+            program.db.products.count()
+    program.says("[database]\nfolder = 5\n")
+    assert program.db.products.count() == 0  # what the environment says goes before it
+    program.db.close()
+    monkeypatch.setenv("SENORITA_DATABASE__NAME", "a/b")
+    with pytest.raises(ConfigurationError, match=r"^SENORITA_DATABASE__NAME: "):
+        program.db.products.count()
+
+
+def test_the_home_folder(program: Program, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("USERPROFILE", str(home))
+    program.says("")
+    monkeypatch.setenv("SENORITA_DATABASE__FOLDER", "~/shop")
+    monkeypatch.setenv("SENORITA_BACKUP__WAL_ARCHIVE", "~/log")
+    program.db.products.add(name="Desk lamp")
+    assert (home / "shop" / "data.sdb").is_file()
+    assert program.db.cluster.config.wal_archive == str(home / "log")
+    program.db.close()
+    (home / "senorita.toml").write_text(f"[database]\nfolder = 'other'\n{QUICK}", "utf-8")
+    monkeypatch.delenv("SENORITA_DATABASE__FOLDER")
+    monkeypatch.setenv("SENORITA_CONFIG", "~/senorita.toml")
+    program.db.products.add(name="Desk lamp")
+    assert (home / "other" / "data.sdb").is_file()
+
+
+def test_a_program_without_a_home_folder(
+    program: Program, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Some services run like that."""
+    program.says("")
+    code = """
+        from senorita import db
+        db.products.add(name="Desk lamp")
+        print(db.products.count())
+    """
+    for name in ("USERPROFILE", "HOMEDRIVE", "HOMEPATH", "HOME"):
+        monkeypatch.delenv(name, raising=False)
+    done = run(program.folder, code)
+    assert (done.stdout, done.returncode) == ("1\n", 0), done.stderr
+    for name, value in (
+        ("SENORITA_CONFIG", "~/senorita.toml"),
+        ("SENORITA_DATABASE__FOLDER", "~/data"),
+        ("SENORITA_BACKUP__FOLDER", "~/backups"),
+    ):
+        monkeypatch.setenv(name, value)
+        with pytest.raises(ConfigurationError, match=f"^{name}: ~/.* without a home folder"):
+            program.db.products.count()
+        monkeypatch.delenv(name)
+    program.says("[database]\nfolder = '~/data'\n")
+    with pytest.raises(ConfigurationError, match=r"\[database\]: ~/data .* without a home folder"):
+        program.db.products.count()
+
+
 def test_a_missing_folder_can_be_an_error(program: Program) -> None:
     program.says("[database]\ncreate = false\n")
     with pytest.raises(ConfigurationError, match=r"there is no database in .*data, and create = f"):
@@ -513,6 +576,34 @@ def test_an_index_becomes_unique_and_back(program: Program) -> None:
     assert not program.indexes()["code_1"]["unique"]  # it is as before
 
 
+def test_an_index_that_cannot_become_unique_still_expires(program: Program) -> None:
+    program.says("")
+    program.db.sessions.create_index("until", expire_after=60)
+    late = dt.datetime.now(dt.UTC) + dt.timedelta(days=1)
+    program.db.sessions.add([{"until": late}, {"until": late}])
+    program.says("[collections.sessions]\nunique = ['until']\n")
+    with pytest.raises(DuplicateKeyError):
+        program.db.sessions.count()
+    program.says("")
+    index = program.indexes("sessions")["until_1"]
+    assert not index["unique"] and index["expire_after"] == 60
+
+
+def test_an_index_that_becomes_unique_still_expires(program: Program) -> None:
+    """Unless it was the file that said when."""
+    program.says("")
+    program.db.sessions.create_index("until", expire_after=60)
+    program.says("[collections.sessions]\nunique = ['until']\n")
+    index = program.indexes("sessions")["until_1"]
+    assert index["unique"] and index["expire_after"] == 60
+    program.says("[collections.sessions]\nexpire = { until = '2m' }\n")
+    index = program.indexes("sessions")["until_1"]
+    assert not index["unique"] and index["expire_after"] == 120
+    program.says("[collections.sessions]\nunique = ['until']\n")
+    index = program.indexes("sessions")["until_1"]
+    assert index["unique"] and "expire_after" not in index
+
+
 def test_when_records_expire_can_change(program: Program) -> None:
     program.says("[collections.sessions]\nexpire = { seen = '30m' }\n")
     long_ago = dt.datetime(2020, 1, 1, tzinfo=dt.UTC)
@@ -610,6 +701,27 @@ def test_a_mistake_in_the_name_of_a_collection(program: Program) -> None:
     db.order.add(name="A")
     assert db.order.count() == 1
     assert db.list_collections() == ["order", "orders", "products", "visits"]
+
+
+def test_a_collection_of_the_file_that_was_dropped(program: Program) -> None:
+    """Its name is no mistake, however much it looks like another one."""
+    program.says("[collections.order]\n[collections.orders]\n")
+    program.db.drop_collection("order")
+    assert program.db.order.count() == 0
+    with pytest.raises(CollectionNotFound, match="Did you mean"):
+        program.db.oders.count()
+
+
+def test_names_that_come_from_outside(program: Program, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A program may look into ``db[name]`` for every name that somebody sends."""
+    monkeypatch.setattr(_setup, "_LOOKED_FOR", 10)
+    program.says("[collections.products]\n")
+    for number in range(100):
+        assert program.db[f"x{number}"].count() == 0
+    setup = program.db.cluster._setup
+    assert setup is not None and len(setup._meant) <= 10
+    with pytest.raises(CollectionNotFound, match="Did you mean 'products'"):
+        program.db.product.count()
 
 
 def test_a_mistake_without_a_list_of_collections(program: Program) -> None:

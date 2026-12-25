@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import _logs as logs
 from .._codec import check_field_name
-from .._config import PACKAGE, Config, errors_in, parse_duration, read_toml, similar
+from .._config import PACKAGE, Config, errors_in, folder_at, parse_duration, read_toml, similar
 from .._names import validate_collection_name, validate_database_name
 from ..errors import (
     CollectionNotFound,
@@ -62,6 +62,8 @@ CONFIG_FILE = "senorita.toml"
 MEMORY_PATH = ":memory:"
 _DATABASE = ("folder", "name", "create")
 _COLLECTION = ("key", "unique", "index", "expire")
+#: So many names of collections are remembered that are not in the file.
+_LOOKED_FOR = 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,8 +105,10 @@ class Setup:
         if not self.collections or name in self.collections:
             return
         if name not in self._meant:
+            if len(self._meant) >= _LOOKED_FOR:  # they may come from outside
+                self._meant.clear()
             self._meant[name] = similar(name, self.collections)
-        meant = self._meant[name]
+        meant = self._meant.get(name)  # another thread may have forgotten it
         if meant is not None:
             raise CollectionNotFound(
                 f"there is no collection {shown(name)}. Did you mean {shown(meant)}? (If it is a "
@@ -152,7 +156,8 @@ def find() -> Path | None:
     somebody else may have put one.)"""
     named = os.environ.get("SENORITA_CONFIG")
     if named:
-        file = Path(named).absolute()
+        with errors_in("SENORITA_CONFIG"):
+            file = Path(folder_at(named))
         if not file.is_file():
             raise ConfigurationError(f"SENORITA_CONFIG names {file}, and there is no such file")
         return file
@@ -173,27 +178,31 @@ def read(file: Path | None, *, main: bool) -> tuple[Setup, Config]:
     sections = {} if file is None else read_toml(file)
     config = Config._of(sections, file, os.environ, {})
     database = dict(sections.get("database", {}))
-    where = f"{file}: [database]"
-    _known_words(where, database, _DATABASE)
-    if "folder" in database:
-        folder = database["folder"] = _text(where, "folder", database["folder"])
-        if file is not None and folder != MEMORY_PATH:
-            database["folder"] = str(file.absolute().parent / Path(folder).expanduser())
+    place = f"{file}: [database]"
+    _known_words(place, database, _DATABASE)
+    where = dict.fromkeys(_DATABASE, place)  # each word can come from another place
+    beside = None if file is None else file.parent
     for word in _DATABASE if main else ():
         name = f"SENORITA_DATABASE__{word.upper()}"
         value = os.environ.get(name)
         if value:
-            where = name
+            where[word] = name
             database[word] = value
             if word == "create":
                 database[word] = {"true": True, "false": False}.get(value.strip().lower(), value)
-            elif word == "folder" and value != MEMORY_PATH:
-                database[word] = str(Path(value).absolute())
+            elif word == "folder":
+                beside = None
+    folder = None
+    if "folder" in database:
+        folder = _text(where["folder"], "folder", database["folder"])
+        if folder != MEMORY_PATH:
+            with errors_in(where["folder"]):
+                folder = folder_at(folder, beside)
     create = database.get("create", True)
     if not isinstance(create, bool):
-        raise ConfigurationError(f"{where}: create must be true or false")
-    named = _text(where, "name", database.get("name", "main"))
-    with errors_in(where):
+        raise ConfigurationError(f"{where['create']}: create must be true or false")
+    named = _text(where["name"], "name", database.get("name", "main"))
+    with errors_in(where["name"]):
         validate_database_name(named)
     collections = None
     if "collections" in sections:
@@ -201,7 +210,7 @@ def read(file: Path | None, *, main: bool) -> tuple[Setup, Config]:
             name: _collection(f"{file}: {section_of(name)}", name, table)
             for name, table in sections["collections"].items()
         }
-    return Setup(file, database.get("folder"), named, create, collections), config
+    return Setup(file, folder, named, create, collections), config
 
 
 def _known_words(where: str, table: Iterable[str], known: tuple[str, ...]) -> None:
@@ -336,9 +345,12 @@ def _prepare(setup: Setup, cluster: Cluster, name: str, wanted: CollectionSetup)
 
 def _replace_index(collection: Collection, old: _indexes.IndexSpec, line: IndexLine) -> None:
     """An index that is unique in place of one that is not, or the other way round."""
+    expire = line.expire_after
+    if expire is None and not old.setup:
+        expire = old.expire_after  # the program said so, not an earlier file
     collection._remove_index(old.name)
     try:
-        collection._create_index(line.fields, line.unique, None, line.expire_after, setup=True)
+        collection._create_index(line.fields, line.unique, None, expire, setup=True)
     except BaseException:  # such as records that have the same
         collection._create_index(
             old.fields, old.unique, old.name, old.expire_after, setup=old.setup

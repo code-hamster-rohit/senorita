@@ -63,10 +63,35 @@ def test_create_and_open_rules(tmp_path: Path) -> None:
     with pytest.raises(senorita.ConfigurationError, match="not an empty directory"):
         senorita.open_cluster(busy, create=True)
     assert sorted(p.name for p in busy.iterdir()) == ["notes.txt"]  # untouched
+    odd = tmp_path / "odd"
+    (odd / "wal").mkdir(parents=True)
+    with pytest.raises(senorita.ConfigurationError, match="not an empty directory"):
+        senorita.open_cluster(odd, create=True)
 
     path = tmp_path / "c"
     open_disk(path, create=True).close()
     with open_disk(path, create=True) as cluster:  # create=True opens an existing cluster
+        assert cluster.list_databases() == []
+
+
+def test_a_cluster_whose_data_file_is_missing(tmp_path: Path) -> None:
+    """The log can hold all there is: no new cluster takes its place."""
+    path = tmp_path / "c"
+    with open_disk(path, create=True) as cluster:
+        cluster["db"]["c"].insert_many([{"_id": n} for n in range(100)])
+    (path / "data.sdb").unlink()
+    log = {file.name: file.read_bytes() for file in (path / "wal").iterdir()}
+    for create in (False, True):
+        with pytest.raises(senorita.CorruptionError, match=r"data file .* is missing.*salvage"):
+            open_disk(path, create=create)
+        with pytest.raises(senorita.CorruptionError, match=r"data file .* is missing.*salvage"):
+            senorita.open(path, create=create, encryption="none")
+    assert {file.name: file.read_bytes() for file in (path / "wal").iterdir()} == log
+    report = senorita.salvage(path, tmp_path / "new")
+    assert report.records == {"db.c": 100}
+    # With this file, it is what a crash left of a cluster that was never complete.
+    (path / "data.sdb.new").write_bytes(b"")
+    with open_disk(path, create=True) as cluster:
         assert cluster.list_databases() == []
 
 

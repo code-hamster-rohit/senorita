@@ -343,6 +343,25 @@ def test_nested_functions_against_a_model(program: list[Step]) -> None:
     assert db.cluster.check(deep=True)["ok"]
 
 
+def test_what_was_undone_takes_no_room_in_the_transaction() -> None:
+    with senorita.open(":memory:", max_write_set="1MiB") as db:
+
+        @db.transaction
+        def part() -> None:
+            db.notes.add(text="x" * 300_000)
+            raise ValueError("no")
+
+        @db.transaction
+        def whole() -> None:
+            for _ in range(10):
+                with pytest.raises(ValueError, match="no"):
+                    part()
+            db.notes.add(text="y")
+
+        whole()
+        assert db.notes.count() == 1
+
+
 @pytest.mark.sync_only
 def test_threads_that_a_function_starts_do_not_take_part(db: senorita.Database) -> None:
     seen: list[Any] = []
@@ -603,6 +622,47 @@ def test_a_function_that_only_looks_at_its_record(db: senorita.Database) -> None
         return int(product.stock)
 
     assert look("Desk lamp") == 13  # it stores nothing, so nothing conflicts
+
+
+def test_what_a_function_finds_out_for_another_one(db: senorita.Database) -> None:
+    """It writes nothing, but the one that called it does, by what it said."""
+    runs: list[int] = []
+
+    @db.products.update
+    def stock_of(product: Any) -> int:
+        return int(product.stock)
+
+    @db.transaction
+    def reserve(name: str) -> None:
+        runs.append(stock_of(name))
+        if runs[-1] < 13:
+            db.orders.add(product=name)
+        if len(runs) == 1:
+            interfere(db)
+
+    reserve("Desk lamp")
+    assert runs == [12, 13]
+    assert db.orders.count() == 0
+
+
+def test_a_function_that_only_looks_at_some_of_many_records(db: senorita.Database) -> None:
+    """The same holds for each of many, if it writes something when it has seen it."""
+    runs: list[str] = []
+    changed = ["Desk lamp", "Mug"]
+
+    @db.products.update
+    def reserve(product: Any) -> None:
+        runs.append(product.name)
+        if product.name == "Mug":
+            db.orders.add(product=product.name, stock=product.stock)
+        if product.name == "Poster" and changed:
+            interfere(db, changed.pop())
+
+    assert reserve(db.products.sort("name").all()) == 4
+    # Once more, because the mug was changed. It wrote nothing for the lamp, whose
+    # change in the second round makes no difference.
+    assert runs == ["Desk lamp", "Mug", "Office chair", "Poster"] * 2
+    assert [order.stock for order in db.orders] == [1]
 
 
 def test_an_endless_conflict_is_an_error_in_the_end(
@@ -893,6 +953,53 @@ def test_the_ways_to_change_a_record(db: senorita.Database) -> None:
     assert changed(everything) == {"items": [1, 2, 3], "when": dt.date(2026, 1, 1)}
 
 
+def test_parts_of_another_record(db: senorita.Database) -> None:
+    """What comes from a stored record refuses changes there, and is the function's
+    own once it is in the record that it changes."""
+    db.products.add(
+        name="Set", size={"w": 1, "in": {"cm": 2}}, tags=["a", "b"], parts=[{"n": 1}, [1]]
+    )
+    other = db.products.get("Set")
+    lines = db.products.where(name="Set").first()
+
+    @db.products.update
+    def take(product: Any) -> None:
+        product.size = other.size
+        product.size.w += 1
+        product.size["in"].cm = 5
+        product.tags = other.tags
+        product.tags.append("c")
+        product.parts = lines.parts
+        product.parts[0].n = 7
+        product.parts[1].append(2)
+        product.all = other
+        product.all.name = "copy"
+        product.both = [other.size, other.tags]
+        product.both[0].w = 9
+        product.both[1].remove("a")
+        product.update(again=other.size)
+        product.again.w = 8
+
+    take("Mug")
+    found = stored(db, "Mug")
+    assert found["size"] == {"w": 2, "in": {"cm": 5}}
+    assert found["tags"] == ["a", "b", "c"]
+    assert found["parts"] == [{"n": 7}, [1, 2]]
+    assert found["all"] == {**stored(db, "Set"), "name": "copy"}
+    assert found["both"] == [{"w": 9, "in": {"cm": 2}}, ["b"]]
+    assert found["again"] == {"w": 8, "in": {"cm": 2}}
+    assert other == stored(db, "Set")  # it is as it was
+
+    @db.products.update
+    def deep(product: Any) -> None:
+        for _ in range(200):
+            product.all = {"in": product.all}
+            product.all = Record(product.all)
+
+    with pytest.raises((ValidationError, ResourceLimitExceeded)):
+        deep("Mug")
+
+
 def test_a_mistyped_field(db: senorita.Database) -> None:
     def wrong(what: Callable[[Any], Any], message: str) -> None:
         with pytest.raises(AttributeError, match=message) as caught:
@@ -1076,6 +1183,45 @@ def test_a_function_that_stores_its_record_itself(db: senorita.Database) -> None
     assert not db.products.exists()
 
 
+def test_changes_that_cannot_be_stored_are_an_error(db: senorita.Database) -> None:
+    """They are stored before the next operation of the function, which may catch the
+    error of its own operation, and nothing else."""
+    db.products.create_index("code", unique=True)
+    for number, product in enumerate(db.products):
+        db.products.where(name=product.name).update(code=number)
+    before = list(db.products)
+
+    @db.products.update
+    def change(product: Any, how: Callable[[str], Any]) -> None:
+        if product.name == "Mug":
+            product.code = 0  # which the lamp has
+        else:
+            product.seen = True
+        with contextlib.suppress(DuplicateKeyError):
+            how(product.name)
+
+    @db.accounts.update
+    def note(account: Any, name: str) -> None:
+        account.last = name
+
+    @db.transaction
+    def order(name: str) -> None:
+        db.orders.add(product=name)
+
+    ways: list[Callable[[str], Any]] = [
+        lambda name: db.orders.add(product=name),
+        lambda name: db.orders.count(),
+        lambda name: note("Asha", name),
+        order,
+    ]
+    for how in ways:
+        with pytest.raises(DuplicateKeyError, match="code"):
+            change(db.products.all(), how)
+        assert list(db.products) == before
+        assert db.orders.count() == 0
+        assert "last" not in db.accounts.get("Asha")
+
+
 def test_a_function_sees_what_it_has_done_before(db: senorita.Database) -> None:
     """Each record comes as it is by then, also if another call has changed it, and
     everything that was changed before is stored."""
@@ -1243,10 +1389,12 @@ def test_time_and_the_log_of_slow_operations(
         with caplog.at_level(logging.WARNING, "senorita"):
             quickly("a")
             quickly(t"n < {5}")
+            quickly(other.items.get("a"))
         facts = [record.senorita for record in caplog.records]  # type: ignore[attr-defined]
         slow = [fact for fact in facts if fact.get("operation") == "update"]
-        assert [fact["function"] for fact in slow] == ["quickly", "quickly"]
-        assert [fact["collection"] for fact in slow] == ["main.items"] * 2
+        assert [fact["function"] for fact in slow] == ["quickly"] * 3
+        assert [fact["collection"] for fact in slow] == ["main.items"] * 3
+        assert slow[0]["filter"] == slow[2]["filter"]  # the key, not the whole record
         assert "'a'" not in str(facts)
 
 

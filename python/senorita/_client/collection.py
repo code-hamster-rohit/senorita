@@ -318,7 +318,8 @@ class Collection(Records):
         record.
 
         It gets the record as it would be, and can read others, but not change any.
-        Records that are stored already are only checked when they change.
+        Records that are stored already are only checked when they change. It goes by
+        the collection's name, so after a :meth:`rename` it needs the new one.
         """
         return with_rule(self, function)
 

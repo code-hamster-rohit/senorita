@@ -132,6 +132,9 @@ def _tell_the_time(parts: tuple[object, ...]) -> bool:
             for text in part.strings:
                 if "now" in text:
                     return True
+            for given in part.interpolations:  # a condition can stand in braces
+                if type(given.value) is Template and _tell_the_time((given.value,)):
+                    return True
     return False
 
 
@@ -436,9 +439,10 @@ class Records:
         found = self._selected()
         most = count + 1 if found._limit is None else min(count + 1, found._limit)
         records = list(found.limit(most))
-        more = found._count() - count if len(records) > count else 0
+        # There is one more at least, also if some were deleted in the meantime.
+        more = max(found._count() - count, 1) if len(records) > count else 0
         lines = table(records[:count], shutil.get_terminal_size((120, 24)).columns)
-        if more > 0:
+        if more:
             end = f"... and {more:,} more"
         else:
             end = {0: "no records", 1: "1 record"}.get(len(records), f"{len(records)} records")
@@ -484,7 +488,9 @@ class Records:
 
         With several fields, the keys are tuples. A record with a list in the
         field is in the group of each of its elements. One that has no value there
-        is in the group ``None``.
+        is in the group ``None``. Values that are the same for a dict, such as 1, 1.0
+        and ``True``, are one group; with ``$group`` in :meth:`Collection.aggregate`,
+        ``True`` has its own.
         """
         if not fields or not all(isinstance(field, str) for field in fields):
             raise ValidationError('group() takes names of fields: group("product").count()')

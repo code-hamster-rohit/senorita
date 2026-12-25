@@ -656,6 +656,35 @@ def test_the_first_use_opens_it_in_a_thread(main: Any, tmp_path: Path, first: st
     run_in_debug_loop(work())  # which finds everything that the event loop does itself
 
 
+def test_a_failure_to_close_it_ends_the_threads(main: Any, monkeypatch: Any) -> None:
+    async def work() -> list[threading.Thread]:
+        await main.products.add(name="Mug")
+        engine = main._sync._cluster._engine
+        real = engine.close
+
+        def fails() -> None:
+            real()
+            raise senorita.StorageError("the disk is gone")
+
+        monkeypatch.setattr(engine, "close", fails)
+        threads = list(main._runner._threads)
+        with pytest.raises(senorita.StorageError):
+            await main.close()
+        return threads
+
+    threads = run_in_debug_loop(work())
+    assert threads
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive()
+
+    async def again() -> None:
+        assert await main.products.count() == 1  # the next use opens it again
+        await main.close()
+
+    run_in_debug_loop(again())
+
+
 def test_a_cursor_that_is_not_read(main: Any, tmp_path: Path) -> None:
     async def work() -> None:
         cursor = main.products.find().sort("price")

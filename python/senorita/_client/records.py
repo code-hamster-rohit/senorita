@@ -173,15 +173,21 @@ class RecordList(list[Any]):
 _METHODS = frozenset(dir(dict))
 
 
+#: Dicts and lists that the parts of a Draft are made of. (Those of a stored record
+#: refuse changes, and the ones in a Draft are there to be changed.)
+_DICTS = frozenset({dict, Record, RecordPart})
+_INSIDE = _DICTS | {list, RecordList}
+
+
 def _open(value: Any, depth: int = 1) -> Any:
     """``value`` as a part of a Draft."""
     kind = type(value)
-    if kind is dict:
+    if kind in _DICTS:
         check_depth(depth)
         draft = Draft.__new__(Draft)  # its __init__ would go through the parts again
         dict.update(draft, {name: _open(item, depth + 1) for name, item in value.items()})
         return draft
-    if kind is list and any(type(item) in (dict, list) for item in value):
+    if kind is RecordList or (kind is list and any(type(item) in _INSIDE for item in value)):
         check_depth(depth)
         return [_open(item, depth + 1) for item in value]
     return value
@@ -197,7 +203,7 @@ class Draft(FieldsAsAttributes):
     def __init__(self, fields: Mapping[str, Any]) -> None:
         super().__init__(fields)
         for name, value in self.items():
-            if type(value) in (dict, list):
+            if type(value) in _INSIDE:
                 super().__setitem__(name, _open(value))  # the name is there already
 
     def __dir__(self) -> list[str]:

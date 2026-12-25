@@ -26,6 +26,7 @@ __all__ = [
     "SETUP_SECTIONS",
     "Config",
     "errors_in",
+    "folder_at",
     "parse_duration",
     "parse_size",
     "read_toml",
@@ -176,6 +177,18 @@ def _parse_str(value: Any) -> str:
 
 def _parse_path(value: Any) -> str | None:
     return _parse_str(value) or None  # an empty text switches it off
+
+
+def folder_at(text: str, beside: Path | None = None) -> str:
+    """The absolute path of what a setting names. ``~`` is the user's own folder, and
+    a relative path begins in the folder ``beside``, or in the working directory."""
+    try:
+        path = Path(text).expanduser()
+    except RuntimeError:  # a service may run without one
+        raise ConfigurationError(
+            f"{text} begins with ~, but this program runs without a home folder"
+        ) from None
+    return str((Path() if beside is None else beside).absolute() / path)
 
 
 @contextlib.contextmanager
@@ -488,8 +501,8 @@ def _from_file(sections: Mapping[str, Mapping[str, Any]], path: Path) -> dict[st
             name, parser = entry
             with errors_in(f"{path}: [{section}] {key}"):
                 value = parser(raw)
-            if name in _PATH_FIELDS and value is not None and not Path(value).is_absolute():
-                value = str(path.absolute().parent / Path(value).expanduser())
+                if name in _PATH_FIELDS and value is not None:
+                    value = folder_at(value, path.parent)
             values[name] = value
     return values
 
@@ -511,5 +524,8 @@ def _from_env(env: Mapping[str, str]) -> dict[str, Any]:
             continue
         name, parser = entry
         with errors_in(var):
-            values[name] = parser(raw)
+            value = parser(raw)
+            if name in _PATH_FIELDS and value is not None:
+                value = folder_at(value)
+        values[name] = value
     return values

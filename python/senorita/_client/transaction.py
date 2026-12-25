@@ -28,17 +28,16 @@ import math
 import random
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from functools import partial
-from itertools import islice
+from itertools import batched, islice, repeat
 from types import TracebackType
 from typing import TYPE_CHECKING, Protocol, Self, TypeVar
 
 from .._names import validate_database_name
 from ..errors import InvalidOperation, TransactionExpired, TransactionTooLarge, WriteConflict
 from ..storage import (
-    CHUNK_BYTES,
     Check,
     CreateTree,
     Delete,
@@ -70,6 +69,8 @@ OPTIMISTIC_ATTEMPTS = 4
 FUNCTION_ALONE = 5.0
 _BACKOFF_BASE = 0.0005  # seconds; doubles with every attempt
 _BACKOFF_CAP = 0.05
+#: Entries that are read or counted together where a transaction has written.
+_PART = 1024
 
 
 def _backoff_delay(attempt: int) -> float:
@@ -307,26 +308,31 @@ class _TreeWrites:
 
 
 def _merge(
-    base: Iterator[tuple[bytes, bytes]], overlay: list[tuple[bytes, Entry]], reverse: bool
+    stored: Iterable[tuple[bytes, bytes]],
+    first: tuple[bytes, Entry],
+    others: Iterator[tuple[bytes, Entry]],
+    reverse: bool,
 ) -> Iterator[tuple[bytes, bytes]]:
-    """Merge two runs sorted the same way; ``overlay`` wins on equal keys."""
-    i, n = 0, len(overlay)
-    for key, value in base:
-        while i < n and (overlay[i][0] > key if reverse else overlay[i][0] < key):
-            k, v = overlay[i]
-            i += 1
-            if not isinstance(v, _Deleted):
-                yield k, v
-        if i < n and overlay[i][0] == key:
-            k, v = overlay[i]
-            i += 1
-            if not isinstance(v, _Deleted):
-                yield k, v
+    """Two runs that are sorted the same way as one: what is stored, and what the
+    transaction has written, ``first`` and then the ``others``. Where both have a
+    key, what was written holds. It takes no more of either than is asked for."""
+    mine: tuple[bytes, Entry] | None = first
+    for entry in stored:
+        key = entry[0]
+        while mine is not None and (mine[0] > key if reverse else mine[0] < key):
+            if not isinstance(mine[1], _Deleted):
+                yield mine[0], mine[1]
+            mine = next(others, None)
+        if mine is None or mine[0] != key:
+            yield entry
             continue
-        yield key, value
-    for k, v in overlay[i:]:
-        if not isinstance(v, _Deleted):
-            yield k, v
+        if not isinstance(mine[1], _Deleted):
+            yield mine[0], mine[1]
+        mine = next(others, None)
+    while mine is not None:
+        if not isinstance(mine[1], _Deleted):
+            yield mine[0], mine[1]
+        mine = next(others, None)
 
 
 class _TxnView:
@@ -360,15 +366,24 @@ class _TxnView:
         return self._snapshot.get(tree, key)
 
     def get_many(self, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
-        if self._tree(tree) is None:
+        writes = self._tree(tree)
+        if writes is None:
             return self._snapshot.get_many(tree, keys)
+        own = [writes.entries.get(key) for key in keys]
+        others = [key for key, value in zip(keys, own, strict=True) if value is None]
+        stored: Iterator[bytes | None]
+        if writes.dropped:
+            stored = iter([None] * len(others))
+        else:
+            stored = iter(self._snapshot.get_many(tree, others) if others else ())
         values: list[bytes | None] = []
-        size = 0
-        for key in keys:
-            value = self.get(tree, key)
-            values.append(value)
-            size += 0 if value is None else len(value)
-            if size >= CHUNK_BYTES:
+        for value in own:
+            if value is not None:
+                values.append(None if isinstance(value, _Deleted) else value)
+                continue
+            try:
+                values.append(next(stored))
+            except StopIteration:  # they were too big for one part, and so is this one
                 break
         return values
 
@@ -381,18 +396,23 @@ class _TxnView:
         reverse: bool = False,
         limit: int | None = None,
     ) -> Iterator[tuple[bytes, bytes]]:
-        writes = self._tree(tree)
-        if writes is None:
+        if self._tree(tree) is None:
             return self._snapshot.scan(tree, lo, hi, reverse=reverse, limit=limit)
-        overlay = list(writes.entries.scan(lo, hi, reverse))
-        if writes.dropped:
-            base: Iterator[tuple[bytes, bytes]] = iter(())
-        else:
-            # Each deleted key can hide one entry of the snapshot.
-            hidden = sum(isinstance(v, _Deleted) for _, v in overlay)
-            base_limit = None if limit is None else limit + hidden
-            base = self._snapshot.scan(tree, lo, hi, reverse=reverse, limit=base_limit)
-        return islice(_merge(base, overlay, reverse), limit)
+        return islice(self._scan(tree, lo, hi, reverse, limit), limit)
+
+    def _scan(
+        self, tree: TreeId, lo: bytes | None, hi: bytes | None, reverse: bool, limit: int | None
+    ) -> Iterator[tuple[bytes, bytes]]:
+        """:meth:`scan` part by part, so that few entries cost little, however many
+        the transaction has written."""
+        size = _PART if limit is None else min(limit, _PART)
+        while True:
+            entries, resume = self.chunk(tree, lo, hi, reverse=reverse, limit=size)
+            yield from entries
+            if resume is None:
+                return
+            lo, hi = (lo, resume) if reverse else (resume, hi)
+            size = min(4 * size, _PART)  # it may have deleted those that come first
 
     def chunk(
         self,
@@ -406,16 +426,23 @@ class _TxnView:
         writes = self._tree(tree)
         if writes is None:
             return self._snapshot.chunk(tree, lo, hi, reverse=reverse, limit=limit)
-        base: list[tuple[bytes, bytes]] = []
+        stored: list[tuple[bytes, bytes]] = []
         resume: bytes | None = None
         if not writes.dropped:
-            base, resume = self._snapshot.chunk(tree, lo, hi, reverse=reverse, limit=limit)
-        # The snapshot's chunk decides how far this one goes: the rest of the
-        # write set belongs to the next one.
+            stored, resume = self._snapshot.chunk(tree, lo, hi, reverse=reverse, limit=limit)
+        # This part goes no further than the snapshot's: what the transaction has
+        # written beyond that belongs to the next one.
         if resume is not None:
             lo, hi = (resume, hi) if reverse else (lo, resume)
-        overlay = list(writes.entries.scan(lo, hi, reverse))
-        return list(_merge(iter(base), overlay, reverse)), resume
+        own = writes.entries.scan(lo, hi, reverse)
+        first = next(own, None)
+        if first is None:
+            return stored, resume
+        entries = list(islice(_merge(stored, first, own, reverse), limit))
+        if len(entries) < limit:
+            return entries, resume
+        last = entries[-1][0]  # there may be more before the snapshot's part ends
+        return entries, last if reverse else last + b"\x00"
 
     def select(
         self,
@@ -457,20 +484,30 @@ class _TxnView:
         if writes is None:
             return self._snapshot.count(tree, check, lo=lo, hi=hi, most=most)
         change = 0
-        for key, value in writes.entries.scan(lo, hi):
+        for entries in batched(writes.entries.scan(lo, hi), _PART, strict=False):
             if check is not None:
                 check()
-            existed = not writes.dropped and self._snapshot.get(tree, key) is not None
-            if isinstance(value, _Deleted):
-                change -= existed
-            else:
-                change += not existed
+            there: Iterable[bool] = repeat(False)
+            if not writes.dropped:
+                there = self._stored(tree, [key for key, _ in entries])
+            for (_, value), existed in zip(entries, there, strict=False):
+                if isinstance(value, _Deleted):
+                    change -= existed
+                else:
+                    change += not existed
         if writes.dropped:
             count = change
         else:
             enough = None if most is None else max(most - change, 0)
             count = self._snapshot.count(tree, check, lo=lo, hi=hi, most=enough) + change
         return count if most is None else min(count, most)
+
+    def _stored(self, tree: TreeId, keys: list[bytes]) -> Iterator[bool]:
+        """Whether the snapshot has these ``keys``."""
+        while keys:
+            values = self._snapshot.get_many(tree, keys)
+            yield from (value is not None for value in values)
+            keys = keys[len(values) :]  # it can stop before the last one
 
     @property
     def released(self) -> bool:
@@ -561,6 +598,8 @@ class Transaction:
                 gate = self._cluster._gate
                 gate.enter_shared()
                 try:
+                    if self._snapshot.released:  # its time ended while it waited there
+                        self._check_active()
                     self._cluster._commit(batch, self._snapshot.ts)
                 finally:
                     gate.exit_shared()
@@ -628,7 +667,11 @@ class Transaction:
             limit = self._cluster.config.max_write_set
             batch = WriteBatch(limit - self._size, lambda: _too_large(limit))
             result = op(_TxnView(self, self._snapshot, self._writes), batch)
-            self._stage(batch)
+            try:
+                self._stage(batch)
+            except BaseException:  # interrupted (Ctrl+C) with half of it staged
+                self._finish("rolled back")
+                raise
             return result
         finally:
             self._exit()

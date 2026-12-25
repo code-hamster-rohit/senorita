@@ -320,9 +320,11 @@ class AsyncCluster:
 
     async def close(self) -> None:
         """Close the cluster, off the event loop, then its threads. Idempotent."""
-        if not self._sync.closed:
-            await self._run(self._sync.close)
-        self._runner.shutdown()
+        try:
+            if not self._sync.closed:
+                await self._run(self._sync.close)
+        finally:
+            self._runner.shutdown()
 
     async def __aenter__(self) -> Self:
         return self

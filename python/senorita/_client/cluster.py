@@ -34,6 +34,7 @@ from ..errors import (
 from ..storage import MemoryEngine, Snapshot, StorageEngine, TreeId, WriteBatch
 from . import _catalog, integrity
 from . import backup as _backup
+from ._functions import done
 from ._health import Health
 from ._maintenance import Lease, LeaseKind, Maintenance, archive
 from ._metrics import Metrics, prometheus
@@ -84,14 +85,15 @@ def _cloud_sync_root(path: Path) -> Path | None:
     candidates = [
         os.environ.get(var) for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")
     ]
-    home = Path.home()
-    candidates += [
-        str(home / "Dropbox"),
-        str(home / "Google Drive"),
-        str(home / "My Drive"),  # Google Drive for desktop, mirrored files
-        str(home / "iCloudDrive"),  # iCloud for Windows
-        str(home / "Box"),  # Box Drive
-    ]
+    with contextlib.suppress(RuntimeError):  # a service may run without a home folder
+        home = Path.home()
+        candidates += [
+            str(home / "Dropbox"),
+            str(home / "Google Drive"),
+            str(home / "My Drive"),  # Google Drive for desktop, mirrored files
+            str(home / "iCloudDrive"),  # iCloud for Windows
+            str(home / "Box"),  # Box Drive
+        ]
     resolved = path.resolve()
     for candidate in candidates:
         if candidate and resolved.is_relative_to(Path(candidate).resolve()):
@@ -112,6 +114,16 @@ def _may_become_a_cluster(directory: Path) -> bool:
     if NEW_DATA_FILE in names:
         known |= {NEW_DATA_FILE, "wal"}  # a log alone may be all that is left of a cluster
     return all(name in known or name.partition(".")[0] in ("LOCK", "KEYS") for name in names)
+
+
+def check_not_half_gone(directory: Path) -> None:
+    """Raise if ``directory``, which has no data file, has the log of a cluster."""
+    if not (directory / NEW_DATA_FILE).exists() and any((directory / "wal").glob("*.wal")):
+        raise CorruptionError(
+            f"the data file of the cluster in {directory} is missing, and only its log is there. "
+            f"Put {DATA_FILE} back, restore a backup with senorita.restore(), or bring what the "
+            "log still has into a new cluster with senorita.salvage()"
+        )
 
 
 def _locked(directory: Path) -> str:
@@ -196,6 +208,7 @@ def open_cluster(
             raise ConfigurationError(f"{name} must not be inside the cluster's own folder")
     new = not (directory / DATA_FILE).exists()
     if new:
+        check_not_half_gone(directory)
         if not create:
             raise ConfigurationError(
                 f"no Senorita cluster at {directory}; pass create=True to create one"
@@ -405,7 +418,7 @@ class Cluster:
         """
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise ValidationError("max_retries must be a non-negative int")
-        return self._transact(lambda txn: fn(txn, *args, **kwargs), max_retries + 1)
+        return self._transact(lambda txn: done(fn(txn, *args, **kwargs), fn), max_retries + 1)
 
     def _transact(self, work: Callable[[Transaction], T], attempts: int) -> T:
         """``work(txn)`` in a transaction, and its commit. After a conflict, both
@@ -479,9 +492,11 @@ class Cluster:
                 f"the end of the log is not in the archive yet, but will be after the next "
                 f"start: {exc}",
             )
-        self._engine.close()
-        for _, lease in self._open_snapshots():  # who reads from them stops at once
-            lease.expired = lease.expired or "cluster is closed"
+        try:
+            self._engine.close()
+        finally:
+            for _, lease in self._open_snapshots():  # who reads from them stops at once
+                lease.expired = lease.expired or "cluster is closed"
 
     # --- backups ----------------------------------------------------------------------
 

@@ -471,6 +471,9 @@ rename(new_name: str) -> Database
 
 Rename this database. Returns a handle with the new name.
 
+`senorita.db` is the database whose name the setup file says, so change
+the name there, too.
+
 #### Database.transaction
 
 ```python
@@ -732,7 +735,9 @@ the sum of its pieces.
 
 With several fields, the keys are tuples. A record with a list in the
 field is in the group of each of its elements. One that has no value there
-is in the group `None`.
+is in the group `None`. Values that are the same for a dict, such as 1, 1.0
+and `True`, are one group; with `$group` in [`aggregate()`](#collectionaggregate),
+`True` has its own.
 
 #### Collection.update
 
@@ -789,7 +794,8 @@ raise an error of its own. One that returns nothing (`None`) accepts the
 record.
 
 It gets the record as it would be, and can read others, but not change any.
-Records that are stored already are only checked when they change.
+Records that are stored already are only checked when they change. It goes by
+the collection's name, so after a [`rename()`](#collectionrename) it needs the new one.
 
 #### Collection.delete
 

@@ -64,7 +64,7 @@ def test_settings_for_operations(tmp_path: Path) -> None:
     )
     cfg = Config.load(toml)
     assert (cfg.min_free_space, cfg.scrub_interval) == (2**30, 30 * 86400)
-    assert (cfg.checkpoint_interval, cfg.wal_archive) == (60, "D:/archive")
+    assert (cfg.checkpoint_interval, cfg.wal_archive) == (60, str(Path("D:/archive")))
     assert (cfg.slow_query_threshold, cfg.redact_literals) == (0.25, False)
     assert Config.load(toml, env={"SENORITA_BACKUP__WAL_ARCHIVE": ""}).wal_archive is None
     wrong: list[dict[str, object]] = [
@@ -187,6 +187,10 @@ def test_folders_in_a_file(tmp_path: Path) -> None:
     cfg = Config.load(toml)
     assert cfg.backup_folder == str(Path.home() / "backups")
     assert cfg.wal_archive == str(tmp_path / "log")
+    env = {"SENORITA_BACKUP__FOLDER": "~/other", "SENORITA_BACKUP__WAL_ARCHIVE": "log"}
+    cfg = Config.load(toml, env=env)
+    assert cfg.backup_folder == str(Path.home() / "other")
+    assert cfg.wal_archive == str(Path("log").absolute())  # as in a command line
 
 
 def test_invalid_toml(tmp_path: Path) -> None:

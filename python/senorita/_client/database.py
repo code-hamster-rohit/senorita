@@ -180,7 +180,11 @@ class Database:
         return self._ctx._write(lambda view, batch: _catalog.drop_db(view, batch, self._name))
 
     def rename(self, new_name: str) -> Database:
-        """Rename this database. Returns a handle with the new name."""
+        """Rename this database. Returns a handle with the new name.
+
+        ``senorita.db`` is the database whose name the setup file says, so change
+        the name there, too.
+        """
         validate_database_name(new_name)
 
         def op(view: Snapshot, batch: WriteBatch) -> None:

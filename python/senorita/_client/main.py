@@ -23,8 +23,7 @@ from ._functions import Rules
 from ._runner import Runner
 from ._setup import CONFIG_FILE, MEMORY_PATH, Setup
 from .aio import AsyncCluster, AsyncDatabase, Later, _Opening
-from .cluster import DATA_FILE, Cluster, open_cluster
-from .collection import Collection
+from .cluster import DATA_FILE, Cluster, check_not_half_gone, open_cluster
 from .database import Database
 from .encryption import Encryption
 
@@ -111,6 +110,7 @@ def _open(
     settings: dict[str, Any],
 ) -> Database:
     if not create and os.fspath(folder) != MEMORY_PATH and not Path(folder, DATA_FILE).exists():
+        check_not_half_gone(Path(folder).absolute())
         raise ConfigurationError(
             f"there is no database in {Path(folder).absolute()}, and create = false says not to "
             "make one"
@@ -213,9 +213,8 @@ class MainDatabase(Database):
             cluster = self.__dict__.get("_cluster")
             if cluster is None:
                 return
-            for name, value in list(self.__dict__.items()):
-                if name in _OPENED or isinstance(value, Collection):
-                    del self.__dict__[name]
+            for name in _OPENED:
+                del self.__dict__[name]
             cluster.close()
 
     def __dir__(self) -> list[str]:
@@ -285,8 +284,10 @@ class AsyncMainDatabase(AsyncDatabase):
         """Close the database. The next use opens it again, as the setup file is
         then."""
         runner, self._threads, self._facade = self._runner, None, None
-        await runner.run(self._sync.close)
-        runner.shutdown()
+        try:
+            await runner.run(self._sync.close)
+        finally:
+            runner.shutdown()
 
     def __reduce__(self) -> str:
         return "async_db"

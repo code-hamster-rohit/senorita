@@ -377,7 +377,8 @@ class Found:
     def details(self, coll: Collection) -> dict[str, Any]:
         """For the log of slow operations."""
         if self.selection is None:
-            return {"filter": {coll._key: self.key}}
+            key = self.key
+            return {"filter": {coll._key: key.get(coll._key) if isinstance(key, Mapping) else key}}
         order = self.selection._order
         sort = None if order is None else {".".join(parts): way for parts, way in order}
         return {"filter": self.selection._spec(), "sort": sort}
@@ -494,6 +495,7 @@ def going_through(coll: Collection, found: Found, context: Joined, budget: Budge
                 if now is not raw:
                     raw, draft = now, read_draft(now)
                 key = draft[layout.key]
+                written = txn._size
                 result = yield draft
                 if one or changes.slow(raw):
                     yield None
@@ -502,12 +504,13 @@ def going_through(coll: Collection, found: Found, context: Joined, budget: Budge
                 if changes.full:
                     yield None
                     changes.store()
-                if one:
-                    if stored is raw:
-                        # The function has decided something by this record.
-                        txn._depend_on(layout.tree, pk)
-                    if result is draft:  # a change to it would come too late
-                        result = Record(draft.copy()) if stored is None else read_record(stored)
+                if stored is raw and (one or txn._size != written):
+                    # The function has only looked at it, and by what it saw it has
+                    # written something else. (Of many records, not every one
+                    # counts: a pass over all of them would never succeed.)
+                    txn._depend_on(layout.tree, pk)
+                if one and result is draft:  # a change to it would come too late
+                    result = Record(draft.copy()) if stored is None else read_record(stored)
             yield None
         changes.store()
     context.changes = None
@@ -561,7 +564,7 @@ class Changes:
     in groups, which is faster, but before the function's next operation, which
     has to see them."""
 
-    __slots__ = ("_coll", "_context", "_key", "_records", "_rules", "_size", "_tree")
+    __slots__ = ("_coll", "_context", "_failed", "_key", "_records", "_rules", "_size", "_tree")
 
     def __init__(self, coll: Collection, context: Joined, layout: Any) -> None:
         self._coll = coll
@@ -572,6 +575,8 @@ class Changes:
         self._rules = rules_of(coll)
         self._records: list[tuple[bytes, bytes, bytes]] = []
         self._size = 0
+        #: Why they could not be stored.
+        self._failed: BaseException | None = None
 
     def slow(self, raw: bytes) -> bool:
         """Whether ``take()`` may take long. (Rules can read other records.)"""
@@ -611,7 +616,11 @@ class Changes:
         return new_raw
 
     def store(self) -> None:
-        """Store what was taken so far."""
+        """Store what was taken so far. Once that has failed, it fails each time: the
+        function may take the error for one of the operation that it was making, and
+        catch it, but its changes must not get lost without a word."""
+        if self._failed is not None:
+            raise self._failed
         if not self._records:
             return
         records, self._records, self._size = self._records, [], 0
@@ -627,7 +636,11 @@ class Changes:
                     writer.change(pk, decode_record(raw), decode_record(new_raw))
             coll._store_meta(batch, finished_meta())
 
-        self._context.own._write(op)
+        try:
+            self._context.own._write(op)
+        except BaseException as error:
+            self._failed = error
+            raise
 
 
 # --- @db.<collection>.rule ----------------------------------------------------------------

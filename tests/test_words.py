@@ -34,6 +34,7 @@ from senorita import (
     WriteConflict,
     trusted,
 )
+from senorita._client import selection as selection_module
 from senorita._client._table import table
 from senorita._keys import encode_key
 
@@ -306,6 +307,26 @@ def test_the_time_is_that_of_each_use(db: senorita.Database) -> None:
     assert over.delete() == 1 and db.sessions.count() == 1
 
 
+def test_the_time_in_a_condition_in_braces(
+    db: senorita.Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = "asha"
+    over = t"until <= now()"
+    whose = t"user == {user}"
+    selections = [
+        db.sessions.where(t"{over}"),
+        db.sessions.where(t"{whose} and {over}"),
+        db.sessions.where(t"{whose} and not {t'not {over}'}"),
+        db.sessions.where(whose, t"{over}"),
+    ]
+    fixed = db.sessions.where(t"{whose} and n < {5}")
+    assert not callable(fixed._filter) and all(callable(some._filter) for some in selections)
+    db.sessions.add(user="asha", until=dt.datetime.now(dt.UTC) + dt.timedelta(milliseconds=300))
+    assert [some.count() for some in selections] == [0] * 4
+    time.sleep(0.35)
+    assert [some.count() for some in selections] == [1] * 4
+
+
 # --- what can be asked --------------------------------------------------------------------
 
 
@@ -393,6 +414,15 @@ def test_values_that_are_one_group(db: senorita.Database) -> None:
     assert db.odd.group("at.city").count() == {None: 6, "Pune": 1}
 
 
+def test_too_many_groups(db: senorita.Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    db.odd.add([{"v": v % 3} for v in range(9)])
+    monkeypatch.setattr(selection_module, "MAX_GROUPS", 3)
+    assert db.odd.group("v").count() == {0: 3, 1: 3, 2: 3}
+    db.odd.add(v=3)
+    with pytest.raises(ResourceLimitExceeded, match="more than 3 groups"):
+        db.odd.group("v").count()
+
+
 def test_limits_on_what_an_answer_holds() -> None:
     with senorita.open_cluster(sort_memory_limit="64KB") as cluster:
         c = cluster["main"].c
@@ -439,6 +469,21 @@ def test_show(db: senorita.Database, capsys: pytest.CaptureFixture[str]) -> None
     assert capsys.readouterr().out.endswith("\n\n20 records\n")
     db.many.show(1)
     assert capsys.readouterr().out.count("\n") == 5
+
+
+def test_show_while_records_are_deleted(
+    db: senorita.Database, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the first ones were read, and before the rest are counted."""
+    real = Selection._count
+
+    def later(self: Any) -> int:
+        self._collection.all().delete()
+        return real(self)
+
+    monkeypatch.setattr(Selection, "_count", later)
+    db.products.sort("name").show(2)
+    assert capsys.readouterr().out.endswith("\n\n... and 1 more\n")
 
 
 def test_tables() -> None:

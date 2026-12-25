@@ -186,6 +186,31 @@ async def test_open_by_await_or_by_context_manager(open_cluster: Opener) -> None
     assert again.closed
 
 
+async def test_a_failure_to_close_ends_the_threads(
+    open_cluster: Opener, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with open_cluster() as cluster:
+        await cluster["db"]["c"].insert_one({"_id": 1})
+        reader = cluster.sync["db"]["c"].find()
+        assert await asyncio.to_thread(next, reader) == {"_id": 1}
+        threads = list(cluster._runner._threads)
+        engine = cluster.sync._engine
+        real = engine.close
+
+        def fails() -> None:
+            real()
+            raise senorita.StorageError("the disk is gone")
+
+        monkeypatch.setattr(engine, "close", fails)
+        with pytest.raises(senorita.StorageError):
+            await cluster.close()
+        for thread in threads:
+            await asyncio.to_thread(thread.join, 10)
+        assert not any(thread.is_alive() for thread in threads)
+        with pytest.raises(InvalidOperation, match="closed"):
+            await asyncio.to_thread(next, reader)
+
+
 async def test_every_thread_starts_at_open(open_cluster: Opener) -> None:
     """Operations never start a thread: the event loop would wait for it."""
     async with open_cluster() as cluster:

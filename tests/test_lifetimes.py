@@ -4,15 +4,17 @@ background vacuum."""
 from __future__ import annotations
 
 import gc
+import itertools
 import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import senorita
-from senorita import F, TransactionExpired
+from senorita import F, InvalidOperation, StorageError, TransactionExpired
 from senorita._client._maintenance import Lease
 from senorita._config import Config
 
@@ -46,6 +48,30 @@ def short_lived(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[seno
 def open_snapshots(cluster: senorita.Cluster) -> int:
     count: int = cluster.stats()["open_snapshots"]
     return count
+
+
+def test_a_close_that_fails_ends_the_cursors(
+    cluster: senorita.Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coll = cluster["db"]["c"]
+    coll.insert_many([{"_id": i} for i in range(500)])
+    close = type(cluster._engine).close
+
+    def fails(engine: Any) -> None:
+        close(engine)
+        raise StorageError("the disk does not answer")
+
+    monkeypatch.setattr(type(cluster._engine), "close", fails)
+    records = iter(coll.all())
+    for _ in range(5):
+        next(records)
+    with pytest.raises(StorageError, match="does not answer"):
+        cluster.close()
+    # At once, although it has read the next records already. (One for asyncio still
+    # gives those that it has.)
+    more = 1 if isinstance(cluster, senorita.Cluster) else 500
+    with pytest.raises(InvalidOperation, match="cluster is closed"):
+        list(itertools.islice(records, more))
 
 
 def test_cursors_stream_one_snapshot_and_release_it(cluster: senorita.Cluster) -> None:
