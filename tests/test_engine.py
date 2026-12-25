@@ -560,6 +560,13 @@ def check_reads(snap: Snapshot, want: Trees, context: str) -> None:
         assert list(snap.scan(tree)) == expected, f"{context} tree {tree}"
         assert list(snap.scan(tree, reverse=True)) == expected[::-1], f"{context} tree {tree}"
         assert snap.count(tree) == len(expected), f"{context} tree {tree}"
+        keys = [key for key, _ in expected]
+        for lo, hi in ((None, b"k5"), (b"k2", None), (b"k1", b"k7"), (b"k7", b"k1")):
+            part = [key for key in keys if (lo or b"") <= key and (hi is None or key < hi)]
+            for most in (None, 1, len(part), len(part) + 1):
+                number = len(part) if most is None else min(len(part), most)
+                got = snap.count(tree, lo=lo, hi=hi, most=most)
+                assert got == number, f"{context} tree {tree}: {lo!r} to {hi!r}, at most {most}"
 
 
 @pytest.mark.parametrize("seed", range(3))

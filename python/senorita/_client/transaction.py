@@ -245,14 +245,16 @@ class AutoCommit:
     def _committed(self, view: Snapshot) -> Snapshot:
         return view
 
-    def _write(self, op: Operation[T]) -> T:
+    def _write(self, op: Operation[T], sync: bool | None = None) -> T:
+        """``sync``: whether to wait until it is on the disk (``None``: as the
+        cluster's ``durability`` says)."""
         gate = self._cluster._gate
         for attempt in range(OPTIMISTIC_ATTEMPTS):
             if attempt:
                 _backoff(attempt)
             gate.enter_shared()
             try:
-                return self._attempt(op)
+                return self._attempt(op, sync)
             except WriteConflict:
                 pass
             finally:
@@ -261,22 +263,22 @@ class AutoCommit:
         # explicit commit, waits at the gate, so this attempt cannot conflict.
         alone = gate.enter_exclusive()
         if alone is None:
-            return self._attempt(op)  # nested in this thread's own operation
+            return self._attempt(op, sync)  # nested in this thread's own operation
         try:
             while True:
                 try:
-                    return self._attempt(op)
+                    return self._attempt(op, sync)
                 except WriteConflict:  # with a function that ran alone for too long
                     pass
         finally:
             gate.exit_exclusive(alone)
 
-    def _attempt(self, op: Operation[T]) -> T:
+    def _attempt(self, op: Operation[T], sync: bool | None) -> T:
         with self._cluster._snapshot() as view:
             batch = WriteBatch(self._cluster._engine.max_batch_bytes)
             result = op(view, batch)
             if batch.writes:
-                self._cluster._commit(batch, view.ts)
+                self._cluster._commit(batch, view.ts, sync)
             return result
 
 
@@ -442,20 +444,33 @@ class _TxnView:
             records=records,
         )
 
-    def count(self, tree: TreeId, check: Callable[[], None] | None = None) -> int:
+    def count(
+        self,
+        tree: TreeId,
+        check: Callable[[], None] | None = None,
+        *,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        most: int | None = None,
+    ) -> int:
         writes = self._tree(tree)
         if writes is None:
-            return self._snapshot.count(tree, check)
-        count = 0 if writes.dropped else self._snapshot.count(tree, check)
-        for key, value in writes.entries.scan():
+            return self._snapshot.count(tree, check, lo=lo, hi=hi, most=most)
+        change = 0
+        for key, value in writes.entries.scan(lo, hi):
             if check is not None:
                 check()
             existed = not writes.dropped and self._snapshot.get(tree, key) is not None
             if isinstance(value, _Deleted):
-                count -= existed
+                change -= existed
             else:
-                count += not existed
-        return count
+                change += not existed
+        if writes.dropped:
+            count = change
+        else:
+            enough = None if most is None else max(most - change, 0)
+            count = self._snapshot.count(tree, check, lo=lo, hi=hi, most=enough) + change
+        return count if most is None else min(count, most)
 
     @property
     def released(self) -> bool:

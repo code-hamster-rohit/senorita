@@ -11,6 +11,7 @@ import pytest
 
 import senorita
 from senorita import ASC, DESC, F, trusted
+from senorita._client import _paging, _planner
 from senorita._client._planner import _after, fixed_beginning
 from senorita._query import compile_filter
 
@@ -119,6 +120,284 @@ def test_writes_use_the_planner_too(people: senorita.Collection) -> None:
     assert people.update_many(F.age < 2, {"$set": {"young": True}}).matched_count == 12
     assert people.delete_one({"email": "u9@x"}).deleted_count == 1
     assert people.count({"young": True}) == 12
+
+
+# --- the choice between indexes -------------------------------------------------------------------
+
+
+@pytest.fixture
+def orders(coll: senorita.Collection) -> senorita.Collection:
+    """Nearly all of them are done, a customer has ten, and seven zones share them."""
+    coll.insert_many(
+        [
+            {
+                "_id": i,
+                "status": "done" if i % 100 else "new",
+                "customer": i % 200,
+                "day": i * 7 % 2003,
+                "zone": i % 7,
+                "tags": [f"t{i % 9}", "all"],
+                **({"code": i * 3} if i < 1500 else {}),
+            }
+            for i in range(2000)
+        ]
+    )
+    for keys in ("customer", "status", "day", "zone", "tags", [("status", ASC), ("day", DESC)]):
+        coll.create_index(keys)
+    return coll
+
+
+def test_the_index_with_fewer_entries_wins(orders: senorita.Collection) -> None:
+    query = orders.find({"status": "done", "customer": 5})
+    plan = query.explain()
+    assert (plan.winning_index, plan.keys_examined, plan.returned) == ("customer_1", 10, 10)
+    entries = {each["index"]: each.get("entries") for each in plan.candidates}
+    assert entries["customer_1"] == 10
+    assert entries["status_1"] > 200  # it did not count them all
+    assert entries["status_1_day_-1"] is None  # nor in every index
+    assert sorted(d["_id"] for d in query) == list(range(5, 2000, 200))
+
+
+def test_an_index_that_has_enough_of_them_soon(orders: senorita.Collection) -> None:
+    natural = {
+        way: [
+            d["_id"] for d in orders.find({"status": "done"}, sort=[("day", way)]).hint("$natural")
+        ]
+        for way in (ASC, DESC)
+    }
+    orders.drop_index("status_1_day_-1")
+    for way in (ASC, DESC):
+        query = orders.find({"status": "done"}, sort=[("day", way)], limit=5)
+        plan = query.explain()  # nearly every record on the way is one
+        assert (plan.winning_index, plan.sort_in_memory) == ("day_1", False)
+        assert plan.keys_examined < 20
+        assert [d["_id"] for d in query] == natural[way][:5]
+        few = orders.find({"customer": 5}, sort=[("day", way)], limit=5).explain()
+        assert (few.winning_index, few.keys_examined) == ("customer_1", 10)
+        everything = orders.find({"status": "done"}, sort=[("day", way)]).explain()
+        assert (everything.winning_index, everything.sort_in_memory) == ("status_1", True)
+
+
+def test_an_index_that_saves_the_sort(coll: senorita.Collection) -> None:
+    """To sort in memory costs about as much as to read twice as many."""
+    coll.insert_many(
+        [{"_id": i, "a": i < 300, "b": 100 <= i < 300, "day": i * 7 % 601} for i in range(600)]
+    )
+    coll.create_index([("a", ASC), ("day", ASC)])
+    coll.create_index("b")
+    both = {"a": True, "b": True}
+    assert coll.find(both).explain().winning_index == "b_1"
+    assert coll.find(both, sort="day").explain().winning_index == "a_1_day_1"
+
+
+def test_pages_through_several_values(orders: senorita.Collection) -> None:
+    orders.create_index([("status", ASC), ("zone", ASC)])
+    spec = {"status": trusted({"$in": ["done", "new"]})}
+    for ways in ((1, 1), (-1, -1)):
+        sort = list(zip(("status", "zone"), ways, strict=True))
+        want = [d["_id"] for d in orders.find(spec, sort=sort).hint("$natural")]
+        for size in (7, 97, 700):
+            assert _pages(orders, spec, sort, size, "status_1_zone_1") == want, (ways, size)
+
+
+def test_a_unique_index_does_not_hold_the_key(orders: senorita.Collection) -> None:
+    orders.create_index("code", unique=True)
+    for spec, want in ((t"code == 30 and _id > 5", [10]), (t"code == 30 and _id < 5", [])):
+        for sort in (None, [("_id", ASC)], [("_id", DESC)]):
+            query = orders.find(spec, sort=sort)
+            assert query.explain().winning_index == "code_1"
+            assert [d["_id"] for d in query] == want
+
+
+def test_a_record_that_takes_the_place_of_the_last_one(orders: senorita.Collection) -> None:
+    """The next page begins after the last record, not after its value."""
+    orders.create_index("code", unique=True)
+    for way in (ASC, DESC):
+        page = orders.find({"code": trusted({"$gt": 0})}, sort=[("code", way)], limit=3)
+        last = page.to_list()[-1]
+        orders.delete_one({"_id": last["_id"]})
+        orders.insert_one({"_id": 5000, "code": last["code"]})
+        after = orders.find(
+            {"code": trusted({"$gt": 0})}, sort=[("code", way)], limit=3, after=page.last_token
+        )
+        assert after.to_list()[0]["_id"] == 5000
+        orders.delete_one({"_id": 5000})
+
+
+@pytest.mark.parametrize("way", [ASC, DESC])
+def test_the_records_with_one_value_come_in_the_order_of_their_keys(
+    orders: senorita.Collection, way: int
+) -> None:
+    done = [i for i in range(2000) if i % 100][::way]
+    for spec, index, want in (
+        ({"status": "done"}, "status_1", done),
+        (t"'t3' in tags", "tags_1", list(range(3, 2000, 9))[::way]),
+        (t"status == 'done' and _id < 1000", "status_1", [i for i in done if i < 1000]),
+        (t"'t3' in tags and _id >= 900", "tags_1", list(range(903, 2000, 9))[::way]),
+        (t"'t3' in tags and _id > 903 and _id < 1100", "tags_1", list(range(912, 1100, 9))[::way]),
+    ):
+        query = orders.find(spec, sort=[("_id", way)], limit=6)
+        plan = query.explain()
+        assert (plan.winning_index, plan.sort_in_memory) == (index, False), spec
+        assert plan.keys_examined == 6, spec
+        assert [d["_id"] for d in query] == want[:6], spec
+        assert _pages(orders, spec, [("_id", way)], 97, index) == want, spec
+
+
+@pytest.mark.parametrize(
+    "sort",
+    [
+        [("day", ASC)],
+        [("day", DESC)],
+        [("zone", ASC)],
+        [("zone", DESC)],
+        [("status", ASC), ("day", DESC)],
+        [("status", DESC), ("day", ASC)],
+        [("status", DESC), ("day", ASC), ("_id", DESC)],
+        [("zone", DESC), ("_id", DESC)],
+        [("code", ASC)],
+        [("code", DESC)],
+    ],
+)
+def test_a_late_page_costs_as_much_as_the_first(orders: senorita.Collection, sort: Any) -> None:
+    """Also if hundreds of records have the same values."""
+    orders.create_index("code", unique=True)
+    want = [d["_id"] for d in orders.find(sort=sort).hint("$natural")]
+    for skip in (0, 700, 1480, 1900):
+        before = orders.find(sort=sort, skip=skip, limit=10)
+        assert [d["_id"] for d in before] == want[skip : skip + 10]
+        page = orders.find(sort=sort, limit=10, after=before.last_token)
+        assert [d["_id"] for d in page] == want[skip + 10 : skip + 20]
+        plan = page.explain()
+        assert plan.plan == "IXSCAN"
+        assert plan.keys_examined <= 40, (sort, skip)
+
+
+def test_a_token_that_says_too_little(orders: senorita.Collection) -> None:
+    """Nobody but a client that makes one up has such a token."""
+    sort = [("status", ASC), ("day", DESC)]
+    token = _paging.make_token([(("status",), 1), (("day",), -1)], ((b"x",), b"y"))
+    with pytest.raises(senorita.ValidationError, match="token"):
+        orders.find(sort=sort, limit=5, after=token).to_list()
+
+
+def test_many_equal_records_backwards(orders: senorita.Collection) -> None:
+    want = [d["_id"] for d in orders.find(sort=[("zone", DESC)]).hint("$natural")]
+    for limit in (0, 1, 5, 300, 600):
+        query = orders.find(sort=[("zone", DESC)], limit=limit)
+        assert [d["_id"] for d in query] == want[: limit or None]
+        plan = query.explain()
+        assert (plan.winning_index, plan.sort_in_memory) == ("zone_1", False)
+        assert plan.keys_examined <= (limit or 2000) + 7 * 257
+    assert orders.find(sort=[("zone", DESC)], limit=5).explain().keys_examined <= 22
+
+
+def test_big_equal_records_backwards(
+    coll: senorita.Collection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No more than about a chunk of them is held at a time."""
+    monkeypatch.setattr(_planner, "CHUNK_BYTES", 10_000)
+    coll.create_index("a")
+    coll.insert_many([{"_id": i, "a": i // 9, "pad": "x" * 3000} for i in range(27)])
+    want = [*range(18, 27), *range(9, 18), *range(9)]
+    query = coll.find(sort=[("a", DESC)])
+    assert [d["_id"] for d in query] == want
+    assert 27 < query.explain().keys_examined < 60
+
+
+def test_a_plan_does_not_outlive_its_reasons(coll: senorita.Collection) -> None:
+    coll.create_index("state")
+    coll.insert_many([{"_id": i, "state": "open"} for i in range(6000)])
+    spec = {"state": "open"}
+    assert coll.find(spec).explain().plan == "IXSCAN"
+    assert coll.find(spec).explain().plan == "COLLSCAN"  # it leads to every record
+    coll.update_many(t"_id >= 3", t"state = 'closed'")
+    for _ in range(12):
+        plan = coll.find(spec).explain()
+        assert plan.returned == 3
+    assert (plan.plan, plan.keys_examined) == ("IXSCAN", 3)
+
+
+def test_a_filter_that_seldom_matches(coll: senorita.Collection) -> None:
+    """Going through all of an index just for its order costs more than a scan."""
+    coll.create_index("day")
+    coll.insert_many([{"_id": i, "day": i * 7 % 6007, "n": i} for i in range(6000)])
+    query = coll.find(t"n >= 5998", sort="day", limit=5)
+    assert query.explain().plan == "IXSCAN"
+    plan = query.explain()
+    assert (plan.plan, plan.sort_in_memory, plan.returned) == ("COLLSCAN", True, 2)
+    assert [d["_id"] for d in query] == sorted((5998, 5999), key=lambda i: i * 7 % 6007)
+    for _ in range(3):  # but not here, however often it runs
+        often = coll.find(t"n >= 5", sort="day", limit=5)
+        assert len(often.to_list()) == 5
+        assert often.explain().keys_examined < 12
+    for limit in (0, 3000) * 3:  # nor if each record that is found has to be sorted then
+        assert coll.find(sort="day", limit=limit).explain().winning_index == "day_1"
+
+
+def test_a_sort_that_does_not_fit_uses_an_index_in_that_order() -> None:
+    with senorita.open_cluster(sort_memory_limit="100KB") as cluster:
+        coll = cluster["db"]["c"]
+        coll.create_index("kind")
+        coll.insert_many(
+            [
+                {"_id": i, "kind": "ab"[i % 2], "day": i * 7 % 503, "pad": "x" * 500}
+                for i in range(500)
+            ]
+        )
+        with pytest.raises(senorita.ResourceLimitExceeded, match="in the order of an index"):
+            coll.find({"kind": "a"}, sort="day").to_list()
+        coll.create_index("day")
+        want = [d["_id"] for d in sorted(coll.find({"kind": "a"}), key=lambda d: d["day"])]
+        for _ in range(3):
+            query = coll.find({"kind": "a"}, sort="day", skip=1)
+            assert [d["_id"] for d in query] == want[1:]
+            plan = query.explain()
+            assert (plan.winning_index, plan.sort_in_memory) == ("day_1", False)
+            assert plan.returned == len(want) - 1
+            assert plan.keys_examined == 500  # it does not try the other one again
+        page = coll.find({"kind": "a"}, sort="day", limit=240)
+        assert [d["_id"] for d in page] == want[:240]
+
+
+def test_long_lists_of_values(orders: senorita.Collection) -> None:
+    spec = {"customer": trusted({"$in": list(range(5000))})}
+    assert orders.count(spec) == 2000
+    plan = orders.find(spec).explain()
+    assert (plan.plan, plan.returned) == ("COLLSCAN", 2000)  # it has fewer records
+    plan = orders.find(spec, hint="customer_1").explain()
+    assert (plan.keys_examined, len(plan.bounds["customer"]["in"])) == (2000, 5000)
+    plan = orders.find({"customer": trusted({"$in": list(range(190, 1190))})}).explain()
+    assert (plan.plan, plan.returned) == ("COLLSCAN", 100)  # to look each up takes longer
+    both = {"status": "new", **spec}
+    assert orders.find(both).explain().winning_index == "status_1"
+    assert sorted(d["_id"] for d in orders.find(both)) == list(range(0, 2000, 100))
+
+
+@pytest.mark.sync_only
+def test_a_number_comes_from_the_index_alone(orders: senorita.Collection) -> None:
+    for spec, alone in (
+        ({}, True),
+        ({"status": "done"}, True),
+        (t"day > 5 and day <= 900", True),
+        (t"customer in {[1, 2, 3]}", True),
+        (t"status == 'done' and day < 100", True),
+        (t"status == 'done' and _id < 100", True),
+        (t"_id >= 5 and _id < 300", True),
+        ({"missing": None}, False),  # no index
+        ({"status": "done", "zone": 1}, False),  # in two of them
+        ({"status": "done", "tags": ["t3", "all"]}, False),
+        ({"status": "done", "$or": [{"zone": 1}, {"zone": 2}]}, False),
+        (t"day != 3", False),
+        (t"'all' in tags", False),  # one with "all" twice would count once
+        (t"status.startswith('d')", False),
+    ):
+        want = len(orders.find(spec, hint="$natural").to_list())
+        cursor = orders.find(spec)
+        cursor._budget.start()
+        assert cursor._count() == orders.count(spec) == want, spec
+        assert cursor._budget.stats is not None
+        assert (cursor._budget.stats.records_examined == 0) is alone, spec
 
 
 def test_limit_without_sort_returns_any_matching_records(people: senorita.Collection) -> None:
@@ -444,8 +723,14 @@ def _sort(rng: random.Random) -> list[tuple[str, int]] | None:
     return [(f, rng.choice([1, -1])) for f in rng.sample(["a", "b", "c", "_id"], rng.randint(1, 2))]
 
 
+def _counted(coll: senorita.Collection, spec: Any, hint: str | None, limit: int = 0) -> int:
+    cursor = coll.find(spec, hint=hint, limit=limit)
+    cursor._budget.start()
+    return cursor._count()
+
+
 def _pages(
-    coll: senorita.Collection, spec: Any, sort: Any, size: int, hint: str | None
+    coll: senorita.Collection, spec: Any, sort: Any, size: int, hint: str | None = None
 ) -> list[Any]:
     """The whole result, page by page."""
     found: list[Any] = []
@@ -454,6 +739,7 @@ def _pages(
         page = coll.find(spec, sort=sort, limit=size, after=token, hint=hint)
         ids = [d["_id"] for d in page]
         found += ids
+        assert len(found) < 10_000, "the pages do not end"
         token = page.last_token
         if len(ids) < size:
             return found
@@ -474,7 +760,8 @@ def test_every_plan_of_unique_indexes_returns_the_same_results(
         record: dict[str, Any] = {"_id": i, "a": rng.choice([1, 2, "x", None])}
         for name, value in (("u", next(numbers)), ("v", str(next(texts)))):
             if rng.random() < 0.7:
-                record[name] = value if rng.random() < 0.6 else None
+                nothing = [] if name == "v" and seed % 2 and rng.random() < 0.3 else None
+                record[name] = value if rng.random() < 0.6 else nothing
         records.append(record)
     coll.insert_many(records[:25])
     names = [
@@ -491,6 +778,7 @@ def test_every_plan_of_unique_indexes_returns_the_same_results(
             ("a", [1, 2, "x", None]),
             ("u", [None, 20, 50, 80]),
             ("v", [None, "150"]),
+            ("_id", [10, 25, 40]),
         ):
             if rng.random() < 0.4:
                 value = rng.choice(some)
@@ -502,7 +790,8 @@ def test_every_plan_of_unique_indexes_returns_the_same_results(
                     ]
                 )
         spec = mark(spec)
-        sort = [(f, rng.choice([1, -1])) for f in rng.sample(["a", "u", "v"], rng.randint(1, 3))]
+        by = rng.sample(["a", "u", "v", "_id"], rng.randint(1, 3))
+        sort = [(f, rng.choice([1, -1])) for f in by]
         skip, limit = rng.choice([0, 0, 2]), rng.choice([0, 1, 3, 9])
         size = rng.choice([1, 4, 10])
         expected = [d["_id"] for d in coll.find(spec, sort=sort, hint="$natural")]
@@ -510,9 +799,84 @@ def test_every_plan_of_unique_indexes_returns_the_same_results(
             where = f"filter={spec} sort={sort} skip={skip} limit={limit} hint={hint}"
             got = coll.find(spec, sort=sort, skip=skip, limit=limit, hint=hint)
             assert [d["_id"] for d in got] == expected[skip:][: limit or None], where
+            assert _counted(coll, spec, hint) == len(expected), where
         hint = rng.choice([None, *names])
         assert _pages(coll, spec, sort, size, hint) == expected, f"{spec} {sort} {size} {hint}"
     assert cluster.check(deep=True)["ok"]
+
+
+@pytest.mark.sync_only
+@pytest.mark.parametrize("seed", range(int(os.environ.get("SENORITA_TEST_SEEDS", "3"))))
+def test_every_plan_gives_the_order_the_pages_and_the_number(
+    cluster: senorita.Cluster, seed: int
+) -> None:
+    """Few values, so that many records tie, and no arrays but in one field: every
+    index delivers orders. Also with records that the transaction itself wrote."""
+    rng = random.Random(seed)
+    coll = cluster["db"]["ties"]
+    values = [None, 1, 2, 2.5, "x", "xy", {"n": 1}, True]
+
+    def record(i: int) -> dict[str, Any]:
+        doc: dict[str, Any] = {"_id": i, "t": rng.sample(["p", "q", "r"], rng.randint(0, 3))}
+        for name in ("a", "b", "c"):
+            if rng.random() < 0.9:
+                doc[name] = rng.choice(values[: rng.choice([2, 8])])
+        return doc
+
+    for keys in (
+        "a",
+        [("a", DESC)],
+        [("a", ASC), ("b", DESC)],
+        [("b", DESC), ("a", DESC)],
+        [("a", ASC), ("b", ASC), ("c", DESC)],
+        "t",
+        [("t", ASC), ("a", ASC)],
+        [("a", ASC), ("_id", ASC)],
+    ):
+        coll.create_index(keys)
+    names = [index["name"] for index in coll.list_indexes()][1:]
+    coll.insert_many([record(i) for i in rng.sample(range(0, 400, 2), 150)])
+
+    def condition(name: str) -> Any:
+        if name == "_id":
+            return {rng.choice(["$gt", "$gte", "$lt", "$lte"]): rng.randint(0, 400)}
+        some = ["p", "q"] if name == "t" else values[:6]
+        return rng.choice(
+            [
+                rng.choice(some),
+                {"$in": rng.sample(some, 2)},
+                {rng.choice(["$gt", "$gte", "$lt", "$lte"]): rng.choice(some)},
+                {"$gte": 1, "$lt": 2.5},
+                {"$ne": 1},
+            ]
+        )
+
+    def compare(own: senorita.Collection) -> None:
+        fields = ["a", "b", "c", "t", "_id"]
+        spec = mark({name: condition(name) for name in rng.sample(fields, rng.randint(0, 3))})
+        by = rng.sample(["a", "b", "c", "_id"], rng.randint(1, 3))
+        sort = [(name, rng.choice([1, -1])) for name in by]
+        skip, limit = rng.choice([0, 0, 3]), rng.choice([0, 1, 5, 20])
+        size = rng.choice([3, 17, 60])
+        expected = [d["_id"] for d in own.find(spec, sort=sort, hint="$natural")]
+        for hint in [None, *names]:
+            where = f"filter={spec} sort={sort} skip={skip} limit={limit} size={size} hint={hint}"
+            got = [d["_id"] for d in own.find(spec, sort=sort, skip=skip, limit=limit, hint=hint)]
+            assert got == expected[skip:][: limit or None], where
+            assert _counted(own, spec, hint) == len(expected), where
+            assert _counted(own, spec, hint, limit) == len(expected[: limit or None]), where
+        for hint in (None, rng.choice(names)):
+            assert _pages(own, spec, sort, size, hint) == expected, f"{spec} {sort} {size} {hint}"
+
+    for _ in range(25):
+        compare(coll)
+    with cluster.transaction() as txn:
+        own = txn["db"]["ties"]
+        own.insert_many([record(i) for i in rng.sample(range(1, 400, 2), 40)])
+        own.delete_many({"b": 2})
+        own.update_many({"a": 1}, {"$set": {"b": rng.choice(values[:6])}})
+        for _ in range(15):
+            compare(own)
 
 
 # SENORITA_TEST_SEEDS=40 searches much longer.

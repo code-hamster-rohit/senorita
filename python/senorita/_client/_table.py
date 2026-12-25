@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import datetime as _dt
 from collections.abc import Callable, Mapping, Sequence
-from decimal import Decimal
 from typing import Any
 from unicodedata import combining, east_asian_width
+
+from .._query.totals import is_number
 
 __all__ = ["table"]
 
@@ -30,7 +31,7 @@ def table(records: Sequence[Mapping[str, Any]], width: int) -> list[str]:
         values = [record.get(name) for record in records]
         cells = [_cell(record[name]) if name in record else "" for record in records]
         known = [value for value in values if value is not None]
-        numbers = bool(known) and all(map(_is_number, known))
+        numbers = bool(known) and all(map(is_number, known))
         columns.append((_printable(name), cells, numbers))
     widths = [min(max(map(_width, [name, *cells])), _WIDEST) for name, cells, _ in columns]
     while sum(widths) + len(_GAP) * (len(widths) - 1) > width:
@@ -63,10 +64,6 @@ def _line(cells: list[str], columns: list[tuple[tuple[str, list[str], bool], int
         room = " " * (wide - _width(cell))
         padded.append(room + cell if numbers else cell + room)
     return _GAP.join(padded).rstrip()
-
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
 
 
 def _cell(value: Any) -> str:

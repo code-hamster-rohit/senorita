@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import random
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,8 @@ from hypothesis import strategies as st
 
 import senorita
 from senorita import ASC, DESC, F
-from senorita._client import _catalog, _indexes, _texts
+from senorita._client import _catalog, _indexes, _texts, collection
+from senorita._client.transaction import AutoCommit
 from senorita._codec import decode_record, encode_record
 from senorita._keys import encode_key, tuple_key
 
@@ -484,6 +486,153 @@ def test_failed_build_leaves_nothing_behind(coll: senorita.Collection) -> None:
     coll.delete_many(F._id >= 600)
     coll.create_index("email", unique=True)
     assert_consistent(coll)
+
+
+@pytest.fixture
+def between(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """``between(name, action)``: after the first part of a build called ``name``, somebody
+    else does ``action``. The parts have one record each."""
+
+    def setup(name: str, action: Any) -> None:
+        real, done = AutoCommit._write, []
+
+        def write(self: AutoCommit, op: Any, sync: bool | None = None) -> Any:
+            result = real(self, op, sync)
+            if op.__name__ == name and not done:
+                done.append(True)
+                action()
+            return result
+
+        monkeypatch.setattr(AutoCommit, "_write", write)
+        monkeypatch.setattr(collection, "_BUILD_CHUNK", 1)
+
+    return setup
+
+
+@pytest.mark.sync_only
+@pytest.mark.parametrize("change", ["delete", "another value", "a record that comes"])
+def test_equal_records_while_a_unique_index_is_built(
+    coll: senorita.Collection, between: Any, change: str
+) -> None:
+    """The index has the entry of the first one already. It keeps it when the second one
+    goes."""
+    coll.insert_many([{"_id": i, "email": email} for i, email in enumerate("aabc")])
+
+    def action() -> None:
+        if change == "delete":
+            coll.delete_one({"_id": 1})
+        elif change == "another value":
+            coll.update_one({"_id": 1}, {"$set": {"email": "d"}})
+        else:
+            with pytest.raises(senorita.DuplicateKeyError):
+                coll.insert_one({"_id": 9, "email": "a"})
+            coll.delete_one({"_id": 1})
+
+    between("chunk", action)
+    coll.create_index("email", unique=True)
+    assert_consistent(coll)
+    assert coll.find({"email": "a"}).to_list() == [{"_id": 0, "email": "a"}]
+
+
+@pytest.mark.sync_only
+def test_a_delete_and_a_build_at_the_same_moment(coll: senorita.Collection) -> None:
+    """The delete does not see the entry that the build is just writing."""
+    coll.insert_many([{"_id": i, "email": email} for i, email in enumerate("ab")])
+    real, done = AutoCommit._attempt, []
+
+    def attempt(self: AutoCommit, op: Any, sync: bool | None) -> Any:
+        if op.__name__ != "chunk" or done:
+            return real(self, op, sync)
+        done.append(True)
+
+        def slow(view: Any, batch: Any) -> Any:
+            found = coll._layout(view)
+            assert found is not None
+            writer, _ = coll._index_writer(view, batch, found)
+            batch.delete(found.tree, encode_key(0))
+            writer.change(encode_key(0), {"_id": 0, "email": "a"}, None)
+            assert real(self, op, sync)  # the build goes on, before the delete is committed
+            return None
+
+        with pytest.raises(senorita.WriteConflict):
+            real(self, slow, None)
+        coll.delete_one({"_id": 0})
+        return encode_key(1), None
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(AutoCommit, "_attempt", attempt)
+        coll.create_index("email", unique=True)
+    assert_consistent(coll)
+
+
+@pytest.mark.sync_only
+def test_a_failed_build_leaves_the_index_of_somebody_else(
+    coll: senorita.Collection, between: Any
+) -> None:
+    coll.insert_many([{"_id": i, "a": i} for i in range(3)])
+
+    def action() -> None:
+        coll.drop_index("a_1")
+        coll.create_index([("a", DESC)], name="a_1")
+
+    between("chunk", action)
+    with pytest.raises(senorita.InvalidOperation, match="dropped while"):
+        coll.create_index("a")
+    assert [index["key"] for index in coll.list_indexes()] == [[("_id", 1)], [("a", -1)]]
+    assert_consistent(coll)
+
+
+@pytest.mark.sync_only
+def test_only_the_ends_of_a_build_wait_for_the_disk(
+    coll: senorita.Collection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coll.insert_many([{"_id": i, "a": i} for i in range(4)])
+    monkeypatch.setattr(collection, "_BUILD_CHUNK", 2)
+    waited: list[bool | None] = []
+    engine = coll.database.cluster._engine
+    real = engine.commit
+
+    def commit(batch: Any, read_ts: Any, *, sync: bool | None = None) -> int:
+        waited.append(sync)
+        return real(batch, read_ts, sync=sync)
+
+    monkeypatch.setattr(engine, "commit", commit)
+    coll.create_index("a")
+    assert waited == [None, False, False, None]
+
+
+@pytest.mark.sync_only
+def test_truncate_while_an_index_is_made(
+    coll: senorita.Collection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It empties also an index that was not there when it began."""
+    coll.insert_many([{"_id": i, "a": i} for i in range(5)])
+    real, done = senorita.Collection._layout, []
+
+    def layout(self: senorita.Collection, view: Any) -> Any:
+        found = real(self, view)
+        if not done:
+            done.append(True)
+            thread = threading.Thread(target=coll.create_index, args=("a",))
+            thread.start()
+            thread.join()
+        return found
+
+    monkeypatch.setattr(senorita.Collection, "_layout", layout)
+    assert coll.truncate() == 5
+    assert_consistent(coll)
+    assert coll.count() == 0 and [index["name"] for index in coll.list_indexes()] == ["_id_", "a_1"]
+
+
+def test_an_index_on_fields_with_long_names(coll: senorita.Collection) -> None:
+    fields = [("customer." + "address." * 9 + name, ASC) for name in ("city", "street")]
+    coll.insert_one({"_id": 1})
+    name = coll.create_index(fields)
+    assert len(name) == 120 and name.startswith("customer.address.")
+    assert coll.create_index(fields) == name  # it is the same one
+    assert coll.create_index([*fields, ("x", ASC)]) != name
+    assert coll.find({fields[0][0]: None}).hint(name).to_list() == [{"_id": 1}]
+    coll.drop_index(name)
 
 
 # Ctrl-C reaches only the main thread; through the async API the build runs in

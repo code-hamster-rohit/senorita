@@ -341,7 +341,7 @@ class Cursor(Results):
         budget = Budget(self._budget.timeout, self._budget.memory)
         budget.start()
         with self._collection._ctx._read() as snapshot:
-            planned = self._plan(snapshot)
+            planned = self._plan(snapshot, budget)
             if planned is None:
                 return Explain("EOF", None, {}, False, False)  # the collection does not exist
             plan, tree, alive, _ = planned
@@ -365,18 +365,27 @@ class Cursor(Results):
             return copy.deepcopy(stats)
 
     def _plan(
-        self, snapshot: Any
+        self, snapshot: Any, budget: Budget, count: bool = False
     ) -> tuple[Plan, int, Predicate | None, Sequence[IndexSpec]] | None:
         """The plan, the tree, what keeps expired records out (``None``: none
         can expire) and the indexes that make them expire; ``None`` if the
-        collection does not exist."""
+        collection does not exist. ``count``: the records are only counted."""
         layout = self._collection._layout(snapshot)
         if layout is None:
             return None
         if layout.key != self._key:
             self._key = layout.key
             self._projected = compiled_projection(self._projection, layout.key)
-        plan = self._query.plan(snapshot, layout, self._order(), self._hint)
+        plan = self._query.plan(
+            self._collection._ctx,
+            snapshot,
+            layout,
+            self._order(),
+            self._hint,
+            stop=self._skip + self._limit if self._limit else None,
+            count=count and not layout.expiring,
+            check=budget.check,
+        )
         alive = self._collection._alive(layout.expiring) if layout.expiring else None
         return plan, layout.tree, alive, layout.expiring
 
@@ -384,7 +393,7 @@ class Cursor(Results):
         """How many records the query finds (``Collection.count``, whose clock
         runs already)."""
         with self._collection._ctx._read() as snapshot:
-            planned = self._plan(snapshot)
+            planned = self._plan(snapshot, self._budget, count=True)
             if planned is None:
                 return 0
             plan, tree, alive, expiring = planned
@@ -487,8 +496,9 @@ class Cursor(Results):
             cluster = self._collection.database.cluster
             lease = None if ctx._in_transaction else cluster._cursor_lease(snapshot)
             self._lease = lease
-            planned = self._plan(snapshot)
-            position = self._position()  # validate the token before reading anything
+            planned = self._plan(snapshot, self._budget)
+            # The plan has found out the key, by which records without a sort are sorted.
+            position = self._position()
             if planned is None:
                 return
             plan, tree, alive, expiring = planned

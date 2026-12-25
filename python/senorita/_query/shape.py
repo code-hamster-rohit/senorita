@@ -98,8 +98,9 @@ class Projection(NamedTuple):
 _compiled: dict[tuple[Any, ...], Projection | None] = {}
 #: Projections kept. When it is full, the cache starts again, empty.
 _KEPT = 256
-#: One with more names than this is compiled every time: it would take much memory.
-_LONGEST = 200
+#: One with more names than this, or with more characters in them, is compiled every
+#: time: it would take much memory.
+_LONGEST, _TEXT = 200, 8192
 _NOTHING = object()
 
 
@@ -118,7 +119,7 @@ def compiled_projection(
             return kept  # type: ignore[no-any-return]
     project = compile_projection(spec, key)
     compiled = None if project is None else Projection(project, *_fields_of(spec, key))
-    if same is not None:
+    if same is not None and sum(map(len, spec)) <= _TEXT:
         if len(_compiled) >= _KEPT:
             _compiled.clear()
         _compiled[same] = compiled

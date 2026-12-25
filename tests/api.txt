@@ -758,7 +758,7 @@ class Snapshot(Protocol)
     def __exit__(self, *exc: 'object') -> 'None'
     def __init__(self, *args, **kwargs)
     def chunk(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int') -> 'tuple[list[Entry], bytes | None]'
-    def count(self, tree: 'TreeId', check: 'Callable[[], None] | None' = None) -> 'int'
+    def count(self, tree: 'TreeId', check: 'Callable[[], None] | None' = None, *, lo: 'bytes | None' = None, hi: 'bytes | None' = None, most: 'int | None' = None) -> 'int'
     def expire(self, message: 'str') -> 'None'
     def get(self, tree: 'TreeId', key: 'bytes') -> 'bytes | None'
     def get_many(self, tree: 'TreeId', keys: 'list[bytes]') -> 'list[bytes | None]'

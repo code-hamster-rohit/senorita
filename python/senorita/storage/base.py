@@ -253,9 +253,17 @@ class Snapshot(Protocol):
         counted: ``sure``. ``resume`` is as for ``chunk``."""
         ...
 
-    def count(self, tree: TreeId, check: Callable[[], None] | None = None) -> int:
-        """Keys in ``tree``. A long count calls ``check`` now and then, which
-        may raise to stop it."""
+    def count(
+        self,
+        tree: TreeId,
+        check: Callable[[], None] | None = None,
+        *,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        most: int | None = None,
+    ) -> int:
+        """Keys in ``tree``, or in a range of it, or ``most`` if there are more. A long
+        count calls ``check`` now and then, which may raise to stop it."""
         ...
 
     @property

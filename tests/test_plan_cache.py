@@ -16,7 +16,7 @@ import pytest
 
 import senorita
 from senorita import F, InvalidOperation, ValidationError, literal, trusted
-from senorita._query import compile_filter, filter_key
+from senorita._query import compile_filter, filter_key, shape
 
 UTC = dt.UTC
 NOW = dt.datetime.now(UTC)
@@ -172,6 +172,21 @@ def test_plans_follow_the_indexes(cluster: senorita.Cluster) -> None:
     assert coll.find_one(query) == {"_id": "new", "k": 3}
     assert coll.update_one(query, {"$set": {"k": 4}}).modified_count == 1
     assert coll.find_one(query) is None
+
+
+@pytest.mark.sync_only
+def test_long_texts_are_not_kept(cluster: senorita.Cluster) -> None:
+    coll = cluster["db"]["c"]
+    coll.insert_one({"_id": 1, "a": "x" * 9000, "b": 2})
+    kept, projections = cluster._plans._entries, shape._compiled
+    for text, more in (("x" * 9000, 0), ("x" * 100, 1)):
+        for spec in ({"a": text}, {"a": trusted({"$in": [text, text + "y"]})}):
+            before = len(kept)
+            assert (coll.find_one(spec) is None) is bool(more)
+            assert len(kept) == before + more
+        projections.clear()
+        assert coll.find_one({"_id": 1}, ["b", text]) == {"_id": 1, "b": 2}
+        assert len(projections) == more
 
 
 def test_a_filter_changed_after_use_is_a_new_query(cluster: senorita.Cluster) -> None:

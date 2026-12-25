@@ -7,7 +7,8 @@ that they were made for. A plan is made again when the layout changes: an
 index created, dropped or finished, the collection dropped and made again.
 A new layout is a new object, and a changed filter has a new key. Whether an
 index can answer ``in`` can change without that (``_texts.py``): such a query
-asks each time, and there is a plan for each answer.
+asks each time, and there is a plan for each answer. And a plan is made again
+when queries went through many entries with it (``_planner.Trial``).
 
 The cache belongs to a cluster, because what a filter compiles to depends on
 the cluster's settings. It holds the filters it has seen, values included, in
@@ -16,8 +17,8 @@ memory only.
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping
-from typing import Any, Literal
+from collections.abc import Callable, Hashable, Mapping
+from typing import TYPE_CHECKING, Any, Literal
 
 from .._config import Config
 from .._core import Matcher
@@ -25,16 +26,30 @@ from .._query import Node, Predicate, compile_query, filter_key, knows_something
 from ..errors import ValidationError, types_of
 from ..storage import Snapshot
 from ._catalog import Layout
-from ._planner import Bounds, Lists, Plan, SortFields, extract_bounds, plan_query
+from ._planner import (
+    FilterBounds,
+    Lists,
+    Plan,
+    SortFields,
+    Trial,
+    extract_bounds,
+    plan_query,
+)
 from ._texts import only_lists
+
+if TYPE_CHECKING:
+    from .transaction import Context
 
 __all__ = ["Compiled", "Plans"]
 
 #: Queries kept. When it is full, the cache starts again, empty: cheaper than
 #: keeping an order of use, and the queries in use come back at once.
 _ENTRIES = 1024
-#: Plans kept for one query, one for each sort and hint it is used with.
-_PLANS = 8
+#: Only filters with at most this many characters and bytes in their values.
+_TEXT = 8192
+#: Plans kept for one query, one for each sort, limit (``_size``) and hint it is
+#: used with.
+_PLANS = 16
 _NONE: Lists = frozenset()
 
 
@@ -54,7 +69,7 @@ class Compiled:
     def __init__(
         self,
         pred: Predicate,
-        bounds: dict[str, Bounds],
+        bounds: FilterBounds,
         program: Node,
         fields: frozenset[str],
     ) -> None:
@@ -78,22 +93,49 @@ class Compiled:
         return None if matcher is False else matcher
 
     def plan(
-        self, view: Snapshot, layout: Layout, order: SortFields | None, hint: str | None = None
+        self,
+        ctx: Context,
+        view: Snapshot,
+        layout: Layout,
+        order: SortFields | None,
+        hint: str | None = None,
+        *,
+        stop: int | None = None,
+        count: bool = False,
+        check: Callable[[], None] | None = None,
     ) -> Plan:
-        """The plan for this filter on the collection with ``layout`` in
-        ``view``, with ``order`` and ``hint``."""
+        """The plan for this filter on the collection with ``layout`` in ``view``,
+        which ``ctx`` gave, with ``order`` and ``hint``. ``stop``: how many matches the
+        reader takes at most (``None``: all). ``count``: they are only counted.
+        ``check`` raises an error when the time of the query is over."""
         if hint is not None and not isinstance(hint, str):
             raise ValidationError(f"hint must be the name of an index, got {types_of(hint)}")
         lists = only_lists(view, layout.specs, self._elements) if self._elements else _NONE
-        key = (None if order is None else tuple(order), hint, lists)
+        size = None if stop is None else stop.bit_length() // 4
+        key = (None if order is None else tuple(order), hint, lists, size, count)
         kept = self._plans.get(key)
+        last = None
         if kept is not None and kept[0] is layout:
-            return kept[1]
-        plan = plan_query(self.bounds, layout.specs, order, hint, layout.key, lists)
+            last = kept[1]
+            if last.seen <= last.enough and not last.too_large:
+                return last
+        if last is not None and last.too_large and last.ordered is not None:
+            plan = last.ordered
+        else:
+            # What a transaction has written itself does not matter for the choice.
+            trial = Trial(ctx._committed(view), layout.tree, self.matcher, stop, last, check)
+            plan = plan_query(
+                self.bounds, layout.specs, order, hint, layout.key, lists, trial=trial, count=count
+            )
         if len(self._plans) >= _PLANS:
             self._plans.clear()
         self._plans[key] = (layout, plan)
         return plan
+
+
+def _text_in(values: tuple[Any, ...]) -> int:
+    """How much text there is in the values of a filter (``filter_key``)."""
+    return sum(len(value) for value in values if isinstance(value, (str, bytes)))
 
 
 class Plans:
@@ -119,7 +161,7 @@ class Plans:
         pred, program = compile_query(spec, config, read)
         bounds = extract_bounds(spec, config.naive_datetime)
         compiled = Compiled(pred, bounds, program, frozenset(read))
-        if key is not None:
+        if key is not None and _text_in(key) <= _TEXT:
             if len(self._entries) >= _ENTRIES:
                 self._entries.clear()
             self._entries[collection, key] = compiled

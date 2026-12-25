@@ -53,7 +53,7 @@ def read_token(token: object, sort_fields: Any) -> Position:
     if position is None:
         raise ValidationError("invalid pagination token")
     signature, key, pk = position
-    if signature != _signature(sort_fields):
+    if signature != _signature(sort_fields) or len(key) != len(sort_fields):
         raise ValidationError(
             "this pagination token was made for a different sort; use the same sort as the "
             "page it came from"

@@ -462,19 +462,21 @@ impl VersionedTree {
 
     /// Number of keys that have a value as of `ts`. Reads no values.
     pub fn count(&self, ts: Ts) -> Result<u64> {
-        Ok(self.count_from(None, usize::MAX, ts)?.0)
+        Ok(self.count_from(None, None, usize::MAX, ts)?.0)
     }
 
     /// Part of [`VersionedTree::count`]: the keys from `from` on (`None`: from
-    /// the first). Stops between two keys, once it has looked at `budget`
-    /// versions, and returns where to go on: pass that as `from`.
+    /// the first), and before `to` (`None`: up to the last). Stops between two
+    /// keys, once it has looked at `budget` versions, and returns where to go on:
+    /// pass that as `from`.
     pub fn count_from(
         &self,
         from: Option<&[u8]>,
+        to: Option<&[u8]>,
         budget: usize,
         ts: Ts,
     ) -> Result<(u64, Option<Vec<u8>>)> {
-        let mut scan = self.scan(from, None, false, ts)?.pausing(budget);
+        let mut scan = self.scan(from, to, false, ts)?.pausing(budget);
         let mut count = 0;
         loop {
             match scan.advance()? {

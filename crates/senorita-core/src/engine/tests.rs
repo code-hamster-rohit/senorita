@@ -259,7 +259,7 @@ fn count_in_slices(engine: &Engine, tree: TreeId, budget: usize, ts: Option<Ts>)
     loop {
         let (count, next) = engine
             .reader()
-            .count_from(tree, from.as_deref(), budget, ts)
+            .count_from(tree, from.as_deref(), None, budget, ts)
             .unwrap();
         total += count;
         assert!(next.is_none() || next > from, "no progress");
@@ -344,7 +344,7 @@ fn counting_in_slices_lets_commits_in() {
     let snapshot = engine.snapshot();
     let (first, next) = engine
         .reader()
-        .count_from(1, None, 1, Some(snapshot.ts))
+        .count_from(1, None, None, 1, Some(snapshot.ts))
         .unwrap();
     // A slice never ends inside a key: all 30 versions of "busy" are one key.
     assert_eq!((first, next.as_deref()), (1, Some(b"busy\0".as_slice())));
@@ -355,7 +355,7 @@ fn counting_in_slices_lets_commits_in() {
     );
     let (rest, end) = engine
         .reader()
-        .count_from(1, next.as_deref(), 1000, Some(snapshot.ts))
+        .count_from(1, next.as_deref(), None, 1000, Some(snapshot.ts))
         .unwrap();
     assert_eq!((first + rest, end), (30, None));
     for budget in [1, 3, 1000] {
@@ -363,7 +363,7 @@ fn counting_in_slices_lets_commits_in() {
         assert_eq!(count_in_slices(&engine, 1, budget, None), 31);
     }
     assert_eq!(
-        engine.reader().count_from(9, None, 1, None).unwrap(),
+        engine.reader().count_from(9, None, None, 1, None).unwrap(),
         (0, None)
     );
 }

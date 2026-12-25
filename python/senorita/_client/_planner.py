@@ -1,4 +1,4 @@
-"""Query planning and execution (plan section 8.10; rule-based in M2).
+"""Query planning and execution (plan section 8.10).
 
 The planner only decides *where to look*. Every record it fetches is checked
 against the whole filter again, so a plan may look in more places than
@@ -11,7 +11,9 @@ Plans, best first:
 ``COLLSCAN`` the whole primary tree, in ``_id`` order
 
 Index choice ranks: a unique index matched on every field, the longest
-equality prefix, a range on the next field, delivering the requested sort.
+equality prefix, a range on the next field, delivering the requested sort. Where
+there is a choice, the planner also looks into the indexes (``Trial``): the one
+with the fewest entries to go through wins, or one that has enough sooner.
 
 Sorted results are identical whatever the plan: when an index delivers the
 order, records with equal sort keys are regrouped into ``_id`` order, which is
@@ -31,6 +33,7 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import math
 import re
 import string
 import sys
@@ -51,15 +54,17 @@ from .._query.operators import Literal as LiteralValue
 from .._query.operators import Trusted, operators_in, unwrap
 from .._query.paths import split_path
 from .._query.shape import Projection, SortKey
-from ..errors import ValidationError, shown
-from ..storage import Snapshot, TreeId
-from ._indexes import ID_INDEX, NOTHING, IndexSpec
+from ..errors import ResourceLimitExceeded, ValidationError, shown
+from ..storage import CHUNK_BYTES, Snapshot, TreeId
+from ._indexes import ID_INDEX, NOTHING, Fields, IndexSpec
 
 __all__ = [
     "HINT_NATURAL",
     "Bounds",
     "Explain",
+    "FilterBounds",
     "Plan",
+    "Trial",
     "count_matches",
     "execute",
     "extract_bounds",
@@ -104,7 +109,9 @@ class Explain:
     records_examined: int = 0
     #: How many records matched.
     returned: int = 0
-    #: The indexes that could serve it, with the scores by which one was chosen.
+    #: The indexes that could serve it, the best one by the rules first, with their
+    #: ``score``. If it took more than the rules to choose, ``entries`` says how many
+    #: each of them has to go through, as far as they were counted.
     candidates: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -222,12 +229,23 @@ def _is_listy(value: Any) -> bool:
     return isinstance(value, (list, tuple))
 
 
-def extract_bounds(spec: Mapping[str, Any] | None, naive: NaivePolicy) -> dict[str, Bounds]:
+class FilterBounds(dict[str, Bounds]):
+    """What a filter says of each field, as far as an index can use it."""
+
+    __slots__ = ("complete",)
+
+    def __init__(self) -> None:
+        #: The filter says nothing else: in a field without arrays, exactly the values
+        #: within the bounds match.
+        self.complete = True
+
+
+def extract_bounds(spec: Mapping[str, Any] | None, naive: NaivePolicy) -> FilterBounds:
     """Per-field equality points and ranges from the top level and ``$and``.
 
     ``spec`` has been through ``compile_filter()``, which refuses operators
     that the cluster's ``strict_values`` does not allow."""
-    out: dict[str, Bounds] = {}
+    out = FilterBounds()
     if spec:
         _visit(spec, out, naive)
     return out
@@ -237,17 +255,18 @@ def extract_bounds(spec: Mapping[str, Any] | None, naive: NaivePolicy) -> dict[s
 # every query would leave a reference cycle for the garbage collector.
 
 
-def _bounds_of(out: dict[str, Bounds], path: str) -> Bounds:
+def _bounds_of(out: FilterBounds, path: str) -> Bounds:
     found = out.get(path)
     if found is None:
         found = out[path] = Bounds()
     return found
 
 
-def _equal(out: dict[str, Bounds], path: str, value: Any, naive: NaivePolicy) -> None:
+def _equal(out: FilterBounds, path: str, value: Any, naive: NaivePolicy) -> None:
     if isinstance(value, re.Pattern):
         _beginning(out, path, value, None)
     if _is_listy(value) or isinstance(value, re.Pattern):
+        out.complete = False
         return  # whole-array equality and regexes cannot use index points
     on = _bounds_of(out, path)
     on.add_points({encode_key(value, naive): value})
@@ -293,7 +312,7 @@ def _after(text: str) -> str | None:
     return text[:-1] + chr(0xE000 if last == 0xD800 else last)  # no halves of surrogate pairs
 
 
-def _beginning(out: dict[str, Bounds], path: str, pattern: Any, options: Any) -> None:
+def _beginning(out: FilterBounds, path: str, pattern: Any, options: Any) -> None:
     """A regular expression with a fixed beginning finds a range of texts."""
     if isinstance(pattern, re.Pattern):
         pattern, options = pattern.pattern, "?" if pattern.flags & ~(re.UNICODE | re.DOTALL) else ""
@@ -306,13 +325,14 @@ def _beginning(out: dict[str, Bounds], path: str, pattern: Any, options: Any) ->
         on.display["startswith"] = text
 
 
-def _visit(node: Mapping[str, Any], out: dict[str, Bounds], naive: NaivePolicy) -> None:
+def _visit(node: Mapping[str, Any], out: FilterBounds, naive: NaivePolicy) -> None:
     for name, cond in node.items():
         if name == "$and":
             for sub in cond:
                 _visit(sub if type(sub) is dict else filter_spec(sub), out, naive)
             continue
         if name.startswith("$"):
+            out.complete = False
             continue  # $or / $nor: not used for bounds in M2
         kind = type(cond)
         ops = (
@@ -333,8 +353,11 @@ def _visit(node: Mapping[str, Any], out: dict[str, Bounds], naive: NaivePolicy) 
                     on = _bounds_of(out, name)
                     on.add_range(op, key)
                     on.display[op[1:]] = value
+                    if key[0] != K_NULL:  # an index has the same key for a missing field
+                        continue
             elif op == "$eq":
                 _equal(out, name, value, naive)
+                continue
             elif op == "$contains":
                 on = _bounds_of(out, name)
                 key = encode_key(value, naive)
@@ -351,6 +374,8 @@ def _visit(node: Mapping[str, Any], out: dict[str, Bounds], naive: NaivePolicy) 
                     on = _bounds_of(out, name)
                     on.add_points({encode_key(v, naive): v for v in values})
                     on.display.setdefault("in", []).extend(values)
+                    continue
+            out.complete = False
 
 
 _RANGES = frozenset({"$gt", "$gte", "$lt", "$lte"})
@@ -388,6 +413,34 @@ class Plan:
     repeats: bool = False
     bounds: dict[str, Any] = field(default_factory=dict)
     candidates: list[dict[str, Any]] = field(default_factory=list)
+    #: If it provides the sort: what the entries of all records with the same sort
+    #: key begin with. For each field of the index, the value that all matches have
+    #: there, or which part of the sort key it is; and so for the key of the record,
+    #: with which an entry ends, if the sort has it, too.
+    place: tuple[bytes | int, ...] = ()
+    #: Its entries are the matches, each of them once: to count them, nobody has to
+    #: look at the records.
+    exact: bool = False
+    #: If its records have to be sorted: a plan that gives them in order, for when
+    #: they do not fit into memory. And whether that has happened.
+    ordered: Plan | None = None
+    too_large: bool = False
+    #: How many entries the queries with this plan went through, and how many queries
+    #: that were. After ``enough`` entries, the plan is made again: it was not such a
+    #: good one, or it is none any more, because the data has changed.
+    seen: int = 0
+    runs: int = 0
+    enough: float = math.inf
+
+    @property
+    def covers(self) -> bool:
+        """Whether nothing but the primary key tells entries with the same sort key
+        apart."""
+        return self.index is not None and len(self.place) >= len(self.index.fields)
+
+    def ran(self, stats: Explain) -> None:
+        self.runs += 1
+        self.seen += max(stats.keys_examined, stats.records_examined)
 
 
 def _component(key: bytes, direction: int) -> bytes:
@@ -425,12 +478,22 @@ def _range_bytes(prefix: bytes, b: Bounds, direction: int, multikey: bool) -> tu
     return start, end
 
 
-def _sort_order(spec: IndexSpec, constant: set[str], sort_fields: SortFields | None) -> bool | None:
-    """``False``/``True`` (forward/reverse) if scanning ``spec`` yields the
-    requested order; ``None`` if it does not."""
-    if not sort_fields or spec.multikey:
+def _sort_order(
+    spec: IndexSpec,
+    fields: Fields,
+    constant: Mapping[str, bytes],
+    sort_fields: SortFields | None,
+    key: str,
+) -> bool | None:
+    """``False``/``True`` (forward/reverse) if scanning ``spec``, whose entries have
+    these ``fields``, yields the requested order; ``None`` if it does not."""
+    if not sort_fields:
         return None
-    paths = [p for p, _ in spec.fields]
+    if spec.multikey and [p for p, _ in sort_fields] != [(key,)]:
+        # An array is sorted by one of its elements, and has an entry for each of them.
+        # But the records with one element come in the order of their keys.
+        return None
+    paths = [p for p, _ in fields]
     i = 0
     flip: int | None = None
     for parts, direction in sort_fields:
@@ -441,7 +504,7 @@ def _sort_order(spec: IndexSpec, constant: set[str], sort_fields: SortFields | N
             i += 1
         if i >= len(paths) or paths[i] != path:
             return None
-        relative = direction * spec.fields[i][1]
+        relative = direction * fields[i][1]
         if flip is None:
             flip = relative
         elif flip != relative:
@@ -450,14 +513,20 @@ def _sort_order(spec: IndexSpec, constant: set[str], sort_fields: SortFields | N
     return flip == -1
 
 
-def _covers_index(spec: IndexSpec, constant: set[str], sort_fields: SortFields) -> bool:
-    """True if every index field is pinned to one value or is a sort field.
-
-    Index keys end with the primary key, so a forward scan of such an index
-    returns records with equal sort keys in primary-key order already.
-    """
-    sorted_paths = {".".join(parts) for parts, _ in sort_fields}
-    return all(path in constant or path in sorted_paths for path, _ in spec.fields)
+def _place(
+    fields: Fields, constant: dict[str, bytes], sort_fields: SortFields
+) -> tuple[bytes | int, ...]:
+    """``Plan.place``."""
+    positions = {".".join(parts): i for i, (parts, _) in enumerate(sort_fields)}
+    place: list[bytes | int] = []
+    for path, _ in fields:
+        if path in constant:
+            place.append(constant[path])
+        elif path in positions:
+            place.append(positions[path])
+        else:
+            break
+    return tuple(place)
 
 
 def _backwards(lo: bytes | None, hi: bytes | None, prefix: bytes, last: int) -> list[Range]:
@@ -476,29 +545,39 @@ def _backwards(lo: bytes | None, hi: bytes | None, prefix: bytes, last: int) -> 
 
 
 def _index_plan(
-    spec: IndexSpec, found: dict[str, Bounds], sort_fields: SortFields | None, lists: Lists
+    spec: IndexSpec,
+    found: Mapping[str, Bounds],
+    sort_fields: SortFields | None,
+    lists: Lists,
+    key: str,
 ) -> tuple[tuple[Any, ...], Plan] | None:
+    named = len(spec.fields)
+    # Unless the index is unique, its entries end with the key of their record, which
+    # is as good as one more field.
+    alone = spec.unique or any(path == key for path, _ in spec.fields)
+    fields = spec.fields if alone else (*spec.fields, (key, 1))
     eq: list[tuple[str, int, list[bytes]]] = []
     range_field: tuple[str, int, Bounds] | None = None
     combos = 1
-    for path, direction in spec.fields:
+    for path, direction in fields:
         b = found.get(path)
         points = None if b is None else b.keys(spec, path, lists)
         if points is not None:
-            if combos * max(len(points), 1) > _MAX_POINT_COMBOS:
+            # One long list is as long as the filter, but several multiply.
+            if min(combos, len(points)) > 1 and combos * len(points) > _MAX_POINT_COMBOS:
                 break
             combos *= max(len(points), 1)
             eq.append((path, direction, [_component(k, direction) for k in points]))
             continue
         if b is not None and b.has_range:
-            if b.contradiction and not spec.multikey:
+            if b.contradiction and (path == key or not spec.multikey):
                 eq.append((path, direction, []))  # nothing can match
             else:
                 range_field = (path, direction, b)
         break
 
-    constant = {path for path, _, pts in eq if len(pts) == 1}
-    order = _sort_order(spec, constant, sort_fields)
+    constant = {path: pts[0] for path, _, pts in eq if len(pts) == 1}
+    order = _sort_order(spec, fields, constant, sort_fields, key)
     if not eq and range_field is None and order is None:
         return None
 
@@ -506,14 +585,15 @@ def _index_plan(
     # In a unique index, records without one of the values are the only ones
     # that share an entry's values (``_indexes.py``).
     single = spec.unique and all(NOTHING.isdisjoint(pts) for pts in points_of)
-    in_pk_order = (
-        order is not None and sort_fields is not None and _covers_index(spec, constant, sort_fields)
-    )
-    free = len(spec.fields) - len(eq)
-    if order and in_pk_order:
-        # Read backwards, records with equal values come in the wrong order, but
-        # not if all of them can be read forwards.
-        in_pk_order = free == 0 or (free == 1 and single)
+    free = max(named - len(eq), 0)
+    place = () if order is None else _place(fields, constant, sort_fields or [])
+    # Read forwards, records with equal sort keys come in primary-key order if nothing
+    # else tells their entries apart. Read backwards, they come in the wrong order,
+    # but not if the sort has the key, too, or if all of them can be read forwards.
+    in_pk_order = order is not None and len(place) >= named
+    turned = False
+    if order and len(place) == named:
+        in_pk_order = turned = free == 0 or (free == 1 and single)
 
     ranges: list[Range] = []
     combos_of = itertools.product(*points_of)
@@ -522,11 +602,11 @@ def _index_plan(
         lo: bytes | None = None
         hi: bytes | None = None  # without a prefix and a range, the whole index
         if range_field is not None:
-            _, direction, b = range_field
-            lo, hi = _range_bytes(prefix, b, direction, spec.multikey)
+            path, direction, b = range_field
+            lo, hi = _range_bytes(prefix, b, direction, spec.multikey and path != key)
         elif prefix:
             lo, hi = prefix, prefix + _TOP
-        if order and in_pk_order:
+        if turned:
             ranges += _backwards(lo, hi, prefix, spec.fields[-1][1] if free else 0)
         else:
             ranges.append((lo, hi, bool(order)))
@@ -534,10 +614,11 @@ def _index_plan(
         ranges.reverse()
 
     full_point = single and free == 0 and combos == 1
-    score = (full_point, len(eq), range_field is not None, order is not None, -len(spec.fields))
+    score = (full_point, len(eq), range_field is not None, order is not None, -named)
     bounds = {path: found[path].display for path, _, _ in eq if path in found}
     if range_field is not None:
         bounds[range_field[0]] = range_field[2].display
+    everything = isinstance(found, FilterBounds) and found.complete and len(bounds) == len(found)
     return score, Plan(
         kind="IXSCAN",
         index=spec,
@@ -549,20 +630,178 @@ def _index_plan(
         # the same values for all fields.
         repeats=spec.multikey and (free > 0 or combos > 1),
         bounds=bounds,
+        place=place,
+        exact=everything and not spec.multikey,
     )
 
 
+#: An index that leads to at most this many entries needs no better one.
+_GOOD = 64
+#: How many entries a trial counts in each index at first. As long as none has fewer,
+#: it goes on with four times as many: so it takes a small part of what the query takes.
+_SOME = 256
+#: The way to each range of an index takes as long as this many entries. If there are
+#: more ranges than ``_SAMPLE``, only some of them are counted.
+_SEEK, _SAMPLE = 8, 32
+#: An entry of an index takes as long as this many records of a scan, because its
+#: record is somewhere else.
+_APART = 3
+#: A plan is made again after it went through this many times the entries that were
+#: expected, and this many more.
+_TIMES, _MORE = 8, 4096
+
+
+@dataclass(frozen=True, slots=True)
+class Trial:
+    """Looks into the indexes, where the rules cannot tell which one is best: one
+    word in the filter may match nearly all records, and the next one a single one.
+
+    What it finds holds for the moment. So a plan is made again after a while, and
+    what the last one has really cost counts more than what it was expected to.
+
+    Costs are in entries of an index that a query goes through."""
+
+    view: Snapshot
+    tree: TreeId
+    matcher_of: Callable[[], Matcher | None]
+    #: How many matches the reader wants (``None``: all).
+    stop: int | None = None
+    last: Plan | None = None
+    #: Raises an error when the time of the query is over.
+    check: Callable[[], None] | None = None
+
+    def choose(self, plans: list[Plan], scan: Plan, order: SortFields | None) -> Plan:
+        """One of ``plans``, the best one by the rules first, or ``scan``, which reads
+        every record."""
+        best, cost = self._cheapest(plans, scan, order)
+        best.enough = _TIMES * cost + _MORE
+        return best
+
+    def _cheapest(
+        self, plans: list[Plan], scan: Plan, order: SortFields | None
+    ) -> tuple[Plan, float]:
+        best, cost = plans[0], math.inf
+        stop, last = self.stop, self.last
+        narrow = [plan for plan in plans if plan.bounds]
+        #: Those that can have enough before they are through.
+        early: list[Plan] = []
+        if stop is not None:
+            early = [plan for plan in (*plans, scan) if plan.provides_sort] if order else narrow
+        if last is not None:
+            for plan in (*plans, scan):
+                if plan.index is last.index:
+                    best, cost = plan, self._was(last)
+        elif (
+            len(narrow) < 2
+            and len(best.ranges) <= _SOME
+            and (not early or not order or best.provides_sort)
+        ):
+            return best, 0  # there is no choice
+
+        most = _SOME
+        while True:
+            for plan in narrow:
+                needs = self._entries(plan, order, min(cost, most))
+                if needs < min(cost, most):
+                    best, cost = plan, needs
+                    if needs <= _GOOD:
+                        return best, cost
+            if cost <= most:
+                break
+            for plan in early:
+                looks = self._looks(plan, most // 4)
+                if looks is not None and looks < cost:
+                    return plan, looks
+            most *= 4
+
+        # Or read everything, if that is quicker.
+        entries, apart = cost, float(_APART)
+        if order and not best.provides_sort:
+            entries = cost / 2  # both have to sort
+        elif order and not scan.provides_sort:
+            if stop is None:
+                return best, cost
+            apart = 1 / (1 / _APART + min(stop / cost, 1))  # it sorts what it finds
+        if best is scan or entries <= 4 * _SOME:
+            return best, cost
+        limit = math.ceil(apart * entries)
+        records = self.view.count(self.tree, self.check, most=limit)
+        return (scan, records / _APART) if records < limit else (best, cost)
+
+    def _was(self, last: Plan) -> float:
+        """What a query with the plan ``last`` cost, on average."""
+        seen = last.seen / max(last.runs, 1)
+        return seen if last.index is not None else seen / _APART
+
+    def _entries(self, plan: Plan, order: SortFields | None, most: float) -> float:
+        """The cost of reading all that ``plan`` leads to, with the ranges and a sort.
+        If it is ``most`` or more, it is not known how much more."""
+        assert plan.index is not None
+        ranges = plan.ranges
+        some = ranges[:: len(ranges) // _SAMPLE + 1]
+        times = len(ranges) / max(len(some), 1)
+        weight = 2 if order and not plan.provides_sort else 1
+        cost = _SEEK * len(ranges)
+        entries = 0
+        for lo, hi, _ in some:
+            left = most / weight - cost - times * entries
+            if left <= 0:
+                break
+            entries += self.view.count(
+                plan.index.tree, self.check, lo=lo, hi=hi, most=math.ceil(left / times)
+            )
+        if plan.candidates:
+            plan.candidates[0]["entries"] = round(times * entries)
+        return weight * (cost + times * entries)
+
+    def _looks(self, plan: Plan, most: int) -> float | None:
+        """The cost of ``plan`` until there are ``stop`` matches, or until it is through.
+        ``None``: more than ``most``, or not known."""
+        stop, matcher = self.stop, self.matcher_of()
+        if stop is None or stop > most or matcher is None:
+            return None
+        tree, records = self.tree, None
+        if plan.index is not None:
+            tree, records = plan.index.tree, self.tree
+        found = cost = 0
+        for lo, hi, reverse in plan.ranges:
+            if cost >= most:
+                return None
+            _, _, sure, examined, resume = self.view.select(
+                tree,
+                lo,
+                hi,
+                reverse=reverse,
+                limit=stop - found,
+                looks=most - cost,
+                matcher=matcher,
+                docs=False,
+                records=records,
+            )
+            found, cost = found + sure, cost + examined
+            if found >= stop:
+                break
+            if resume is not None:
+                return None
+            cost += _SEEK
+        return cost if plan.index is not None else cost / _APART
+
+
 def plan_query(
-    found: dict[str, Bounds],
+    found: FilterBounds,
     indexes: Iterable[IndexSpec],
     sort_fields: SortFields | None,
     hint: str | None = None,
     key: str = "_id",
     lists: Lists = frozenset(),
+    *,
+    trial: Trial | None = None,
+    count: bool = False,
 ) -> Plan:
     """Choose a plan for the bounds of a filter (``extract_bounds``), an
     optional sort and an optional hint. ``key`` is the field that identifies a
-    record of the collection."""
+    record of the collection. ``trial`` decides where the rules cannot.
+    ``count``: the records are only counted, and none of them can be expired."""
     ready = [s for s in indexes if s.ready]
     id_sort = bool(sort_fields) and [p for p, _ in sort_fields or ()] == [(key,)]
 
@@ -583,6 +822,7 @@ def plan_query(
             provides_sort=bool(id_sort),
             reverse=reverse,
             bounds=bounds,
+            exact=use_bounds and found.complete and len(bounds) == len(found),
         )
 
     if hint is not None:
@@ -591,13 +831,13 @@ def plan_query(
         if hint == ID_INDEX:
             keys = id_keys(found, key)
             return Plan(kind="IDHACK", keys=keys) if keys is not None else collscan()
-        chosen = next((s for s in ready if s.name == hint), None)
-        if chosen is None:
+        spec = next((s for s in ready if s.name == hint), None)
+        if spec is None:
             raise ValidationError(f"hint {shown(hint)} does not name an index of this collection")
-        planned = _index_plan(chosen, found, sort_fields, lists)
+        planned = _index_plan(spec, found, sort_fields, lists, key)
         if planned is not None:
             return planned[1]
-        return Plan(kind="IXSCAN", index=chosen, repeats=chosen.multikey)
+        return Plan(kind="IXSCAN", index=spec, repeats=spec.multikey)
 
     keys = id_keys(found, key)
     if keys is not None:
@@ -605,18 +845,33 @@ def plan_query(
 
     scored: list[tuple[tuple[Any, ...], str, Plan]] = []
     for index in ready:
-        planned = _index_plan(index, found, sort_fields, lists)
+        planned = _index_plan(index, found, sort_fields, lists, key)
         if planned is not None:
             scored.append((planned[0], index.name, planned[1]))
-    candidates = [{"index": name, "score": list(score)} for score, name, _ in scored]
     if not scored:
-        plan = collscan()
-    else:
-        best = scored[0] if len(scored) == 1 else max(scored, key=lambda item: item[:2])
+        return collscan()
+    if len(scored) > 1:
+        scored.sort(key=lambda item: item[:2], reverse=True)
+    plans = [plan for _, _, plan in scored]
+    candidates: list[dict[str, Any]] = [
+        {"index": name, "score": list(score)} for score, name, _ in scored
+    ]
+    (full_point, equal, in_range, *_), _, chosen = scored[0]
+    if count and (exact := [plan for plan in plans if plan.exact]):
+        chosen = min(exact, key=lambda plan: len(plan.ranges))
+    elif id_sort and not equal and not in_range:
         # An index that only delivers the sort loses to the primary order for the key.
-        plan = collscan() if id_sort and not best[0][1] and not best[0][2] else best[2]
-    plan.candidates = candidates
-    return plan
+        chosen = collscan()
+    elif not full_point:
+        scan = collscan()
+        if trial is not None:
+            for plan, candidate in zip(plans, candidates, strict=True):
+                plan.candidates = [candidate]
+            chosen = trial.choose(plans, scan, sort_fields)
+        if sort_fields and not chosen.provides_sort:
+            chosen.ordered = next((p for p in (*plans, scan) if p.provides_sort), None)
+    chosen.candidates = candidates
+    return chosen
 
 
 # --- execution --------------------------------------------------------------------------
@@ -636,42 +891,49 @@ _NO, _YES, _UNSURE = 0, 1, 2
 
 
 class _Parts:
-    """What the engine finds in the ranges of ``plan``, part by part: the entries
-    that ``matcher`` does not rule out, their picks, the matches that were only
+    """What the engine finds in the ``ranges``, part by part: the entries that
+    ``matcher`` does not rule out, their picks, the matches that were only
     counted, and how many records it looked at (see ``Snapshot.select``).
 
     Parts are small at first, so a reader who stops early has not paid for much
     more than it took. Each reads the same snapshot, so they fit together.
     """
 
-    __slots__ = ("_batch", "_budget", "_docs", "_matcher", "_plan", "_tree", "_view", "most")
+    __slots__ = (
+        *("_batch", "_budget", "_docs", "_first", "_index", "_matcher", "_ranges", "_tree"),
+        *("_view", "most"),
+    )
 
     def __init__(
         self,
         view: Snapshot,
         tree: TreeId,
-        plan: Plan,
+        index: IndexSpec | None,
+        ranges: list[Range],
         matcher: Matcher | None,
         budget: Budget,
         most: int | None,
         batch: int | None = None,
         docs: bool = True,
+        first: int = _FIRST,
     ) -> None:
         self._view = view
         self._tree = tree
-        self._plan = plan
+        self._index = index
+        self._ranges = ranges
         self._matcher = matcher
         self._budget = budget
         self._batch = batch
+        self._first = batch or first
         self._docs = docs
         #: How many matches the reader still wants (``None``: all).
         self.most = most
 
     def __iter__(self) -> Iterator[tuple[list[tuple[bytes, bytes]], Iterable[int], int, int]]:
-        budget, index = self._budget, self._plan.index
+        budget, index = self._budget, self._index
         tree, records = (self._tree, None) if index is None else (index.tree, self._tree)
-        size, looks = self._batch or _FIRST, _LOOKS
-        for lo, hi, reverse in self._plan.ranges:
+        size, looks = self._first, _LOOKS
+        for lo, hi, reverse in self._ranges:
             while True:
                 if monotonic() > budget.deadline:
                     raise budget.out_of_time()
@@ -873,21 +1135,108 @@ def _decoder(names: frozenset[str], keep: bool, shape: Shape) -> Decoder:
     return Decoder(names, keep, shape)
 
 
-def _seek(plan: Plan, sort_fields: SortFields | None, pk: bytes) -> Plan:
-    """For pages in ``_id`` order, start the primary-tree scan right after ``pk``
-    (O(log n)) instead of reading and discarding earlier records."""
-    if plan.kind != "COLLSCAN" or not plan.provides_sort or not sort_fields:
-        return plan
+Position = tuple[tuple[bytes, ...], bytes]
+"""A place in a sorted result: the sort key of a record, and its primary key."""
+
+
+def _run_of(plan: Plan, key: tuple[bytes, ...]) -> list[bytes]:
+    """What the entries of all records with the sort key ``key`` begin with, field by
+    field."""
+    return [
+        part if isinstance(part, bytes) else invert(key[part]) if plan.reverse else key[part]
+        for part in plan.place
+    ]
+
+
+def _seek(plan: Plan, after: Position) -> tuple[Plan, bool]:
+    """``plan`` without what comes before the position ``after``, so that the cost of
+    a page does not grow with its number. Also whether that is exact: otherwise,
+    there can be records in the first part that do not come after it.
+
+    A plan that does not provide the order stays as it is."""
+    if not plan.provides_sort:
+        return plan, False
+    key, pk = after
+    index = plan.index
+    #: The entries of the records that are equal to the last one go from ``run`` to
+    #: ``end``. ``start`` is the first one that can come after it.
+    values = [pk] if index is None else _run_of(plan, key)
+    run = b"".join(values)
+    end = run + _TOP
+    alone = index is None or len(values) > len(index.fields)  # the sort has the key, too
+    start = None
+    if alone:
+        start = run + b"\x00"
+    elif plan.covers and not (index and index.unique and NOTHING.isdisjoint(values)):
+        start = run + pk + b"\x00"
     ranges: list[Range] = []
     for lo, hi, reverse in plan.ranges:
-        if reverse:
-            hi = pk if hi is None else min(hi, pk)
+        below, above = hi is not None and hi <= run, lo is not None and lo >= end
+        if below if plan.reverse else above:
+            ranges.append((lo, hi, reverse))  # it comes later
+        elif below or above:
+            continue  # it came before
+        elif not reverse:
+            ranges.append((max(lo or b"", start or run), hi, False))
+        elif start is None:
+            ranges.append((lo, end if hi is None else min(hi, end), True))
         else:
-            start = pk + b"\x00"  # the smallest key after pk
-            lo = start if lo is None else max(lo, start)
-        if lo is None or hi is None or lo < hi:
-            ranges.append((lo, hi, reverse))
-    return replace(plan, ranges=ranges)
+            if not alone:  # in primary-key order: what is left of them, forwards
+                ranges.append((start, end, False))
+            ranges.append((lo, run, True))
+    ranges = [part for part in ranges if part[0] is None or part[1] is None or part[0] < part[1]]
+    return replace(plan, ranges=ranges), start is not None
+
+
+#: Records with equal sort keys, read backwards, that are put in order in memory. If
+#: there are more, it is quicker to read them again forwards.
+_LONG_RUN = 256
+
+
+def _long_run(stop: int | None) -> int:
+    return _LONG_RUN if stop is None else min(_LONG_RUN, max(stop, 16))
+
+
+def _newest_first(
+    plan: Plan,
+    read: Callable[[Range, int | None], Iterator[Match]],
+    key: SortKey,
+    stop: int | None,
+) -> Iterator[Match]:
+    """The matches of a plan that goes backwards, and ``covers`` the order. Those with
+    equal sort keys come in primary-key order, as they stand in the index forwards.
+    ``read`` gives those of a part of it. The caller takes ``stop`` at most (``None``:
+    all)."""
+    long = _long_run(stop)
+    given = 0
+    waiting = plan.ranges[::-1]
+    while waiting:
+        part = waiting.pop()
+        if not part[2]:  # equal ones, forwards
+            for match in read(part, None if stop is None else stop - given):
+                given += 1
+                yield match
+            continue
+        run: list[Match] = []
+        run_key: tuple[bytes, ...] | None = None
+        held = 0
+        for match in read(part, None):
+            k = key(match[2])
+            if k != run_key:
+                run.sort(key=_PK)
+                yield from run
+                given += len(run)
+                run, run_key, held = [], k, 0
+            run.append(match)
+            held += len(match[1])
+            if len(run) > long or (held > CHUNK_BYTES and len(run) > 1):
+                begin = b"".join(_run_of(plan, k))
+                waiting += [(part[0], begin, True), (begin, begin + _TOP, False)]
+                run = []
+                break
+        run.sort(key=_PK)
+        yield from run
+        given += len(run)
 
 
 def _regroup(
@@ -967,7 +1316,7 @@ def execute(
     limit: int | None,
     budget: Budget,
     stats: Explain | None = None,
-    after: tuple[tuple[bytes, ...], bytes] | None = None,
+    after: Position | None = None,
     *,
     alive: Predicate | None = None,
     matcher_of: Callable[[], Matcher | None] | None = None,
@@ -991,9 +1340,12 @@ def execute(
     if budget.stats is None:
         budget.stats = stats
     key = compile_sort(sort_fields) if sort_fields else None
+    asked = plan
     if after is not None:
         assert key is not None, "pagination needs a sort"
-        plan = _seek(plan, sort_fields, after[1])
+        plan, exact = _seek(plan, after)
+        if exact:
+            after = None
     rest = _rest_of(alive, key, after)
     accept = _accepting(pred, rest)
     stop = skip + limit if limit else None
@@ -1012,19 +1364,56 @@ def execute(
         )
     else:
         matcher = None if matcher_of is None else matcher_of()
-        parts = _Parts(view, tree, plan, matcher, budget, most, batch)
-        source = _scanned(parts, plan.index is not None, accept, rest, stats, budget, decode)
-    if in_memory_sort:
-        assert key is not None
-        result: Iterator[Match] = iter(_sorted(source, key, stop, budget)[skip:])
-    else:
-        if regroup:
+
+        def read(ranges: list[Range], most: int | None, first: int = _FIRST) -> Iterator[Match]:
+            index = plan.index
+            parts = _Parts(view, tree, index, ranges, matcher, budget, most, batch, first=first)
+            return _scanned(parts, index is not None, accept, rest, stats, budget, decode)
+
+        if regroup and plan.reverse and plan.covers:
             assert key is not None
-            source = _regroup(source, key, stop, budget)
-        result = islice(source, skip, stop)
-    for match in result:
-        stats.returned += 1
-        yield match
+            first = min(_FIRST, _long_run(stop) + 1)
+            source = _newest_first(plan, lambda part, most: read([part], most, first), key, stop)
+            regroup = False
+        else:
+            source = read(plan.ranges, most)
+    try:
+        if in_memory_sort:
+            assert key is not None
+            try:
+                result: Iterator[Match] = iter(_sorted(source, key, stop, budget)[skip:])
+            except ResourceLimitExceeded:
+                if plan.ordered is None:
+                    raise
+                plan.too_large = True
+                _describe(stats, plan.ordered, sort_fields)
+                yield from execute(
+                    view,
+                    tree,
+                    plan.ordered,
+                    pred,
+                    sort_fields,
+                    skip,
+                    limit,
+                    budget,
+                    stats,
+                    after,
+                    alive=alive,
+                    matcher_of=matcher_of,
+                    decode=decode,
+                    batch=batch,
+                )
+                return
+        else:
+            if regroup:
+                assert key is not None
+                source = _regroup(source, key, stop, budget)
+            result = islice(source, skip, stop)
+        for match in result:
+            stats.returned += 1
+            yield match
+    finally:
+        asked.ran(stats)
 
 
 #: It matches every record.
@@ -1053,7 +1442,16 @@ def count_matches(
     accept = _accepting(pred, rest)
     stop = skip + limit if limit else None
     found = 0
-    if plan.kind == "IDHACK" or plan.repeats:
+    if plan.exact and rest is None:
+        searched = tree if plan.index is None else plan.index.tree
+        for lo, hi, _ in plan.ranges:
+            budget.check()
+            most = None if stop is None else stop - found
+            found += view.count(searched, budget.check, lo=lo, hi=hi, most=most)
+            if found == stop:
+                break
+        stats.keys_examined = found
+    elif plan.kind == "IDHACK" or plan.repeats:
         matches = _by_keys(
             view, tree, plan, accept, rest, matcher_of, stats, budget, decode, False, None, stop
         )
@@ -1061,7 +1459,9 @@ def count_matches(
     else:
         by_index = plan.index is not None
         matcher = _EVERY if pred is always else None if matcher_of is None else matcher_of()
-        parts = _Parts(view, tree, plan, matcher, budget, stop, docs=rest is not None)
+        parts = _Parts(
+            view, tree, plan.index, plan.ranges, matcher, budget, stop, docs=rest is not None
+        )
         if rest is not None:
             matches = _scanned(parts, by_index, accept, rest, stats, budget, decode)
             found = sum(1 for _ in islice(matches, stop))
@@ -1079,6 +1479,8 @@ def count_matches(
                     parts.most = stop - found
                     if not parts.most:
                         break
+    if not plan.exact:
+        plan.ran(stats)
     stats.returned = max(found - skip, 0)
     return stats.returned
 
@@ -1095,7 +1497,7 @@ def _accepting(pred: Predicate, rest: Accept | None) -> Accept | None:
 def _rest_of(
     alive: Predicate | None,
     key: SortKey | None,
-    after: tuple[tuple[bytes, ...], bytes] | None,
+    after: Position | None,
 ) -> Accept | None:
     """What a record needs besides the filter: to be alive, and to come
     after ``after``. ``None``: nothing."""
@@ -1110,13 +1512,18 @@ def _rest_of(
 
 
 def explain_of(plan: Plan, sort_fields: SortFields | None = None) -> Explain:
-    return Explain(
-        plan=plan.kind,
-        winning_index=plan.index.name
-        if plan.index
-        else (ID_INDEX if plan.kind == "IDHACK" else None),
-        bounds=plan.bounds,
-        reverse=plan.reverse,
-        sort_in_memory=bool(sort_fields) and not plan.provides_sort,
-        candidates=plan.candidates,
-    )
+    stats = Explain(plan.kind, None, {}, False, False)
+    _describe(stats, plan, sort_fields)
+    stats.candidates = plan.candidates
+    return stats
+
+
+def _describe(stats: Explain, plan: Plan, sort_fields: SortFields | None) -> None:
+    stats.plan = plan.kind
+    if plan.index is not None:
+        stats.winning_index = plan.index.name
+    else:
+        stats.winning_index = ID_INDEX if plan.kind == "IDHACK" else None
+    stats.bounds = plan.bounds
+    stats.reverse = plan.reverse
+    stats.sort_in_memory = bool(sort_fields) and not plan.provides_sort

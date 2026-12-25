@@ -86,9 +86,15 @@ class BTreeEngine:
         ``max_bytes``, or if they take long to read."""
     def count(self, tree: int, ts: int | None = None) -> int: ...
     def count_from(
-        self, tree: int, start: bytes | None, budget: int, ts: int | None = None
+        self,
+        tree: int,
+        start: bytes | None,
+        budget: int,
+        ts: int | None = None,
+        end: bytes | None = None,
     ) -> tuple[int, bytes | None]:
-        """Part of ``count``: (keys counted, key to go on from or None)."""
+        """Part of ``count``: the keys before ``end``, until ``budget`` versions were
+        looked at. Returns (keys counted, key to go on from or None)."""
     def snapshot(self) -> tuple[int, int]:
         """Register a snapshot: returns (snapshot id, timestamp)."""
     def release(self, snapshot_id: int) -> bool: ...

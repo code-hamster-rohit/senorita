@@ -113,16 +113,25 @@ class _Snapshot:
             tree, lo, hi, reverse, limit, CHUNK_BYTES, looks, matcher, docs, records, self.ts
         )
 
-    def count(self, tree: TreeId, check: Callable[[], None] | None = None) -> int:
+    def count(
+        self,
+        tree: TreeId,
+        check: Callable[[], None] | None = None,
+        *,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        most: int | None = None,
+    ) -> int:
         total = 0
-        start: bytes | None = None
-        while True:
-            count, start = self._live().count_from(tree, start, COUNT_SLICE, self.ts)
+        while most is None or total < most:
+            looks = COUNT_SLICE if most is None else min(COUNT_SLICE, most - total)
+            count, lo = self._live().count_from(tree, lo, looks, self.ts, hi)
             total += count
-            if start is None:
-                return total
+            if lo is None:
+                break
             if check is not None:
                 check()
+        return total
 
     def get_many(self, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
         return self._live().get_many(tree, keys, self.ts, CHUNK_BYTES)

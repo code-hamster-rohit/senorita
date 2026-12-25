@@ -27,6 +27,7 @@ prefix-free, so the concatenation sorts like a tuple.
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import itertools
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -148,7 +149,13 @@ def normalize_fields(keys: Any) -> Fields:
 
 
 def default_name(fields: Fields) -> str:
-    return "_".join(f"{path}_{direction}" for path, direction in fields)
+    """The name of an index that comes without one: ``city_1_age_-1``. If that is too
+    long for a name, its beginning, and a checksum of the rest."""
+    name = "_".join(f"{path}_{direction}" for path, direction in fields)
+    if len(name) <= _NAME_MAX:
+        return name
+    digest = hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return f"{name[: _NAME_MAX - 17]}_{digest}"
 
 
 def validate_name(name: object) -> str:
@@ -246,7 +253,10 @@ class IndexWriter:
         self._view = view
         self._batch = batch
         self._specs = specs
+        #: What the batch did to unique indexes: which record has an entry now, if any.
         self._overlay: dict[TreeId, dict[bytes, bytes | None]] = {}
+        #: The records that it wrote, if others can be expired.
+        self._written: set[bytes] = set()
         self._became_multikey: set[str] = set()
         self._primary: TreeId | None = None
         self._expired: Callable[[Mapping[str, Any]], bool] | None = None
@@ -271,7 +281,7 @@ class IndexWriter:
 
     def _evict(self, holder: bytes) -> bool:
         """Delete the record with the primary key ``holder``, if it is expired."""
-        if self._primary is None:
+        if self._primary is None or holder in self._written:  # it has been replaced
             return False
         raw = self._view.get(self._primary, holder)
         if raw is None:
@@ -283,20 +293,35 @@ class IndexWriter:
         self.change(holder, doc, None)
         return True
 
-    def _get(self, tree: TreeId, key: bytes) -> bytes | None:
-        pending = self._overlay.get(tree, {})
-        if key in pending:
-            return pending[key]
-        return self._view.get(tree, key)
+    def _has(self, spec: IndexSpec, key: bytes, pk: bytes) -> bool:
+        """Whether an entry of a unique index, for a value that the record ``pk`` had,
+        is its entry."""
+        overlay = self._overlay[spec.tree]
+        if key in overlay:
+            return overlay[key] == pk  # it had expired, and another one got the value
+        if spec.ready:
+            return True
+        if self._view.get(spec.tree, key) == pk:
+            return True
+        # The index is being built. It has no entry yet, or the one of another record
+        # with the same value. The build may be adding ours at this moment.
+        self._batch.check(spec.tree, key)
+        return False
 
     def change(
         self,
         pk: bytes,
         old: Mapping[str, Any] | None,
         new: Mapping[str, Any] | None,
+        specs: Sequence[IndexSpec] | None = None,
     ) -> None:
-        """Record that the record with primary key ``pk`` went from ``old`` to ``new``."""
-        for spec in self._specs:
+        """Record that the record with primary key ``pk`` went from ``old`` to ``new``.
+        With ``specs``, only they do not know the record yet."""
+        if specs is None:
+            specs = self._specs
+            if new is not None and self._expired is not None:
+                self._written.add(pk)
+        for spec in specs:
             old_keys = index_keys(spec, old, pk)[0] if old is not None else set()
             if new is not None:
                 new_keys, multikey, texts = index_keys(spec, new, pk)
@@ -307,23 +332,29 @@ class IndexWriter:
                     self.texts.saw(spec.tree, texts)
             else:
                 new_keys = set()
+            if not spec.unique:
+                for key in old_keys - new_keys:
+                    self._batch.delete(spec.tree, key)
+                for key in sorted(new_keys - old_keys):
+                    self._batch.put(spec.tree, key, pk)
+                continue
             overlay = self._overlay.setdefault(spec.tree, {})
             for key in old_keys - new_keys:
-                self._batch.delete(spec.tree, key)
-                overlay[key] = None
+                if self._has(spec, key, pk):
+                    self._batch.delete(spec.tree, key)
+                    overlay[key] = None
             for key in sorted(new_keys - old_keys):
-                if spec.unique:
-                    holder = self._get(spec.tree, key)
-                    if holder is not None and holder != pk and not self._evict(holder):
-                        assert new is not None
-                        values = _display(spec, new)
-                        fields = ", ".join(shown(path) for path, _ in spec.fields)
-                        raise DuplicateKeyError(
-                            f"duplicate {fields} in {self._collection}: there is a record with "
-                            f"this one already, and the index {shown(spec.name)} is unique "
-                            "(the attribute 'key' of this error says which)",
-                            key=values,
-                        )
+                holder = overlay[key] if key in overlay else self._view.get(spec.tree, key)
+                if holder is not None and holder != pk and not self._evict(holder):
+                    assert new is not None
+                    values = _display(spec, new)
+                    fields = ", ".join(shown(path) for path, _ in spec.fields)
+                    raise DuplicateKeyError(
+                        f"duplicate {fields} in {self._collection}: there is a record with "
+                        f"this one already, and the index {shown(spec.name)} is unique "
+                        "(the attribute 'key' of this error says which)",
+                        key=values,
+                    )
                 self._batch.put(spec.tree, key, pk)
                 overlay[key] = pk
 

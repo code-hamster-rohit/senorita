@@ -28,8 +28,8 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use senorita_core::Error;
 use senorita_core::crypto::{Cipher, Cost, KeySource, Secret, Zeroizing};
 use senorita_core::engine::{
-    ArchiveStart, Durability, Engine, EngineOptions, Found, Holder, KeyOptions, Limits, Op, Span,
-    Trouble, Want, hex,
+    ArchiveStart, Durability, Engine, EngineOptions, Found, Holder, KeyOptions, Limits, Op, Reader,
+    Span, Trouble, Want, hex,
 };
 use senorita_core::metrics::{Histogram, Summary};
 use senorita_core::pager::PagerOptions;
@@ -478,10 +478,10 @@ impl PyEngine {
             .map_err(|e| raise(&engine, e))
     }
 
-    /// Part of `count`: the keys from `start` on, until about `budget`
-    /// versions were examined. Returns (count, key to go on from, or None at
-    /// the end). Commits get their turn between two calls.
-    #[pyo3(signature = (tree, start, budget, ts = None))]
+    /// Part of `count`: the keys from `start` on, and before `end`, until about
+    /// `budget` versions were examined. Returns (count, key to go on from, or
+    /// None at the end). Commits get their turn between two calls.
+    #[pyo3(signature = (tree, start, budget, ts = None, end = None))]
     fn count_from<'py>(
         &self,
         py: Python<'py>,
@@ -489,14 +489,16 @@ impl PyEngine {
         start: Option<&[u8]>,
         budget: usize,
         ts: Option<u64>,
+        end: Option<&[u8]>,
     ) -> PyResult<(u64, Option<Bound<'py, PyBytes>>)> {
         let engine = self.engine()?;
-        let (count, next) = py
-            .detach(|| {
-                let reader = engine.next_reader();
-                reader.count_from(tree, start, budget, ts)
-            })
-            .map_err(|e| raise(&engine, e))?;
+        let count = |r: &Reader<'_>| r.count_from(tree, start, end, budget, ts);
+        let (count, next) = if budget <= SMALL_SEARCH {
+            read(py, &engine, true, count)
+        } else {
+            py.detach(|| count(&engine.next_reader()))
+        }
+        .map_err(|e| raise(&engine, e))?;
         Ok((count, next.map(|key| PyBytes::new(py, &key))))
     }
 

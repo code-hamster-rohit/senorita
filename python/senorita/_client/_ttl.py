@@ -11,7 +11,7 @@ all at one end of it.
 from __future__ import annotations
 
 import datetime as _dt
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from .._keys import encode_key
@@ -20,7 +20,7 @@ from ..storage import Snapshot
 from ._indexes import IndexSpec, _field_values
 from ._planner import Bounds, _range_bytes
 
-__all__ = ["expired_keys", "expiring", "is_expired", "unexpired"]
+__all__ = ["count_expired", "expired_keys", "expiring", "is_expired", "unexpired"]
 
 _CHUNK = 1000
 
@@ -56,25 +56,46 @@ def unexpired(pred: Predicate, specs: Sequence[IndexSpec], now: _dt.datetime) ->
     return lambda doc: pred(doc) and not is_expired(specs, doc, now)
 
 
-def expired_keys(view: Snapshot, spec: IndexSpec, now: _dt.datetime) -> Iterator[bytes]:
-    """The primary keys of the records that ``spec`` says are expired, from its
-    index, the longest expired first. An array can give one twice."""
+def _range(spec: IndexSpec, now: _dt.datetime) -> tuple[bytes, bytes] | None:
+    """Where the index ``spec`` has the entries of expired records."""
     cutoff = _cutoff(spec, now)
     if cutoff is None:
-        return
+        return None
     bounds = Bounds()
     bounds.add_range("$lte", encode_key(cutoff, "utc"))
-    direction = spec.fields[0][1]
+    return _range_bytes(b"", bounds, spec.fields[0][1], False)
+
+
+def count_expired(
+    view: Snapshot, specs: Sequence[IndexSpec], now: _dt.datetime, check: Callable[[], None]
+) -> int:
+    """How many records are expired. ``check`` is called now and then."""
+    if len(specs) > 1 or specs[0].multikey:  # one can be there more than once
+        return len({pk for spec in specs for pk in expired_keys(view, spec, now, check)})
+    part = _range(specs[0], now)
+    return 0 if part is None else view.count(specs[0].tree, check, lo=part[0], hi=part[1])
+
+
+def expired_keys(
+    view: Snapshot, spec: IndexSpec, now: _dt.datetime, check: Callable[[], None] | None = None
+) -> Iterator[bytes]:
+    """The primary keys of the records that ``spec`` says are expired, from its
+    index, the longest expired first. An array can give one twice."""
+    part = _range(spec, now)
+    if part is None:
+        return
     lo: bytes | None
     hi: bytes | None
-    lo, hi = _range_bytes(b"", bounds, direction, False)
-    reverse = direction < 0
+    lo, hi = part
+    reverse = spec.fields[0][1] < 0
     while True:
         rows, resume = view.chunk(spec.tree, lo, hi, reverse=reverse, limit=_CHUNK)
         for _, pk in rows:
             yield pk
         if resume is None:
             return
+        if check is not None:
+            check()
         if reverse:
             hi = resume
         else:

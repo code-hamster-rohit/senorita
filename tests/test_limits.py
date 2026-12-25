@@ -147,6 +147,9 @@ def test_time_is_checked_after_the_last_record_was_read(numbers: senorita.Collec
             self.looks += 1
             return math.inf if self.looks <= 300 else 0.0
 
+        def check(self) -> None:
+            """For the planner, which has nothing to choose here."""
+
         def out_of_time(self) -> Exception:
             return budget.out_of_time()  # type: ignore[no-any-return]
 
@@ -192,9 +195,10 @@ def test_what_must_be_held_is_limited(small: senorita.Collection) -> None:
         return lambda: small.aggregate(list(stages)).to_list()
 
     everything: dict[str, Any] = {"$match": {}}
+    more = small.create_index([("g", 1), ("n", 1)])  # does not have equal ones in key order
     for what, call in {
         "sorting": lambda: small.find({}, sort="n").to_list(),
-        "sorting, again": lambda: small.find({}, sort=-F.g).to_list(),  # 150 equal keys
+        "sorting, again": lambda: small.find({}, sort=-F.g, hint=more).to_list(),  # 150 are equal
         "distinct": lambda: small.distinct("pad"),
         "$sort": pipeline(everything, {"$unset": "x"}, {"$sort": {"n": 1}}),
         "$group": pipeline({"$group": {"_id": None, "all": {"$push": "$$ROOT"}}}),
@@ -222,8 +226,8 @@ def test_what_need_not_be_held_is_not_limited(small: senorita.Collection) -> Non
     assert ids(sort="g") == [*range(0, 300, 2), *range(1, 300, 2)]  # an index has this order
     assert ids(sort=-F.g, limit=3) == [1, 3, 5]  # the first of 150 equal keys, read backwards
     assert ids(sort=-F.g, skip=70, limit=2) == [141, 143]
-    with pytest.raises(ResourceLimitExceeded):
-        ids(sort=-F.g, skip=148, limit=4)  # needs all of the first 150
+    assert ids(sort=-F.g, skip=148, limit=4) == [297, 299, 0, 2]  # it does not hold the 150
+    assert ids(sort=-F.g) == [*range(1, 300, 2), *range(0, 300, 2)]
     assert small.distinct("g") == [0, 1]
     last = small.aggregate([{"$group": {"_id": "$g", "last": {"$last": "$pad"}}}]).to_list()
     assert {g["_id"]: int(g["last"]) for g in last} == {0: 298, 1: 299}  # replaced, not added

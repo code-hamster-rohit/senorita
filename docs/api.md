@@ -1490,7 +1490,7 @@ What a query did: returned by `Cursor.explain()`.
 - `keys_examined: int`: How many entries of the index, or how many `_id`, were looked at.
 - `records_examined: int`: How many records were read. Many more than `returned` ask for an index.
 - `returned: int`: How many records matched.
-- `candidates: list[dict[str, Any]]`: The indexes that could serve it, with the scores by which one was chosen.
+- `candidates: list[dict[str, Any]]`: The indexes that could serve it, the best one by the rules first, with their `score`. If it took more than the rules to choose, `entries` says how many each of them has to go through, as far as they were counted.
 
 #### Explain.to_dict
 

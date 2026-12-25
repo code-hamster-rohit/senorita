@@ -149,6 +149,55 @@ def test_expired_records_are_in_nobodys_way(coll: senorita.Collection) -> None:
     assert coll.database.cluster.check(deep=True)["ok"]
 
 
+def test_expired_records_that_change_places_in_a_batch(coll: senorita.Collection) -> None:
+    coll.create_index("token", unique=True)
+    coll.insert_many([{"_id": i, "token": f"t{i}", "seen": OLD} for i in range(3)])
+    with pytest.raises(DuplicateKeyError):  # the first one is no longer an expired one
+        coll.insert_many([{"_id": 0, "token": "t0"}, {"_id": 5, "token": "t0"}])
+    assert ids(coll.find()) == []
+    # The first one makes way for the second, and comes back with another value.
+    coll.insert_many([{"_id": 6, "token": "t1"}, {"_id": 1, "token": "t7"}])
+    assert {d["_id"]: d["token"] for d in coll.find()} == {6: "t1", 1: "t7"}
+    for token, key in (("t1", 6), ("t7", 1)):
+        assert ids(coll.find({"token": token})) == [key]
+    assert coll.database.cluster.check(deep=True)["ok"]
+
+
+@pytest.mark.parametrize("keys", [(1, 2), (2, 1)])
+def test_a_unique_index_on_records_that_have_expired(
+    coll: senorita.Collection, keys: tuple[int, int]
+) -> None:
+    """Nobody sees them, so they are no reason to refuse it."""
+    expired, seen = keys
+    coll.create_index("other")
+    coll.insert_many(
+        [
+            {"_id": expired, "token": ["a", "b"], "seen": OLD, "other": 1},
+            {"_id": seen, "token": ["b", "c"], "seen": NEW, "other": 2},
+            {"_id": 3, "token": "d", "seen": OLD},
+        ]
+    )
+    coll.create_index("token", unique=True)
+    assert coll.database.cluster.check(deep=True)["ok"]
+    assert ids(coll.find(t"'b' in token")) == [seen]
+    coll.insert_one({"_id": 4, "token": "a"})
+    assert ids(coll.find()) == sorted([seen, 4])
+
+
+def test_counting_with_expired_ones(coll: senorita.Collection) -> None:
+    coll.insert_many([{"_id": i, "seen": OLD if i % 3 else NEW} for i in range(3000)])
+    assert coll.count() == coll.count({}) == 1000
+    coll.create_index([("used", senorita.DESC)], expire_after="2h")
+    coll.insert_many([{"_id": -i, "seen": OLD, "used": OLD - HOUR} for i in range(1, 6)])
+    assert coll.count() == 1000  # five of them twice
+    coll.insert_one({"_id": -6, "seen": NEW, "used": OLD - HOUR})
+    assert coll.count() == 1000
+    other = coll.database["other"]
+    other.create_index("seen", expire_after="1h")
+    other.insert_many([{"_id": 1, "seen": [OLD, OLD - HOUR, NEW]}, {"_id": 2, "seen": NEW}])
+    assert other.count() == 1  # with three entries
+
+
 def test_transactions_see_the_time_of_their_start(
     coll: senorita.Collection, monkeypatch: pytest.MonkeyPatch
 ) -> None:

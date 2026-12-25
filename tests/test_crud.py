@@ -72,6 +72,20 @@ def test_insert_many_is_atomic(coll: senorita.Collection) -> None:
     assert coll.count() == 1
 
 
+def test_the_key_comes_first(coll: senorita.Collection) -> None:
+    coll.insert_many([{"a": 1, "_id": 5, "b": 2}, {"_id": 6, "a": 1}, {"b": 1, "a": 2}])
+    assert [list(d) for d in coll.find()] == [["_id", "a", "b"], ["_id", "a"], ["_id", "b", "a"]]
+
+
+def test_no_records_for_a_closed_cluster() -> None:
+    cluster = senorita.open_cluster()
+    coll = cluster["db"]["c"]
+    assert coll.insert_many([]).inserted_ids == []
+    cluster.close()
+    with pytest.raises(senorita.InvalidOperation, match="closed"):
+        coll.insert_many([])
+
+
 def test_insert_many_edge_cases(coll: senorita.Collection) -> None:
     assert coll.insert_many([]).inserted_ids == []
     assert coll.insert_many({"i": i} for i in range(3)).inserted_ids

@@ -351,9 +351,9 @@ impl Reader<'_> {
         }
     }
 
-    /// Part of [`Reader::count`]: the keys from `from` on, until about
-    /// `budget` versions were examined. Also returns the key to go on from,
-    /// or `None` at the end.
+    /// Part of [`Reader::count`]: the keys from `from` on, and before `to`,
+    /// until about `budget` versions were examined. Also returns the key to go
+    /// on from, or `None` at the end.
     ///
     /// Counting a big tree takes long, and commits wait while a reader lives:
     /// count it in slices, each with a reader from [`Engine::next_reader`], at
@@ -362,11 +362,12 @@ impl Reader<'_> {
         &self,
         tree: TreeId,
         from: Option<&[u8]>,
+        to: Option<&[u8]>,
         budget: usize,
         ts: Option<Ts>,
     ) -> Result<(u64, Option<Vec<u8>>)> {
         match self.tree(tree, ts)? {
-            (Some(tree), ts) => tree.count_from(from, budget, ts),
+            (Some(tree), ts) => tree.count_from(from, to, budget, ts),
             (None, _) => Ok((0, None)),
         }
     }

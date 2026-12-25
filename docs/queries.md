@@ -631,6 +631,14 @@ Two conditions on text and arrays use one, too:
 
 So for `find((F.city == "Pune") & (F.age > 30), sort="age")`, the index `[("city", 1), ("age", 1)]` does everything.
 
+**The key is part of every index** that is not unique: records with equal values stand there in the order of their `_id`. So an index on `status` alone gives `find({"status": "open"}, sort=[("_id", -1)], limit=20)`, the newest twenty if the ids grow with time, as generated ones do. It reads these twenty. That works for `'office' in tags`, too, and with a condition on `_id`.
+
+**If several indexes could serve a query**, Senorita looks into them and takes the one that leads to the fewest records, or the one that finds enough for the `limit` first. If that is still most of the collection, it reads the whole collection, which is quicker. It remembers the choice, and makes it again after a while, because the data changes.
+
+**`count()`** reads only the index if the index holds all of the condition: equality, `$in` and comparisons, on a field without arrays.
+
+**A sort without an index in its order** happens in memory, up to `sort_memory_limit`. If that is not enough but there is an index in the order of the sort, the query uses this one instead, although it has to look at more records.
+
 No index helps with `$ne`, `$nin`, `$not`, `$nor`, `$or`, `$exists`, `$truthy`, `$type`, `$length`, `$size`, `$all`, `$elemMatch` and other regular expressions, and none with an array compared as a whole. If one of these is all there is, every record is read. (`F.tags.contains("office")` does use an index, because it is also a condition on the elements.)
 
 [`explain()`](api.md#cursorexplain) shows what a query did. It belongs to `find()`, which takes the same conditions as `where()`:
@@ -643,7 +651,7 @@ No index helps with `$ne`, `$nin`, `$not`, `$nor`, `$or`, `$exists`, `$truthy`, 
 
 ```
 
-`COLLSCAN` instead of `IXSCAN`, or many more records examined than returned, asks for an index. `hint=` makes a query use the index with this name, or none with `"$natural"`.
+Many more records examined than returned ask for an index, with `COLLSCAN` (every record was read) as well as with `IXSCAN`. `hint=` makes a query use the index with this name, or none with `"$natural"`.
 
 ## What is not there
 

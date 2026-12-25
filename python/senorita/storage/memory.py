@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Self
 from ..errors import InvalidOperation, TransactionExpired, ValidationError, WriteConflict
 from ._pmap import SortedMap
 from .base import (
+    COUNT_SLICE,
     Check,
     CreateTree,
     Delete,
@@ -141,9 +142,29 @@ class _Snapshot:
             records=records,
         )
 
-    def count(self, tree: TreeId, check: Callable[[], None] | None = None) -> int:
+    def count(
+        self,
+        tree: TreeId,
+        check: Callable[[], None] | None = None,
+        *,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        most: int | None = None,
+    ) -> int:
         t = self._tree(tree)
-        return 0 if t is None else len(t)  # no walk, so nothing to check
+        if t is None:
+            return 0
+        if lo is None and hi is None:  # no walk, so nothing to check
+            return len(t) if most is None else min(len(t), most)
+        total = 0
+        entries = t.scan(lo, hi)
+        while some := sum(1 for _ in islice(entries, COUNT_SLICE)):
+            total += some
+            if most is not None and total >= most:
+                return most
+            if check is not None:
+                check()
+        return total
 
     @property
     def released(self) -> bool:

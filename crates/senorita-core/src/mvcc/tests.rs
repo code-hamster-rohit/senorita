@@ -476,14 +476,26 @@ fn a_scan_can_stop_anywhere_and_go_on() {
                 assert_eq!(got, all, "at {ts}, reverse {reverse}, {pause} and {most}");
             }
             // The same for a count, which has no direction.
-            for budget in 1..=60 {
-                let (mut count, mut from) = tree.count_from(None, budget, ts).unwrap();
-                while let Some(key) = from {
-                    let (more, next) = tree.count_from(Some(&key), budget, ts).unwrap();
-                    count += more;
-                    from = next;
+            for budget in (1..=60).filter(|_| !reverse) {
+                let bound = |n: usize| (n < all.len()).then(|| all[n].0.clone());
+                let inner = (budget / 3).min(all.len().saturating_sub(1));
+                for (first, end) in [(0, all.len()), (0, budget), (inner, budget)] {
+                    let (mut from, to) = (bound(first).filter(|_| first > 0), bound(end));
+                    let mut count = 0;
+                    loop {
+                        let (more, next) = tree
+                            .count_from(from.as_deref(), to.as_deref(), budget, ts)
+                            .unwrap();
+                        assert!(more <= budget as u64);
+                        count += more;
+                        from = next;
+                        if from.is_none() {
+                            break;
+                        }
+                    }
+                    let want = end.min(all.len()).saturating_sub(first);
+                    assert_eq!(count, want as u64, "{first} to {end} at {ts}");
                 }
-                assert_eq!(count, all.len() as u64);
             }
         }
     }

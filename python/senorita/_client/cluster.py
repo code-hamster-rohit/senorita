@@ -724,13 +724,14 @@ class Cluster:
         if self._engine.closed:
             raise InvalidOperation("cluster is closed")
 
-    def _commit(self, batch: WriteBatch, read_ts: int | None) -> int:
-        """Every commit goes through here. Returns its timestamp."""
+    def _commit(self, batch: WriteBatch, read_ts: int | None, sync: bool | None = None) -> int:
+        """Every commit goes through here. Returns its timestamp. ``sync``: whether to
+        wait until it is on the disk (``None``: as ``durability`` says)."""
         self._health.check()
         start = perf_counter_ns()
         error: BaseException | None = None
         try:
-            ts = self._engine.commit(batch, read_ts)
+            ts = self._engine.commit(batch, read_ts, sync=sync)
         except WriteConflict:
             self._metrics.count("conflicts")  # routine, not an error
             raise

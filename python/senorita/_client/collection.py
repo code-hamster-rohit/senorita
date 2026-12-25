@@ -351,7 +351,8 @@ class Collection(Records):
             if not isinstance(record, Mapping):
                 raise ValidationError(f"a record must be a dict, got {type(record).__name__}")
         if not records:
-            return []
+            with self._ctx._read():  # which finds out whether there is still a cluster
+                return []
         # Encode outside the lock.
         key, prepared = self._for_key(partial(self._prepare_all, records), new)
         cluster = self._db.cluster
@@ -505,7 +506,9 @@ class Collection(Records):
                 found = _planner.execute(
                     view,
                     layout.tree,
-                    query.plan(view, layout, order, hint),
+                    query.plan(
+                        self._ctx, view, layout, order, hint, stop=skip + 1, check=budget.check
+                    ),
                     query.pred,
                     order,
                     skip,
@@ -640,10 +643,10 @@ class Collection(Records):
                 if filter is None or not filter_spec(filter):
                     ttl = layout.expiring
                     if all(spec.ready for spec in ttl):
-                        # The expired ones are few, and all in one place.
-                        now = self._ctx._now() if ttl else None
-                        gone = {pk for s in ttl for pk in _ttl.expired_keys(view, s, now)}  # type: ignore[arg-type]
-                        return view.count(layout.tree, budget.check) - len(gone)
+                        gone = 0
+                        if ttl:
+                            gone = _ttl.count_expired(view, ttl, self._ctx._now(), budget.check)
+                        return view.count(layout.tree, budget.check) - gone
             return Cursor(self, filter, budget=budget, running=True)._count()
 
     def distinct(self, field: str, filter: Filter = None, *, timeout: Timeout = None) -> list[Any]:
@@ -1039,7 +1042,7 @@ class Collection(Records):
         try:
             built = self._build_index(spec, tree)
         except BaseException:
-            self._remove_index(name)
+            self._remove_index(name, spec.tree)
             raise
 
         # 3. Mark it ready, for queries to use.
@@ -1092,7 +1095,11 @@ class Collection(Records):
         snapshot. (Watching the index entries alone is not enough: removing an
         entry the chunk has not written yet writes nothing to conflict with.)
         If the process dies midway, the index is still "building" and is
-        removed when the cluster opens again.
+        removed when the cluster opens again. So a chunk need not be on the disk
+        before the next one: the last step of the creation waits for all of them.
+
+        A record that has expired is in the way of no other one: if both have the
+        same value in a unique index, it goes.
         """
         auto = self._db.cluster._auto
         lo: bytes | None = None
@@ -1100,37 +1107,46 @@ class Collection(Records):
         def chunk(
             view: Snapshot, batch: WriteBatch
         ) -> tuple[bytes | None, list[_indexes.IndexSpec] | None]:
-            if not any(s.tree == spec.tree for s in _indexes.specs_of(self._meta(view))):
+            layout = self._layout(view)
+            if layout is None or not any(s.tree == spec.tree for s in layout.specs):
                 raise InvalidOperation(
                     f"index {shown(spec.name)} was dropped while it was being built"
                 )
-            _catalog.check_coll(batch, self._db.name, self._name)
             rows, resume = view.chunk(tree, lo, None, limit=_BUILD_CHUNK)
-            writer = _indexes.IndexWriter(self.full_name, view, batch, [spec])
-            writer.texts = TextNotes(view, view, batch, self._db.cluster._texts)
+            writer, _ = self._index_writer(view, batch, layout)
             for key, raw in rows:
-                writer.change(key, None, decode_record(raw))
                 # The entries come from this version of the record: conflict
                 # if a writer changed or deleted it since the snapshot.
                 batch.check(tree, key)
+                doc = decode_record(raw)
+                try:
+                    writer.change(key, None, doc, [spec])
+                except DuplicateKeyError:
+                    if not writer.expired(doc):
+                        raise
+                    batch.delete(tree, key)
+                    writer.change(key, doc, None)
             return resume, writer.updated_specs([spec])
 
         while True:
-            lo, updated = auto._write(chunk)
+            lo, updated = auto._write(chunk, sync=False)
             if updated is not None:
                 [spec] = updated
             if lo is None:
                 return spec
 
-    def _remove_index(self, name: str) -> bool:
+    def _remove_index(self, name: str, tree: TreeId | None = None) -> bool:
+        """Remove the index ``name``, if there is one (and it is still the one in
+        ``tree``)."""
+
         def op(view: Snapshot, batch: WriteBatch) -> bool:
             meta = self._meta(view)
             specs = _indexes.specs_of(meta)
-            gone = [s for s in specs if s.name == name]
-            if meta is None or not gone:
+            gone = next((s for s in specs if s.name == name and tree in (None, s.tree)), None)
+            if meta is None or gone is None:
                 return False
-            _catalog.drop_index(view, batch, gone[0].tree)
-            self._store_meta(batch, _indexes.with_specs(meta, [s for s in specs if s.name != name]))
+            _catalog.drop_index(view, batch, gone.tree)
+            self._store_meta(batch, _indexes.with_specs(meta, [s for s in specs if s is not gone]))
             return True
 
         return self._db.cluster._auto._write(op)
@@ -1175,6 +1191,8 @@ class Collection(Records):
             layout = self._layout(view)
             if layout is None:
                 return 0
+            # An index that is made at this moment is not among these.
+            _catalog.check_coll(batch, self._db.name, self._name, self._catalog_key)
             batch.drop_tree(layout.tree)
             for spec in layout.specs:
                 batch.drop_tree(spec.tree)
@@ -1345,6 +1363,7 @@ class Collection(Records):
     ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
         query = self._compiled(None if filter is None else filter_spec(filter))
         sort_fields = normalize_sort(sort) if sort is not None else None
+        stop = skip + limit if limit else None
 
         def run(view: Snapshot, budget: Budget) -> Iterator[_planner.Match]:
             layout = self._layout(view)
@@ -1353,7 +1372,7 @@ class Collection(Records):
             found = _planner.execute(
                 view,
                 layout.tree,
-                query.plan(view, layout, sort_fields),
+                query.plan(self._ctx, view, layout, sort_fields, stop=stop, check=budget.check),
                 query.pred,
                 sort_fields,
                 skip,
@@ -1461,7 +1480,7 @@ class Collection(Records):
             raise ValidationError(
                 f"a record of {self.full_name} needs its key, the field {shown(key)}"
             )
-        doc = {key: record_id, **{k: v for k, v in record.items() if k != key}}
+        doc = {key: record_id, **record}  # with the key in front
         return _Prepared(record_id, encode_key(record_id, self._naive), self._encode(doc), doc)
 
     def _check_unique(
