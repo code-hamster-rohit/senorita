@@ -139,7 +139,7 @@ class BTreeEngine:
     def archive_step(self) -> None: ...
     def archive_behind(self) -> int | None:
         """Bytes of log that the archive does not have yet, or ``None`` without
-        an archive."""
+        an archive. Before ``start_archive()`` that is all that ``keep_log`` keeps."""
     def archive_upto(self) -> int | None:
         """Where the log that the archive does not have yet begins: everything
         before is archived, the rest is kept until it is. ``None`` without an
@@ -153,9 +153,10 @@ class BTreeEngine:
     def give_up_free_list(self) -> None: ...
     def check_space(self) -> tuple[int, int, int]:
         """Account for every page: (used, free, lost)."""
-    def scrub_from(self, page: int) -> None: ...
-    def scrub_step(self, pages: int) -> tuple[int, list[int], list[int], bool]:
-        """Returns (pages checked, healed, damaged, whether the end was reached)."""
+    def check_free_list(self) -> None: ...
+    def scrub(self, at: int, pages: int) -> tuple[int, list[int], list[int], int | None]:
+        """Compare up to ``pages`` pages from ``at`` on with their checksums. Returns
+        (pages checked, healed, damaged, where to go on or ``None`` at the end)."""
     def backup(
         self,
         dir: Path,

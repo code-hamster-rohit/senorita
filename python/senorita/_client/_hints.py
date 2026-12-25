@@ -69,7 +69,7 @@ class Hints:
         naive = coll._db.cluster.config.naive_datetime
         try:
             spec = filter_spec(asked["filter"]) if asked.get("filter") is not None else {}
-            fields = _best_fields(extract_bounds(spec, naive), asked.get("sort"))
+            fields = _best_fields(extract_bounds(spec, naive), asked.get("sort"), coll._key)
         except SenoritaError, TypeError:  # it was refused
             return
         # A name can come from outside, and has to fit into a line for people.
@@ -123,9 +123,11 @@ class Hints:
                 yield missing
 
 
-def _best_fields(found: Mapping[str, Bounds], sort: Mapping[str, int] | None) -> _indexes.Fields:
+def _best_fields(
+    found: Mapping[str, Bounds], sort: Mapping[str, int] | None, key: str
+) -> _indexes.Fields:
     """The fields of the index that serves such a query best: first those with one
-    value, then the order or one with a range."""
+    value, then the order or one with a range. ``key`` is the one of the records."""
     fields = [
         (path, 1) for path, b in found.items() if b.points is not None or b.element is not None
     ]
@@ -139,6 +141,8 @@ def _best_fields(found: Mapping[str, Bounds], sort: Mapping[str, int] | None) ->
         fields += [(path, way * first) for path, way in order]  # it can be read backwards
     elif ranges:
         fields.append((ranges[0], 1))
+    if len(fields) > 1 and fields[-1] == (key, 1):
+        fields.pop()  # an index has those with the same values in this order anyway
     return tuple(fields[:_FIELDS])
 
 

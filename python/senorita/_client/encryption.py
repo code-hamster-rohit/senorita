@@ -186,6 +186,16 @@ def resolve(config: Config, given: Encryption | None) -> Encryption | None:
     return given
 
 
+def opens_with(given: Encryption | str | None) -> Encryption | None:
+    """What opens a cluster or a backup that is there already: ``encryption=`` as
+    ``open_cluster()`` takes it, so ``"none"`` stands for nothing."""
+    if given is None or isinstance(given, Encryption):
+        return given
+    if given == "none":
+        return None
+    raise ConfigurationError("encryption must be a senorita.Encryption, or 'none'")
+
+
 class ClusterEncryption:
     """The encryption of an open cluster (``cluster.encryption``)."""
 
@@ -248,7 +258,8 @@ class ClusterEncryption:
         works. ``encryption`` opens the cluster from now on; without it, what
         opened it before does.
         """
-        self._no_recovery(encryption)
+        if encryption is not None:
+            self._no_recovery(encryption)
         core = self._engine(encrypted=True)
         source = encryption or self._given
         assert source is not None
@@ -317,8 +328,13 @@ class ClusterEncryption:
             time.sleep(PAUSE)
 
     @staticmethod
-    def _no_recovery(encryption: Encryption | None) -> None:
-        if encryption is not None and encryption.recovery_key is not None:
+    def _no_recovery(encryption: Encryption) -> None:
+        if not isinstance(encryption, Encryption):
+            # Not what was given: it may be the passphrase.
+            raise ConfigurationError(
+                "this needs a senorita.Encryption, such as senorita.Encryption('keyring')"
+            )
+        if encryption.recovery_key is not None:
             raise ConfigurationError(
                 "recovery_key only opens a cluster: senorita.open_cluster(..., encryption=...)"
             )

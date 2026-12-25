@@ -69,6 +69,11 @@ WANTED: list[tuple[Query, list[tuple[str, int]]]] = [
     (lambda c: list(c.sort("-price").limit(5)), [("price", 1)]),
     (lambda c: list(c.sort("-price", "color").limit(5)), [("price", 1), ("color", -1)]),
     (lambda c: list(c.where(color=3).sort("price").limit(5)), [("color", 1), ("price", 1)]),
+    # The records with one value are in the order of their key in any index.
+    (lambda c: list(c.where(price=7).sort("name")), [("price", 1)]),
+    (lambda c: list(c.where(price=7).sort("-name")), [("price", 1)]),
+    (lambda c: list(c.sort("price", "name").limit(5)), [("price", 1)]),
+    (lambda c: list(c.sort("-price", "name").limit(5)), [("price", 1), ("name", -1)]),
     (lambda c: list(c.where(t"color == 3 and price < 9")), [("color", 1), ("price", 1)]),
     (lambda c: list(c.where(t"price < 9 and color == 3")), [("color", 1), ("price", 1)]),
     # The condition finds little already, so the order is not worth an index.

@@ -323,6 +323,8 @@ class Cluster:
         self._snapshots_lock = threading.Lock()
         self._commits = 0  # commits since the cluster opened (approximate)
         self._backing_up = threading.Lock()
+        #: Held while migrations are applied to a database, by its name.
+        self._migrating: dict[str, threading.Lock] = {}
         #: Makes backups by itself, if the settings say so.
         self._schedule: Schedule | None = None
         try:

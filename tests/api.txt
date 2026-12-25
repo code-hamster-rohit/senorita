@@ -536,11 +536,11 @@ def open_async(path: 'str | os.PathLike[str] | None' = None, *, create: 'bool' =
 def open_cluster(path: 'str | os.PathLike[str] | None' = None, *, create: 'bool' = False, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **overrides: 'Any') -> 'Cluster'
 def prune_backups(folder: 'StrPath', *, daily: 'int' = 7, weekly: 'int' = 4, monthly: 'int' = 12, archive: 'StrPath | None' = None, dry_run: 'bool' = False) -> 'list[Path]'
 request_id: ContextVar
-def restore(backup: 'StrPath', target: 'StrPath', *, until: 'Until' = None, archive: 'StrPath | None' = None, encryption: 'Encryption | None' = None, check: 'bool' = True) -> 'RestoreResult'
-def salvage(source: 'StrPath', target: 'StrPath', *, encryption: 'Encryption | None' = None, config: 'Config | None' = None) -> 'SalvageReport'
+def restore(backup: 'StrPath', target: 'StrPath', *, until: 'Until' = None, archive: 'StrPath | None' = None, encryption: 'Encryption | str | None' = None, check: 'bool' = True) -> 'RestoreResult'
+def salvage(source: 'StrPath', target: 'StrPath', *, encryption: 'Encryption | str | None' = None, config: 'Config | None' = None) -> 'SalvageReport'
 def trusted(operators: 'Mapping[str, Any]') -> 'Trusted'
 def uuid7() -> 'uuid.UUID'
-def verify_backup(backup: 'StrPath', *, drill: 'bool' = False, encryption: 'Encryption | None' = None) -> 'BackupInfo'
+def verify_backup(backup: 'StrPath', *, drill: 'bool' = False, encryption: 'Encryption | str | None' = None) -> 'BackupInfo'
 # returned by the above
 class AggregationCursor(Results)
     def __enter__(self) -> 'Self'

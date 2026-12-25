@@ -58,8 +58,8 @@ const PAGE_DELTA: u8 = 1;
 pub struct StoreOptions {
     pub pager: PagerOptions,
     pub wal: WalOptions,
-    /// Delete nothing of the log until [`Store::release_log`]: after a crash,
-    /// its end may not be in the archive yet.
+    /// Delete nothing of the log until [`Store::release_log`]: the archive may
+    /// lack its end after a crash, and all of it for a new store.
     pub keep_log: bool,
 }
 
@@ -134,7 +134,7 @@ impl Store {
             keys,
         )?);
         vfs.sync_dir(dir)?;
-        Ok(Self::assemble(pager, wal, dir))
+        Ok(Self::assemble(pager, wal, dir, options.keep_log))
     }
 
     /// Open an existing store ([`Store::recover`]), and checkpoint, so that it
@@ -180,10 +180,7 @@ impl Store {
             |record| redo.add(record, stop),
         )?;
         redo.apply()?;
-        let store = Self::assemble(pager, Arc::new(wal), dir);
-        if options.keep_log {
-            *store.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(store.wal.hold(0));
-        }
+        let store = Self::assemble(pager, Arc::new(wal), dir, options.keep_log);
         Ok((store, report))
     }
 
@@ -193,15 +190,25 @@ impl Store {
         *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    fn assemble(pager: Pager, wal: Arc<Wal>, dir: &Path) -> Self {
+    /// Whether all of the log is still kept for them.
+    #[must_use]
+    pub fn keeps_log(&self) -> bool {
+        self.kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn assemble(pager: Pager, wal: Arc<Wal>, dir: &Path, keep_log: bool) -> Self {
         let pager = Arc::new(pager.with_log(Box::new(WalLog(Arc::clone(&wal)))));
+        let kept = keep_log.then(|| wal.hold(0));
         Self {
             pager,
             wal,
             writer: Mutex::new(Vec::new()),
             saving: Mutex::new(()),
             copies: Arc::new(AtomicUsize::new(0)),
-            kept: Mutex::new(None),
+            kept: Mutex::new(kept),
             dir: dir.to_path_buf(),
         }
     }

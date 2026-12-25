@@ -15,6 +15,7 @@ import os
 import shutil
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -182,6 +183,49 @@ def test_where_an_incremental_backup_goes(tmp_path: Path) -> None:
         restore(folder / "third", tmp_path / "r")
 
 
+def change_manifest(backup: Path, change: Callable[[dict[str, Any]], object]) -> None:
+    file = backup / "BACKUP.json"
+    facts = json.loads(file.read_text(encoding="utf-8"))
+    change(facts)
+    file.write_text(json.dumps(facts), encoding="utf-8")
+
+
+def test_nothing_builds_on_a_damaged_backup(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    folder = tmp_path / "backups"
+
+    def next_base(cluster: senorita.Cluster) -> str | None:
+        made = cluster.backup(folder / "next", incremental=True)
+        shutil.rmtree(made.path)
+        return made.base
+
+    with create(tmp_path / "c") as cluster:
+        fill(cluster)
+        infos = []
+        for n in range(3):
+            infos.append(cluster.backup(folder / str(n), incremental=n > 0))
+            fill(cluster, 1000 * (n + 1), 5)
+        assert next_base(cluster) == infos[2].id
+        # A manifest in the middle that does not fit the others: the first one is whole.
+        good = (folder / "1" / "BACKUP.json").read_bytes()
+        change_manifest(folder / "1", lambda facts: facts.update(history="0" * 32))
+        assert next_base(cluster) == infos[0].id
+        (folder / "1" / "BACKUP.json").write_bytes(good)
+        assert next_base(cluster) == infos[2].id
+        assert "will build on" not in caplog.text
+        # A file that is gone, or that a disk gave back too short.
+        file = folder / "1" / "pages.sdb"
+        whole = file.read_bytes()
+        file.unlink()
+        assert next_base(cluster) == infos[0].id
+        assert f"on the one in {folder / '2'} any more: {file} is not there" in caplog.text
+        file.write_bytes(whole[:-1])
+        assert next_base(cluster) == infos[0].id
+        (folder / "0" / "data.sdb").unlink()
+        assert next_base(cluster) is None
+
+
 def test_clusters_can_share_a_folder_of_backups(tmp_path: Path) -> None:
     folder = tmp_path / "backups"
     want = {}
@@ -200,12 +244,16 @@ def test_a_restored_cluster_starts_its_own_chain(tmp_path: Path) -> None:
     folder = tmp_path / "backups"
     with create(tmp_path / "c") as cluster:
         fill(cluster)
-        first = cluster.backup(folder / "1")
-    restore(folder / "1", tmp_path / "r")
-    with create(tmp_path / "r") as copy:
-        fill(copy, 1000, 5)
-        second = copy.backup(folder / "2", incremental=True)
-        assert second.kind == "full" and second.history != first.history
+        first = cluster.backup(folder / "first")
+        second = cluster.backup(folder / "second", incremental=True)
+        assert second.base == first.id
+    for backup in (first, second):  # a cluster made from the second one remembers the first
+        name = backup.path.name
+        restore(backup.path, tmp_path / name)
+        with create(tmp_path / name) as copy:
+            fill(copy, 1000, 5)
+            own = copy.backup(folder / f"after {name}", incremental=True)
+            assert own.kind == "full" and own.history != first.history
 
 
 def test_an_older_copy_put_back_by_hand(tmp_path: Path) -> None:
@@ -228,7 +276,7 @@ def test_an_older_copy_put_back_by_hand(tmp_path: Path) -> None:
     assert restored(folder / "3", tmp_path / "r") == want
 
 
-def test_the_settings_file_comes_along(tmp_path: Path) -> None:
+def test_the_settings_file_comes_along(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     path = tmp_path / "c"
     path.mkdir()
     (path / "senorita.toml").write_text('[security]\nencryption = "none"\n', encoding="utf-8")
@@ -237,6 +285,25 @@ def test_the_settings_file_comes_along(tmp_path: Path) -> None:
     assert "senorita.toml" in info.files
     restore(tmp_path / "b", tmp_path / "r")
     assert (tmp_path / "r" / "senorita.toml").read_text(encoding="utf-8").startswith("[security]")
+    # A damaged one could mean anything. The data is as good as ever.
+    copy = tmp_path / "b" / "senorita.toml"
+    copy.write_text('[security]\nencryption = "NONE"\n', encoding="utf-8")
+    with pytest.raises(CorruptionError, match="delete the file to restore without it"):
+        restore(tmp_path / "b", tmp_path / "r2")
+    assert not (tmp_path / "r2").exists()
+    copy.unlink()
+    caplog.clear()
+    restore(tmp_path / "b", tmp_path / "r2")
+    assert "lost its senorita.toml, so the new cluster has none" in caplog.text
+    assert not (tmp_path / "r2" / "senorita.toml").exists()
+    # Somebody may also want to give it one.
+    change_manifest(tmp_path / "b", lambda facts: facts["files"].pop("senorita.toml"))
+    caplog.clear()
+    restore(tmp_path / "b", tmp_path / "r3")
+    assert "lost its" not in caplog.text
+    copy.write_text("# mine", encoding="utf-8")
+    restore(tmp_path / "b", tmp_path / "r4")
+    assert (tmp_path / "r4" / "senorita.toml").read_text(encoding="utf-8") == "# mine"
 
 
 def test_the_copy_can_open_with_something_else(tmp_path: Path) -> None:
@@ -266,6 +333,32 @@ def test_the_copy_can_open_with_something_else(tmp_path: Path) -> None:
         pytest.raises(senorita.SenoritaError, match="enable"),
     ):
         plain.backup(tmp_path / "y", encryption=other)
+
+
+def test_a_plain_backup_opens_with_none(tmp_path: Path) -> None:
+    """As ``open_cluster()`` takes it."""
+    wrong: Any = "my secret"
+    with create(tmp_path / "c") as cluster:
+        fill(cluster)
+        want = contents(cluster)
+        cluster.backup(tmp_path / "b")
+        for key in ("none", wrong):
+            with pytest.raises(ConfigurationError, match=r"must be a senorita\.Encryption") as info:
+                cluster.backup(tmp_path / "x", encryption=key)
+            assert wrong not in str(info.value)
+    verify_backup(tmp_path / "b", drill=True, encryption="none")
+    restore(tmp_path / "b", tmp_path / "r", encryption="none")
+    assert contents_of(tmp_path / "r") == want
+    with pytest.raises(ConfigurationError, match=r"a senorita\.Encryption, or 'none'") as info:
+        restore(tmp_path / "b", tmp_path / "r2", encryption=wrong)
+    assert wrong not in str(info.value)
+    # A folder can hold plain and encrypted ones, so a key too many is no mistake.
+    restore(tmp_path / "b", tmp_path / "r3", encryption=KINDS["encrypted"][1])
+    assert contents_of(tmp_path / "r3") == want
+    with create(tmp_path / "e", "encrypted") as cluster:
+        cluster.backup(tmp_path / "be")
+    with pytest.raises(ConfigurationError, match="is encrypted"):
+        restore(tmp_path / "be", tmp_path / "r2", encryption="none")
 
 
 # --- what goes wrong while taking one ---------------------------------------------------------
@@ -313,7 +406,7 @@ def test_an_interrupted_backup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
             patch.setattr(backup_module, "_write_manifest", fail)
             with pytest.raises(OSError, match="no more"):
                 cluster.backup(target)
-            assert list(target.iterdir()) == []  # nothing that could be mistaken for one
+            assert not target.exists()  # nothing that could be mistaken for one
             # As if the process had died: nobody cleaned up.
             patch.setattr(backup_module, "_clear", lambda path: None)
             with pytest.raises(OSError, match="no more"):
@@ -324,9 +417,30 @@ def test_an_interrupted_backup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
             restore(target, tmp_path / "r")
         with pytest.raises(ConfigurationError, match="is a backup"):
             create(target)
+        # Only the files of the backup go. One that somebody has put there stays.
+        other = shutil.copytree(target, tmp_path / "other")
+        (other / "mine.txt").write_text("mine", encoding="utf-8")
+        with pytest.raises(senorita.SenoritaError, match="not empty"):
+            cluster.backup(other)
+        assert [p.name for p in other.iterdir()] == ["mine.txt"]
         cluster.backup(target)  # the next attempt starts over
         want = contents(cluster)
     assert restored(target, tmp_path / "r") == want
+
+
+def test_a_backup_that_was_completed_but_for_its_marker(tmp_path: Path) -> None:
+    """The program ended in that moment. It is a whole backup, and nobody deletes it."""
+    folder = tmp_path / "backups"
+    with create(tmp_path / "c") as cluster:
+        fill(cluster)
+        info = cluster.backup(folder / "b")
+        (folder / "b" / "BACKUP.incomplete").touch()
+        long_ago = time.time() - 2 * 86400
+        os.utime(folder / "b" / "BACKUP.incomplete", (long_ago, long_ago))
+        with pytest.raises(senorita.SenoritaError, match="not empty"):
+            cluster.backup(folder / "b")
+    assert prune_backups(folder) == []
+    assert verify_backup(folder / "b", drill=True) == info
 
 
 def test_one_backup_at_a_time(tmp_path: Path) -> None:
@@ -346,7 +460,11 @@ def test_a_damaged_cluster_is_not_backed_up(tmp_path: Path) -> None:
         with pytest.raises(CorruptionError, match="was given up"):
             cluster.backup(tmp_path / "b")
         assert cluster.health()["cause"] == "damage"
-    assert list((tmp_path / "b").iterdir()) == []
+        assert not (tmp_path / "b").exists()
+        (tmp_path / "mine").mkdir()
+        with pytest.raises(CorruptionError, match="was given up"):
+            cluster.backup(tmp_path / "mine")
+    assert list((tmp_path / "mine").iterdir()) == []  # a folder that was there stays
 
 
 def test_a_cluster_that_cannot_be_written_to_can_be_backed_up(
@@ -398,7 +516,8 @@ def test_a_damaged_page_in_a_backup_never_becomes_a_cluster(tmp_path: Path) -> N
     with create(tmp_path / "c") as cluster:
         fill(cluster)
         cluster.backup(tmp_path / "b")
-    data = tmp_path / "b" / "data.sdb"
+    data, empty = tmp_path / "b" / "data.sdb", tmp_path / "empty"
+    empty.mkdir()
     good = data.read_bytes()
     for page in range(2, len(good) // PAGE, 9):
         bad = bytearray(good)
@@ -407,6 +526,22 @@ def test_a_damaged_page_in_a_backup_never_becomes_a_cluster(tmp_path: Path) -> N
         with pytest.raises(CorruptionError):
             restore(tmp_path / "b", tmp_path / "r")
         assert not (tmp_path / "r").exists()
+        with pytest.raises(CorruptionError):
+            restore(tmp_path / "b", empty)
+        assert list(empty.iterdir()) == []
+
+
+def test_a_drill_finds_what_the_manifest_does_not_know(tmp_path: Path) -> None:
+    """As if the page was damaged before its file was looked at."""
+    with create(tmp_path / "c") as cluster:
+        fill(cluster)
+        cluster.backup(tmp_path / "b")
+    damage(tmp_path / "b", 2)
+    data = backup_module._describe(tmp_path / "b" / "data.sdb")
+    change_manifest(tmp_path / "b", lambda facts: facts["files"].update({"data.sdb": data}))
+    verify_backup(tmp_path / "b")
+    with pytest.raises(CorruptionError):
+        verify_backup(tmp_path / "b", drill=True)
 
 
 def test_a_damaged_manifest_does_not_get_in_the_way_of_others(
@@ -435,6 +570,74 @@ def test_a_manifest_without_a_format_number_is_damaged(tmp_path: Path, format: s
     with pytest.raises(CorruptionError, match="is damaged") as caught:
         restore(tmp_path, tmp_path / "r")
     assert "MARKER" not in str(caught.value)
+
+
+#: What no manifest says: the key, and values for it.
+WRONG: dict[str, list[Any]] = {
+    "id": [None, 5, ["x"]],
+    "kind": ["incremental", "other", None],
+    "created": [5, "yesterday", "2026-12-20T10:15:00", "0001-01-01T00:00:00+05:30", None],
+    "base": ["x", 5],
+    "last_time": [-1, 1.5, True, "5", 10**30, None],
+    "last_ts": [-1, 1.5, True, "5", None],
+    "encrypted": [0, "no", None],
+    "history": ["../x", "a/b", "a\\b", "C:", "..", "", 5, None],
+    "from": [-1, "5", None],
+    "to": [-1, "5", None],
+    "page_size": [-1, "5", None],
+    "files": [[], "x", None],
+}
+#: Whoever opened one of these would leave the backup, or tell another machine who
+#: they are.
+NAMES = [
+    "../x",
+    "..",
+    ".",
+    "",
+    "/x",
+    "C:x",
+    "C:/x",
+    "a//x",
+    "a/../x",
+    "a\\x",
+    "//server/x/y",
+    "x:y",
+]
+
+
+@pytest.mark.parametrize("key", list(WRONG))
+def test_manifests_that_make_no_sense(tmp_path: Path, key: str) -> None:
+    folder = tmp_path / "backups"
+    fake(folder, 1, NOON, None)
+    fake(folder, 2, NOON, None)
+    for value in WRONG[key]:
+        change_manifest(folder / "b0002", lambda facts, value=value: facts.update({key: value}))
+        # None of them stops who looks for others.
+        assert [backup.id for backup in list_backups(folder)] == ["h-1"], value
+        with pytest.raises(CorruptionError, match="is damaged"):
+            verify_backup(folder / "b0002")
+    change_manifest(folder / "b0002", lambda facts: facts.pop(key))
+    with pytest.raises(CorruptionError, match="is damaged"):
+        verify_backup(folder / "b0002")
+
+
+def test_files_that_are_not_in_the_backup(tmp_path: Path) -> None:
+    fake(tmp_path, 1, NOON, None)
+    good = {"size": 1, "sha256": "x"}
+    for name in NAMES:
+        change_manifest(
+            tmp_path / "b0001", lambda facts, name=name: facts.update(files={name: good})
+        )
+        with pytest.raises(CorruptionError, match="the manifest of the backup"):
+            verify_backup(tmp_path / "b0001")
+    for wrong in ({"size": -1}, {"size": "1"}, {"sha256": 5}, {"size": None}):
+        files = {"x": good | wrong}
+        change_manifest(tmp_path / "b0001", lambda facts, files=files: facts.update(files=files))
+        with pytest.raises(CorruptionError, match="the manifest of the backup"):
+            verify_backup(tmp_path / "b0001")
+    change_manifest(tmp_path / "b0001", lambda facts: facts.update(files={"wal/0.x-1": good}))
+    with pytest.raises(CorruptionError, match=r"lost its file wal/0\.x-1"):
+        verify_backup(tmp_path / "b0001")
 
 
 def test_targets_that_are_refused(tmp_path: Path) -> None:
@@ -506,6 +709,20 @@ def test_every_moment_can_be_restored(tmp_path: Path, kind: str) -> None:
         restore(folder, tmp_path / "r", archive=archive, until=states[5][1])
 
 
+def test_the_moment_of_a_backup(tmp_path: Path) -> None:
+    """That one is the one to use, and it needs no log."""
+    folder = tmp_path / "backups"
+    infos = []
+    with create(tmp_path / "c") as cluster:
+        for n in range(3):
+            fill(cluster, 1000 * n, 5)
+            infos.append(cluster.backup(folder / str(n)))
+    for n, until in enumerate((infos[1].last_ts, infos[1].last_commit)):
+        result = restore(folder, tmp_path / f"r{n}", until=until)
+        assert result.backups == [infos[1].path]
+        assert result.last_ts == infos[1].last_ts
+
+
 def test_the_log_may_end_before_the_moment(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -537,10 +754,17 @@ def test_moments_that_make_no_sense(tmp_path: Path) -> None:
             restore(tmp_path / "b", tmp_path / "r", until=until)
     with pytest.raises(ConfigurationError, match="has no log of the cluster"):
         restore(tmp_path / "b", tmp_path / "r", archive=tmp_path)
-    long_ago = dt.datetime(2020, 1, 1, tzinfo=dt.UTC)
-    with pytest.raises(senorita.SenoritaError, match="use an older one"):
-        restore(tmp_path / "b", tmp_path / "r", until=long_ago)
-    assert not (tmp_path / "r").exists()
+    for before in (dt.datetime(2020, 1, 1, tzinfo=dt.UTC), "1950-01-01T00:00:00Z", 0, -5, -(2**70)):
+        with pytest.raises(senorita.SenoritaError, match="use an older one"):
+            restore(tmp_path / "b", tmp_path / "r", until=before)
+        assert not (tmp_path / "r").exists()
+    (tmp_path / "backups").mkdir()
+    (tmp_path / "b").rename(tmp_path / "backups" / "b")
+    with pytest.raises(ConfigurationError, match="is newer than the moment"):
+        restore(tmp_path / "backups", tmp_path / "r", until=-5)
+    # Nothing was ever so late: the result is as new as possible.
+    for n, after in enumerate((2**63, 2**64, 2**70, "9999-12-31T23:59:59Z")):
+        assert not restore(tmp_path / "backups", tmp_path / f"r{n}", until=after).reached
 
 
 def test_what_the_archive_missed_gets_there_later(tmp_path: Path) -> None:
@@ -670,6 +894,16 @@ def test_what_others_build_on_stays(tmp_path: Path) -> None:
     assert [p.name for p in gone] == [f"b{n:04}" for n in reversed(range(10))]
 
 
+def test_backups_that_build_on_themselves(tmp_path: Path) -> None:
+    """By a damaged manifest. Following them must come to an end."""
+    for n, base in ((1, 1), (2, 3), (3, 2)):
+        fake(tmp_path, n, NOON, base)
+    for n in (1, 2, 3):
+        with pytest.raises(CorruptionError, match="says that it builds on itself"):
+            verify_backup(tmp_path / f"b{n:04}")
+    assert prune_backups(tmp_path, daily=1, weekly=0, monthly=0) == [tmp_path / "b0001"]
+
+
 @given(
     hours=st.lists(st.integers(0, 24 * 90), min_size=1, max_size=25, unique=True),
     chain=st.integers(1, 6),
@@ -742,6 +976,39 @@ def test_leftovers_go_after_a_day(tmp_path: Path) -> None:
     assert prune_backups(tmp_path / "nothing") == []
     with pytest.raises(ValidationError, match="daily"):
         prune_backups(folder, daily=-1)
+
+
+def test_one_that_cannot_be_deleted(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="senorita")
+    folder = tmp_path / "backups"
+    long_ago = time.time() - 2 * 86400
+    for n in range(5):
+        fake(folder, n, NOON + dt.timedelta(days=n), None)
+        (folder / f"b{n:04}" / "data.sdb").write_bytes(b"x")
+        os.utime(folder / f"b{n:04}" / "BACKUP.json", (long_ago, long_ago))
+    with (folder / "b0002" / "data.sdb").open("rb"), pytest.raises(PermissionError):
+        prune_backups(folder, daily=1, weekly=0, monthly=0)  # somebody reads it
+    assert names(folder) == ["b0002", "b0004"]  # the others went
+    assert "deleted 3 old backups" in caplog.text
+    # What is left of it is no backup any more, and goes the next time.
+    assert [backup.id for backup in list_backups(folder)] == ["h-4"]
+    with pytest.raises(ConfigurationError, match="is not complete"):
+        restore(folder / "b0002", tmp_path / "r")
+    assert prune_backups(folder) == [folder / "b0002"]
+    assert names(folder) == ["b0004"]
+
+
+def test_the_log_that_an_archive_still_gets(tmp_path: Path) -> None:
+    """The cluster keeps it until then, so it counts as there."""
+    assert backup_module.archive_reaches(tmp_path, 500, upto=500)
+    assert not backup_module.archive_reaches(tmp_path, 499, upto=500)
+    assert not backup_module.archive_reaches(tmp_path, 500)
+
+
+def test_files_that_somebody_else_deletes(tmp_path: Path) -> None:
+    """Two programs may look after the same folder."""
+    assert backup_module._segment(tmp_path / "gone.wal") is None
+    assert not backup_module._is_given_up(tmp_path / "gone")
 
 
 # --- what the logs say ------------------------------------------------------------------------

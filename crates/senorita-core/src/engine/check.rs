@@ -185,15 +185,26 @@ impl Engine {
     /// the free list, or lost. Anything else is damage. Verifies the structure
     /// of every tree on the way.
     pub fn check_space(&self) -> Result<SpaceUse> {
+        self.take_census(true)
+    }
+
+    /// Verify the free list alone. This is for a cluster with a damaged tree,
+    /// where nobody can tell which pages are used.
+    pub fn check_free_list(&self) -> Result<()> {
+        self.take_census(false).map(drop)
+    }
+
+    fn take_census(&self, with_trees: bool) -> Result<SpaceUse> {
         let _one_at_a_time = lock(&self.census);
-        let pager = self.store.pager();
         let census = {
             let _r = read(&self.latch); // no batch is open
-            pager.start_census()
+            self.store.pager().start_census()
         };
-        let mut at = Position::START;
-        let mut pages = Pages::new(|id, again| census.found(id, again));
-        while self.walk_on(&mut at, &mut pages)?.is_some() {}
+        if with_trees {
+            let mut at = Position::START;
+            let mut pages = Pages::new(|id, again| census.found(id, again));
+            while self.walk_on(&mut at, &mut pages)?.is_some() {}
+        }
         loop {
             let _r = self.next_reader();
             let started = Instant::now();

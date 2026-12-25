@@ -21,10 +21,10 @@ import pytest
 import senorita
 from senorita import F, Finding, InvalidOperation, JsonFormatter, request_id, trusted
 from senorita._client import _catalog, doctor
-from senorita._client._metrics import OPERATIONS
+from senorita._client._metrics import OPERATIONS, Timer
 from senorita._logs import shape
 
-from ._clusters import contents_of, create
+from ._clusters import contents_of, create, wait_for
 from .conftest import DISK_CONFIG
 from .test_redaction import MARKER
 
@@ -83,6 +83,15 @@ def test_conflicts_are_not_errors(cluster: senorita.Cluster) -> None:
     metrics = cluster.metrics()
     assert metrics["commits"]["conflicts"] == 1
     assert metrics["operations"]["commit"]["errors"] == 0
+
+
+def test_what_somebody_stopped_is_no_error(cluster: senorita.Cluster) -> None:
+    coll = cluster["db"]["c"]
+    for reason in (KeyboardInterrupt, SystemExit, asyncio.CancelledError, OSError):
+        with pytest.raises(reason), Timer(coll, "find"):
+            raise reason
+    find = cluster.metrics()["operations"]["find"]
+    assert (find["count"], find["errors"]) == (4, 1)
 
 
 def test_only_the_time_of_the_operation_counts(cluster: senorita.Cluster) -> None:
@@ -421,6 +430,51 @@ def test_places_that_are_no_good(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         assert not doctor._on_network(tmp_path)
         monkeypatch.setattr(doctor, "_on_network", lambda path: True)
         assert "a network drive" in found(cluster)["folder"].message
+
+
+def test_an_archive_that_cannot_start(tmp_path: Path) -> None:
+    """The log stays until it is archived, so it grows and grows: that must show."""
+    (tmp_path / "archive").write_text("a file is in the way", encoding="utf-8")
+    with create(tmp_path / "c", wal_archive=str(tmp_path / "archive")) as cluster:
+        wait_for(lambda: cluster.health()["archive_error"])
+        behind = [cluster.metrics()["archive"]["behind_bytes"]]
+        for n in range(3):
+            cluster["db"]["c"].insert_one({"_id": n, "text": "x" * 5000})
+            cluster._engine.checkpoint()  # type: ignore[attr-defined]
+            behind.append(cluster.metrics()["archive"]["behind_bytes"])
+        assert behind == sorted(set(behind))
+        assert f"senorita_archive_behind_bytes {behind[-1]}" in cluster.metrics_text()
+        (tmp_path / "archive").unlink()
+        wait_for(lambda: cluster.metrics()["archive"]["behind_bytes"] == 0, 90)
+
+
+def test_files_that_vanish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A checkpoint deletes log while ``doctor()`` counts."""
+    archive = tmp_path / "archive"
+    with create(tmp_path / "c", wal_archive=str(archive)) as cluster:
+        cluster["db"]["c"].insert_one({"_id": 1})
+        cluster.backup(tmp_path / "b")
+        (before,) = [f for f in cluster.doctor() if f.topic == "disk space"]
+        walk = Path.walk
+
+        def with_ghosts(self: Path) -> Any:
+            for at, folders, names in walk(self):
+                yield at, folders, [*names, "00000099.wal"]
+
+        monkeypatch.setattr(Path, "walk", with_ghosts)
+        (after,) = [f for f in cluster.doctor() if f.topic == "disk space"]
+        assert (
+            after.message.partition("the cluster has")[2]
+            == (before.message.partition("the cluster has")[2])
+        )
+
+        def fail(*_: Any) -> bool:
+            raise OSError("the network path was not found")
+
+        monkeypatch.setattr("senorita._client.doctor.archive_reaches", fail)
+        assert "[problem] log archive: it cannot be read: the network path was not found" in [
+            str(finding) for finding in cluster.doctor()
+        ]
 
 
 def test_an_archive_with_a_gap(tmp_path: Path) -> None:

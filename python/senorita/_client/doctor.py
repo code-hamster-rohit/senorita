@@ -9,6 +9,7 @@ Run it once after deploying, and whenever something seems odd::
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import datetime as _dt
 import os
@@ -133,12 +134,21 @@ def _disk(cluster: Cluster, home: Path) -> Iterator[Finding]:
     if free is None:
         yield Finding("warning", "disk space", "the free space of the disk cannot be read")
         return
-    size = sum(f.stat().st_size for f in home.rglob("*") if f.is_file())
+    size = _size_of(home)
     text = f"{free // _MIB} MiB are free, and the cluster has {size // _MIB} MiB"
     if free < max(cluster.config.min_free_space * 2, size // 2):
         yield Finding("warning", "disk space", f"{text}: get more room before it runs out")
     else:
         yield Finding("ok", "disk space", text)
+
+
+def _size_of(folder: Path) -> int:
+    size = 0
+    for at, _, names in folder.walk():
+        for name in names:
+            with contextlib.suppress(OSError):  # a file of the log that has just gone
+                size += (at / name).stat().st_size
+    return size
 
 
 def _place(home: Path) -> Iterator[Finding]:
@@ -352,7 +362,14 @@ def _archive(cluster: Cluster, history: str, last: dict[str, Any] | None) -> Ite
         yield Finding("warning", "log archive", f"{behind // _MIB} MiB of log are not archived yet")
     if last is None:
         return
-    if last["history"] == history and archive_reaches(Path(folder) / history, last["to"], upto):
+    try:
+        whole = last["history"] == history and archive_reaches(
+            Path(folder) / history, last["to"], upto
+        )
+    except OSError as exc:
+        yield Finding("problem", "log archive", f"it cannot be read: {exc}")
+        return
+    if whole:
         yield Finding("ok", "log archive", "it goes on from the last backup without a gap")
     else:
         yield Finding(

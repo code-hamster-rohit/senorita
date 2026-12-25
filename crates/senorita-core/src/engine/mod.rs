@@ -1388,12 +1388,18 @@ impl Engine {
     }
 
     /// Bytes of the log that the archive does not have yet; `None` without one.
+    /// Before it has started, that is all of the log, which is kept for it
+    /// ([`StoreOptions::keep_log`]).
     #[must_use]
     pub fn archive_behind(&self) -> Option<u64> {
-        let end = self.store.wal().next_lsn();
-        lock(&self.archive)
-            .as_ref()
-            .map(|archive| end.saturating_sub(archive.upto()))
+        let wal = self.store.wal();
+        let end = wal.next_lsn();
+        let from = match lock(&self.archive).as_ref() {
+            Some(archive) => archive.upto(),
+            None if self.store.keeps_log() => wal.first_lsn(),
+            None => return None,
+        };
+        Some(end.saturating_sub(from))
     }
 
     /// Where the log that the archive does not have yet begins: everything

@@ -2407,8 +2407,8 @@ fn a_checkpoint_writes_every_new_page_also_if_it_changed_since() {
     assert_eq!(written, pages, "all of them were new");
     let count = read_the_disk(&engine, &vfs).len();
     assert!(count > 8, "only {count} pages");
-    let scrubbed = engine.scrub_step(u64::MAX).unwrap();
-    assert!(scrubbed.finished && scrubbed.healed.is_empty() && scrubbed.damaged.is_empty());
+    let scrubbed = engine.scrub(0, u64::MAX).unwrap();
+    assert!(scrubbed.next.is_none() && scrubbed.healed.is_empty() && scrubbed.damaged.is_empty());
     // Now the disk has a version of each, so the log is enough again.
     write_all("before the next");
     let (written, pages) = checkpoint_with(&|| write_all("during the next"));
@@ -2621,9 +2621,8 @@ fn the_scrubber_waits_for_a_running_checkpoint_to_repair_a_meta_page() {
         // It reads a damaged page several times, with pauses.
         let patience = std::time::Duration::from_millis(500);
         another_checkpoint_waits(vfs, engine, patience, |engine| {
-            engine.scrub_from(id).unwrap();
             // Unless the running checkpoint wrote that very page meanwhile.
-            let done = engine.scrub_step(1).unwrap();
+            let done = engine.scrub(id, 1).unwrap();
             assert!(done.damaged.is_empty(), "{done:?}");
         });
     }

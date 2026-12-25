@@ -16,7 +16,6 @@ import logging
 import re
 import shutil
 import warnings
-from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -31,7 +30,7 @@ from ..errors import ConfigurationError, CorruptionError, DuplicateKeyError, Sen
 from ..storage import CHUNK_BYTES, Snapshot, TreeId, WriteBatch
 from . import _catalog, _indexes, _texts
 from .backup import SETTINGS, StrPath, owner
-from .encryption import Encryption
+from .encryption import Encryption, opens_with
 
 if TYPE_CHECKING:
     from .cluster import Cluster
@@ -211,21 +210,23 @@ def _many(view: Snapshot, tree: TreeId, keys: list[bytes]) -> Iterator[bytes | N
 
 
 def _space_and_pages(core: _core.BTreeEngine, trees_damaged: bool) -> Iterator[Problem]:
-    # Not all pages of a damaged tree can be found, so the space can be
-    # accounted for only once it is repaired. (Its repair ends in a compaction,
-    # which makes a new list of the free pages anyway.)
-    if not trees_damaged:
-        try:
+    try:
+        if trees_damaged:
+            # Not all pages of a damaged tree can be found, so the space can be
+            # accounted for only once it is repaired. (Its repair ends in a
+            # compaction, which finds all free pages.) But the repair needs free
+            # pages from the list.
+            core.check_free_list()
+        else:
             _, _, lost = core.check_space()
             if lost:
                 what = f"{lost} pages are neither used nor free"
                 yield Problem("free space", "the data file", what, True, ("lost",))
-        except CorruptionError as exc:
-            yield Problem("free space", "the data file", str(exc), True, ("damaged",))
-    core.scrub_from(0)
-    finished = False
-    while not finished:
-        _, _, damaged, finished = core.scrub_step(_PAGES)
+    except CorruptionError as exc:
+        yield Problem("free space", "the data file", str(exc), True, ("damaged",))
+    at: int | None = 0
+    while at is not None:
+        _, _, damaged, at = core.scrub(at, _PAGES)
         for page in damaged:
             yield Problem("page", f"page {page}", "it is damaged on the disk", False)
 
@@ -294,7 +295,7 @@ def salvage(
     source: StrPath,
     target: StrPath,
     *,
-    encryption: Encryption | None = None,
+    encryption: Encryption | str | None = None,
     config: Config | None = None,
 ) -> SalvageReport:
     """Bring everything that can still be read of the damaged cluster in
@@ -310,6 +311,7 @@ def salvage(
     """
     from .cluster import open_cluster
 
+    encryption = opens_with(encryption)
     path = Path(target).absolute()
     if not Path(source).is_dir():
         raise ConfigurationError(f"there is no cluster in {source}")
@@ -343,11 +345,17 @@ def salvage(
         config = config or Config()
         if encryption is None and config.encryption == "auto" and config.key_provider is None:
             config = config.with_overrides(encryption="none")  # like the damaged one
+        # A backup of half of it would become the newest one there is.
+        config = config.with_overrides(backup_folder=None)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             cluster = open_cluster(path, create=True, config=config, encryption=encryption)
         with cluster:
-            _Salvage(damaged, cluster, report).run()
+            try:
+                _Salvage(damaged, cluster, report).run()
+            except BaseException as exc:
+                exc.add_note(f"{path} holds only what was salvaged before this happened")
+                raise
     finally:
         damaged.close()
     total = sum(report.records.values())
@@ -485,11 +493,9 @@ class _Salvage:
         what is in it are records."""
         self._damaged.start(tree)
         rows, _, _, _ = self._damaged.rows(20, CHUNK_BYTES)
-        # The field that is the key in most of them. Another one can have the
-        # same value in some.
-        keys = Counter(key for pk, raw in rows for key in _keys_of(pk, raw))
-        if keys:
-            [(key, _)] = keys.most_common(1)
+        keys = (_key_of(pk, raw) for pk, raw in rows)
+        key = next((key for key in keys if key is not None), None)
+        if key is not None:
             name = f"tree_{tree}"
             coll = self._cluster.database("salvaged").create_collection(name, key=key)
             self._fill(coll, tree, key)
@@ -503,12 +509,13 @@ def _is_record(pk: bytes, raw: bytes, key: str) -> bool:
         return False
 
 
-def _keys_of(pk: bytes, raw: bytes) -> list[str]:
-    """The fields of a record that can be its key: none if it is no record."""
+def _key_of(pk: bytes, raw: bytes) -> str | None:
+    """The name of a record's key, which is its first field. ``None``: it is no record."""
     try:
-        return [name for name in decode_record(raw) if _is_record(pk, raw, name)]
+        name = next(iter(decode_record(raw)), None)
     except SenoritaError, TypeError, ValueError:
-        return []
+        return None
+    return name if name is not None and _is_record(pk, raw, name) else None
 
 
 def _put_raw(coll: Collection, rows: list[tuple[bytes, bytes]]) -> None:

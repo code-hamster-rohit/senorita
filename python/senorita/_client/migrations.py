@@ -22,17 +22,22 @@ import datetime as _dt
 import inspect
 import logging
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from .. import _logs as logs
 from ..errors import InvalidOperation, ValidationError, shown
 from . import _catalog
+from ._functions import ATTEMPTS
 
 if TYPE_CHECKING:
     from .database import Database
+    from .transaction import Transaction
 
 __all__ = ["AppliedMigration", "Migration"]
 
@@ -42,10 +47,11 @@ class Migration:
     """One change. ``up`` gets the database and changes it.
 
     With ``transaction=True`` everything that ``up`` does commits together with
-    the note that it was done, so it happens exactly once. Building indexes is
-    not possible in a transaction, and a transaction holds at most
-    ``max_write_set``. Without it, a crash in between runs ``up`` again: write
-    it so that this does no harm.
+    the note that it was done, so it happens exactly once. If somebody else
+    changes the same records meanwhile, nothing of it is kept, and ``up`` runs
+    again. Building indexes is not possible in a transaction, and a transaction
+    holds at most ``max_write_set``. Without it, a crash in between runs ``up``
+    again: write it so that this does no harm.
 
     With ``senorita.open_async()``, ``up`` may be an ``async def``.
     """
@@ -81,7 +87,37 @@ class AppliedMigration:
     applied: _dt.datetime
 
 
-_running = threading.Lock()
+class _Run:
+    """Migrations of a database that are being applied."""
+
+    __slots__ = ("lock", "over")
+
+    def __init__(self, lock: threading.Lock) -> None:
+        self.lock = lock
+        self.over = False
+
+
+#: Those that the running code is a part of.
+_runs: ContextVar[tuple[_Run, ...]] = ContextVar("senorita_migrations", default=())
+
+
+@contextmanager
+def _one_at_a_time(db: Database) -> Iterator[None]:
+    """Wait until no other thread applies migrations to ``db``. One that is started
+    from within them would wait for ever."""
+    lock = db.cluster._migrating.setdefault(db.name, threading.Lock())
+    if any(run.lock is lock and not run.over for run in _runs.get()):
+        raise InvalidOperation(
+            f"the migrations of {shown(db.name)} are being applied: one of them cannot start others"
+        )
+    with lock:
+        run = _Run(lock)
+        token = _runs.set((*_runs.get(), run))
+        try:
+            yield
+        finally:
+            run.over = True  # tasks that were started meanwhile may still have it
+            _runs.reset(token)
 
 
 def applied(db: Database) -> list[AppliedMigration]:
@@ -161,19 +197,22 @@ def migrate(
 ) -> list[AppliedMigration]:
     """``Database.migrate()``. ``call`` runs the function of a migration."""
     out = []
-    with _running:  # two threads that start at once: the second finds nothing to do
+    with _one_at_a_time(db):  # of two that start at once, the second finds nothing to do
         for migration in pending(db, migrations):
             start = monotonic()
             if migration.transaction:
-                with db.cluster.transaction() as txn:
-                    inside = txn[db.name]
-                    _apply(migration, inside, call)
-                    record(inside, migration)
+                db.cluster._transact(partial(_in_transaction, db.name, migration, call), ATTEMPTS)
             else:
                 _apply(migration, db, call)
                 record(db, migration)
             out.append(finished(db, migration, monotonic() - start))
     return out
+
+
+def _in_transaction(name: str, migration: Migration, call: Call, txn: Transaction) -> None:
+    db = txn[name]
+    _apply(migration, db, call)
+    record(db, migration)
 
 
 def _apply(migration: Migration, db: Database, call: Call) -> None:

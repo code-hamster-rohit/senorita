@@ -30,7 +30,7 @@ fn options() -> EngineOptions {
             wal: WalOptions {
                 segment_size: 64 * 1024,
             },
-            keep_log: true,
+            keep_log: false,
         },
         checkpoint_wal_size: 256 * 1024,
         clock,
@@ -60,6 +60,13 @@ fn open_dir(vfs: &MemVfs, dir: &Path, key: Option<&KeyOptions>) -> Result<Engine
 
 fn open(vfs: &MemVfs, key: Option<&KeyOptions>) -> Engine {
     open_dir(vfs, dir(), key).unwrap()
+}
+
+/// For a cluster with an archive: its log stays until the archive has it.
+fn open_to_archive(vfs: &MemVfs, key: Option<&KeyOptions>) -> Engine {
+    let mut options = options();
+    options.store.keep_log = true;
+    Engine::open(Arc::new(vfs.clone()), dir(), options, true, "test", key).unwrap()
 }
 
 /// `splitmix64`.
@@ -345,7 +352,7 @@ fn a_damaged_or_newer_pages_file_is_refused() {
 fn every_moment_after_a_backup_can_be_restored() {
     for key in both() {
         let vfs = MemVfs::new();
-        let mut engine = open(&vfs, key.as_ref());
+        let mut engine = open_to_archive(&vfs, key.as_ref());
         engine.start_archive(Path::new("archive")).unwrap();
         let archive = Path::new("archive").join(hex(&engine.history()));
         let history = Mutex::new(History::new());
@@ -370,7 +377,7 @@ fn every_moment_after_a_backup_can_be_restored() {
                 // A crash: what the archive did not get yet is still here.
                 drop(engine);
                 vfs.crash(Crash::Random(n));
-                engine = open(&vfs, key.as_ref());
+                engine = open_to_archive(&vfs, key.as_ref());
                 let start = engine.start_archive(Path::new("archive")).unwrap();
                 assert_eq!(start, ArchiveStart::Continued);
             }
@@ -414,7 +421,7 @@ fn every_moment_after_a_backup_can_be_restored() {
 #[test]
 fn an_archive_that_somebody_emptied_goes_on() {
     let vfs = MemVfs::new();
-    let engine = open(&vfs, None);
+    let engine = open_to_archive(&vfs, None);
     engine.start_archive(Path::new("archive")).unwrap();
     let archive = Path::new("archive").join(hex(&engine.history()));
     let history = Mutex::new(History::new());
@@ -462,7 +469,7 @@ fn an_old_copy_put_back_by_hand_gets_an_archive_of_its_own() {
     for (seed, longer) in [(1, false), (2, true)] {
         let vfs = MemVfs::new();
         let folder = Path::new("archive");
-        let engine = open(&vfs, None);
+        let engine = open_to_archive(&vfs, None);
         let history = Mutex::new(History::new());
         let mut rng = Rng(seed);
         engine.start_archive(folder).unwrap();
@@ -474,7 +481,7 @@ fn an_old_copy_put_back_by_hand_gets_an_archive_of_its_own() {
         let common = lock(&history).clone();
 
         // One future...
-        let engine = open(&vfs, None);
+        let engine = open_to_archive(&vfs, None);
         assert_eq!(
             engine.start_archive(folder).unwrap(),
             ArchiveStart::Continued
@@ -496,7 +503,7 @@ fn an_old_copy_put_back_by_hand_gets_an_archive_of_its_own() {
             file.write_all_at(bytes, 0).unwrap();
             file.sync_all().unwrap();
         }
-        let engine = open(&vfs, None);
+        let engine = open_to_archive(&vfs, None);
         let other = Mutex::new(common);
         if longer {
             // It ran without the archive, until its log was longer.
@@ -530,13 +537,35 @@ fn an_old_copy_put_back_by_hand_gets_an_archive_of_its_own() {
 }
 
 #[test]
+fn what_the_archive_lacks_is_known_before_it_starts() {
+    let vfs = MemVfs::new();
+    let engine = open_to_archive(&vfs, None);
+    let history = Mutex::new(History::new());
+    let mut rng = Rng(9);
+    let mut before = engine.archive_behind().unwrap();
+    for _ in 0..4 {
+        for _ in 0..10 {
+            churn(&engine, &mut rng, &history);
+        }
+        engine.checkpoint().unwrap(); // which deletes none of it
+        let behind = engine.archive_behind().unwrap();
+        assert!(behind > before);
+        before = behind;
+    }
+    assert_eq!(engine.archive_upto(), None);
+    engine.start_archive(Path::new("archive")).unwrap();
+    engine.archive_step().unwrap();
+    assert_eq!(engine.archive_behind(), Some(0));
+    engine.close().unwrap();
+    // Without an archive, there is nothing to lack.
+    assert_eq!(open(&vfs, None).archive_behind(), None);
+}
+
+#[test]
 fn a_gap_in_the_archive_is_noticed() {
     let vfs = MemVfs::new();
     let folder = Path::new("archive");
-    let mut options = options();
-    options.store.keep_log = false;
-    let open = || Engine::open(Arc::new(vfs.clone()), dir(), options, true, "test", None).unwrap();
-    let engine = open();
+    let engine = open(&vfs, None);
     let history = Mutex::new(History::new());
     let mut rng = Rng(8);
     engine.start_archive(folder).unwrap();
@@ -544,12 +573,12 @@ fn a_gap_in_the_archive_is_noticed() {
         churn(&engine, &mut rng, &history);
     }
     engine.close().unwrap();
-    let engine = open(); // for a while without the archive
+    let engine = open(&vfs, None); // for a while without the archive
     for _ in 0..150 {
         churn(&engine, &mut rng, &history);
     }
     engine.close().unwrap();
-    let engine = open();
+    let engine = open(&vfs, None);
     assert_eq!(engine.start_archive(folder).unwrap(), ArchiveStart::Gap);
     // A backup from after the gap does not mind.
     let archive = folder.join(hex(&engine.history()));
@@ -789,8 +818,6 @@ fn a_damaged_page_stops_a_backup() {
         assert!(matches!(engine.trouble(), Some(Trouble::Damage(_))));
         assert!(vfs.exists(Path::new("backup/BACKUP.incomplete")).unwrap());
         // The log is free again.
-        engine.checkpoint().unwrap();
-        engine.store.release_log();
         engine.checkpoint().unwrap();
         assert_eq!(engine.stats().wal_segments, 1);
     }
@@ -1082,13 +1109,13 @@ fn a_backup_during_a_compaction_is_complete() {
 
 fn scrub_all(engine: &Engine) -> Scrubbed {
     let mut all = Scrubbed::default();
-    engine.scrub_from(0).unwrap();
-    while !all.finished {
-        let step = engine.scrub_step(7).unwrap();
+    let mut next = Some(0);
+    while let Some(at) = next {
+        let step = engine.scrub(at, 7).unwrap();
         all.checked += step.checked;
         all.healed.extend(step.healed);
         all.damaged.extend(step.damaged);
-        all.finished = step.finished;
+        next = step.next;
     }
     all
 }
@@ -1120,14 +1147,14 @@ fn scrubbing_heals_pages_that_are_cached_and_reports_the_others() {
             assert_eq!((all.healed, all.damaged), (vec![id], vec![]), "page {id}");
         }
         // Between two steps, too: none reads what only the next one looks at.
-        engine.scrub_from(3).unwrap();
         for id in 4..12 {
-            assert_eq!(
-                engine.scrub_step(1).unwrap().healed.len(),
-                usize::from(id > 4)
-            );
+            let step = engine.scrub(id - 1, 1).unwrap();
+            assert_eq!(step.healed.len(), usize::from(id > 4));
+            assert_eq!((step.checked, step.next), (1, Some(id)));
             flip(&vfs, id, 100);
         }
+        let end = engine.scrub(pages, 1).unwrap(); // the file may have become shorter
+        assert_eq!((end.checked, end.next), (0, None));
         assert_eq!(scrub_all(&engine).healed, [11]);
         assert_eq!(engine.trouble(), None);
         engine.close().unwrap();
@@ -1342,7 +1369,7 @@ fn a_lost_write_is_no_damage_for_who_reads_the_disk_itself() {
         flip(&vfs, half, 900);
         for err in [
             engine.backup(Path::new("another"), None, None).unwrap_err(),
-            engine.scrub_step(u64::MAX).unwrap_err(),
+            engine.scrub(0, u64::MAX).unwrap_err(),
         ] {
             assert!(matches!(err, Error::Io(_)), "{err}");
             let why = format!("page {half} was written, but the disk does not have it");
@@ -1750,9 +1777,11 @@ fn everything_at_once_loses_nothing() {
                 });
             }
             s.spawn(move || {
+                let at = std::cell::Cell::new(0);
                 until_written(&|| {
-                    let step = engine.scrub_step(3).unwrap();
+                    let step = engine.scrub(at.get(), 3).unwrap();
                     assert_eq!((step.healed, step.damaged), (vec![], vec![]));
+                    at.set(step.next.unwrap_or(0));
                 });
             });
             s.spawn(move || {
@@ -1877,7 +1906,6 @@ fn log_that_cannot_be_deleted_is_reported_until_it_is_gone() {
     };
     let failure = |engine: &Engine| engine.checkpoints().failure.unwrap_or_default();
     let mut write = |engine: &Engine| {
-        engine.store.release_log(); // no archive needs it
         while engine.stats().wal_segments < 3 {
             churn(engine, &mut rng, &history);
         }
@@ -1897,14 +1925,7 @@ fn log_that_cannot_be_deleted_is_reported_until_it_is_gone() {
     write(&engine);
     drop(engine);
     refuse(9);
-    let options = EngineOptions {
-        store: StoreOptions {
-            keep_log: false,
-            ..options().store
-        },
-        ..options()
-    };
-    let engine = Engine::open(Arc::new(vfs.clone()), dir(), options, false, "test", None).unwrap();
+    let engine = open(&vfs, None);
     assert!(failure(&engine).contains("could not be deleted"));
     refuse(0);
     engine.checkpoint().unwrap();
@@ -1915,7 +1936,7 @@ fn log_that_cannot_be_deleted_is_reported_until_it_is_gone() {
 /// A cluster with an archive, both with everything up to now, and a backup in
 /// which nothing was committed after its checkpoint: it has no log.
 fn archived(vfs: &MemVfs, rng: &mut Rng, history: &Mutex<History>) -> (Engine, PathBuf) {
-    let engine = open(vfs, None);
+    let engine = open_to_archive(vfs, None);
     engine.start_archive(Path::new("archive")).unwrap();
     let archive = Path::new("archive").join(hex(&engine.history()));
     for _ in 0..120 {
@@ -1993,7 +2014,7 @@ fn going_back_to_a_moment_copies_only_the_log_up_to_it() {
         let vfs = MemVfs::new();
         let history = Mutex::new(History::new());
         let mut rng = Rng(37);
-        let engine = open(&vfs, key.as_ref());
+        let engine = open_to_archive(&vfs, key.as_ref());
         engine.start_archive(Path::new("archive")).unwrap();
         let archive = Path::new("archive").join(hex(&engine.history()));
         churn(&engine, &mut rng, &history);
@@ -2058,10 +2079,13 @@ fn a_damaged_end_of_the_archive_is_copied_again() {
         let (engine, archive) = archived(&vfs, &mut rng, &history);
         let newest = archive.join(vfs.list_dir(&archive).unwrap().last().unwrap());
         drop(engine);
-        let engine = open(&vfs, None);
+        let engine = if still_here {
+            open_to_archive(&vfs, None)
+        } else {
+            open(&vfs, None)
+        };
         if !still_here {
             // The cluster ran without the archive for a while.
-            engine.store.release_log();
             let segment = engine.stats().wal_segments;
             while engine.stats().wal_segments == segment {
                 churn(&engine, &mut rng, &history);

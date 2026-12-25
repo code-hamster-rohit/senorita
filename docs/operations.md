@@ -119,7 +119,7 @@ cluster.backup("E:/backups/before-the-move")  # full
 cluster.backup("E:/backups/shop/2026-12-15-12", incremental=True)  # what changed since
 ```
 
-An incremental backup needs those it builds on, and they are looked for next to it. So keep them in one parent folder. `incremental=True` makes a full one by itself if there is nothing to build on, or once a week (`full_every`).
+An incremental backup needs those it builds on, and they are looked for next to it. So keep them in one parent folder. `incremental=True` makes a full one by itself if there is nothing to build on, if a file of those before is missing, or once a week (`full_every`).
 
 Without the `[backup]` section, delete old ones yourself:
 
@@ -339,7 +339,7 @@ MIGRATIONS = [
 db.migrate(MIGRATIONS)
 ```
 
-With `transaction=True`, everything that a migration does is written together with the note that it was done, or not at all. A transaction holds at most [`max_write_set`](api.md#transactions-transactions). A change to more data than that is written without it, so that it does no harm if it runs twice. With asyncio, the functions are `async def`, and it is `await db.migrate(MIGRATIONS)`.
+With `transaction=True`, everything that a migration does is written together with the note that it was done, or not at all. If somebody else changes the same records meanwhile, it runs again. A transaction holds at most [`max_write_set`](api.md#transactions-transactions). A change to more data than that is written without it, so that it does no harm if it runs twice. With asyncio, the functions are `async def`, and it is `await db.migrate(MIGRATIONS)`.
 
 Never change or remove one that was applied. Add a new one instead. Indexes need no migration if they are in the setup file: a new one is built at the next start.
 

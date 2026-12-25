@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 import threading
@@ -13,6 +14,7 @@ import pytest
 
 import senorita
 from senorita import InvalidOperation, Migration, ValidationError, WriteConflict
+from senorita._client._functions import ATTEMPTS
 
 from ._clusters import create
 
@@ -128,15 +130,71 @@ def test_a_conflict_in_a_transaction(tmp_path: Path) -> None:
     with create(tmp_path / "c") as cluster:
         users = cluster["shop"]["users"]
         users.insert_one({"_id": 1, "n": 0})
+        others = 2  # so often, somebody else writes meanwhile
 
         def up(db: Any) -> None:
+            nonlocal others
             db["users"].update_one({"_id": 1}, {"$inc": {"n": 1}})
-            users.update_one({"_id": 1}, {"$inc": {"n": 10}})  # somebody else
+            if others:
+                others -= 1
+                users.update_one({"_id": 1}, {"$inc": {"n": 10}})
 
+        steps = [Migration(1, "x", up, transaction=True)]
+        assert [m.version for m in cluster["shop"].migrate(steps)] == [1]
+        assert [m.version for m in cluster["shop"].migrations()] == [1]
+        assert users.find_one({"_id": 1}) == {"_id": 1, "n": 21}
+        # Not for ever.
+        others = 1000
         with pytest.raises(WriteConflict):
-            cluster["shop"].migrate([Migration(1, "x", up, transaction=True)])
-        assert cluster["shop"].migrations() == []
-        assert users.find_one({"_id": 1}) == {"_id": 1, "n": 10}
+            cluster["shop"].migrate([*steps, Migration(2, "y", up, transaction=True)])
+        assert 1000 - others == ATTEMPTS
+        assert [m.version for m in cluster["shop"].migrations()] == [1]
+
+
+def test_migrations_that_start_others(cluster: senorita.Cluster) -> None:
+    """A program can keep several databases, and bring them up to date in any order."""
+    shop, archive = cluster["shop"], cluster["archive"]
+
+    def both(db: Any) -> None:  # it may run again, because both change the catalog
+        archive.migrate([FIRST])
+        assert archive.migrate([FIRST]) == []
+        add_user(db)
+
+    for n, transaction in enumerate((False, True)):
+        assert len(shop.migrate([Migration(1, "both", both, transaction=transaction)])) == 1
+        assert shop["users"].count() == archive["users"].count() == 1, n
+        shop.drop()
+        archive.drop()
+
+    # But not its own: one of them would wait for the other.
+    def again(db: Any) -> None:
+        shop.migrate([FIRST])
+
+    for transaction in (False, True):
+        with pytest.raises(InvalidOperation, match="of 'shop' are being applied"):
+            shop.migrate([Migration(1, "again", again, transaction=transaction)])
+
+    # Not from below, either.
+    def below(db: Any) -> None:
+        archive.migrate([Migration(1, "again", again)])
+
+    with pytest.raises(InvalidOperation, match="of 'shop' are being applied"):
+        shop.migrate([Migration(1, "below", below)])
+    assert shop.migrations() == archive.migrations() == []
+    assert len(shop.migrate([FIRST])) == 1  # it is over
+
+
+def test_databases_do_not_wait_for_each_other(tmp_path: Path) -> None:
+    with create(tmp_path / "a") as one, create(tmp_path / "b") as other:
+        at_once = threading.Barrier(3, timeout=30)
+        wait = [Migration(1, "x", lambda db: at_once.wait())]
+        targets = [one["shop"], one["archive"], other["shop"]]
+        threads = [threading.Thread(target=db.migrate, args=(wait,)) for db in targets]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert [len(db.migrations()) for db in targets] == [1, 1, 1]
 
 
 def test_many_threads_at_once(tmp_path: Path) -> None:
@@ -192,9 +250,58 @@ async def test_async_functions(tmp_path: Path) -> None:
         assert await db["users"].count() == 3
 
 
-async def test_async_at_the_same_time() -> None:
-    import asyncio
+async def test_async_migrations_that_start_others() -> None:
+    async with senorita.open_async() as cluster:
+        shop, archive = cluster["shop"], cluster["archive"]
+        later: list[asyncio.Task[Any]] = []
 
+        async def both(db: senorita.AsyncDatabase) -> None:  # it may run again
+            await archive.migrate([Migration(1, "x", async_user)])
+            await async_user(db)
+
+        async def again(db: senorita.AsyncDatabase) -> None:
+            later.append(asyncio.create_task(after()))
+            await shop.migrate([Migration(1, "x", async_user)])
+
+        async def after() -> int:
+            await over.wait()
+            return len(await shop.migrate([Migration(1, "x", async_user)]))
+
+        for transaction in (False, True):
+            over = asyncio.Event()
+            with pytest.raises(InvalidOperation, match="of 'shop' are being applied"):
+                await shop.migrate([Migration(1, "again", again, transaction=transaction)])
+            over.set()  # a task that it started, and that goes on after it
+            assert await later.pop() == 1
+            await shop.drop()
+            assert len(await shop.migrate([Migration(1, "x", both, transaction=transaction)])) == 1
+            assert await shop["users"].count() == await archive["users"].count() == 1
+            await shop.drop()
+            await archive.drop()
+
+
+async def test_async_conflicts() -> None:
+    async with senorita.open_async() as cluster:
+        users = cluster["shop"]["users"]
+        await users.insert_one({"_id": 1, "n": 0})
+        others = 6  # so that it has to run alone
+
+        async def up(db: senorita.AsyncDatabase) -> None:
+            nonlocal others
+            await db["users"].update_one({"_id": 1}, {"$inc": {"n": 1}})
+            if others > 0:
+                others -= 1
+                await asyncio.wait([asyncio.create_task(other())], timeout=0.05)
+
+        async def other() -> None:
+            await users.update_one({"_id": 1}, {"$inc": {"n": 10}})
+
+        await cluster["shop"].migrate([Migration(1, "x", up, transaction=True)])
+        found = await users.find_one({"_id": 1})
+        assert found is not None and found["n"] % 10 == 1
+
+
+async def test_async_at_the_same_time() -> None:
     async with senorita.open_async() as cluster:
         names = [f"db{n}" for n in range(60)]  # more than there are threads
         steps = [Migration(1, "x", async_user), Migration(2, "y", async_user, transaction=True)]

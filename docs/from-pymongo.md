@@ -312,6 +312,7 @@ ImportResult(inserted=2, replaced=0, lines=2)
 - **An ObjectId becomes a text,** the one that you see in `ObjectId("65a1f0c2e4b0a1b2c3d4e5f6")`. It does so everywhere, so an order that has the `_id` of its product still finds it.
 - **To give the collection another key,** such as the name, write `key = "name"` into the setup file *before* the import. The old `_id` stays as an ordinary field.
 - **Indexes are not in the file.** Write them into the setup file, or call `create_index()` as before.
+- **Use `--out`,** and not `> products.json`: Windows PowerShell changes letters such as é and ₹ on the way.
 - **If a line cannot be read,** the import stops and says which one it was, and how to go on after it. That happens with values that only MongoDB has, such as a `Timestamp`.
 - **Is everything there?** Compare `count_documents({})` with `count()`.
 

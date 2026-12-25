@@ -842,7 +842,8 @@ The caller's dict is not modified.
 insert_many(records: Iterable[Mapping[str, Any]]) -> InsertManyResult
 ```
 
-Insert records atomically: if any one fails, none is inserted.
+Insert records atomically: if any one fails, none is inserted. A note of
+the error says which one it was.
 
 #### Collection.find
 
@@ -909,7 +910,8 @@ Run an aggregation pipeline: a list of stages, such as
 export_ndjson(target: Any, filter: Filter = None) -> int
 ```
 
-Write matching records as NDJSON (extended JSON) in `_id` order.
+Write matching records as NDJSON (extended JSON) in `_id` order: all as
+they were at one moment, whatever others write meanwhile.
 
 `target` is a file path or a text file. Memory use stays constant,
 and there is no time limit. Returns the number of records written.
@@ -928,10 +930,10 @@ import_ndjson(
 
 Insert records from NDJSON (extended JSON), in atomic batches.
 
-`source` is a file path or a text file. `mode="replace"` replaces the
+`source` is a file path or an open file. `mode="replace"` replaces the
 records whose `_id` exists already. If a batch fails, a note of the
-error says how many records were imported before it, and with which
-`start_line` to go on.
+error says which line it was, how many records were imported before the
+batch, and with which `start_line` to go on.
 
 #### Collection.update_one
 
@@ -1709,10 +1711,11 @@ senorita.Migration(
 One change. `up` gets the database and changes it.
 
 With `transaction=True` everything that `up` does commits together with
-the note that it was done, so it happens exactly once. Building indexes is
-not possible in a transaction, and a transaction holds at most
-`max_write_set`. Without it, a crash in between runs `up` again: write
-it so that this does no harm.
+the note that it was done, so it happens exactly once. If somebody else
+changes the same records meanwhile, nothing of it is kept, and `up` runs
+again. Building indexes is not possible in a transaction, and a transaction
+holds at most `max_write_set`. Without it, a crash in between runs `up`
+again: write it so that this does no harm.
 
 With `senorita.open_async()`, `up` may be an `async def`.
 
@@ -1749,7 +1752,7 @@ senorita.verify_backup(
     backup: StrPath,
     *,
     drill: bool = False,
-    encryption: Encryption | None = None,
+    encryption: Encryption | str | None = None,
 ) -> BackupInfo
 ```
 
@@ -1794,7 +1797,7 @@ senorita.restore(
     *,
     until: datetime | str | int | None = None,
     archive: StrPath | None = None,
-    encryption: Encryption | None = None,
+    encryption: Encryption | str | None = None,
     check: bool = True,
 ) -> RestoreResult
 ```
@@ -1883,7 +1886,7 @@ senorita.salvage(
     source: StrPath,
     target: StrPath,
     *,
-    encryption: Encryption | None = None,
+    encryption: Encryption | str | None = None,
     config: Config | None = None,
 ) -> SalvageReport
 ```

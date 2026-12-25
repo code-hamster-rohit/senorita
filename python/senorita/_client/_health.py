@@ -26,6 +26,9 @@ DISK_FULL = "disk full"
 DAMAGE = "damage"
 FAILED_SYNC = "failed sync"
 
+#: The more serious, the later.
+_CAUSES = (DISK_FULL, DAMAGE, FAILED_SYNC)
+
 _ADVICE = {
     DISK_FULL: "It goes on by itself once there is room on the disk",
     DAMAGE: "Try cluster.repair(), restore a backup, or bring what can be read into a new "
@@ -131,7 +134,7 @@ class Health:
     def _enter(self, cause: str, reason: str) -> _Trouble:
         with self._lock:
             trouble = self._trouble
-            if trouble is not None and (trouble.cause == cause or trouble.cause != DISK_FULL):
+            if trouble and _CAUSES.index(cause) <= _CAUSES.index(trouble.cause):
                 return trouble
             trouble = _Trouble(cause, reason, _dt.datetime.now(_dt.UTC))
             self._trouble = trouble

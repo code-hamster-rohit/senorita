@@ -226,7 +226,11 @@ class Collection(Records):
         return self._add(records)[0]
 
     def _add(self, records: list[Any]) -> list[Record]:
-        prepared = self._insert(records, _catalog.SIMPLE_KEY)
+        try:
+            prepared = self._insert(records, _catalog.SIMPLE_KEY)
+        except SenoritaError as error:
+            _say_which(error, len(records))
+            raise
         return [read_record(p.raw) for p in prepared]
 
     def get(self, key: Any = ..., /, **values: Any) -> Record | None:
@@ -340,17 +344,21 @@ class Collection(Records):
         return InsertOneResult(self._insert([record])[0].record_id)
 
     def insert_many(self, records: Iterable[Mapping[str, Any]]) -> InsertManyResult:
-        """Insert records atomically: if any one fails, none is inserted."""
+        """Insert records atomically: if any one fails, none is inserted. A note of
+        the error says which one it was."""
         if isinstance(records, (Mapping, str, bytes)):
             raise ValidationError("insert_many needs an iterable of records, not a single record")
-        return InsertManyResult([p.record_id for p in self._insert(list(records))])
+        records = list(records)
+        try:
+            return InsertManyResult([p.record_id for p in self._insert(records)])
+        except SenoritaError as error:
+            _say_which(error, len(records))
+            raise
 
     def _insert(self, records: list[Any], new: str = _catalog.DEFAULT_KEY) -> list[_Prepared]:
         """Insert ``records``, all or none of them. If the collection does not
         exist, it is created with the key ``new``."""
-        for record in records:
-            if not isinstance(record, Mapping):
-                raise ValidationError(f"a record must be a dict, got {type(record).__name__}")
+        _are_records(records)
         if not records:
             with self._ctx._read():  # which finds out whether there is still a cluster
                 return []
@@ -372,29 +380,90 @@ class Collection(Records):
             rules = rules_of(self)
             if rules:
                 obey(self, rules, [p.raw for p in prepared])
-            for p in prepared:
-                expired = self._check_unique(view, tree, p, writer)
-                batch.put(tree, p.key, p.raw)
-                writer.change(p.key, expired, p.doc)
+            try:
+                for p in prepared:
+                    expired = self._check_unique(view, tree, p, writer)
+                    batch.put(tree, p.key, p.raw)
+                    writer.change(p.key, expired, p.doc)
+            except DuplicateKeyError as error:
+                error._at = (_position(prepared, p),)
+                raise
             self._store_meta(batch, finished_meta())
 
         with Timer(self, "insert", records=len(records)):
             self._ctx._write(op)
         return prepared
 
+    def _insert_or_replace(self, records: list[Any]) -> int:
+        """Insert ``records``, or put them in the place of those that have the same key:
+        all or none of them, one after another. Returns how many were replaced."""
+        _are_records(records)
+        key, prepared = self._for_key(partial(self._prepare_each, records))
+        cluster = self._db.cluster
+
+        def op(view: Snapshot, batch: WriteBatch) -> int:
+            nonlocal key, prepared
+            layout = self._layout(view)
+            now = _catalog.DEFAULT_KEY if layout is None else layout.key
+            if now != key:  # the collection was made again, or is another one
+                key, prepared = now, self._prepare_each(records, now)
+            if layout is None:
+                tree = cluster._ensure_collection(view, batch, self._db.name, self._name, now)
+            else:
+                tree = layout.tree
+            writer, finished_meta = self._index_writer(view, batch, layout)
+            rules = rules_of(self)
+            if rules:
+                obey(self, rules, [p.raw for p in prepared])
+            replaced = 0
+            before: dict[bytes, _Prepared] = {}  # what this wrote: a key can come twice
+            try:
+                for p in prepared:
+                    raw = view.get(tree, p.key)
+                    old = None if raw is None or not writer.active else decode_record(raw)
+                    if p.key in before:
+                        raw, old = before[p.key].raw, before[p.key].doc
+                        replaced += 1
+                    elif raw is not None and not (old is not None and writer.expired(old)):
+                        replaced += 1
+                    if raw != p.raw:
+                        batch.put(tree, p.key, p.raw)
+                        writer.change(p.key, old, p.doc)
+                    before[p.key] = p
+            except DuplicateKeyError as error:
+                error._at = (_position(prepared, p),)
+                raise
+            self._store_meta(batch, finished_meta())
+            return replaced
+
+        with Timer(self, "insert", records=len(records)):
+            return self._ctx._write(op)
+
     def _prepare_all(self, records: list[Any], key: str) -> list[_Prepared]:
         """Check and encode ``records``."""
         if len(records) == 1:
             return [self._prepare(records[0], key)]
-        prepared = [self._prepare(record, key) for record in records]
+        prepared = self._prepare_each(records, key)
         seen: dict[bytes, int] = {}
         for i, p in enumerate(prepared):
             other = seen.setdefault(p.key, i)
             if other != i:
-                raise DuplicateKeyError(
+                error = DuplicateKeyError(
                     f"duplicate {key} in the batch: records {other} and {i} (counted from 0)",
                     key=p.record_id,
                 )
+                error._at = (other, i)
+                raise error
+        return prepared
+
+    def _prepare_each(self, records: list[Any], key: str) -> list[_Prepared]:
+        prepared: list[_Prepared] = []
+        try:
+            for record in records:
+                prepared.append(self._prepare(record, key))
+        except SenoritaError as error:
+            error._at = (len(prepared),)
+            raise
         return prepared
 
     # --- read -----------------------------------------------------------------------
@@ -604,7 +673,8 @@ class Collection(Records):
         return AggregationCursor(self, pipeline, hint, self._budget(timeout))
 
     def export_ndjson(self, target: Any, filter: Filter = None) -> int:
-        """Write matching records as NDJSON (extended JSON) in ``_id`` order.
+        """Write matching records as NDJSON (extended JSON) in ``_id`` order: all as
+        they were at one moment, whatever others write meanwhile.
 
         ``target`` is a file path or a text file. Memory use stays constant,
         and there is no time limit. Returns the number of records written.
@@ -621,10 +691,10 @@ class Collection(Records):
     ) -> ImportResult:
         """Insert records from NDJSON (extended JSON), in atomic batches.
 
-        ``source`` is a file path or a text file. ``mode="replace"`` replaces the
+        ``source`` is a file path or an open file. ``mode="replace"`` replaces the
         records whose ``_id`` exists already. If a batch fails, a note of the
-        error says how many records were imported before it, and with which
-        ``start_line`` to go on.
+        error says which line it was, how many records were imported before the
+        batch, and with which ``start_line`` to go on.
         """
         return _ndjson.import_ndjson(
             self, source, batch_size=batch_size, mode=mode, start_line=start_line
@@ -1616,6 +1686,24 @@ def _several_at_a_time(found: Iterator[_planner.Match]) -> Iterator[_planner.Mat
             yield from group
             group, size = [], 0
     yield from group
+
+
+def _are_records(records: list[Any]) -> None:
+    for record in records:
+        if not isinstance(record, Mapping):
+            error = ValidationError(f"a record must be a dict, got {type(record).__name__}")
+            error._at = (_position(records, record),)
+            raise error
+
+
+def _position(items: Iterable[object], wanted: object) -> int:
+    return next(n for n, item in enumerate(items) if item is wanted)
+
+
+def _say_which(error: SenoritaError, count: int) -> None:
+    """Note which of ``count`` records an error is about."""
+    if len(error._at) == 1 and count > 1:
+        error.add_note(f"This is about record {error._at[0]} of {count}, counted from 0")
 
 
 def _check_id(record_id: Any, key: str) -> None:

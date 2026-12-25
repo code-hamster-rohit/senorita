@@ -350,6 +350,9 @@ def test_secrets_are_not_shown(tmp_path: Path) -> None:
     ):
         check(call)
     with open_at(path, ENV) as cluster:
+        keys: Any = cluster.encryption
+        for change in (keys.enable, keys.change_provider, keys.rotate_master_key):
+            check(lambda change=change: change(MARKER))
         cluster.encryption.change_provider(Encryption("passphrase", passphrase=MARKER + "!"))
         key = cluster.encryption.create_recovery_key()
     check(lambda: open_at(path, Encryption("passphrase", passphrase=MARKER)))
@@ -406,6 +409,8 @@ def test_changing_the_provider(tmp_path: Path) -> None:
         cluster.encryption.change_provider(Encryption("passphrase", passphrase=phrase))
         status = cluster.encryption.status()
         assert (status["key_provider"], status["recovery_key"]) == ("passphrase", True)
+        key = cluster.encryption.rotate_master_key()  # and it stays with the new one
+        assert cluster.encryption.status()["key_provider"] == "passphrase"
         verify(cluster)
     with pytest.raises(EncryptionKeyError, match="set up with: passphrase"):
         open_at(path, ENV)
@@ -525,6 +530,8 @@ def test_a_change_of_keys_waits_until_the_archive_has_the_old_log(tmp_path: Path
         with pytest.raises(StorageError, match="the archive does not have it yet"):
             cluster.encryption.rotate_data_key()
         assert cluster.encryption.status()["rotating"]
+        cluster.encryption._go_on(0.1)  # in the background, waiting is no failure
+        assert cluster.health()["maintenance_error"] is None
         verify(cluster)
         archive.unlink()
         shutil.move(tmp_path / "away", archive)

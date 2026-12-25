@@ -8,18 +8,16 @@ use super::{DATA_FILE, Engine, Holder, lock};
 use crate::error::{Error, Result};
 use crate::pager::{FIRST_DATA_PAGE, PageId, RawReader};
 
-pub(super) struct Scrubber {
-    reader: RawReader,
-    at: PageId,
-}
+/// The data file, opened once for all steps.
+pub(super) struct Scrubber(RawReader);
 
 impl std::fmt::Debug for Scrubber {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Scrubber").field("at", &self.at).finish()
+        f.write_str("Scrubber")
     }
 }
 
-/// What one [`Engine::scrub_step`] did.
+/// What [`Engine::scrub`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scrubbed {
     pub checked: u64,
@@ -27,42 +25,29 @@ pub struct Scrubbed {
     pub healed: Vec<PageId>,
     /// Damaged pages that nothing here can repair.
     pub damaged: Vec<PageId>,
-    /// The last page was reached: the next step starts at the first one.
-    pub finished: bool,
+    /// Where the next step goes on. `None`: the last page was reached.
+    pub next: Option<PageId>,
 }
 
 impl Engine {
-    /// Where the next [`Engine::scrub_step`] goes on. Programs that restart
-    /// often should start at a random place, or the end is never reached.
-    pub fn scrub_from(&self, page: PageId) -> Result<()> {
-        let path = self.dir.join(DATA_FILE);
-        let reader = self.store.pager().raw_reader(self.vfs.as_ref(), &path)?;
-        *lock(&self.scrubber) = Some(Scrubber { reader, at: page });
-        Ok(())
-    }
-
-    /// Check up to `pages` more pages on the disk: those that the last
-    /// checkpoint wrote, or an earlier one.
-    pub fn scrub_step(&self, pages: u64) -> Result<Scrubbed> {
-        if lock(&self.scrubber).is_none() {
-            self.scrub_from(0)?;
-        }
-        let mut state = lock(&self.scrubber);
-        let Some(Scrubber { reader, at }) = state.as_mut() else {
-            return Ok(Scrubbed::default()); // somebody else's turn to set it
+    /// Check up to `pages` pages on the disk, beginning with page `from`: as the
+    /// last checkpoint wrote them, or an earlier one. The caller keeps the place, so
+    /// that several can be on their way through the file at the same time.
+    pub fn scrub(&self, from: PageId, pages: u64) -> Result<Scrubbed> {
+        let mut kept = lock(&self.scrubber);
+        let Scrubber(reader) = match &mut *kept {
+            Some(scrubber) => scrubber,
+            none => {
+                let path = self.dir.join(DATA_FILE);
+                let reader = self.store.pager().raw_reader(self.vfs.as_ref(), &path)?;
+                none.insert(Scrubber(reader))
+            }
         };
         let mut out = Scrubbed::default();
         let mut stored = Vec::new();
         let end = self.store.pager().saved()?.0.page_count;
-        while out.checked < pages {
-            if *at >= end {
-                *at = 0;
-                out.finished = true;
-                break;
-            }
-            let id = *at;
-            let last = end.min(id + (pages - out.checked)); // of this step
-            *at += 1;
+        let last = end.min(from.saturating_add(pages)); // of this step
+        for id in from..last {
             out.checked += 1;
             match reader.read_on(id, last, &mut stored) {
                 Ok(_) => {}
@@ -70,6 +55,7 @@ impl Engine {
                 Err(e) => return Err(e),
             }
         }
+        out.next = (last < end).then_some(last);
         Ok(out)
     }
 

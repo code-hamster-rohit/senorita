@@ -262,6 +262,17 @@ def test_changing_it(coll: senorita.Collection) -> None:
         txn["web"]["sessions"].set_expire_after("a_1_b_1", 5)
 
 
+@pytest.mark.parametrize("seconds", [1e300, 5000 * 365 * 86_400.0])
+def test_a_time_longer_than_the_calendar(cluster: senorita.Cluster, seconds: float) -> None:
+    """Such a record is older than any date can say, so none is."""
+    coll = cluster["web"]["sessions"]
+    coll.create_index("seen", expire_after=seconds)
+    first = dt.datetime.min.replace(tzinfo=dt.UTC)
+    coll.insert_many([{"_id": 1, "seen": first}, {"_id": 2, "seen": OLD}])
+    assert coll.count() == 2 and ids(coll.find()) == [1, 2]
+    assert coll._delete_expired(10) == 0
+
+
 def test_an_index_on_old_records(cluster: senorita.Cluster) -> None:
     """Descending, and for records that were there before it."""
     cluster._maintenance.stop()
@@ -286,6 +297,38 @@ def test_deleting_in_batches(coll: senorita.Collection) -> None:
     assert coll.stats()["records"] == 1
     assert coll.database.cluster.check(deep=True)["ok"]
     assert coll.database["nothing"]._delete_expired(5) == 0
+
+
+def test_how_long_a_round_deletes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batch by batch, until its time is over. If there is more, the next round goes on
+    at once."""
+    now, batches = 1000.0, []
+    real = senorita.Collection._delete_expired
+
+    def delete(coll: senorita.Collection, most: int) -> int:
+        nonlocal now
+        now += _maintenance._SECONDS / 2.5
+        batches.append(real(coll, most))
+        return batches[-1]
+
+    with senorita.open_cluster() as cluster:
+        upkeep = cluster._maintenance
+        upkeep.stop()
+        sessions = cluster["web"]["sessions"]
+        sessions.create_index("seen", expire_after="1h")
+        sessions.insert_many([{"_id": i, "seen": OLD} for i in range(45)])
+        monkeypatch.setattr(_maintenance, "time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr(_maintenance, "_EXPIRY_BATCH", 10)
+        monkeypatch.setattr(senorita.Collection, "_delete_expired", delete)
+        upkeep._expire_records(cluster)
+        assert batches == [10, 10, 10]
+        upkeep._expire_records(cluster)
+        assert batches == [10, 10, 10, 10, 5]
+        upkeep._expire_records(cluster)  # it is too early
+        assert len(batches) == 5
+        now += _maintenance._EXPIRY_PAUSE
+        upkeep._expire_records(cluster)
+        assert batches[5:] == [0]
 
 
 @pytest.fixture

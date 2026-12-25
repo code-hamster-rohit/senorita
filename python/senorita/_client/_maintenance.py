@@ -114,7 +114,7 @@ def archive(cluster: Cluster) -> None:
     core, folder = cluster._core, cluster.config.wal_archive
     if core is None or folder is None:
         return
-    if core.archive_behind() is None:
+    if core.archive_upto() is None:
         start = core.start_archive(Path(folder).absolute())
         if start in _ARCHIVE_NOTES:
             logs.log(logging.WARNING, "archive", _ARCHIVE_NOTES[start], found=start)
@@ -161,6 +161,7 @@ class Maintenance(threading.Thread):
         self.vacuumed_at = 0
         self._expiry_at = 0.0
         self._scrubbed_at: float | None = None
+        self._scrub_page = 0
         self._pages_due = 0.0
 
     def run(self) -> None:
@@ -272,7 +273,7 @@ class Maintenance(threading.Thread):
         if self._scrubbed_at is None:
             # Anywhere: a program that never runs for long would otherwise
             # look at the same pages every time.
-            core.scrub_from(random.randrange(pages))
+            self._scrub_page = random.randrange(pages)
         else:
             self._pages_due += pages * (now - self._scrubbed_at) / interval
         self._scrubbed_at = now
@@ -280,7 +281,8 @@ class Maintenance(threading.Thread):
         if count < 1:
             return
         self._pages_due = min(self._pages_due - count, _SCRUB_PAGES)
-        checked, healed, damaged, _ = core.scrub_step(count)
+        checked, healed, damaged, on = core.scrub(self._scrub_page, count)
+        self._scrub_page = on or 0
         metrics = cluster._metrics
         metrics.count("scrub.checked", checked)
         metrics.count("scrub.healed", len(healed))

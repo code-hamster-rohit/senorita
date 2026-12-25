@@ -10,6 +10,7 @@ import logging
 import shutil
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -26,8 +27,11 @@ from senorita import (
     SenoritaError,
     salvage,
 )
-from senorita._client import _catalog, _indexes
-from senorita._keys import tuple_key
+from senorita._client import _catalog, _indexes, integrity
+from senorita._client._maintenance import _SCRUB_PAGES, Maintenance
+from senorita._client.integrity import _space_and_pages
+from senorita._codec import encode_record
+from senorita._keys import encode_key, tuple_key
 from senorita.storage import Snapshot, WriteBatch
 
 from ._clusters import (
@@ -229,7 +233,9 @@ def test_a_damaged_index(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> No
     assert contents_of(path) == want
 
 
-def test_a_damaged_free_list(tmp_path: Path) -> None:
+@pytest.mark.parametrize("index", [False, True])
+def test_a_damaged_free_list(tmp_path: Path, index: bool) -> None:
+    """Building an index again needs free pages, before there is a new list of them."""
     path = tmp_path / "c"
     with create(path) as cluster:
         fill(cluster)
@@ -237,12 +243,18 @@ def test_a_damaged_free_list(tmp_path: Path) -> None:
         cluster["app"]["gone"].drop()
         cluster._engine.vacuum()  # type: ignore[attr-defined]
         want = contents(cluster)
+        tree = specs(cluster)["email_1"].tree
     free = [page for page, (kind, _) in pages(path).items() if kind == FREE]
     assert len(free) > 20
-    damage(path, free[len(free) // 2])
+    # The list ends with one of these two, and begins with the other.
+    damage(path, free[0])
+    damage(path, free[-1])
+    if index:
+        damage(path, first(path, tree))
     with create(path) as cluster:
         result = cluster.check(deep=True, strict=False)
-        assert "free space" in {p.kind for p in result["problems"]}
+        found = {p.kind for p in result["problems"]}
+        assert found == {"free space", "page"} | ({"index"} if index else set())
         assert cluster.repair().ok
         cluster["app"]["more"].insert_many([{"_id": i, "x": "y" * 900} for i in range(300)])
         want["app.more"] = {i: {"_id": i, "x": "y" * 900} for i in range(300)}
@@ -453,6 +465,101 @@ def test_collections_without_a_name(tmp_path: Path) -> None:
     assert any("do not run your program" in note for note in report.notes)
 
 
+def test_what_is_no_record_is_lost(tmp_path: Path) -> None:
+    """Entries that can be read, but do not hold what they should."""
+    path = tmp_path / "c"
+    with create(path) as cluster:
+        products = cluster["app"].create_collection("products", key="code")
+        products.add([{"code": n, "twin": n} for n in range(5)])
+        with cluster._snapshot() as view:
+            tree = products._tree(view)
+        good, other = encode_record({"code": 3, "twin": 3}), encode_record({"name": "c"})
+        # The first ones are none, either.
+        for key, raw in ((-2, b"nothing"), (-1, other), ("a", b"nothing"), ("b", good)):
+            at = encode_key(key)
+            write(cluster, lambda _, batch, at=at, raw=raw: batch.put(tree, at, raw))
+    report = salvage(path, tmp_path / "s")
+    assert (report.records, report.lost) == ({"app.products": 5}, 4)
+    # Without its name, the key is told by the records.
+    with create(path) as cluster:
+        write(cluster, lambda _, batch: batch.delete(CATALOG, tuple_key("coll", "app", "products")))
+    report = salvage(path, tmp_path / "t")
+    name = f"tree_{tree}"
+    assert (report.records, report.lost) == ({f"salvaged.{name}": 5}, 4)
+    with create(tmp_path / "t") as cluster:
+        found = cluster["salvaged"][name]
+        assert found.get(3) == {"code": 3, "twin": 3}
+        assert found.list_indexes()[0]["key"] == [("code", 1)]
+
+
+def test_records_that_may_be_old(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine finds them (see ``salvage_tests.rs``), and the report names them."""
+    path = tmp_path / "c"
+    with create(path) as cluster:
+        fill(cluster)
+    real = integrity._core.Salvage
+    doubtful = {encode_key(5), encode_key(250), encode_key("f3")}
+
+    class Doubtful:
+        def __init__(self, *args: Any) -> None:
+            self._real = real(*args)
+            self._tree = CATALOG
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._real, name)
+
+        def start(self, tree: int) -> None:
+            self._tree = tree
+            self._real.start(tree)
+
+        def rows(self, *most: int) -> Any:
+            rows, lost, done, unsure = self._real.rows(*most)
+            assert unsure == []
+            keys = [key for key, _ in rows]
+            old = keys[:2] if self._tree == CATALOG else [key for key in keys if key in doubtful]
+            return rows, lost, done, old
+
+    monkeypatch.setattr(integrity, "_core", SimpleNamespace(Salvage=Doubtful))
+    report = salvage(path, tmp_path / "s")
+    assert (report.unsure, report.lost) == (3, 0)
+    notes = " ".join(report.notes)
+    assert "2 records of app.people may be older than they were, or deleted since" in notes
+    assert "_id: 5, 250" in notes and "_id: 'f3'" in notes
+    assert "2 entries of the catalog may be older" in notes
+    monkeypatch.undo()
+    assert len(contents_of(tmp_path / "s")["app.people"]) == 400
+
+
+def test_what_salvage_leaves_out_of_the_settings(tmp_path: Path) -> None:
+    path, folder = tmp_path / "c", tmp_path / "backups"
+    with create(path) as cluster:
+        fill(cluster)
+    # Of a cluster that makes its backups by itself: one of the half that is salvaged
+    # so far would be the newest.
+    (path / "senorita.toml").write_text(f"[backup]\nfolder = {str(folder)!r}\n", encoding="utf-8")
+    report = salvage(path, tmp_path / "s", encryption="none")
+    assert report.records == {"app.files": 8, "app.people": 400}
+    assert not folder.exists()
+    with senorita.open_cluster(tmp_path / "s", encryption="none"):  # but from now on
+        wait_for(lambda: senorita.list_backups(folder))
+
+
+def test_salvage_that_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "c"
+    with create(path) as cluster:
+        fill(cluster)
+
+    def fail(*_: Any) -> None:
+        raise OSError("no more")
+
+    monkeypatch.setattr("senorita._client.integrity._put_raw", fail)
+    with pytest.raises(OSError, match="no more") as info:
+        salvage(path, tmp_path / "s")
+    assert info.value.__notes__ == [
+        f"{tmp_path / 's'} holds only what was salvaged before this happened"
+    ]
+
+
 def test_salvage_refuses(tmp_path: Path) -> None:
     path = tmp_path / "c"
     with create(path) as cluster:
@@ -469,8 +576,11 @@ def test_salvage_refuses(tmp_path: Path) -> None:
         salvage(tmp_path / "junk", tmp_path / "s")
     with create(tmp_path / "e", "encrypted") as cluster:
         fill(cluster)
-    with pytest.raises(senorita.EncryptionKeyError):
-        salvage(tmp_path / "e", tmp_path / "s")
+    for given in (None, "none"):
+        with pytest.raises(senorita.EncryptionKeyError):
+            salvage(tmp_path / "e", tmp_path / "s", encryption=given)
+    with pytest.raises(ConfigurationError, match=r"a senorita\.Encryption, or 'none'"):
+        salvage(tmp_path / "e", tmp_path / "s", encryption="keyring")
     assert not (tmp_path / "s").exists()
 
 
@@ -486,6 +596,46 @@ def test_scrubbing_finds_damage_that_nobody_reads(tmp_path: Path) -> None:
         wait_for(lambda: cluster.health()["read_only"])
         assert cluster.health()["cause"] == "damage"
         assert cluster.metrics()["scrub"]["damaged"] >= 1
+
+
+def test_checks_do_not_lose_their_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Several can be on their way through the file: two checks, and the upkeep."""
+    path = tmp_path / "c"
+    with create(path) as cluster:
+        fill(cluster)
+    damage(path, first(path, RECORDS))
+    monkeypatch.setattr("senorita._client.integrity._PAGES", 3)
+    with create(path, scrub_interval="inf") as cluster:
+        core = cluster._core
+        assert core is not None
+        both = [_space_and_pages(core, True) for _ in range(2)]
+        assert core.scrub(core.page_count() - 1, 5)[3] is None  # to the end
+        found = [next(both[0]), *both[1], *both[0]]
+        assert len(found) == 2 and {problem.kind for problem in found} == {"page"}
+
+
+def test_scrubbing_begins_anywhere(tmp_path: Path) -> None:
+    """A program that never runs for long would look at the same pages every time."""
+    with create(tmp_path / "c") as cluster:
+        fill(cluster)
+        starts = set()
+        for _ in range(30):
+            upkeep = Maintenance(cluster)
+            upkeep._scrub(cluster)
+            starts.add(upkeep._scrub_page)
+        assert len(starts) > 5
+
+
+def test_scrubbing_goes_around(tmp_path: Path) -> None:
+    with create(tmp_path / "c", scrub_interval="1s") as cluster:
+        fill(cluster)
+        core = cluster._core
+        assert core is not None
+        core.checkpoint()  # what is not in the file yet cannot be checked
+        pages = core.page_count()
+        wait_for(lambda: cluster.metrics()["scrub"]["checked"] > 3 * pages)
+        cluster._maintenance.stop()
+        assert cluster._maintenance._scrub_page <= core.page_count()
 
 
 def test_scrubbing_heals_what_is_still_in_memory(
@@ -510,6 +660,18 @@ def test_scrubbing_takes_its_time(tmp_path: Path) -> None:
     with create(tmp_path / "c", scrub_interval="inf") as cluster:
         time.sleep(0.7)
         assert cluster.metrics()["scrub"]["checked"] == 0
+
+
+def test_scrubbing_after_a_long_sleep(tmp_path: Path) -> None:
+    """As when the lid of a computer was closed: it does not catch up on all of it."""
+    with create(tmp_path / "c") as cluster:
+        fill(cluster)
+        upkeep = Maintenance(cluster)
+        upkeep._scrub(cluster)
+        assert upkeep._scrubbed_at is not None
+        upkeep._scrubbed_at -= 365 * 86400
+        upkeep._scrub(cluster)
+        assert upkeep._pages_due <= _SCRUB_PAGES
 
 
 def test_repairs_are_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

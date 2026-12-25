@@ -299,6 +299,30 @@ def test_upsert(coll: senorita.Collection) -> None:
     assert coll.count() == 1
 
 
+def test_which_of_many_records(coll: senorita.Collection) -> None:
+    good: list[Any] = [{"_id": n, "email": f"p{n}"} for n in range(5)]
+    coll.create_index("email", unique=True)
+    coll.insert_one({"_id": 100, "email": "x"})
+    for wrong, kind in [
+        ({"_id": [1]}, ValidationError),
+        ({"_id": 9, "a": {1, 2}}, ValidationError),
+        ("text", ValidationError),
+        ({"_id": 100}, DuplicateKeyError),
+        ({"_id": 9, "email": "x"}, DuplicateKeyError),
+    ]:
+        for add in (coll.insert_many, coll.add):
+            with pytest.raises(kind) as info:
+                add([*good[:3], wrong, *good[3:]])
+            assert info.value.__notes__ == ["This is about record 3 of 6, counted from 0"]
+            with pytest.raises(kind) as info:  # which is clear
+                add([wrong])
+            assert not hasattr(info.value, "__notes__")
+    with pytest.raises(DuplicateKeyError, match="records 1 and 5") as twice:
+        coll.insert_many([*good, good[1]])
+    assert not hasattr(twice.value, "__notes__")
+    assert coll.count() == 1
+
+
 def test_upsert_with_id_and_set_on_insert(coll: senorita.Collection) -> None:
     for _ in range(2):
         coll.update_one(

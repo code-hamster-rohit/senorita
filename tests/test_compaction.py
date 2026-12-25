@@ -16,6 +16,7 @@ import pytest
 import senorita
 from senorita import F, InvalidOperation, ReadOnlyError
 from senorita._client import _maintenance
+from senorita._client.compaction import Compacting
 
 from ._clusters import KINDS, PAGE, contents, contents_of, create, wait_for
 from .conftest import DISK_CONFIG
@@ -118,6 +119,37 @@ def test_one_that_was_interrupted_goes_on(tmp_path: Path) -> None:
             assert cluster._maintenance.failures == 0
             assert core.stats()["page_count"] < 100
         assert contents_of(tmp_path / name) == want
+
+
+def test_a_vacuum_that_was_under_way(tmp_path: Path) -> None:
+    """It has passed what became garbage since: another one has to look at that."""
+    with create(tmp_path / "c") as cluster:
+        cluster._maintenance.stop()
+        fill(cluster)
+        engine = cluster._engine
+        engine.vacuum()  # type: ignore[attr-defined]
+        assert not engine.vacuum_step(5000)  # all records, and most of the index
+        cluster["db"]["c"].delete_many(F.n != 7)
+        report = cluster.compact()
+        assert report.after < report.before / 5
+        assert cluster.check(deep=True)["ok"]
+
+
+def test_somebody_else_ends_it(tmp_path: Path) -> None:
+    """The maintenance thread goes on with a compaction, too."""
+    with create(tmp_path / "c") as cluster:
+        cluster._maintenance.stop()
+        fill(cluster)
+        cluster["db"]["c"].delete_many(F.n != 7)
+        core = cluster._core
+        assert core is not None
+        work = Compacting(cluster)
+        while not work.report().moved:
+            assert not work.step()
+        while not core.compact_step(64)[0]:
+            pass
+        assert work.step()
+        assert work.report().moved and work.report().after < work.report().before / 5
 
 
 async def test_async_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -180,6 +180,9 @@ fn parse_cipher(name: &str) -> PyResult<Cipher> {
 /// (provider, secret, recovery key, cipher).
 type RawKey = (String, Option<PyBackedBytes>, Option<String>, String);
 
+/// What a step of [`BTreeEngine::scrub`] found.
+type Scrub = (u64, Vec<u64>, Vec<u64>, Option<u64>);
+
 fn key_options((provider, secret, recovery, cipher): RawKey) -> PyResult<KeyOptions> {
     Ok(KeyOptions {
         source: key_source(&provider, secret.as_deref())?,
@@ -803,19 +806,22 @@ impl PyEngine {
         Ok((space.used, space.free, space.lost))
     }
 
-    fn scrub_from(&self, py: Python<'_>, page: u64) -> PyResult<()> {
+    /// Verify the free list alone, if a damaged tree keeps `check_space` from it.
+    fn check_free_list(&self, py: Python<'_>) -> PyResult<()> {
         let engine = self.engine()?;
-        py.detach(|| engine.scrub_from(page)).map_err(to_py)
+        py.detach(|| engine.check_free_list())
+            .map_err(|e| raise(&engine, e))
     }
 
-    /// Check up to `pages` pages on the disk. Returns (pages checked, pages
-    /// healed, pages damaged, whether the end was reached).
-    fn scrub_step(&self, py: Python<'_>, pages: u64) -> PyResult<(u64, Vec<u64>, Vec<u64>, bool)> {
+    /// Check up to `pages` pages on the disk, beginning with page `at`. Returns
+    /// (pages checked, pages healed, pages damaged, where to go on). At the end of
+    /// the file, there is nothing to go on with: `None`.
+    fn scrub(&self, py: Python<'_>, at: u64, pages: u64) -> PyResult<Scrub> {
         let engine = self.engine()?;
         let step = py
-            .detach(|| engine.scrub_step(pages))
+            .detach(|| engine.scrub(at, pages))
             .map_err(|e| raise(&engine, e))?;
-        Ok((step.checked, step.healed, step.damaged, step.finished))
+        Ok((step.checked, step.healed, step.damaged, step.next))
     }
 
     /// Copy the cluster into the empty folder `dir`. `since`: only pages

@@ -680,10 +680,14 @@ def obey(coll: Collection, rules: Rules, raws: Iterable[bytes]) -> None:
     be stored."""
 
     def check() -> None:
-        for raw in raws:
+        for n, raw in enumerate(raws):
             record = read_record(raw)
-            for rule in tuple(rules):
-                _ask(rule, record, coll)
+            try:
+                for rule in tuple(rules):
+                    _ask(rule, record, coll)
+            except ValidationError as error:
+                error._at = (n,)
+                raise
 
     _run_in(coll._db._cluster, ReadOnly(coll._ctx), "a rule", check)
 

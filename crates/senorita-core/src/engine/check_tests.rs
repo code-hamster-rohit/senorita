@@ -5,7 +5,7 @@ use super::tests::{commit, open, put};
 use super::walk::{Pages, Position, Spot};
 use super::*;
 use crate::btree::Along;
-use crate::pager::SPACE_SLOT;
+use crate::pager::{PageType, SPACE_SLOT};
 use crate::vfs::{MemVfs, OpenMode};
 
 /// Trees 1 to 3, each with some leaves.
@@ -166,6 +166,40 @@ fn a_compaction_that_meets_damage_is_given_up() {
     assert_eq!(engine.check().unwrap(), [(1, 201), (3, 200)]);
     let space = engine.check_space().unwrap();
     assert_eq!((space.free, space.lost), (0, 0));
+}
+
+#[test]
+fn the_free_list_can_be_checked_alone() {
+    let (vfs, engine) = three_trees();
+    lose_tree_2(&engine);
+    engine.check_free_list().unwrap();
+    let root = engine.root_at(3, engine.last_ts()).unwrap().unwrap();
+    let pager = engine.store.pager();
+    let page_size = pager.page_size();
+    // The next new page comes from the head of the list.
+    let txn = engine.store.begin().unwrap();
+    let free = pager.allocate(PageType::BTreeLeaf).unwrap().id();
+    txn.rollback();
+    engine.close().unwrap();
+    let file = vfs.open(&dir().join(DATA_FILE), OpenMode::Open).unwrap();
+    let spoil = |page: PageId| {
+        file.write_all_at(&vec![7; page_size], page * page_size as u64)
+            .unwrap();
+    };
+
+    spoil(root);
+    let engine = open(&vfs, false).unwrap();
+    engine.check_space().unwrap_err();
+    engine.check_free_list().unwrap(); // which has nothing to do with that
+    engine.close().unwrap();
+
+    spoil(free);
+    let engine = open(&vfs, false).unwrap();
+    let err = engine.check_free_list().unwrap_err().to_string();
+    let what = format!("the free list points at page {free}");
+    assert!(err.contains(&what), "{err}");
+    engine.give_up_free_list().unwrap();
+    engine.check_free_list().unwrap(); // there is none
 }
 
 fn dir() -> &'static Path {

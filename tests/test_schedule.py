@@ -281,6 +281,8 @@ def test_what_doctor_says(tmp_path: Path) -> None:
     with create(path, backup_folder=str(folder)) as cluster:
         wait_for(lambda: "[ok] backups: the last one is from" in said(cluster))
         assert "is on the same disk as the database" in said(cluster)
+        # Those from before this cluster was restored have another history, too.
+        fake(folder, 2, dt.datetime.now(dt.UTC) - dt.timedelta(days=1), None, "before")
         assert "another database" not in said(cluster)
         fake(folder, 1, dt.datetime.now(dt.UTC) + dt.timedelta(minutes=1), None, "another")
         assert f"another database has its backups in {folder}" in said(cluster)

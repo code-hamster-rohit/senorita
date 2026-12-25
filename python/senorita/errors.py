@@ -63,6 +63,8 @@ class SenoritaError(Exception):
 
     code: int = 1
     retryable: bool = False
+    #: Which of the records that an operation was given it is about, counted from 0.
+    _at: tuple[int, ...] = ()
 
     def __init__(self, message: str = "", *, retryable: bool | None = None) -> None:
         super().__init__(message)

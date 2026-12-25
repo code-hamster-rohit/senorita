@@ -291,9 +291,10 @@ db.products.add([{"name": "Pen", "price": 2, "stock": 100}, {"name": "Mug", "pri
 
 ```text
 senorita.errors.DuplicateKeyError: duplicate name in main.products: there is a record with this one already (the attribute 'key' of this error says which)
+This is about record 1 of 2, counted from 0
 ```
 
-What do you think: did the pen get in?
+Counted from 0, as Python counts, record 1 is the mug. What do you think: did the pen get in?
 
 ```python
 print(db.products.get("Pen"))
