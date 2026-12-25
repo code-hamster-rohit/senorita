@@ -521,7 +521,7 @@ fn push_out(store: &Store, id: PageId) {
 }
 
 /// Every page that a checkpoint would write now.
-fn copies(store: &Store, begun: &CheckpointStart) -> Vec<PageCopy> {
+fn copies<'a>(store: &'a Store, begun: &CheckpointStart) -> Vec<PageCopy<'a>> {
     (0..begun.pages())
         .filter_map(|i| store.pager().checkpoint_copy(begun, i))
         .collect()
@@ -700,21 +700,27 @@ fn recovery_refuses_a_page_image_of_an_unknown_type() {
 /// Finding 12 of the fuzzing (M7, step 6). The size in bytes overflowed, and in
 /// a build without checks the file would have been cut short.
 #[test]
-fn recovery_refuses_a_commit_that_counts_more_pages_than_a_file_can_have() {
-    let vfs = MemVfs::new();
-    let store = with_tree(&vfs);
-    let mut payload = vec![COMMIT_FORMAT];
-    for value in [MAX_PAGES + 1, 0, 0].into_iter().chain([0; ROOT_SLOTS]) {
-        payload.extend_from_slice(&value.to_le_bytes());
+fn recovery_refuses_a_commit_that_counts_pages_as_no_file_has_them() {
+    // Fewer than the two meta pages: the next new page would become one of them.
+    for (count, why) in [
+        (MAX_PAGES + 1, "more than a file can have"),
+        (FIRST_DATA_PAGE - 1, "fewer than any file has"),
+    ] {
+        let vfs = MemVfs::new();
+        let store = with_tree(&vfs);
+        let mut payload = vec![COMMIT_FORMAT];
+        for value in [count, 0, 0].into_iter().chain([0; ROOT_SLOTS]) {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        store.wal().commit(KIND_COMMIT, &payload).unwrap();
+        drop(store);
+        let err = Store::open(vfs_arc(&vfs), dir(), options(), ring()).unwrap_err();
+        assert!(
+            matches!(&err, Error::Corruption(m) if m.contains(why)),
+            "{err:?}"
+        );
     }
-    payload.extend_from_slice(&0u32.to_le_bytes());
-    store.wal().commit(KIND_COMMIT, &payload).unwrap();
-    drop(store);
-    let err = Store::open(vfs_arc(&vfs), dir(), options(), ring()).unwrap_err();
-    assert!(
-        matches!(&err, Error::Corruption(m) if m.contains("more than a file can have")),
-        "{err:?}"
-    );
 }
 
 #[test]

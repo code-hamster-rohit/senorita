@@ -14,14 +14,14 @@
 //!   has either its old name or its new one.
 //!
 //! [`Faults`] injects failed syncs, reads and writes, and a full disk. File syncs
-//! are counted ([`MemVfs::sync_count`]) and can be held
-//! ([`MemVfs::hold_syncs`]), to stop a commit inside its `fsync`.
+//! are counted ([`MemVfs::sync_count`]), and each kind of I/O can be held, to
+//! stop a commit inside its `fsync`, for example ([`MemVfs::hold_syncs`]).
 //!
 //! As on Windows, a file handle does one I/O at a time: a sync in progress,
 //! or held, holds up that handle's reads and writes, but not another
-//! handle's. (Windows serializes I/O on a synchronous handle. The WAL syncs
-//! through a second handle for that reason, and this makes the tests notice
-//! if it stops doing so.)
+//! handle's. (Windows serializes I/O on a synchronous handle. The WAL and the
+//! pager sync through a handle of their own for that reason, and this makes the
+//! tests notice if they stop doing so.)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -66,12 +66,14 @@ pub enum Crash {
 #[derive(Clone, Debug, Default)]
 pub struct MemVfs {
     state: Arc<Mutex<State>>,
-    syncs: Arc<SyncGate>,
+    syncs: Arc<Gate>,
+    reads: Arc<Gate>,
+    writes: Arc<Gate>,
 }
 
-/// Counts file syncs, and holds them while a test wants.
+/// Counts file I/O of one kind, and holds it while a test wants.
 #[derive(Debug, Default)]
-struct SyncGate {
+struct Gate {
     count: AtomicU64,
     held: Mutex<Held>,
     released: Condvar,
@@ -80,8 +82,40 @@ struct SyncGate {
 #[derive(Debug, Default)]
 struct Held {
     on: bool,
-    /// Syncs waiting for the release.
+    /// How many wait for the release.
     waiting: usize,
+}
+
+impl Gate {
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn hold(&self) {
+        self.held().on = true;
+    }
+
+    fn release(&self) {
+        self.held().on = false;
+        self.released.notify_all();
+    }
+
+    /// One I/O passes, after waiting while they are held.
+    fn pass(&self) {
+        let mut held = self.held();
+        if held.on {
+            held.waiting += 1;
+            while held.on {
+                held = self
+                    .released
+                    .wait(held)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            held.waiting -= 1;
+        }
+        drop(held);
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -277,44 +311,48 @@ impl MemVfs {
 
     /// Make every file sync wait until [`MemVfs::release_syncs`].
     pub fn hold_syncs(&self) {
-        self.held().on = true;
+        self.syncs.hold();
     }
 
     /// Let held syncs, and later ones, go ahead.
     pub fn release_syncs(&self) {
-        self.held().on = false;
-        self.syncs.released.notify_all();
+        self.syncs.release();
     }
 
     /// Syncs waiting right now because syncs are held.
     #[must_use]
     pub fn held_syncs(&self) -> usize {
-        self.held().waiting
+        self.syncs.held().waiting
     }
 
-    fn held(&self) -> MutexGuard<'_, Held> {
-        self.syncs
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// Make every read of a file wait until [`MemVfs::release_reads`].
+    pub fn hold_reads(&self) {
+        self.reads.hold();
     }
 
-    /// Count a file sync, first waiting while syncs are held.
-    fn sync_gate(&self) {
-        let mut held = self.held();
-        if held.on {
-            held.waiting += 1;
-            while held.on {
-                held = self
-                    .syncs
-                    .released
-                    .wait(held)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-            held.waiting -= 1;
-        }
-        drop(held);
-        self.syncs.count.fetch_add(1, Ordering::SeqCst);
+    pub fn release_reads(&self) {
+        self.reads.release();
+    }
+
+    /// Reads waiting right now because reads are held.
+    #[must_use]
+    pub fn held_reads(&self) -> usize {
+        self.reads.held().waiting
+    }
+
+    /// Make every write to a file wait until [`MemVfs::release_writes`].
+    pub fn hold_writes(&self) {
+        self.writes.hold();
+    }
+
+    pub fn release_writes(&self) {
+        self.writes.release();
+    }
+
+    /// Writes waiting right now because writes are held.
+    #[must_use]
+    pub fn held_writes(&self) -> usize {
+        self.writes.held().waiting
     }
 
     /// Simulate a power cut and restart.
@@ -436,6 +474,17 @@ impl MemFile {
         self.inode_op(f)
     }
 
+    /// The same for I/O that can be held: the handle stays busy meanwhile.
+    fn through<T>(
+        &self,
+        gate: &Gate,
+        f: impl FnOnce(&mut State) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let _busy = self.busy();
+        gate.pass();
+        self.inode_op(f)
+    }
+
     fn inode_op<T>(&self, f: impl FnOnce(&mut State) -> io::Result<T>) -> io::Result<T> {
         let mut st = self.vfs.state();
         if st.generation != self.generation {
@@ -449,7 +498,7 @@ impl MemFile {
 
 impl VfsFile for MemFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        self.with_inode(|st| {
+        self.through(&self.vfs.reads, |st| {
             if st.faults.fail_reads > 0 {
                 st.faults.fail_reads -= 1;
                 return Err(io::Error::other("injected read failure"));
@@ -468,7 +517,7 @@ impl VfsFile for MemFile {
     }
 
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
-        self.with_inode(|st| {
+        self.through(&self.vfs.writes, |st| {
             st.change()?;
             if st.faults.fail_writes > 0 {
                 st.faults.fail_writes -= 1;
@@ -506,10 +555,7 @@ impl VfsFile for MemFile {
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        // The handle stays busy for the whole sync, held or not.
-        let _busy = self.busy();
-        self.vfs.sync_gate();
-        self.inode_op(|st| {
+        self.through(&self.vfs.syncs, |st| {
             st.take_sync_fault()?;
             let inode = st.inodes.get_mut(&self.inode).expect("open inode exists");
             inode.durable.clone_from(&inode.current);
