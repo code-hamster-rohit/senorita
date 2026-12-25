@@ -60,6 +60,10 @@ line-length = 100
 target-version = "py315"
 src = ["python", "tests", "examples/fastapi"]
 
+[tool.ruff.format]
+# The code in the documents is laid out for who reads it there. Tests run it.
+exclude = ["*.md"]
+
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PT"]
 
