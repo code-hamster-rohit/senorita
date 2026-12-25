@@ -79,4 +79,5 @@ The first stable release: an embedded document database for Python on Windows, w
 - **Pauses:** reads no longer wait for a checkpoint to reach the disk, nor commits for a long query to end.
 - **Speed:** a small cluster opens in 12 ms instead of 77. A filter over a whole collection takes half the time, because the engine looks for the matches itself, and small queries take 5 to 60 % less. Records whose keys come in order, as new ids do, take about half the space.
 - **Memory:** a query through an index held up to 4,096 records at once, however large they were. It holds about 4 MiB of them now.
+- **Salvage and restoring:** a bad sector or a damaged beginning in a file of the log cost `salvage()` up to 64 MiB of commits; it costs only what was in it now. Going back to a moment needs time and space only for the log up to it, not for the whole archive.
 - **Storage engines of your own:** a snapshot has one method more, `select()`. `senorita.storage.select_from_chunk()` does its work with `chunk()`.

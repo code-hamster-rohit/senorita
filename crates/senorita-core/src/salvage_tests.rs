@@ -10,7 +10,7 @@ use crate::crypto::{Cipher, KeySource, Secret};
 use crate::engine::{Engine, EngineOptions, Op};
 use crate::pager::PagerOptions;
 use crate::store::StoreOptions;
-use crate::vfs::MemVfs;
+use crate::vfs::{MemVfs, read_file};
 use crate::wal::WalOptions;
 
 const PS: usize = 4096;
@@ -358,6 +358,15 @@ fn damage_in_the_log_is_stepped_over() {
                 assert!(rescued.len() + 60 >= model.len(), "byte {at}");
             }
         }
+        // Nor is the first record, to find the others.
+        for &log in &logs {
+            let mut files = files.clone();
+            files[log].1[..wal::SEGMENT_HEADER + 100].fill(0xAA);
+            let (rescued, _, found) = rescue(&files, key.as_ref());
+            assert!(found.log_gaps > 0 || found.log_tail > 0);
+            not_mixed_up(&rescued);
+            assert!(rescued.len() + 60 >= model.len());
+        }
         // The header of a segment is not needed at all.
         for &log in &logs {
             let mut files = files.clone();
@@ -367,6 +376,213 @@ fn damage_in_the_log_is_stepped_over() {
             assert_eq!((found.log_gaps, found.log_tail), (0, 0));
         }
     }
+}
+
+#[test]
+fn a_bad_sector_costs_only_what_it_held() {
+    const SECTOR: usize = 512; // of `MemVfs`
+    for key in [None, Some(key())] {
+        let (files, model) = cluster(key.as_ref(), false);
+        for (path, bytes) in &files {
+            if path.extension().is_none_or(|e| e != "wal") {
+                continue;
+            }
+            let end = bytes.iter().rposition(|&b| b != 0).unwrap_or(0);
+            let more = (end + 2 * 4096).min(bytes.len() - 1); // behind the log
+            for at in (0..end).step_by((end / 6).max(1)).chain([more]) {
+                let vfs = disk(&files);
+                vfs.break_sector(path, at as u64);
+                assert!(read_file(&vfs, path).is_err());
+                let salvage = Salvage::open(&vfs, dir(), "test", key.as_ref()).unwrap();
+                let found = salvage.found();
+                assert!(found.log_gaps > 0 || found.log_tail > 0, "byte {at}");
+                // As if the 4 KiB around it were damaged, and nothing else.
+                let mut files = files.clone();
+                let damaged = files.iter_mut().find(|(other, _)| other == path);
+                let from = at / 4096 * 4096;
+                damaged.unwrap().1[from..][..4096].fill(UNREADABLE);
+                let (rescued, _, same) = rescue(&files, key.as_ref());
+                assert_eq!(found, same, "byte {at}");
+                not_mixed_up(&rescued);
+                assert!(rescued.len() + 100 >= model.len(), "byte {at}");
+            }
+            assert_eq!(bytes.len() % SECTOR, 0);
+        }
+    }
+}
+
+#[test]
+fn a_commit_that_a_crash_cut_off_is_no_damage() {
+    let (mut files, _) = cluster(None, false);
+    let newest = files
+        .iter()
+        .filter(|(path, _)| path.extension().is_some_and(|e| e == "wal"))
+        .max()
+        .unwrap();
+    let (path, bytes) = newest.clone();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let next = wal::segment_path(
+        path.parent().unwrap(),
+        wal::parse_segment_name(name).unwrap() + 1,
+    );
+    let last = last_record(&bytes);
+    let log = files.iter_mut().find(|(other, _)| *other == path).unwrap();
+    log.1[last + 30..].fill(0);
+    let (without, _, found) = rescue(&files, None);
+    assert_eq!(found.log_gaps, 0);
+    assert!(found.log_tail > 0);
+    // The segment made ahead of the next one says nothing.
+    files.push((next.clone(), vec![0; bytes.len()]));
+    let (rescued, _, same) = rescue(&files, None);
+    assert!(rescued == without);
+    assert_eq!(found, same);
+    // But one that was begun does: the one before was complete then.
+    let begun = &mut files.last_mut().unwrap().1;
+    begun[100] = 1;
+    let (_, _, found) = rescue(&files, None);
+    assert_eq!((found.log_gaps, found.log_tail), (1, 1));
+}
+
+#[test]
+fn changes_of_a_page_can_come_in_any_order() {
+    let whole = |n: u8| PageChange::Whole(vec![n].into());
+    let delta = |n: u8| PageChange::Delta {
+        base_crc: u32::from(n),
+        runs: Vec::new().into(),
+    };
+    let changes = [
+        (10, delta(1)),
+        (20, whole(2)),
+        (30, delta(3)),
+        (40, whole(4)),
+        (50, delta(5)),
+        (60, delta(6)),
+    ];
+    let mut rng = 1u64;
+    for _ in 0..200 {
+        let mut pages = Pages {
+            file: None,
+            size: 0,
+            keys: KeyRing::new(None),
+            logged: HashMap::new(),
+            count: 0,
+        };
+        for _ in 0..60 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let (lsn, change) = &changes[(rng >> 33) as usize % changes.len()];
+            pages.add(7, *lsn, change.clone());
+        }
+        for (lsn, change) in &changes {
+            pages.add(7, *lsn, change.clone()); // each at least once
+        }
+        assert_eq!(pages.logged[&7], changes[3..]);
+    }
+}
+
+#[test]
+fn the_log_is_not_held_in_memory_if_the_data_file_has_it() {
+    for key in [None, Some(key())] {
+        for closed in [true, false] {
+            let (files, _) = cluster(key.as_ref(), closed);
+            let salvage = Salvage::open(&disk(&files), dir(), "test", key.as_ref()).unwrap();
+            assert!(salvage.found.log_records > 0);
+            assert_eq!(salvage.pages.logged.is_empty(), closed);
+        }
+    }
+}
+
+/// The data file can have a newer version than the last whole image in the
+/// log, and the log a newer one than the data file.
+#[test]
+fn a_page_goes_on_from_the_newest_version_there_is() {
+    let page = |lsn: Lsn, n: u8| {
+        let mut page = vec![n; PS];
+        page[4] = 4; // a type
+        page[PS - TRAILER_SIZE..].fill(0); // not encrypted
+        page[8..16].copy_from_slice(&2u64.to_le_bytes());
+        page::set_lsn(&mut page, lsn);
+        page
+    };
+    let versions = [page(10, 1), page(20, 2), page(30, 3), page(40, 4)];
+    let delta = |n: usize| {
+        let mut runs = Vec::new();
+        delta::diff(&versions[n - 1], &versions[n], &mut runs);
+        PageChange::Delta {
+            base_crc: delta::base_crc(&versions[n - 1]),
+            runs: runs.into(),
+        }
+    };
+    let whole = |n: usize| {
+        let packed = [&(PS as u32).to_le_bytes()[..], &versions[n], &[0; 4]].concat();
+        PageChange::Whole(packed.into())
+    };
+    let read = |on_disk: Option<usize>, logged: Vec<(Lsn, PageChange<'static>)>| {
+        let vfs = MemVfs::new();
+        let file = vfs.open(Path::new("data"), OpenMode::CreateNew).unwrap();
+        if let Some(n) = on_disk {
+            let mut page = versions[n].clone();
+            let crc = crate::checksum::crc32c(&page[4..]);
+            page[..4].copy_from_slice(&crc.to_le_bytes());
+            file.write_all_at(&page, 2 * PS as u64).unwrap();
+        }
+        let pages = Pages {
+            file: Some(file),
+            size: PS,
+            keys: KeyRing::new(None),
+            logged: HashMap::from([(2, logged)]),
+            count: 3,
+        };
+        pages.read(2).map(|page| page::lsn(&page))
+    };
+    let all = vec![
+        (10, whole(0)),
+        (20, delta(1)),
+        (30, delta(2)),
+        (40, delta(3)),
+    ];
+    assert_eq!(read(None, all.clone()), Some(40));
+    for n in 0..4 {
+        assert_eq!(read(Some(n), all.clone()), Some(40), "version {n} on disk");
+        // Without the whole image, the changes after the version on disk.
+        assert_eq!(read(Some(n), all[1..].to_vec()), Some(40), "{n}");
+    }
+    // The second change is missing.
+    let gap = vec![(10, whole(0)), (20, delta(1)), (40, delta(3))];
+    assert_eq!(read(None, gap.clone()), Some(20));
+    assert_eq!(read(Some(0), gap.clone()), Some(20));
+    assert_eq!(read(Some(2), gap.clone()), Some(40));
+    assert_eq!(read(Some(1), gap[1..].to_vec()), Some(20));
+    assert_eq!(read(None, gap[1..].to_vec()), None);
+}
+
+/// A leaf that passes its checksum, but is not in order: a mistake of a
+/// program, or made on purpose.
+#[test]
+fn a_leaf_that_is_not_in_order_is_reported() {
+    let (files, model) = without_log(cluster(None, true));
+    let intact = Salvage::open(&disk(&files), dir(), "test", None).unwrap();
+    let id = usize::try_from(intact.leaves[&1][1].1).unwrap();
+    let held = intact.entries(id as PageId).len();
+    let changed = |change: &dyn Fn(&mut [u8])| {
+        let mut files = files.clone();
+        let page = &mut data(&mut files)[id * PS..][..PS];
+        change(page);
+        let crc = crate::checksum::crc32c(&page[4..]);
+        page[..4].copy_from_slice(&crc.to_le_bytes());
+        rescue(&files, None)
+    };
+    // It counts more cells than it has room for.
+    let (rescued, _, found) = changed(&|page| page[HEADER_SIZE..][..2].fill(0xFF));
+    assert_eq!(found.damaged_pages, 1);
+    assert_eq!(rescued.len(), model.len() - held);
+    // Its first cell says that its key is longer than the cell: only that is lost.
+    let (rescued, _, found) = changed(&|page| {
+        let slot = HEADER_SIZE + 24; // behind the header of the node
+        let at = usize::from(u16::from_le_bytes(page[slot..slot + 2].try_into().unwrap()));
+        page[HEADER_SIZE + at..][..2].fill(0xFF);
+    });
+    assert_eq!(found.damaged_pages, 0);
+    assert_eq!(rescued.len(), model.len() - 1);
 }
 
 /// Where the last record of a segment of the log starts.

@@ -400,6 +400,14 @@ impl Found {
         let from = self.first_lsn.map_or(lsn, |first| lsn - first);
         self.size.saturating_sub(SEGMENT_HEADER as u64) > from
     }
+
+    /// Its first record, if that can be read.
+    pub fn first_record(&self, vfs: &dyn Vfs, keys: &KeyRing) -> Option<Record> {
+        let first = self.first_lsn?;
+        let file = vfs.open(&self.path, OpenMode::Open).ok()?;
+        let mut records = Records::new(file.as_ref(), self.size, first, first)?;
+        open_stored(records.next().ok()??, keys).ok()
+    }
 }
 
 /// The segments in `dir`, ascending.

@@ -179,6 +179,8 @@ struct Inode {
     durable: Vec<u8>,
     current: Vec<u8>,
     pending: Vec<DataOp>,
+    /// Where the sectors begin that cannot be read ([`MemVfs::break_sector`]).
+    bad: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -295,6 +297,15 @@ impl MemVfs {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Let every read fail from now on that touches byte `at` of the file at
+    /// `path`, or another one of its sector.
+    pub fn break_sector(&self, path: &Path, at: u64) {
+        let mut st = self.state();
+        let inode = st.current_ns.files[&key(path).expect("a path of the tests")];
+        let sector = at / SECTOR * SECTOR;
+        st.inodes.entry(inode).or_default().bad.push(sector);
     }
 
     /// Replace the fault settings.
@@ -530,7 +541,12 @@ impl VfsFile for MemFile {
                 st.faults.fail_reads -= 1;
                 return Err(io::Error::other("injected read failure"));
             }
-            let content = &st.inodes[&self.inode].current;
+            let inode = &st.inodes[&self.inode];
+            let end = offset.saturating_add(buf.len() as u64);
+            if inode.bad.iter().any(|&at| at < end && offset < at + SECTOR) {
+                return Err(io::Error::other("injected bad sector"));
+            }
+            let content = &inode.current;
             let Ok(start) = usize::try_from(offset) else {
                 return Ok(0);
             };

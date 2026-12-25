@@ -350,6 +350,24 @@ struct Batch {
     active: bool,
     meta_before: Option<MetaState>,
     pages: std::collections::BTreeMap<PageId, Touched>,
+    /// The memory of earlier pre-images, up to [`SPARE_IMAGES`]: to get that of
+    /// a page from the heap, and give it back, takes longer than to fill it.
+    spare: Vec<Box<[u8]>>,
+}
+
+const SPARE_IMAGES: usize = 64;
+
+impl Batch {
+    /// A copy of `page`.
+    fn image_of(&mut self, page: &[u8]) -> Box<[u8]> {
+        match self.spare.pop() {
+            Some(mut image) => {
+                image.copy_from_slice(page);
+                image
+            }
+            None => page.into(),
+        }
+    }
 }
 
 impl fmt::Debug for Pager {
@@ -645,14 +663,12 @@ impl Pager {
                 // First change in this batch: keep the page pinned until the
                 // batch ends, and remember its contents for rollback.
                 self.pool.pin_again(frame);
-                batch.pages.insert(
-                    id,
-                    Touched {
-                        frame,
-                        pre_image: guard.clone(),
-                        was_dirty: f.is_dirty(),
-                    },
-                );
+                let touched = Touched {
+                    frame,
+                    pre_image: batch.image_of(&guard),
+                    was_dirty: f.is_dirty(),
+                };
+                batch.pages.insert(id, touched);
             }
         }
         f.changed();
@@ -1196,6 +1212,7 @@ impl Pager {
         };
         let undo = meta_before.filter(|_| commit_lsn.is_none());
         let end = undo.map_or(PageId::MAX, |meta| meta.page_count);
+        let mut images = Vec::with_capacity(pages.len().min(SPARE_IMAGES));
         for (id, touched) in pages {
             let frame = self.pool.frame(touched.frame);
             {
@@ -1221,6 +1238,14 @@ impl Pager {
                 // and growing for it fails on a full disk.
                 self.pool.forget(touched.frame, id);
             }
+            if images.len() < SPARE_IMAGES {
+                images.push(touched.pre_image);
+            }
+        }
+        {
+            let mut batch = lock(&self.batch);
+            images.truncate(SPARE_IMAGES - batch.spare.len());
+            batch.spare.append(&mut images);
         }
         if let Some(meta) = undo {
             self.set_meta_state(meta);

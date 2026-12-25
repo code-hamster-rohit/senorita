@@ -1696,6 +1696,61 @@ fn restoring_needs_the_archive_only_from_the_end_of_the_backup_on() {
 }
 
 #[test]
+fn going_back_to_a_moment_copies_only_the_log_up_to_it() {
+    for key in both() {
+        let vfs = MemVfs::new();
+        let history = Mutex::new(History::new());
+        let mut rng = Rng(37);
+        let engine = open(&vfs, key.as_ref());
+        engine.start_archive(Path::new("archive")).unwrap();
+        let archive = Path::new("archive").join(hex(&engine.history()));
+        churn(&engine, &mut rng, &history);
+        let backup = engine.backup(Path::new("backup"), None, None).unwrap();
+        for _ in 0..10 {
+            churn(&engine, &mut rng, &history);
+        }
+        let then = engine.last_ts();
+        for _ in 0..400 {
+            churn(&engine, &mut rng, &history);
+        }
+        engine.archive_step().unwrap();
+        engine.close().unwrap();
+        // There is not enough space for all of the log in the archive.
+        let size = |dir: &Path| -> u64 {
+            let files = vfs.list_dir(dir).unwrap().into_iter();
+            files
+                .filter_map(|name| read_file(&vfs, &dir.join(name)).ok())
+                .map(|bytes| bytes.len() as u64)
+                .sum()
+        };
+        let backup_dir = Path::new("backup");
+        let folders = [dir(), &dir().join(WAL_DIR), &archive, backup_dir];
+        let used: u64 = folders.into_iter().map(size).sum();
+        let used = used + size(&backup_dir.join(WAL_DIR));
+        let room = 512 * 1024;
+        assert!(size(&archive) > 2 * room, "{}", size(&archive));
+        vfs.set_faults(Faults {
+            space_limit: Some(used + room),
+            ..Faults::default()
+        });
+        let plan = Plan {
+            backups: &[PathBuf::from("backup")],
+            end: backup.to,
+            archive: Some(&archive),
+            until: Some(Until::Ts(then)),
+            key: key.as_ref(),
+            options: options(),
+        };
+        let files: Arc<dyn Vfs> = Arc::new(vfs.clone());
+        let facts = restore(&files, Path::new("copy"), &plan).unwrap();
+        assert_eq!((facts.last_ts, facts.reached), (then, true));
+        vfs.set_faults(Faults::default());
+        let engine = open_dir(&vfs, Path::new("copy"), key.as_ref()).unwrap();
+        assert!(contents(&engine) == model(&lock(&history), then));
+    }
+}
+
+#[test]
 fn a_damaged_end_of_the_archive_is_copied_again() {
     for still_here in [true, false] {
         let vfs = MemVfs::new();

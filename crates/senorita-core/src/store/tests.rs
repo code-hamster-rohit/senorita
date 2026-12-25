@@ -73,9 +73,16 @@ fn contents(tree: &BTree) -> BTreeMap<Vec<u8>, Vec<u8>> {
         .unwrap()
 }
 
+fn compressed(page: &[u8]) -> Vec<u8> {
+    let mut out = vec![9]; // what was there before stays
+    compress_zeros(page, &mut out).unwrap();
+    assert_eq!(out.remove(0), 9);
+    out
+}
+
 #[test]
 fn zero_run_compression_roundtrips() {
-    let cases: Vec<Vec<u8>> = vec![
+    let mut cases: Vec<Vec<u8>> = vec![
         vec![0; 4096],
         vec![7; 4096],
         {
@@ -87,11 +94,58 @@ fn zero_run_compression_roundtrips() {
         },
         (0..4096u32).map(|i| (i % 3) as u8).collect(),
     ];
-    for page in cases {
-        let packed = compress_zeros(&page).unwrap();
-        assert_eq!(expand_zeros(&packed, 4096, 0).unwrap(), page);
+    // Runs of every length at every place in a word, also at the very end.
+    for length in 0..40 {
+        for at in (0..8).chain(4096 - length - 8..=4096 - length) {
+            let mut page = vec![5; 4096];
+            page[at..at + length].fill(0);
+            page[2000 + at % 8..][..length].fill(0);
+            cases.push(page);
+        }
     }
-    assert!(compress_zeros(&[0; 4096]).unwrap().len() < 16);
+    let mut rng = Rng(1);
+    for _ in 0..200 {
+        let mut page = vec![0; 4096];
+        for _ in 0..rng.below(60) {
+            let (at, length) = (rng.below(4096) as usize, rng.below(90) as usize);
+            page[at..(at + length).min(4096)].fill(rng.below(3) as u8);
+        }
+        cases.push(page);
+    }
+    for page in cases {
+        let packed = compressed(&page);
+        assert_eq!(expand_zeros(&packed, 4096, 0).unwrap(), page);
+        // Every zero word is left out, and each run costs 8 bytes at most.
+        let words = page.chunks(8).filter(|word| *word != [0; 8]).count();
+        let runs = page
+            .chunks(8)
+            .collect::<Vec<_>>()
+            .chunk_by(|a, b| (*a == [0; 8]) == (*b == [0; 8]))
+            .count();
+        assert!(packed.len() <= words * 8 + 8 * (runs + 1));
+    }
+    assert_eq!(compressed(&[0; 4096]).len(), 8);
+}
+
+#[test]
+fn a_large_commit_does_not_keep_the_room_for_its_record() {
+    let ways: [fn(WriteTxn<'_>); 3] = [
+        |txn| assert!(txn.commit().is_ok()),
+        |txn| assert!(txn.append().is_ok()),
+        |txn| txn.place().unwrap().write().unwrap(),
+    ];
+    for finish in ways {
+        let vfs = MemVfs::new();
+        let store = with_tree(&vfs);
+        let tree = tree_of(&store);
+        let room = || lock_unpoisoned(&store.writer).capacity();
+        assert!(room() > 0, "it is kept for the next one");
+        let txn = store.begin().unwrap();
+        tree.insert(b"large", &[7; 1_500_000]).unwrap();
+        finish(txn);
+        assert!(store.wal().appended_bytes() > 1_500_000);
+        assert!(room() <= KEPT_ROOM, "{}", room());
+    }
 }
 
 #[test]
@@ -685,7 +739,7 @@ fn recovery_refuses_a_page_image_of_an_unknown_type() {
     payload.extend_from_slice(&1u32.to_le_bytes());
     payload.extend_from_slice(&id.to_le_bytes());
     payload.push(PAGE_WHOLE);
-    let packed = compress_zeros(&image).unwrap();
+    let packed = compressed(&image);
     payload.extend_from_slice(&u32::try_from(packed.len()).unwrap().to_le_bytes());
     payload.extend_from_slice(&packed);
     store.wal().commit(KIND_COMMIT, &payload).unwrap();
@@ -726,7 +780,7 @@ fn recovery_refuses_a_commit_that_counts_pages_as_no_file_has_them() {
 #[test]
 fn records_of_the_first_format_are_still_read() {
     let image: Vec<u8> = (0..4096u32).map(|i| (i % 7) as u8).collect();
-    let packed = compress_zeros(&image).unwrap();
+    let packed = compressed(&image);
     let mut payload = vec![WHOLE_PAGES_FORMAT];
     for value in [10u64, 0, 0].into_iter().chain([0; ROOT_SLOTS]) {
         payload.extend_from_slice(&value.to_le_bytes());
@@ -742,7 +796,7 @@ fn records_of_the_first_format_are_still_read() {
     };
     let (meta, pages) = split_commit(&record).unwrap();
     assert_eq!(meta.page_count, 10);
-    assert_eq!(pages, vec![(5, PageChange::Whole(packed.clone()))]);
+    assert_eq!(pages, vec![(5, PageChange::Whole(packed[..].into()))]);
     assert_eq!(unpack_image(&packed, 4096, 77).unwrap(), image);
 }
 
@@ -769,14 +823,15 @@ fn a_commit_record_ends_with_its_last_page() {
         kind: KIND_COMMIT,
         payload,
     };
-    let (_, pages) = split_commit(&record(payload.clone())).unwrap();
+    let complete = record(payload.clone());
+    let (_, pages) = split_commit(&complete).unwrap();
     assert_eq!(
         pages,
         vec![(
             5,
             PageChange::Delta {
                 base_crc: 0xABCD,
-                runs
+                runs: runs.into()
             }
         )]
     );

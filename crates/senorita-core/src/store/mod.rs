@@ -17,6 +17,7 @@
 //! torn-page mechanism is needed. Whole pages are zero-run compressed:
 //! slotted pages are often half empty, and the empty half is zeros.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -69,7 +70,9 @@ pub type Recovery = WalRecovery;
 pub struct Store {
     pager: Arc<Pager>,
     wal: Arc<Wal>,
-    writer: Mutex<()>,
+    /// Held by the write transaction. Inside: room for its commit record, used
+    /// again by the next one.
+    writer: Mutex<Vec<u8>>,
     /// Held while a checkpoint that does not hold the writer mutex saves
     /// itself and deletes old log ([`Store::finish_checkpoint`]), and while a
     /// copy starts ([`Store::start_copy`]): a copy never begins in between.
@@ -192,7 +195,7 @@ impl Store {
         Self {
             pager,
             wal,
-            writer: Mutex::new(()),
+            writer: Mutex::new(Vec::new()),
             saving: Mutex::new(()),
             copies: Arc::new(AtomicUsize::new(0)),
             kept: Mutex::new(None),
@@ -215,7 +218,7 @@ impl Store {
         &self.dir
     }
 
-    fn writer_lock(&self) -> MutexGuard<'_, ()> {
+    fn writer_lock(&self) -> MutexGuard<'_, Vec<u8>> {
         lock_unpoisoned(&self.writer)
     }
 
@@ -225,7 +228,7 @@ impl Store {
         self.pager.begin_batch()?;
         Ok(WriteTxn {
             store: self,
-            _guard: guard,
+            record: guard,
             done: false,
         })
     }
@@ -307,7 +310,8 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The open write transaction. Dropping it without committing rolls it back.
 pub struct WriteTxn<'a> {
     store: &'a Store,
-    _guard: MutexGuard<'a, ()>,
+    /// The writer mutex, and the room for the commit record in it.
+    record: MutexGuard<'a, Vec<u8>>,
     done: bool,
 }
 
@@ -327,8 +331,8 @@ impl<'a> WriteTxn<'a> {
     pub fn append(mut self) -> Result<Lsn> {
         self.done = true;
         let pager = &self.store.pager;
-        let result =
-            encode_commit(pager).and_then(|payload| self.store.wal.append(KIND_COMMIT, &payload));
+        let result = encode_commit(pager, &mut self.record)
+            .and_then(|()| self.store.wal.append(KIND_COMMIT, &self.record));
         match result {
             Ok(record) => {
                 pager.end_batch(Some(record.lsn));
@@ -350,8 +354,8 @@ impl<'a> WriteTxn<'a> {
         self.done = true;
         let store = self.store;
         let pager = &store.pager;
-        let result =
-            encode_commit(pager).and_then(|payload| store.wal.place(KIND_COMMIT, &payload));
+        let result = encode_commit(pager, &mut self.record)
+            .and_then(|()| store.wal.place(KIND_COMMIT, &self.record));
         match result {
             Ok(pending) => {
                 pager.end_batch(Some(pending.lsn()));
@@ -372,8 +376,8 @@ impl<'a> WriteTxn<'a> {
     pub fn commit(mut self) -> Result<Lsn> {
         self.done = true;
         let pager = &self.store.pager;
-        let result =
-            encode_commit(pager).and_then(|payload| self.store.wal.commit(KIND_COMMIT, &payload));
+        let result = encode_commit(pager, &mut self.record)
+            .and_then(|()| self.store.wal.commit(KIND_COMMIT, &self.record));
         match result {
             Ok(lsn) => {
                 pager.end_batch(Some(lsn));
@@ -398,6 +402,8 @@ impl Drop for WriteTxn<'_> {
         if !self.done {
             self.store.pager.end_batch(None);
         }
+        self.record.clear();
+        self.record.shrink_to(KEPT_ROOM);
     }
 }
 
@@ -410,69 +416,79 @@ impl Drop for WriteTxn<'_> {
 //                u64 page id | u8 PAGE_DELTA | u32 base crc | u32 length | runs
 // format 1 page: u64 page id | u32 length | zero-run packed page
 
-fn put_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
+/// What comes before the pages.
+const COMMIT_HEAD: usize = 1 + 3 * 8 + ROOT_SLOTS * 8 + 4;
+/// The room for commit records that is kept from one to the next.
+const KEPT_ROOM: usize = 1 << 20;
 
 fn put_u32(out: &mut Vec<u8>, v: usize) -> Result<()> {
-    let v = u32::try_from(v)
-        .map_err(|_| Error::InvalidArgument("commit record field too large".into()))?;
-    out.extend_from_slice(&v.to_le_bytes());
-    Ok(())
+    let at = out.len();
+    out.extend_from_slice(&[0; 4]);
+    put_u32_at(out, at, v)
 }
 
 /// A page in a commit record.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PageChange {
+pub(crate) enum PageChange<'a> {
     /// The page whole, zero-run packed ([`unpack_image`] makes it a page).
-    Whole(Vec<u8>),
+    Whole(Cow<'a, [u8]>),
     /// The runs of bytes that changed ([`delta`]), and the checksum of the
     /// version they were made to.
-    Delta { base_crc: u32, runs: Vec<u8> },
+    Delta { base_crc: u32, runs: Cow<'a, [u8]> },
 }
 
-/// The commit record of the pager's open batch.
-fn encode_commit(pager: &Pager) -> Result<Vec<u8>> {
+impl PageChange<'_> {
+    /// The same, without the record that it is in.
+    pub(crate) fn into_owned(self) -> PageChange<'static> {
+        match self {
+            Self::Whole(packed) => PageChange::Whole(Cow::Owned(packed.into_owned())),
+            Self::Delta { base_crc, runs } => PageChange::Delta {
+                base_crc,
+                runs: Cow::Owned(runs.into_owned()),
+            },
+        }
+    }
+}
+
+/// Make `out` the commit record of the pager's open batch.
+fn encode_commit(pager: &Pager, out: &mut Vec<u8>) -> Result<()> {
     let redo = pager.redo_lsn();
     let page_size = pager.page_size();
-    let mut pages = Vec::new();
+    out.clear();
+    out.resize(COMMIT_HEAD, 0); // below
     let mut count = 0usize;
     let meta = pager.batch_changes(&mut |id, before, now| {
         count += 1;
-        put_u64(&mut pages, id);
+        out.extend_from_slice(&id.to_le_bytes());
         // Changed since the redo point: replay meets the page whole before.
         let base = page::lsn(before);
         if base != 0 && base >= redo {
-            let start = pages.len();
-            pages.push(PAGE_DELTA);
-            pages.extend_from_slice(&delta::base_crc(before).to_le_bytes());
-            pages.extend_from_slice(&[0; 4]); // the length, below
-            delta::diff(before, now, &mut pages);
-            let length = pages.len() - start - 9;
+            let start = out.len();
+            out.push(PAGE_DELTA);
+            out.extend_from_slice(&delta::base_crc(before).to_le_bytes());
+            out.extend_from_slice(&[0; 4]); // the length, below
+            delta::diff(before, now, out);
+            let length = out.len() - start - 9;
             if length <= page_size / 2 {
-                let at = start + 5;
-                put_u32_at(&mut pages, at, length)?;
-                return Ok(());
+                return put_u32_at(out, start + 5, length);
             }
-            pages.truncate(start); // most of the page changed: log it whole
+            out.truncate(start); // most of the page changed: log it whole
         }
-        pages.push(PAGE_WHOLE);
-        let packed = compress_zeros(now)?;
-        put_u32(&mut pages, packed.len())?;
-        pages.extend_from_slice(&packed);
-        Ok(())
+        out.push(PAGE_WHOLE);
+        let start = out.len();
+        out.extend_from_slice(&[0; 4]); // the length, below
+        compress_zeros(now, out)?;
+        let length = out.len() - start - 4;
+        put_u32_at(out, start, length)
     })?;
-    let mut out = Vec::with_capacity(128 + pages.len());
-    out.push(COMMIT_FORMAT);
-    put_u64(&mut out, meta.page_count);
-    put_u64(&mut out, meta.free_head);
-    put_u64(&mut out, meta.free_count);
-    for root in meta.roots {
-        put_u64(&mut out, root);
+    out[0] = COMMIT_FORMAT;
+    let numbers = [meta.page_count, meta.free_head, meta.free_count];
+    let numbers = numbers.into_iter().chain(meta.roots);
+    let fields = out[1..COMMIT_HEAD - 4].as_chunks_mut().0;
+    for (field, number) in fields.iter_mut().zip(numbers) {
+        *field = number.to_le_bytes();
     }
-    put_u32(&mut out, count)?;
-    out.extend_from_slice(&pages);
-    Ok(out)
+    put_u32_at(out, COMMIT_HEAD - 4, count)
 }
 
 fn put_u32_at(out: &mut [u8], at: usize, v: usize) -> Result<()> {
@@ -488,8 +504,8 @@ struct Reader<'a> {
     lsn: Lsn,
 }
 
-impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Result<&[u8]> {
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(n).filter(|&e| e <= self.data.len());
         let Some(end) = end else {
             return Err(Error::Corruption(format!(
@@ -515,11 +531,16 @@ impl Reader<'_> {
 
 /// The pages of a commit record, as they are in it. For salvage, which
 /// rebuilds pages from the log.
-pub(crate) fn page_changes(record: &Record) -> Result<Vec<(PageId, PageChange)>> {
+pub(crate) fn page_changes(record: &Record) -> Result<Vec<(PageId, PageChange<'_>)>> {
     if record.kind != KIND_COMMIT {
         return Ok(Vec::new());
     }
     Ok(split_commit(record)?.1)
+}
+
+/// The meta state that a commit record makes. For going back to a moment.
+pub(crate) fn meta_after(record: &Record) -> Result<MetaState> {
+    Ok(split_commit(record)?.0)
 }
 
 pub(crate) fn unpack_image(packed: &[u8], page_size: usize, lsn: Lsn) -> Result<Vec<u8>> {
@@ -543,7 +564,7 @@ pub(crate) fn image_size(packed: &[u8]) -> Option<usize> {
     Some(size)
 }
 
-fn split_commit(record: &Record) -> Result<(MetaState, Vec<(PageId, PageChange)>)> {
+fn split_commit(record: &Record) -> Result<(MetaState, Vec<(PageId, PageChange<'_>)>)> {
     let mut r = Reader {
         data: &record.payload,
         pos: 0,
@@ -586,14 +607,14 @@ fn split_commit(record: &Record) -> Result<(MetaState, Vec<(PageId, PageChange)>
         let change = match how {
             PAGE_WHOLE => {
                 let len = r.u32()?;
-                PageChange::Whole(r.take(len)?.to_vec())
+                PageChange::Whole(r.take(len)?.into())
             }
             PAGE_DELTA => {
                 let base_crc = u32::from_le_bytes(r.take(4)?.try_into().expect("4 bytes"));
                 let len = r.u32()?;
                 PageChange::Delta {
                     base_crc,
-                    runs: r.take(len)?.to_vec(),
+                    runs: r.take(len)?.into(),
                 }
             }
             other => {
@@ -653,35 +674,37 @@ fn apply_commit(
     Ok(Replay::Continue)
 }
 
-/// `[u32 literal length][literal][u32 zero run]...`, repeated to the end.
-fn compress_zeros(page: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(page.len() / 2);
+/// Add `page` to `out` as `[u32 literal length][literal][u32 zero run]...`,
+/// repeated to the end of the page.
+///
+/// Zeros count as a run if they fill a whole word. A shorter run saves next to
+/// nothing, since describing one takes 8 bytes, and this way one look at each
+/// word is enough.
+fn compress_zeros(page: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    const WORD: usize = 8;
+    let words = page.as_chunks::<WORD>().0;
     let mut pos = 0;
     while pos < page.len() {
-        let literal_start = pos;
-        // A literal ends at the next run of at least 8 zeros (shorter runs
-        // cost more to encode than to copy).
-        let mut zeros_at = page.len();
-        let mut i = pos;
-        while i < page.len() {
-            if page[i] == 0 {
-                let run = page[i..].iter().take_while(|&&b| b == 0).count();
-                if run >= 8 || i + run == page.len() {
-                    zeros_at = i;
-                    break;
-                }
-                i += run;
-            } else {
-                i += 1;
+        let mut look = words.iter().enumerate().skip(pos.div_ceil(WORD));
+        let (mut start, mut end) = match look.find(|(_, word)| **word == [0; WORD]) {
+            Some((at, _)) => {
+                let run = words[at..].iter().take_while(|word| **word == [0; WORD]);
+                (at * WORD, (at + run.count()) * WORD)
             }
+            None => (page.len(), page.len()),
+        };
+        while start > pos && page[start - 1] == 0 {
+            start -= 1;
         }
-        let run = page[zeros_at..].iter().take_while(|&&b| b == 0).count();
-        put_u32(&mut out, zeros_at - literal_start)?;
-        out.extend_from_slice(&page[literal_start..zeros_at]);
-        put_u32(&mut out, run)?;
-        pos = zeros_at + run;
+        while page.get(end) == Some(&0) {
+            end += 1;
+        }
+        put_u32(out, start - pos)?;
+        out.extend_from_slice(&page[pos..start]);
+        put_u32(out, end - start)?;
+        pos = end;
     }
-    Ok(out)
+    Ok(())
 }
 
 fn expand_zeros(packed: &[u8], page_size: usize, lsn: Lsn) -> Result<Vec<u8>> {

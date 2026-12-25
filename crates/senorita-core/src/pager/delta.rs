@@ -29,20 +29,60 @@ pub(crate) fn base_crc(page: &[u8]) -> u32 {
     crc32c(&page[UNNAMED..])
 }
 
+/// The bits in which the words of two pages at `at` differ. `None`: less than a
+/// word is left there.
+fn differences(a: &[u8], b: &[u8], at: usize) -> Option<u64> {
+    let word = |page: &[u8]| {
+        page[at..]
+            .first_chunk()
+            .map(|word| u64::from_le_bytes(*word))
+    };
+    Some(word(a)? ^ word(b)?)
+}
+
+/// The first of the bytes of a word that a bit is set in.
+fn first_byte(differ: u64) -> usize {
+    differ.trailing_zeros() as usize / 8
+}
+
+/// `page`, eight words at a time.
+fn wide(page: &[u8]) -> &[[[u8; 8]; 8]] {
+    page.as_chunks().0.as_chunks().0
+}
+
+/// Where two pages differ next, from `at` on. Their size: nowhere.
+fn next_difference(a: &[u8], b: &[u8], mut at: usize) -> usize {
+    // The compiler makes vector instructions of this. `==` would be a call of
+    // a function each time.
+    for (x, y) in wide(&a[at..]).iter().zip(wide(&b[at..])) {
+        let differ = x.iter().zip(y).fold(0, |all, (x, y)| {
+            all | (u64::from_ne_bytes(*x) ^ u64::from_ne_bytes(*y))
+        });
+        if differ != 0 {
+            break;
+        }
+        at += 64;
+    }
+    while let Some(differ) = differences(a, b, at) {
+        if differ != 0 {
+            return at + first_byte(differ);
+        }
+        at += 8;
+    }
+    while at < a.len() && a[at] == b[at] {
+        at += 1;
+    }
+    at
+}
+
 /// Add to `out` the runs of `now` that differ from `before` (pages of one
 /// size), the page's own checksum aside.
 pub(crate) fn diff(before: &[u8], now: &[u8], out: &mut Vec<u8>) {
     debug_assert_eq!(before.len(), now.len());
     let size = now.len();
     let mut at = UNNAMED;
-    while at < size {
-        // The next difference, a word at a time while the words are equal.
-        while at + 8 <= size && before[at..at + 8] == now[at..at + 8] {
-            at += 8;
-        }
-        while at < size && before[at] == now[at] {
-            at += 1;
-        }
+    loop {
+        at = next_difference(before, now, at);
         if at == size {
             return;
         }
@@ -51,10 +91,20 @@ pub(crate) fn diff(before: &[u8], now: &[u8], out: &mut Vec<u8>) {
         let mut end = at + 1;
         let mut look = end;
         while look < size && look - end < GAP {
-            if before[look] != now[look] {
-                end = look + 1;
+            let Some(differ) = differences(before, now, look) else {
+                if before[look] != now[look] {
+                    end = look + 1;
+                }
+                look += 1;
+                continue;
+            };
+            if differ != 0 {
+                if look + first_byte(differ) - end >= GAP {
+                    break;
+                }
+                end = look + 8 - differ.leading_zeros() as usize / 8;
             }
-            look += 1;
+            look += 8;
         }
         // Offsets and lengths fit: a page has at most 64 KiB.
         out.extend_from_slice(&(start as u32).to_le_bytes());
@@ -95,6 +145,45 @@ mod tests {
         patch(&mut patched, &runs).expect("well formed");
         assert_eq!(patched[UNNAMED..], now[UNNAMED..]);
         runs.len()
+    }
+
+    /// [`diff`], one byte at a time.
+    fn by_bytes(before: &[u8], now: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let differ: Vec<usize> = (UNNAMED..now.len())
+            .filter(|&at| before[at] != now[at])
+            .collect();
+        for run in differ.chunk_by(|a, b| b - a <= GAP) {
+            let (start, end) = (run[0], run[run.len() - 1] + 1);
+            out.extend_from_slice(&(start as u32).to_le_bytes());
+            out.extend_from_slice(&((end - start) as u32).to_le_bytes());
+            out.extend_from_slice(&now[start..end]);
+        }
+        out
+    }
+
+    #[test]
+    fn runs_are_found_word_by_word_as_byte_by_byte() {
+        let before: Vec<u8> = (0..512u32).map(|i| (i % 251) as u8).collect();
+        let check = |now: &[u8]| {
+            let mut runs = Vec::new();
+            diff(&before, now, &mut runs);
+            assert_eq!(runs, by_bytes(&before, now));
+        };
+        // Two changes, everywhere and at every distance around GAP.
+        for first in (0..90).chain(440..512) {
+            for length in [1, 2, 7, 8, 9, 17] {
+                for apart in 0..40 {
+                    let mut now = before.clone();
+                    for at in (first..first + length).chain([first + length + apart]) {
+                        if let Some(byte) = now.get_mut(at) {
+                            *byte ^= 0x55;
+                        }
+                    }
+                    check(&now);
+                }
+            }
+        }
     }
 
     #[test]
