@@ -827,9 +827,10 @@ async def test_cursors_of_a_closed_cluster(open_cluster: Opener) -> None:
     coll = cluster["db"]["c"]
     await coll.insert_many([{"_id": n} for n in range(1000)])
     stays, leaves = coll.find(sort="_id"), coll.find(sort="_id")
-    await anext(stays)
-    await anext(leaves)
-    await asyncio.sleep(0.05)  # the next batch of each is there
+    for cursor in (stays, leaves):
+        await anext(cursor)
+        assert cursor._ahead is not None
+        await asyncio.wait([cursor._ahead])  # the next batch of each is there
     await cluster.close()
     read = []
 

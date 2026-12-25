@@ -49,7 +49,7 @@ def ids(spec: Any) -> list[int]:
         ({"name": "ann"}, [1]),
         ({"age": 30.0}, [1]),  # numbers compare by value
         ({"age": {"$gt": 26}}, [1, 5]),  # bracketing: "unknown" and None are not numbers
-        ({"age": {"$gte": 25.5, "$lt": 40}}, [2, 1][::-1]),
+        ({"age": {"$gte": 25.5, "$lt": 40}}, [1, 2]),
         ({"age": {"$lte": 30}}, [1, 2]),
         ({"age": {"$ne": 30}}, [2, 3, 4, 5]),
         ({"age": {"$in": [30, "unknown"]}}, [1, 3]),

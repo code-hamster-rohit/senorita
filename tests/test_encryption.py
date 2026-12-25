@@ -37,6 +37,7 @@ from senorita import (
 )
 from senorita._client.encryption import PAUSE, ClusterEncryption
 
+from ._clusters import wait_for
 from .conftest import DISK_CONFIG
 from .test_redaction import MARKER, check, logged
 
@@ -482,13 +483,6 @@ def test_changing_the_data_key_while_the_cluster_is_used(tmp_path: Path) -> None
     assert files_with(path, MARKER) == []
 
 
-def wait_until(done: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + 60
-    while not done():
-        assert time.monotonic() < deadline, "it never happened"
-        time.sleep(0.02)
-
-
 @pytest.mark.parametrize("enabling", [False, True])
 def test_an_interrupted_change_goes_on_in_the_background(tmp_path: Path, enabling: bool) -> None:
     path = tmp_path / "c"
@@ -505,7 +499,7 @@ def test_an_interrupted_change_goes_on_in_the_background(tmp_path: Path, enablin
         with pytest.raises(EncryptionKeyError):  # it needs the key from the first moment on
             open_at(path)
     with open_at(path, ENV) as cluster:
-        wait_until(lambda: not cluster.encryption.status()["rotating"])
+        wait_for(lambda: not cluster.encryption.status()["rotating"])
         assert cluster.stats()["maintenance_error"] is None
         verify(cluster, 3_000)
     assert files_with(path, MARKER) == []
@@ -526,7 +520,7 @@ def test_a_change_of_keys_waits_until_the_archive_has_the_old_log(tmp_path: Path
         shutil.move(archive, tmp_path / "away")
         archive.write_text("a file in its place", encoding="utf-8")
         cluster["db"]["more"].insert_one({"_id": 1})
-        wait_until(lambda: cluster.health()["archive_error"] is not None)
+        wait_for(lambda: cluster.health()["archive_error"] is not None)
         with pytest.raises(StorageError, match="the archive does not have it yet"):
             cluster.encryption.rotate_data_key()
         assert cluster.encryption.status()["rotating"]
@@ -535,7 +529,7 @@ def test_a_change_of_keys_waits_until_the_archive_has_the_old_log(tmp_path: Path
         verify(cluster)
         archive.unlink()
         shutil.move(tmp_path / "away", archive)
-        wait_until(lambda: not cluster.encryption.status()["rotating"])
+        wait_for(lambda: not cluster.encryption.status()["rotating"])
         assert cluster.health()["maintenance_error"] is None
 
 

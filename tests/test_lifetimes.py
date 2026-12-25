@@ -7,7 +7,7 @@ import gc
 import itertools
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -18,14 +18,8 @@ from senorita import F, InvalidOperation, StorageError, TransactionExpired
 from senorita._client._maintenance import Lease
 from senorita._config import Config
 
+from ._clusters import wait_for
 from .conftest import DISK_CONFIG
-
-
-def wait_for(condition: Callable[[], bool], timeout: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not condition():
-        assert time.monotonic() < deadline, "timed out"
-        time.sleep(0.02)
 
 
 def open_with(engine: str, tmp_path: Path, **limits: str) -> senorita.Cluster:

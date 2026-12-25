@@ -189,10 +189,8 @@ def test_collections(coll: senorita.Collection, tmp_path: Path) -> None:
         lambda: coll.aggregate([{"$limit": MARKER}]),
         lambda: coll.aggregate([{"$sort": MARKER}]),
         lambda: coll.aggregate([{"$group": {"_id": 1, "n": MARKER}}]),
-        lambda: (
-            coll.aggregate([{"$group": {"_id": 1, "n": {"$sum": HUGE}}}] * 1).to_list()
-            and coll.aggregate([{"$addFields": {"x": {"$abs": "$email"}}}]).to_list()
-        ),
+        lambda: coll.aggregate([{"$addFields": {"x": {"$multiply": [HUGE, HUGE]}}}]).to_list(),
+        lambda: coll.aggregate([{"$addFields": {"x": {"$abs": "$email"}}}]).to_list(),
         lambda: coll.import_ndjson(path),
         lambda: coll.import_ndjson(path, batch_size=MARKER),  # type: ignore[arg-type]
     ]

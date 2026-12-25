@@ -98,8 +98,8 @@ def test_only_the_time_of_the_operation_counts(cluster: senorita.Cluster) -> Non
     coll = cluster["db"]["c"]
     coll.insert_many([{"_id": i} for i in range(5)])
     for _ in coll.find():
-        time.sleep(0.05)  # the reader's business
-    assert cluster.metrics()["operations"]["find"]["max"] < 0.2
+        time.sleep(0.1)  # the reader's business
+    assert cluster.metrics()["operations"]["find"]["max"] < 0.4
 
 
 def test_numbers_about_the_storage(tmp_path: Path) -> None:

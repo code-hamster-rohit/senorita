@@ -409,7 +409,7 @@ def test_replacing_what_has_expired(cluster: senorita.Cluster) -> None:
     coll.create_index("at", expire_after="1h")
     now = dt.datetime.now(dt.UTC).replace(microsecond=0)
     old = {"at": now - dt.timedelta(hours=2)}
-    with cluster["db"].cluster.transaction() as txn:  # which hides none of them from us
+    with cluster.transaction() as txn:  # which hides none of them from us
         txn["db"]["c"].insert_many([{"_id": 1} | old, {"_id": 2, "at": now}])
     text = "\n".join(ejson.dumps({"_id": n, "at": now, "n": n}) for n in (1, 2, 3))
     result = coll.import_ndjson(io.StringIO(text), mode="replace")

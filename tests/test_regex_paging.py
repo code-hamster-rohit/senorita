@@ -97,9 +97,9 @@ def test_regex_cannot_freeze_a_query(names: senorita.Collection) -> None:
     # Catastrophic backtracking for a backtracking engine (exponential in n):
     # Python's re would take far longer than the age of the universe here.
     names.insert_one({"_id": 99, "n": "a" * 50_000 + "!"})
-    start = time.perf_counter()
+    start = time.process_time()
     assert ids(names.find(F.n.matches("^(a+)+$"))) == []
-    assert time.perf_counter() - start < 2
+    assert time.process_time() - start < 2
 
 
 def test_regex_type_is_usable_directly() -> None:

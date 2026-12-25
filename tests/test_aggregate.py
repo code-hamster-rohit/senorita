@@ -139,15 +139,15 @@ def test_expression_runtime_errors(expr: Any) -> None:
         compile_expr(expr)(DOC)
 
 
-# --- stages -----------------------------------------------------------------------
-
-
 def test_division_by_zero() -> None:
     for op in ("$divide", "$mod"):
         for zero in (0, 0.0, Decimal(0)):
             for number in (0, 1.5, Decimal(1)):
                 with pytest.raises(senorita.ValidationError, match=rf"\{op} by zero"):
                     compile_expr({op: [number, zero]})({})
+
+
+# --- stages -----------------------------------------------------------------------
 
 
 def test_group_accumulators(orders: senorita.Collection) -> None:

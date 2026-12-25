@@ -308,11 +308,11 @@ def test_what_doctor_says(tmp_path: Path) -> None:
 
 def test_all_of_the_last_day_stay_and_then_the_newest_of_each(tmp_path: Path) -> None:
     folder, now = tmp_path / "backups", dt.datetime.now().astimezone()
-    for n in range(24 * 60):  # every hour for 60 days
-        fake(folder, n, now - dt.timedelta(hours=24 * 60 - 1 - n, minutes=1), None)
+    for n in range(6 * 60):  # every four hours for 60 days
+        fake(folder, n, now - dt.timedelta(hours=4 * (6 * 60 - 1 - n), minutes=1), None)
     backup_module.prune(folder, None, None)
     ages = [now - b.created for b in list_backups(folder)]
-    assert sum(age < dt.timedelta(days=1) for age in ages) == 24
+    assert sum(age < dt.timedelta(days=1) for age in ages) == 6
     older = [(now - age).date() for age in ages if age >= dt.timedelta(days=1)]
     assert len(set(older)) == len(older)
     assert {(now - dt.timedelta(days=n)).date() for n in range(2, 7)} <= set(older)

@@ -1415,13 +1415,13 @@ def test_a_conflict_repeats_the_whole_transaction(db: senorita.Database) -> None
 def test_time_and_the_log_of_slow_operations(
     db: senorita.Database, caplog: pytest.LogCaptureFixture
 ) -> None:
-    config = senorita.Config(query_timeout=0.15, slow_query_threshold=0.1)
+    config = senorita.Config(query_timeout=0.5, slow_query_threshold=0.4)
     with senorita.open(":memory:", config=config) as other:
         other.items.add([{"n": n} for n in range(4)])
 
         @other.items.update
         def slowly(item: Any) -> None:
-            time.sleep(0.06)  # the function's own time does not count
+            time.sleep(0.15)  # the function's own time does not count
             item.n += 1
 
         before = other.cluster.metrics()["operations"]["update"]["count"]

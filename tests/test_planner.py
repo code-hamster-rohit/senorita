@@ -893,7 +893,8 @@ def test_every_plan_returns_the_same_results(cluster: senorita.Cluster, seed: in
         coll.create_index("arr"),
         coll.create_index("n.x"),
     ]
-    for _ in range(120):
+    # Through asyncio, each question takes twenty times as long.
+    for _ in range(120 if isinstance(cluster, senorita.Cluster) else 25):
         spec, sort = _filter(rng), _sort(rng)
         skip, limit = rng.choice([0, 0, 2]), rng.choice([0, 0, 3, 7])
 
