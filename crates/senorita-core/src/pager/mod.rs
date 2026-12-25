@@ -533,6 +533,12 @@ impl Pager {
         self.disk.page_size
     }
 
+    /// The bytes of all the pages that the cache holds at most.
+    #[must_use]
+    pub fn cache_size(&self) -> usize {
+        self.pool.capacity() * self.disk.page_size
+    }
+
     /// Usable bytes per page, between the header and the trailer.
     #[must_use]
     pub fn body_size(&self) -> usize {
@@ -625,7 +631,7 @@ impl Pager {
     /// Page ids come from the file itself (a child, a chain, a root, the free
     /// list, the log) or from allocation, never from a user, so one that is
     /// not a data page means that what named it is damaged (M7 design, step 6).
-    fn check_id(&self, id: PageId) -> Result<()> {
+    pub(crate) fn check_id(&self, id: PageId) -> Result<()> {
         let count = self.page_count();
         if id < FIRST_DATA_PAGE || id >= count {
             return Err(Error::Corruption(format!(
@@ -1242,11 +1248,9 @@ impl Pager {
                 images.push(touched.pre_image);
             }
         }
-        {
-            let mut batch = lock(&self.batch);
-            images.truncate(SPARE_IMAGES - batch.spare.len());
-            batch.spare.append(&mut images);
-        }
+        // The batch took what there was before it needed more, so together
+        // they are not more than that either.
+        lock(&self.batch).spare.append(&mut images);
         if let Some(meta) = undo {
             self.set_meta_state(meta);
         }
@@ -1320,19 +1324,19 @@ impl Pager {
                      that the change was made to"
                 )))
             } else {
-                // On a copy: a change that is refused leaves the page as it was.
-                let mut patched = data.to_vec();
-                if delta::patch(&mut patched, runs).is_none() {
-                    Err(Error::Corruption(format!(
-                        "damaged change of page {id} in the WAL record at LSN {lsn}"
-                    )))
-                } else {
-                    check_replayed(&patched, id, lsn).map(|()| {
-                        data.copy_from_slice(&patched);
+                // A change that is refused leaves the page as it was.
+                delta::header_after(&data, runs)
+                    .ok_or_else(|| {
+                        Error::Corruption(format!(
+                            "damaged change of page {id} in the WAL record at LSN {lsn}"
+                        ))
+                    })
+                    .and_then(|header| check_replayed(&header, id, lsn))
+                    .map(|()| {
+                        delta::patch(&mut data, runs);
                         page::set_lsn(&mut data, lsn);
                         f.changed();
                     })
-                }
             }
         };
         self.pool.unpin(frame);
@@ -1340,9 +1344,9 @@ impl Pager {
     }
 }
 
-/// A page that recovery made from a WAL record, checked as a page read from
-/// the disk is: the buffer pool does not check it again, and a reader takes
-/// its type as known (M7 design, step 6).
+/// A page that recovery makes from a WAL record, or its header, checked as a
+/// page read from the disk is: the buffer pool does not check it again, and a
+/// reader takes its type as known (M7 design, step 6).
 fn check_replayed(page: &[u8], id: PageId, lsn: Lsn) -> Result<()> {
     page::check_identity(page, id).map_err(|e| match e {
         Error::Corruption(why) => {

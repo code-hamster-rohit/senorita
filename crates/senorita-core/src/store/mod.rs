@@ -18,6 +18,7 @@
 //! slotted pages are often half empty, and the empty half is zeros.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -169,14 +170,16 @@ impl Store {
         let ring = Arc::clone(&keys);
         let pager = Pager::open_with_keys(vfs.as_ref(), &data, options.pager, ring)?;
         let from = pager.checkpoint_lsn();
+        let mut redo = Redo::new(&pager);
         let (wal, report) = Wal::recover(
             Arc::clone(&vfs),
             &dir.join(WAL_DIR),
             options.wal,
             from,
             keys,
-            |record| apply_commit(&pager, &record, stop),
+            |record| redo.add(record, stop),
         )?;
+        redo.apply()?;
         let store = Self::assemble(pager, Arc::new(wal), dir);
         if options.keep_log {
             *store.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(store.wal.hold(0));
@@ -505,6 +508,14 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    fn of(record: &'a Record) -> Self {
+        Self {
+            data: &record.payload,
+            pos: 0,
+            lsn: record.lsn,
+        }
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(n).filter(|&e| e <= self.data.len());
         let Some(end) = end else {
@@ -538,9 +549,9 @@ pub(crate) fn page_changes(record: &Record) -> Result<Vec<(PageId, PageChange<'_
     Ok(split_commit(record)?.1)
 }
 
-/// The meta state that a commit record makes. For going back to a moment.
+/// The meta state that a commit record makes.
 pub(crate) fn meta_after(record: &Record) -> Result<MetaState> {
-    Ok(split_commit(record)?.0)
+    read_head(&mut Reader::of(record))
 }
 
 pub(crate) fn unpack_image(packed: &[u8], page_size: usize, lsn: Lsn) -> Result<Vec<u8>> {
@@ -564,17 +575,13 @@ pub(crate) fn image_size(packed: &[u8]) -> Option<usize> {
     Some(size)
 }
 
-fn split_commit(record: &Record) -> Result<(MetaState, Vec<(PageId, PageChange<'_>)>)> {
-    let mut r = Reader {
-        data: &record.payload,
-        pos: 0,
-        lsn: record.lsn,
-    };
+/// What a commit record says before its pages.
+fn read_head(r: &mut Reader<'_>) -> Result<MetaState> {
     let format = r.take(1)?[0];
     if format != COMMIT_FORMAT && format != WHOLE_PAGES_FORMAT {
         return Err(Error::Format(format!(
             "unknown commit record format {format} at LSN {}",
-            record.lsn
+            r.lsn
         )));
     }
     let page_count = r.u64()?;
@@ -586,7 +593,7 @@ fn split_commit(record: &Record) -> Result<(MetaState, Vec<(PageId, PageChange<'
         };
         return Err(Error::Corruption(format!(
             "the WAL commit record at LSN {} counts {page_count} pages, {what}",
-            record.lsn
+            r.lsn
         )));
     }
     let free_head = r.u64()?;
@@ -595,6 +602,18 @@ fn split_commit(record: &Record) -> Result<(MetaState, Vec<(PageId, PageChange<'
     for root in &mut roots {
         *root = r.u64()?;
     }
+    Ok(MetaState {
+        page_count,
+        free_head,
+        free_count,
+        roots,
+    })
+}
+
+fn split_commit(record: &Record) -> Result<(MetaState, Vec<(PageId, PageChange<'_>)>)> {
+    let mut r = Reader::of(record);
+    let meta = read_head(&mut r)?;
+    let format = record.payload[0];
     let n = r.u32()?;
     let mut pages = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
@@ -633,45 +652,98 @@ fn split_commit(record: &Record) -> Result<(MetaState, Vec<(PageId, PageChange<'
             r.data.len() - r.pos
         )));
     }
-    Ok((
-        MetaState {
-            page_count,
-            free_head,
-            free_count,
-            roots,
-        },
-        pages,
-    ))
+    Ok((meta, pages))
 }
 
-fn apply_commit(
-    pager: &Pager,
-    record: &Record,
-    stop: &mut dyn FnMut(Lsn, &MetaState) -> bool,
-) -> Result<Replay> {
-    if record.kind != KIND_COMMIT {
-        return Err(Error::Format(format!(
-            "unknown WAL record kind {} at LSN {}",
-            record.kind, record.lsn
-        )));
-    }
-    let (meta, pages) = split_commit(record)?;
-    if stop(record.lsn, &meta) {
-        return Ok(Replay::Stop);
-    }
-    pager.set_meta_state(meta);
-    for (id, change) in pages {
-        match change {
-            PageChange::Whole(packed) => {
-                let image = expand_zeros(&packed, pager.page_size(), record.lsn)?;
-                pager.restore_page(id, &image, record.lsn)?;
-            }
-            PageChange::Delta { base_crc, runs } => {
-                pager.patch_page(id, base_crc, &runs, record.lsn)?;
-            }
+/// Replay: makes the pages that commit records made.
+///
+/// One record after another would change the same pages again and again, and
+/// where they do not all fit into the cache, read and write them each time. So
+/// this collects records and then makes each page once, with all of its
+/// changes: [`Redo::apply`].
+struct Redo<'a> {
+    pager: &'a Pager,
+    records: Vec<Record>,
+    /// The bytes in them.
+    held: usize,
+    /// How many of those it collects: the more, the less often a page is made.
+    most: usize,
+}
+
+impl<'a> Redo<'a> {
+    /// `most`, or the size of the cache if that is larger.
+    const MOST: usize = if cfg!(test) { 100_000 } else { 64 << 20 };
+
+    fn new(pager: &'a Pager) -> Self {
+        Self {
+            pager,
+            records: Vec::new(),
+            held: 0,
+            most: if cfg!(test) {
+                Self::MOST
+            } else {
+                Self::MOST.max(pager.cache_size())
+            },
         }
     }
-    Ok(Replay::Continue)
+
+    /// Take the next record, unless `stop` says yes to it.
+    fn add(
+        &mut self,
+        record: Record,
+        stop: &mut dyn FnMut(Lsn, &MetaState) -> bool,
+    ) -> Result<Replay> {
+        if record.kind != KIND_COMMIT {
+            return Err(Error::Format(format!(
+                "unknown WAL record kind {} at LSN {}",
+                record.kind, record.lsn
+            )));
+        }
+        if stop(record.lsn, &meta_after(&record)?) {
+            return Ok(Replay::Stop);
+        }
+        self.held += record.payload.len();
+        self.records.push(record);
+        if self.held >= self.most {
+            self.apply()?;
+        }
+        Ok(Replay::Continue)
+    }
+
+    /// Make the pages of the records collected so far.
+    fn apply(&mut self) -> Result<()> {
+        let records = std::mem::take(&mut self.records);
+        self.held = 0;
+        let mut changes: BTreeMap<PageId, Vec<(Lsn, PageChange<'_>)>> = BTreeMap::new();
+        for record in &records {
+            let (meta, pages) = split_commit(record)?;
+            self.pager.set_meta_state(meta);
+            for (id, change) in pages {
+                self.pager.check_id(id)?; // in the file as it was then
+                let of_page = changes.entry(id).or_default();
+                if matches!(change, PageChange::Whole(_)) {
+                    of_page.clear(); // what came before does not matter
+                }
+                of_page.push((record.lsn, change));
+            }
+        }
+        // What lies behind the end now was cut off after it changed.
+        changes.split_off(&self.pager.page_count());
+        for (id, changes) in changes {
+            for (lsn, change) in changes {
+                match change {
+                    PageChange::Whole(packed) => {
+                        let image = expand_zeros(&packed, self.pager.page_size(), lsn)?;
+                        self.pager.restore_page(id, &image, lsn)?;
+                    }
+                    PageChange::Delta { base_crc, runs } => {
+                        self.pager.patch_page(id, base_crc, &runs, lsn)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Add `page` to `out` as `[u32 literal length][literal][u32 zero run]...`,

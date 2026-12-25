@@ -1022,3 +1022,21 @@ fn no_change_is_lost_in_a_cache_much_smaller_than_the_work() {
         assert_eq!(count(page.body()), truth[n].load(Ordering::SeqCst));
     }
 }
+
+#[test]
+fn a_large_batch_does_not_keep_all_of_its_memory() {
+    let vfs = MemVfs::new();
+    let options = PagerOptions {
+        page_size: 4096,
+        cache_pages: 512,
+    };
+    let pager = Pager::create(&vfs, Path::new("large.sdb"), options).unwrap();
+    for round in 1..=3u8 {
+        pager.begin_batch().unwrap();
+        for _ in 0..100 {
+            pager.allocate(PageType::Raw).unwrap().body_mut()[0] = round;
+        }
+        pager.end_batch(Some(u64::from(round)));
+        assert_eq!(lock(&pager.batch).spare.len(), SPARE_IMAGES);
+    }
+}

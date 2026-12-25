@@ -777,6 +777,116 @@ fn recovery_refuses_a_commit_that_counts_pages_as_no_file_has_them() {
     }
 }
 
+/// A commit record with these pages, in which each byte is `fill`.
+fn record_of(page_count: u64, pages: &[(PageId, u8)]) -> Vec<u8> {
+    let mut payload = vec![COMMIT_FORMAT];
+    for value in [page_count, 0, 0].into_iter().chain([0; ROOT_SLOTS]) {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    payload.extend_from_slice(&u32::try_from(pages.len()).unwrap().to_le_bytes());
+    for (id, fill) in pages {
+        let mut page = vec![0; 4096];
+        page[4] = PageType::Raw as u8;
+        page[8..16].copy_from_slice(&id.to_le_bytes());
+        page[100..200].fill(*fill);
+        let packed = compressed(&page);
+        payload.extend_from_slice(&id.to_le_bytes());
+        payload.push(PAGE_WHOLE);
+        payload.extend_from_slice(&u32::try_from(packed.len()).unwrap().to_le_bytes());
+        payload.extend_from_slice(&packed);
+    }
+    payload
+}
+
+/// Replay makes each page once, with all of its changes. It is one of the file
+/// at that time, but the file can be shorter by now.
+#[test]
+fn a_page_is_replayed_if_the_file_still_has_it() {
+    let replayed = |records: &[Vec<u8>]| {
+        let vfs = MemVfs::new();
+        let store = create(&vfs);
+        for payload in records {
+            store.wal().commit(KIND_COMMIT, payload).unwrap();
+        }
+        drop(store);
+        Store::open(vfs_arc(&vfs), dir(), options(), ring()).map(|(store, _)| store)
+    };
+    let shorter = [
+        record_of(10, &[(3, 1), (9, 1)]),
+        record_of(10, &[(3, 2), (9, 2)]),
+        record_of(4, &[(2, 3)]),
+    ];
+    let store = replayed(&shorter).unwrap();
+    assert_eq!(store.pager().page_count(), 4);
+    assert_eq!(store.pager().read(3).unwrap().bytes()[150], 2);
+    // It got longer again: that is a new page 9.
+    let longer = [&shorter[..], &[record_of(10, &[(9, 4)])]].concat();
+    let store = replayed(&longer).unwrap();
+    assert_eq!(store.pager().read(9).unwrap().bytes()[150], 4);
+    // Page 9 of a file with four pages is damage, whatever comes later.
+    let wrong = [record_of(4, &[(9, 1)]), record_of(10, &[(9, 2)])];
+    let err = replayed(&wrong).unwrap_err();
+    assert!(
+        matches!(&err, Error::Corruption(m) if m.contains("page 9 is not a data page")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn replay_holds_only_so_much_of_the_log() {
+    let vfs = MemVfs::new();
+    let store = create(&vfs);
+    let mut redo = Redo::new(store.pager());
+    let mut most = 0;
+    for lsn in 1..1000 {
+        let record = Record {
+            lsn,
+            kind: KIND_COMMIT,
+            payload: record_of(10, &[(2 + lsn % 8, lsn as u8)]),
+        };
+        redo.add(record, &mut |_, _| false).unwrap();
+        most = most.max(redo.held);
+        assert_eq!(redo.held == 0, redo.records.is_empty());
+    }
+    assert!((Redo::MOST / 2..Redo::MOST).contains(&most), "{most}");
+}
+
+#[test]
+fn replay_reads_and_writes_a_page_once_for_many_changes() {
+    let vfs = MemVfs::new();
+    let store = with_tree(&vfs);
+    let tree = tree_of(&store);
+    let mut rng = Rng(9);
+    for i in 0..1200u32 {
+        let txn = store.begin().unwrap();
+        let key = rng.next().to_be_bytes();
+        tree.insert(&key, &[i as u8; 60]).unwrap();
+        txn.append().unwrap();
+    }
+    let all = contents(&tree);
+    let pages = store.pager().page_count();
+    let log = store.wal().next_lsn();
+    drop((tree, store));
+    let mut small = options();
+    small.pager.cache_pages = 10; // far fewer than there are pages
+    let (store, recovery) = Store::recover(
+        vfs_arc(&vfs),
+        dir(),
+        DATA_FILE,
+        small,
+        ring(),
+        &mut |_, _| false,
+    )
+    .unwrap();
+    assert!(recovery.records > 1200);
+    let stats = store.pager().stats();
+    let lots = log / Redo::MOST as u64 + 1;
+    assert!(pages > 25 && lots < 8, "{pages} pages, {lots} lots");
+    assert!(stats.misses <= pages * lots, "{stats:?}");
+    assert!(stats.writes <= pages * lots, "{stats:?}");
+    assert!(contents(&tree_of(&store)) == all);
+}
+
 #[test]
 fn records_of_the_first_format_are_still_read() {
     let image: Vec<u8> = (0..4096u32).map(|i| (i % 7) as u8).collect();

@@ -437,10 +437,13 @@ fn a_commit_that_a_crash_cut_off_is_no_damage() {
     assert!(rescued == without);
     assert_eq!(found, same);
     // But one that was begun does: the one before was complete then.
-    let begun = &mut files.last_mut().unwrap().1;
-    begun[100] = 1;
-    let (_, _, found) = rescue(&files, None);
-    assert_eq!((found.log_gaps, found.log_tail), (1, 1));
+    for at in [10, 100] {
+        let begun = &mut files.last_mut().unwrap().1;
+        begun.fill(0);
+        begun[at] = 1;
+        let (_, _, found) = rescue(&files, None);
+        assert_eq!((found.log_gaps, found.log_tail), (1, 1), "byte {at}");
+    }
 }
 
 #[test]

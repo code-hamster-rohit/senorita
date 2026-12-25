@@ -13,6 +13,7 @@
 //! runs: [u32 offset | u32 length | bytes]...   ascending, apart
 //! ```
 
+use super::HEADER_SIZE;
 use crate::checksum::crc32c;
 
 /// The page's own checksum, at its start: a page in memory does not keep it
@@ -114,24 +115,43 @@ pub(crate) fn diff(before: &[u8], now: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Apply `runs` to `page`. `None` if they do not describe changes of a
-/// page of this size.
-pub(crate) fn patch(page: &mut [u8], runs: &[u8]) -> Option<()> {
+/// Call `each` with every run in `runs`: where it goes, and its bytes. `None`
+/// if they do not describe changes of a page of `size` bytes.
+fn each_run(runs: &[u8], size: usize, mut each: impl FnMut(usize, &[u8])) -> Option<()> {
     let mut at = 0;
-    let mut last_end = 0;
+    let mut last_end = UNNAMED;
     while at < runs.len() {
         let offset = u32::from_le_bytes(runs.get(at..at + 4)?.try_into().ok()?) as usize;
         let length = u32::from_le_bytes(runs.get(at + 4..at + 8)?.try_into().ok()?) as usize;
         let bytes = runs.get(at + 8..(at + 8).checked_add(length)?)?;
-        if offset < last_end.max(UNNAMED) || length == 0 {
+        if offset < last_end || length == 0 {
             return None; // out of order, overlapping, empty, or on the checksum
         }
-        let end = offset.checked_add(length)?;
-        page.get_mut(offset..end)?.copy_from_slice(bytes);
-        last_end = end;
+        last_end = offset.checked_add(length).filter(|&end| end <= size)?;
+        each(offset, bytes);
         at += 8 + length;
     }
     Some(())
+}
+
+/// Apply `runs` to `page`. `None`, and no change, if they do not describe
+/// changes of a page of this size.
+pub(crate) fn patch(page: &mut [u8], runs: &[u8]) -> Option<()> {
+    each_run(runs, page.len(), |_, _| {})?;
+    each_run(runs, page.len(), |at, bytes| {
+        page[at..at + bytes.len()].copy_from_slice(bytes);
+    })
+}
+
+/// The header that `page` has once `runs` are applied. `None`: as [`patch`].
+pub(crate) fn header_after(page: &[u8], runs: &[u8]) -> Option<[u8; HEADER_SIZE]> {
+    let mut header = *page.first_chunk()?;
+    each_run(runs, page.len(), |at, bytes| {
+        for (place, byte) in header.iter_mut().skip(at).zip(bytes) {
+            *place = *byte;
+        }
+    })?;
+    Some(header)
 }
 
 #[cfg(test)]
@@ -184,6 +204,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_change_is_made_whole_or_not_at_all() {
+        let run = |at: u32, bytes: &[u8]| {
+            let length = u32::try_from(bytes.len()).unwrap();
+            [&at.to_le_bytes(), &length.to_le_bytes(), bytes].concat()
+        };
+        let page = vec![0u8; 512];
+        let good = run(30, &[1, 2, 3, 4]);
+        for bad in [run(511, &[1, 2]), run(20, &[1]), run(100, &[]), vec![1; 7]] {
+            let runs = [good.clone(), bad].concat();
+            let mut now = page.clone();
+            assert_eq!(patch(&mut now, &runs), None);
+            assert_eq!(now, page);
+            assert_eq!(header_after(&page, &runs), None);
+        }
+        let mut now = page.clone();
+        patch(&mut now, &good).unwrap();
+        assert_eq!(now[28..36], [0, 0, 1, 2, 3, 4, 0, 0]);
+        assert_eq!(header_after(&page, &good).unwrap(), now[..HEADER_SIZE]);
     }
 
     #[test]

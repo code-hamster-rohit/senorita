@@ -309,6 +309,7 @@ fn a_damaged_or_newer_pages_file_is_refused() {
         ("no size", no_size),
         ("meta pages swapped", with_id(0, 1)),
         ("a data page first", with_id(0, 5)),
+        ("one meta page", with_id(1, 2)),
         ("a page twice", with_id(entries - 1, id_of(entries - 2))),
         // Its offset does not fit in 64 bits.
         ("far away", with_id(entries - 1, u64::MAX / 2)),
@@ -1745,6 +1746,13 @@ fn going_back_to_a_moment_copies_only_the_log_up_to_it() {
         let facts = restore(&files, Path::new("copy"), &plan).unwrap();
         assert_eq!((facts.last_ts, facts.reached), (then, true));
         vfs.set_faults(Faults::default());
+        // The time of a commit is a moment at which it had happened.
+        let plan = Plan {
+            until: Some(Until::Time(facts.last_time)),
+            ..plan
+        };
+        let same = restore(&files, Path::new("same"), &plan).unwrap();
+        assert_eq!((same.last_ts, same.last_time), (then, facts.last_time));
         let engine = open_dir(&vfs, Path::new("copy"), key.as_ref()).unwrap();
         assert!(contents(&engine) == model(&lock(&history), then));
     }
