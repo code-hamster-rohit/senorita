@@ -42,14 +42,15 @@ LETTERS = "".join(c for c in string.digits + string.ascii_letters if c not in "0
 
 
 def test_new_ids() -> None:
-    before = [senorita.new_id() for _ in range(5000)]
-    time.sleep(0.02)  # some steps of the time later
-    ids = before + [senorita.new_id() for _ in range(5000)]
+    ids: list[str] = []
+    for _ in range(5):
+        ids += [senorita.new_id() for _ in range(2000)]
+        time.sleep(0.02)  # some steps of the time
     assert all(len(i) == 16 and set(i) <= set(LETTERS) for i in ids)
     assert ids == sorted(ids)
     assert len(set(ids)) == len(ids)
     assert all(i[0].isalpha() for i in ids)  # no spreadsheet takes one for a number
-    assert before[-1][:7] < ids[-1][:7]
+    assert ids[1999][:7] < ids[-1][:7]
     # What follows the time cannot be guessed from the id before.
     steps = {b[7:11] for a, b in itertools.pairwise(ids) if a[:7] != b[:7]}
     assert len(steps) > 1

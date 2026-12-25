@@ -207,20 +207,16 @@ async def _alone[T](runner: Runner, cluster: Cluster, once: Callable[[], Awaitab
             cluster._gate.exit_exclusive(held)
 
     async with runner.inbox(asyncio.get_running_loop()).alone:
-        lane: Lane | None = None
         token = None
         try:
             await runner.run(start)
             assert own is not None
             await own.run(enter)
-            lane = Lane(own, runner)
-            token = route.set(lane)
+            token = route.set(Lane(own, runner))
             return await once()
         finally:
             if token is not None:
                 route.reset(token)
-            if lane is not None:
-                lane.runner = None
             if own is not None:
                 try:
                     await own.run(leave)

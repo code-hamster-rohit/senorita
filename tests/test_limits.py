@@ -126,9 +126,21 @@ def test_the_readers_time_does_not_count(numbers: senorita.Collection) -> None:
         assert seen in (300, 600)
 
 
-def test_time_is_checked_after_the_last_record_was_read(numbers: senorita.Collection) -> None:
-    """``$group`` has read everything before the next stage starts."""
-    cursor = numbers.aggregate([{"$group": {"_id": "$_id"}}, {"$match": {"a": 1}}], timeout=60)
+@pytest.mark.parametrize(
+    "stage",
+    [{"$group": {"_id": "$_id"}}, {"$sort": {"x": 1}}, {"$unwind": "$many"}],
+    ids=["group", "sort", "unwind"],
+)
+def test_time_is_checked_after_the_last_record_was_read(
+    numbers: senorita.Collection, stage: dict[str, Any]
+) -> None:
+    """These have read everything before the next stage starts, or make many of one."""
+    if "$unwind" in stage:
+        numbers.delete_many(F._id > 0)
+        numbers.update_many({}, {"$set": {"many": list(range(400))}})
+    # The first stage keeps what follows from becoming a part of the find().
+    pipeline = [{"$addFields": {"x": 1}}, stage, {"$match": {"a": 1}}]
+    cursor = numbers.aggregate(pipeline, timeout=60)
     budget = getattr(cursor, "_sync", cursor)._budget
     real = budget.start
 

@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import inspect
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -17,7 +20,10 @@ from typing import Any
 import pytest
 
 import senorita
-from senorita import InvalidOperation, ValidationError
+from senorita import InvalidOperation, Migration, ResourceLimitExceeded, ValidationError
+from senorita._client import aio as aio_module
+from senorita._client import main as main_module
+from senorita._client._runner import Lane, Runner, _Call, _Inbox, settle
 from senorita._client.aggregation import AggregationCursor
 from senorita._client.aio import (
     AsyncAggregationCursor,
@@ -186,6 +192,201 @@ async def test_open_by_await_or_by_context_manager(open_cluster: Opener) -> None
     assert again.closed
 
 
+@pytest.mark.parametrize("what", ["cluster", "database"])
+async def test_opening_is_cancelled(
+    what: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What was opened for the caller is closed again, and does not lock its folder."""
+    module = aio_module if what == "cluster" else main_module
+    real = module.open_cluster
+    opened: list[senorita.Cluster] = []
+
+    def slow(*args: Any, **kwargs: Any) -> senorita.Cluster:
+        opened.append(real(*args, **kwargs))
+        time.sleep(0.2)
+        return opened[-1]
+
+    def opening() -> Any:
+        if what == "cluster":
+            return senorita.open_async(tmp_path / "c", create=True, config=DISK_CONFIG)
+        return senorita.asyncio.open(tmp_path / "c", config=DISK_CONFIG)
+
+    monkeypatch.setattr(module, "open_cluster", slow)
+    threads = threading.active_count()
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await opening()
+    assert opened[0].closed
+    monkeypatch.undo()
+    again = await opening()
+    assert again.cluster is not opened[0] if what == "database" else again.sync is not opened[0]
+    await again.close()
+    for _ in range(500):  # they end by themselves
+        if threading.active_count() <= threads:
+            break
+        await asyncio.sleep(0.01)
+    assert threading.active_count() <= threads
+
+
+async def test_a_call_at_the_moment_of_the_shutdown() -> None:
+    """It is made or refused. If it came after the last thread, it would wait for ever."""
+    runner = Runner()
+    work = runner._work
+
+    class Slow:
+        """The last moment between the look whether it is closed, and the call."""
+
+        get = work.get
+
+        def put(self, call: Any) -> None:
+            if call is not None:
+                other = threading.Thread(target=end)
+                other.start()
+                other.join(0.2)
+            work.put(call)
+
+    def end() -> None:
+        runner.shutdown()
+        runner.join()
+
+    runner._work = Slow()  # type: ignore[assignment]
+    assert await runner.run(lambda: 5) == 5
+    with pytest.raises(InvalidOperation, match="closed"):
+        await runner.run(lambda: 6)
+
+
+def test_finished_calls_share_a_wakeup() -> None:
+    loop = asyncio.new_event_loop()
+    woken: list[Callable[[], None]] = []
+    loop.call_soon_threadsafe = woken.append  # type: ignore[assignment, method-assign]
+    inbox = _Inbox(loop)
+    calls = [_Call(int, inbox) for _ in range(3)]
+    for call in calls:
+        inbox.put(call)
+    (take,) = woken
+    take()
+    assert all(call.finished and call.future.done() for call in calls)
+    inbox.put(_Call(int, inbox))
+    assert len(woken) == 2  # the next one wakes it again
+    del loop.call_soon_threadsafe
+    loop.close()
+    late = _Inbox(loop)
+    late.put(_Call(int, late))  # nobody waits for it any more, and its thread goes on
+
+
+def test_loops_that_are_over_are_forgotten() -> None:
+    runner = Runner()
+    for _ in range(3):
+        assert asyncio.run(runner.run(int)) == 0
+    assert len(runner._inboxes) == 1
+    runner.shutdown()
+    runner.join()
+
+
+def test_work_that_fails_as_its_caller_is_cancelled() -> None:
+    """Both in one round of the loop: nobody hears of the error, and the log says
+    nothing either."""
+    logged = []
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _, context: logged.append(context["message"]))
+        for before in (True, False):
+            work = loop.create_future()
+            caller = asyncio.ensure_future(settle(work))
+            await asyncio.sleep(0)
+            if before:
+                work.set_exception(KeyError("no"))
+            caller.cancel()
+            if not before:
+                work.set_exception(KeyError("no"))
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            del work, caller
+            gc.collect()
+
+    asyncio.run(main())
+    assert logged == []
+
+
+def test_the_end_of_a_program_that_closes_nothing() -> None:
+    """What its threads were given is done, as with the threads of ``asyncio``."""
+    program = """if True:
+        import asyncio, time
+        from senorita._client._runner import Runner
+
+        def slow():
+            time.sleep(0.5)
+            print("done", flush=True)
+
+        async def main():
+            tasks.append(asyncio.ensure_future(Runner().run(slow)))
+            await asyncio.sleep(0.05)
+
+        tasks = []
+        asyncio.new_event_loop().run_until_complete(main())
+        print("over", flush=True)
+        """
+    ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True)
+    assert ran.stdout.split() == ["over", "done"], ran.stderr
+
+
+async def test_who_may_use_the_thread_of_a_function_that_runs_alone() -> None:
+    own, runner = Runner(), Runner()
+    lane = Lane(own, instead_of=runner)
+    assert lane.for_calls_of(runner)
+    assert not lane.for_calls_of(own)  # or of another cluster
+
+    async def another_task() -> bool:
+        return lane.for_calls_of(runner)
+
+    assert not await asyncio.create_task(another_task())
+    own.shutdown()
+    runner.shutdown()
+
+
+async def test_an_error_after_the_reader_has_left(
+    open_cluster: Opener, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The next records are read ahead. If that fails and nobody wants them, it is no
+    news for the log."""
+    logged: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: logged.append(context))
+    async with open_cluster() as cluster:
+        coll = cluster["db"]["c"]
+        await coll.insert_many([{"_id": n} for n in range(500)])
+        real = AsyncCursor._rows
+        failed = threading.Event()
+
+        def fails(self: AsyncCursor, n: int, rows: list[Any]) -> bool:
+            done = real(self, n, rows)
+            if n > 64:
+                failed.set()
+                raise senorita.StorageError("the disk is gone")
+            return done
+
+        monkeypatch.setattr(AsyncCursor, "_rows", fails)
+        async for _ in coll.find():
+            break
+        while not failed.is_set():
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        gc.collect()
+        assert logged == []
+        # One who reads on gets it, after the records before it, and once.
+        cursor, read = coll.find(sort="_id"), []
+
+        async def read_all() -> None:
+            async for record in cursor:
+                read.append(record["_id"])
+
+        with pytest.raises(senorita.StorageError):
+            await read_all()
+        assert read == list(range(64 + 128))
+        await read_all()
+        assert len(read) == 64 + 128
+
+
 async def test_a_failure_to_close_ends_the_threads(
     open_cluster: Opener, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -313,6 +514,61 @@ async def test_a_cancelled_write_finishes_before_the_cancellation_arrives(
         assert await coll.find_one({"_id": 1}) == {"_id": 1}
 
 
+async def test_cancelled_again_and_again(open_cluster: Opener) -> None:
+    """The caller never leaves before the work is done."""
+    logged: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: logged.append(context))
+    async with open_cluster() as cluster:
+        db = cluster["db"]
+        steps: list[Migration] = []
+        for what in ("insert", "migrate", "migrate and fail"):
+            gate = Gate()
+
+            def add(gate: Gate = gate, what: str = what) -> None:
+                gate.hold(cluster.sync["db"]["c"].insert_one)({"_id": what})
+                if what == "migrate and fail":
+                    raise RuntimeError("the change itself fails")
+
+            if what == "insert":
+                task = asyncio.ensure_future(db._run(add))
+            else:
+                steps.append(Migration(len(what), what, lambda db, add=add: add()))
+                task = asyncio.ensure_future(db.migrate(steps))
+            await gate.wait_entered()
+            for _ in range(3):
+                task.cancel()
+                await asyncio.sleep(0.02)
+                assert not task.done(), what
+            gate.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await db["c"].count({"_id": what}) == 1
+        gc.collect()
+        assert logged == []
+
+
+async def test_cancelled_as_the_call_ends(open_cluster: Opener) -> None:
+    """The thread has woken the event loop, and before that has its turn, the caller is
+    cancelled once more."""
+    logged: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: logged.append(context))
+    async with open_cluster() as cluster:
+        gate = Gate()
+        task = asyncio.ensure_future(cluster._run(gate.hold(int)))
+        await gate.wait_entered()
+        task.cancel()
+        await asyncio.sleep(0.02)
+        inbox = cluster._runner.inbox(asyncio.get_running_loop())
+        gate.release.set()
+        while not inbox.calls:
+            time.sleep(0.001)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await cluster._run(int) == 0
+        assert logged == []
+
+
 async def test_a_transaction_cancelled_before_commit_rolls_back(open_cluster: Opener) -> None:
     async with open_cluster() as cluster:
         inside = asyncio.Event()
@@ -358,6 +614,286 @@ async def test_a_cancelled_cursor_loses_no_records(open_cluster: Opener) -> None
         del cursor._rows
         # The batch fetched for the cancelled call is returned next.
         assert [d["_id"] async for d in cursor] == list(range(300))
+
+
+async def test_a_list_takes_few_trips_to_a_thread(
+    open_cluster: Opener, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with open_cluster() as cluster:
+        coll = cluster["db"]["c"]
+        await coll.insert_many([{"_id": i} for i in range(1000)])
+        trips: list[int] = []
+        real = AsyncCursor._collect
+
+        def collect(self: AsyncCursor, most: int | None) -> Any:
+            docs = real(self, most)
+            trips.append(len(docs))
+            return docs
+
+        monkeypatch.setattr(AsyncCursor, "_collect", collect)
+        numbers = list(range(1000))
+        assert [d["_id"] for d in await coll.find(sort="_id").to_list()] == numbers
+        assert trips == [1000]
+        trips.clear()
+        pages = coll.find(sort="_id")
+        assert [d["_id"] for d in await pages.to_list(300)] == numbers[:300]
+        assert (await coll.find(sort="_id").after(pages.last_token).to_list(1)) == [{"_id": 300}]  # type: ignore[arg-type]
+        assert [d["_id"] for d in await pages.to_list(5)] == numbers[300:305]
+        assert (await anext(pages)) == {"_id": 305}  # a loop goes on where the list ended
+        assert [d["_id"] for d in await pages.to_list(5)] == numbers[306:311]  # and this after it
+        assert pages.last_token == (await _token(coll, 310))
+        assert [d["_id"] for d in await pages.to_list()] == numbers[311:]
+        assert await pages.to_list() == await pages.to_list(3) == []
+        # When the time of a thread is over, others have their turn.
+        monkeypatch.setattr(aio_module, "_TRIP", 0.0)
+        trips.clear()
+        assert [d["_id"] for d in await coll.find(sort="_id").to_list()] == numbers
+        assert trips == [128] * 7 + [104]
+        trips.clear()
+        assert len(await coll.aggregate([{"$match": {}}]).to_list()) == 1000
+
+
+async def _token(coll: AsyncCollection, last: int) -> str | None:
+    cursor = coll.find({"_id": last}, sort="_id")
+    await anext(cursor)
+    return cursor.last_token
+
+
+async def test_the_size_of_batches(open_cluster: Opener, monkeypatch: pytest.MonkeyPatch) -> None:
+    sizes: list[int] = []
+    for kind in (AsyncCursor, AsyncAggregationCursor):
+
+        def noted(self: Any, n: int, rows: list[Any], real: Any = kind._rows) -> Any:
+            sizes.append(n)
+            return real(self, n, rows)
+
+        monkeypatch.setattr(kind, "_rows", noted)
+    async with open_cluster() as cluster:
+        coll = cluster["db"]["c"]
+        await coll.insert_many([{"_id": n} for n in range(5000)])
+        for find in (coll.find, lambda: coll.aggregate([{"$match": {}}])):
+            sizes.clear()
+            assert sum([1 async for _ in find()]) == 5000
+            assert sizes == [64, 128, 256, 512, *[1024] * 4]
+            sizes.clear()
+            assert sum([1 async for _ in find().batch_size(2000)]) == 5000
+            assert sizes == [2000] * 3
+            async with find() as cursor:
+                assert (await anext(cursor))["_id"] == 0
+                with pytest.raises(InvalidOperation, match="after iteration has started"):
+                    cursor.batch_size(5)
+                sync = cursor._sync
+                assert getattr(sync, "_find", sync)._batch != 5
+            fixed = find().batch_size(7)._sync
+            assert getattr(fixed, "_find", fixed)._batch == 7
+
+
+async def test_a_list_of_what_a_loop_left(
+    open_cluster: Opener, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trips: list[str] = []
+    for method in (AsyncCursor._fetch, AsyncCursor._collect):
+
+        def noted(self: Any, *args: Any, real: Any = method) -> Any:
+            trips.append(real.__name__)
+            return real(self, *args)
+
+        monkeypatch.setattr(AsyncCursor, method.__name__, noted)
+    async with open_cluster() as cluster:
+        coll = cluster["db"]["c"]
+        await coll.insert_many([{"_id": n} for n in range(3000)])
+
+        def ids(records: list[dict[str, Any]]) -> list[int]:
+            return [record["_id"] for record in records]
+
+        # The next batch is on its way: the list waits for it, and gets the rest at once.
+        for length in (None, 500):
+            trips.clear()
+            cursor = coll.find(sort="_id")
+            real, gate = cursor._rows, Gate()
+            wait = gate.hold(lambda: None)
+
+            def slow(n: int, rows: list[Any], real: Any = real, wait: Any = wait) -> bool:
+                last: bool = real(n, rows)
+                if n > 64:
+                    wait()
+                return last
+
+            cursor._rows = slow  # type: ignore[method-assign]
+            assert (await anext(cursor))["_id"] == 0
+            await gate.wait_entered()
+            listing = asyncio.ensure_future(cursor.to_list(length))
+            await asyncio.sleep(0.02)
+            gate.release.set()
+            found = ids(await listing)
+            assert found == list(range(1, 3000 if length is None else 501))
+            assert trips[:3] == ["_fetch", "_fetch", "_collect"] and "_fetch" not in trips[2:]
+            assert cursor.last_token == await _token(coll, found[-1])
+            if length is not None:
+                assert ids(await cursor.to_list(5)) == [501, 502, 503, 504, 505]
+                assert (await anext(cursor))["_id"] == 506
+        # What was fetched for a caller who was cancelled comes first.
+        cursor, gate = coll.find(sort="_id"), Gate()
+        cursor._rows = gate.hold(cursor._rows)  # type: ignore[method-assign]
+        await cancel_while_held(asyncio.ensure_future(anext(cursor)), gate)
+        assert ids(await cursor.to_list(100)) == list(range(100))
+        assert ids(await cursor.to_list()) == list(range(100, 3000))
+
+
+async def test_closing_waits_for_the_batch_that_is_read_ahead(open_cluster: Opener) -> None:
+    async with open_cluster() as cluster:
+        coll = cluster["db"]["c"]
+        await coll.insert_many([{"_id": n} for n in range(300)])
+        cursor = coll.find()
+        real, gate = cursor._rows, Gate()
+        slow = gate.hold(real)
+        cursor._rows = lambda n, rows: (real if n == 64 else slow)(n, rows)  # type: ignore[method-assign]
+        await anext(cursor)
+        await gate.wait_entered()
+        closing = asyncio.ensure_future(cursor.close())
+        await asyncio.sleep(0.05)
+        assert not closing.done()
+        gate.release.set()
+        await closing
+        assert (await cluster.stats())["open_snapshots"] == 0
+        assert [record async for record in cursor] == []
+
+
+async def test_a_slow_reader_takes_none_of_the_time(
+    open_cluster: Opener, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``timeout`` is about the work, not about what the program does with the records."""
+    async with open_cluster() as cluster:
+        coll = cluster["db"]["c"]
+        await coll.insert_many([{"_id": n} for n in range(1000)])
+
+        def find(kind: str) -> Any:
+            if kind == "find":
+                return coll.find(timeout=0.5)
+            return coll.aggregate([{"$match": {}}], timeout=0.5)
+
+        for kind in ("find", "aggregate"):
+            seen = 0
+            async for _ in find(kind):
+                seen += 1
+                if seen == 1:
+                    await asyncio.sleep(0.6)
+            assert seen == 1000
+        # Nor does a list that waits for a thread again and again.
+        monkeypatch.setattr(aio_module, "_TRIP", 0.0)
+        for kind in ("find", "aggregate"):
+            cursor = find(kind)
+
+            def late(most: int | None, real: Any = cursor._collect) -> Any:
+                time.sleep(0.09)
+                return real(most)
+
+            cursor._collect = late
+            assert len(await cursor.to_list()) == 1000
+
+
+async def test_the_work_for_all_batches_counts(
+    open_cluster: Opener, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The clock stands still between them, and goes on with the next one."""
+    for cursors in (Cursor, AggregationCursor):
+
+        def slowly(self: Any, real: Any = cursors._execute) -> Any:
+            for n, record in enumerate(real(self)):
+                if n % 100 == 0:
+                    time.sleep(0.04)
+                yield record
+
+        monkeypatch.setattr(cursors, "_execute", slowly)
+    monkeypatch.setattr(aio_module, "_TRIP", 0.0)
+    async with open_cluster() as cluster:
+        coll = cluster["db"]["c"]
+        await coll.insert_many([{"_id": n} for n in range(3000)])
+        for find in (
+            lambda: coll.find(timeout=0.3),
+            lambda: coll.aggregate([{"$match": {}}], timeout=0.3),
+        ):
+            with pytest.raises(ResourceLimitExceeded, match="time limit"):
+                async for _ in find():
+                    pass
+            with pytest.raises(ResourceLimitExceeded, match="time limit"):
+                await find().to_list()
+
+
+async def test_cursors_of_a_closed_cluster(open_cluster: Opener) -> None:
+    logged: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: logged.append(context))
+    cluster = await open_cluster()
+    coll = cluster["db"]["c"]
+    await coll.insert_many([{"_id": n} for n in range(1000)])
+    stays, leaves = coll.find(sort="_id"), coll.find(sort="_id")
+    await anext(stays)
+    await anext(leaves)
+    await asyncio.sleep(0.05)  # the next batch of each is there
+    await cluster.close()
+    read = []
+
+    async def read_all(cursor: AsyncCursor) -> None:
+        async for record in cursor:
+            read.append(record["_id"])
+
+    with pytest.raises(InvalidOperation, match="closed"):
+        await read_all(stays)
+    assert read == list(range(1, 64 + 128))
+    await read_all(stays)  # it is over
+    assert len(read) == 63 + 128
+    for _ in range(64):  # the batch after the next cannot be read
+        await anext(leaves)
+    await asyncio.sleep(0.01)
+    del leaves
+    gc.collect()
+    assert logged == []
+
+
+async def test_an_error_in_a_list_ends_the_cursor(open_cluster: Opener) -> None:
+    async with open_cluster() as cluster:
+        coll = cluster["db"]["c"]
+        await coll.insert_many([{"_id": i} for i in range(300)])
+        for length in (None, 200):
+            cursor = coll.find(timeout=0.000001)
+            with pytest.raises(senorita.ResourceLimitExceeded, match="time limit"):
+                await cursor.to_list(length)
+            assert await cursor.to_list(length) == []
+        # A caller who was cancelled does not take half of the records for all of them.
+        cursor = coll.find(timeout=0.000001)
+        gate = Gate()
+        cursor._collect = gate.hold(cursor._collect)  # type: ignore[method-assign]
+        await cancel_while_held(asyncio.ensure_future(cursor.to_list()), gate)
+        with pytest.raises(senorita.ResourceLimitExceeded, match="time limit"):
+            await anext(cursor)
+        assert (await cluster.stats())["open_snapshots"] == 0
+
+
+async def test_a_cursor_belongs_to_one_task(open_cluster: Opener) -> None:
+    async with open_cluster() as cluster:
+        coll = cluster["db"]["c"]
+        await coll.insert_many([{"_id": i} for i in range(300)])
+        for name, read in (("_rows", "__anext__"), ("_collect", "to_list")):
+            cursor = coll.find(sort="_id")
+            gate = Gate()
+            setattr(cursor, name, gate.hold(getattr(cursor, name)))
+            first = asyncio.ensure_future(getattr(cursor, read)())
+            await gate.wait_entered()
+            for again in (cursor.__anext__, cursor.to_list):
+                with pytest.raises(InvalidOperation, match="one task"):
+                    await again()
+            closing = asyncio.ensure_future(cursor.close())
+            await asyncio.sleep(0.05)
+            assert not closing.done()  # it waits for the one that reads
+            gate.release.set()
+            await closing
+            if read == "to_list":
+                assert len(await first) == 300
+            else:
+                with pytest.raises(StopAsyncIteration):
+                    await first
+            assert await cursor.to_list() == []
+        assert (await cluster.stats())["open_snapshots"] == 0
 
 
 async def test_a_timeout_arrives_after_the_work(open_cluster: Opener) -> None:
@@ -492,6 +1028,12 @@ async def test_transactions_start_before_use(open_cluster: Opener) -> None:
         assert not txn.active
         assert await cluster["db"]["c"].count() == 1
         await txn.rollback()  # over already: nothing to do
+        # A block of one that has started goes on with it.
+        txn = await cluster.transaction()
+        await txn["db"]["c"].insert_one({"_id": 2})
+        async with txn as same:
+            assert same is txn and await txn["db"]["c"].count() == 2
+        assert await cluster["db"]["c"].count() == 2
 
 
 async def test_run_transaction_retries_conflicts(open_cluster: Opener) -> None:

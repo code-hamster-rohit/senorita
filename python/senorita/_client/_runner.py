@@ -55,15 +55,14 @@ class Lane:
     __slots__ = ("_instead_of", "_owner", "runner")
 
     def __init__(self, runner: Runner, instead_of: Runner) -> None:
-        #: ``None`` when it is over: tasks that were started meanwhile may still
-        #: have it.
-        self.runner: Runner | None = runner
+        self.runner = runner
         self._instead_of = instead_of
         self._owner: Owner = identity()
 
     def for_calls_of(self, runner: Runner) -> bool:
-        """Whether it is there for a call that this task makes of ``runner``."""
-        return self.runner is not None and self._instead_of is runner and self._owner == identity()
+        """Whether it is there for a call that this task makes of ``runner``. (Tasks
+        that it starts have it, too, and may still have it when it is over.)"""
+        return self._instead_of is runner and self._owner == identity()
 
 
 class _AtOnce:
@@ -174,6 +173,8 @@ class Runner:
         self._threads: list[threading.Thread] = []
         self._inboxes: dict[asyncio.AbstractEventLoop, _Inbox] = {}
         self._ops: int | None = None
+        #: Held while a call is given to the threads: without them, it would wait for ever.
+        self._giving = threading.Lock()
         self._closed = False
         self._start_thread(start_all)
         _RUNNERS.add(self)
@@ -245,10 +246,7 @@ class Runner:
             if isinstance(other, _AtOnce):
                 return fn(*args, **kwargs)
             if other.for_calls_of(self):
-                assert other.runner is not None
                 runner = other.runner
-        if runner._closed:
-            raise InvalidOperation("cluster is closed")
         inbox = runner.inbox(asyncio.get_running_loop())
         # With the caller's context variables, such as senorita.request_id.
         context = contextvars.copy_context()
@@ -271,9 +269,10 @@ class Runner:
         nothing still runs on its behalf: a commit has happened or failed, a
         cursor is not mid-fetch.
         """
-        if self._closed:  # closed while the caller waited for a slot
-            raise InvalidOperation("cluster is closed")
-        self._work.put(call)
+        with self._giving:
+            if self._closed:  # while the caller waited for a slot, or just now
+                raise InvalidOperation("cluster is closed")
+            self._work.put(call)
         try:
             return await call.future
         except asyncio.CancelledError:
@@ -285,9 +284,10 @@ class Runner:
 
     def shutdown(self) -> None:
         """Take no more calls. Those given already are made first."""
-        if not self._closed:
-            self._closed = True
-            self._work.put(None)
+        with self._giving:
+            if not self._closed:
+                self._closed = True
+                self._work.put(None)
 
     def join(self) -> None:
         """Wait until the threads have made every call given (after ``shutdown``)."""

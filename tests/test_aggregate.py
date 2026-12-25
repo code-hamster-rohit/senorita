@@ -436,6 +436,18 @@ def test_unwind_says_when_a_list_is_in_the_way() -> None:
     assert stages(record, {"$unwind": "$c.x"}) == stages(record, {"$unwind": "$x.y"}) == []
 
 
+def test_closing_a_pipeline(cluster: senorita.Cluster) -> None:
+    """It holds nothing any more, though the cursor itself is still there."""
+    coll = cluster["db"]["c"]
+    coll.insert_many([{"_id": n} for n in range(300)])
+    cursor = coll.aggregate([{"$match": {}}, {"$addFields": {"a": 1}}, {"$match": {"a": 1}}])
+    assert next(iter(cursor))["_id"] == 0
+    assert cluster.stats()["open_snapshots"] == 1
+    cursor.close()
+    assert cluster.stats()["open_snapshots"] == 0
+    assert list(cursor) == []
+
+
 def test_lookup_joins_by_equality(orders: senorita.Collection) -> None:
     orders.database["users"].create_index("city")
     out = run(

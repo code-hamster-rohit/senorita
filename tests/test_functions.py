@@ -1360,6 +1360,58 @@ def test_functions_call_each_other(db: senorita.Database) -> None:
         sell_a_set("Desk lamp", "Desk lamp")
 
 
+def test_a_function_goes_on_after_another_one(db: senorita.Database) -> None:
+    """What it has changed is stored before the other one begins, and stays if that
+    one fails. What it changes afterwards is found, too."""
+    db.items.add([{"id": n, "v": 0} for n in range(8)])
+    seen = []
+
+    @db.items.update
+    def more(item: Any, much: int) -> Any:
+        item.v += much
+        return item.v
+
+    @db.transaction
+    def fail() -> None:
+        db.notes.add(id=1)
+        raise KeyError("no")
+
+    @db.items.update
+    def go_through(item: Any) -> None:
+        item.v += 1
+        if item.id == 2:
+            seen.append(more(1, 10))
+        elif item.id == 4:
+            with pytest.raises(KeyError):
+                fail()
+        elif item.id in (3, 5, 7):
+            seen.append(db.items.sum("v"))
+
+    assert go_through(db.items.all()) == 8
+    assert seen == [11, 13, 15, 17]
+    assert [item.v for item in db.items.sort("id")] == [1, 11, 1, 1, 1, 1, 1, 1]
+    assert db.notes.count() == 0
+
+
+def test_a_conflict_repeats_the_whole_transaction(db: senorita.Database) -> None:
+    """A part of it would read the same as before."""
+    calls = []
+
+    @db.transaction
+    def inner() -> None:
+        calls.append("inner")
+        if len(calls) == 2:
+            raise WriteConflict("as an operation of somebody else would cause")
+
+    @db.transaction
+    def outer() -> None:
+        calls.append("outer")
+        inner()
+
+    outer()
+    assert calls == ["outer", "inner"] * 2
+
+
 def test_time_and_the_log_of_slow_operations(
     db: senorita.Database, caplog: pytest.LogCaptureFixture
 ) -> None:

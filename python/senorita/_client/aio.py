@@ -30,6 +30,7 @@ import asyncio
 import contextlib
 import functools
 import inspect
+import itertools
 import os
 from collections import deque
 from collections.abc import (
@@ -39,9 +40,11 @@ from collections.abc import (
     Coroutine,
     Generator,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
 )
+from time import monotonic
 from types import TracebackType
 from typing import Any, Concatenate, NoReturn, ParamSpec, Self, TypeVar, cast, overload
 
@@ -50,14 +53,14 @@ from .._query import Condition
 from .._query.builder import Descending, Field
 from .._query.limits import size_of
 from .._query.text import Template
-from ..errors import InvalidOperation, ValidationError
+from ..errors import InvalidOperation, SenoritaError, ValidationError
 from ..storage import CHUNK_BYTES
 from . import migrations as _migrations
 from ._async_functions import again, changing, in_transaction, with_rule
-from ._functions import Owner, identity, on_behalf, running
+from ._functions import identity, on_behalf, running
 from ._ndjson import ImportResult
 from ._planner import Explain, Match
-from ._runner import AT_ONCE, Runner, route, settle
+from ._runner import Runner, settle
 from .aggregation import AggregationCursor
 from .backup import BackupInfo
 from .cluster import Cluster, open_cluster
@@ -98,6 +101,10 @@ Row = tuple[Doc, Match | None]
 #: so a query that stops early reads little, then more.
 _FIRST_BATCH = 64
 _MAX_BATCH = 1024
+#: A thread collects the records of a list for so many seconds at a time, and looks at
+#: the clock after so many records.
+_TRIP = 0.05
+_LOOK = 128
 
 
 def _async_repr(sync: object) -> str:
@@ -141,21 +148,24 @@ class _Opening[Opened: AsyncCluster | AsyncDatabase]:
 
     async def _open(self) -> Opened:
         runner = Runner()
+        opened: list[Any] = []
         try:
-            opened = await runner.run(self._open_in_pool, runner)
+            await runner.run(self._open_in_pool, runner, opened)
+            return self._made(opened[0], runner)
         except BaseException:
-            runner.shutdown()
+            try:
+                # Whoever was cancelled meanwhile does not get it, and nobody else could
+                # close it.
+                for cluster in opened:
+                    with contextlib.suppress(SenoritaError):
+                        await runner.run(cluster.close)
+            finally:
+                runner.shutdown()
             raise
-        return self._made(opened, runner)
 
-    def _open_in_pool(self, runner: Runner) -> Any:
-        opened = self._opener()
-        try:
-            runner.start_threads()
-        except BaseException:
-            opened.close()
-            raise
-        return opened
+    def _open_in_pool(self, runner: Runner, opened: list[Any]) -> None:
+        opened.append(self._opener())
+        runner.start_threads()
 
     def __await__(self) -> Generator[Any, None, Opened]:
         return self._open().__await__()
@@ -1125,94 +1135,192 @@ class Later:
         return "<Cursor of a database that is not open yet>"
 
 
+def _look_at(task: asyncio.Task[Any]) -> None:
+    """A reader who has left does not ask for the next batch. If there was an error,
+    ``asyncio`` would log that nobody has looked at it."""
+    if not task.cancelled():
+        task.exception()
+
+
 class _Fetching:
     """What the async cursors share: records come from a sync iterator in
     batches fetched in the thread pool. While the caller works through one
     batch, the next is fetched; at most those two batches are held, and a
     batch of big records ends early (``CHUNK_BYTES``). In a decorated function,
-    nothing is fetched ahead: its transaction does one thing at a time."""
+    nothing is fetched ahead: its transaction does one thing at a time.
+
+    A list is no matter of batches: its records come in as few trips to a thread
+    as possible."""
 
     def __init__(self, database: AsyncDatabase) -> None:
         self._db = database
         self._buffer: deque[Row] = deque()  # the batch being returned
-        self._ahead: asyncio.Task[list[Row]] | None = None  # the next one
+        # The next one, and the error that came after it. A thread puts them here, so
+        # a caller who is cancelled meanwhile does not lose them.
+        self._next: list[Row] = []
+        self._error: BaseException | None = None
+        self._ahead: asyncio.Task[None] | None = None  # is fetching it
         self._size = _FIRST_BATCH
         self._grow = True
-        self._started = False
         self._done = False  # no fetch after the last one started
+        self._closed = False
         self._last: Match | None = None  # the last record returned
+        self._busy = False  # a task waits for records
+        self._idle: asyncio.Future[None] | None = None  # close() waits for that task
 
-    def _rows(self, n: int) -> tuple[list[Row], bool]:
-        """The next batch, up to ``n`` records or ``CHUNK_BYTES``, and whether
-        it is the last. Runs in the pool."""
+    def _rows(self, n: int, rows: list[Row]) -> bool:
+        """Put the next batch into ``rows``, up to ``n`` records or
+        ``CHUNK_BYTES``. Returns whether it is the last. Runs in the pool."""
+        raise NotImplementedError
+
+    def _found(self) -> Iterator[Doc]:
+        """The sync iterator, for a list. Runs in the pool."""
+        raise NotImplementedError
+
+    def _place(self) -> Match | None:
+        """The last record that the sync iterator gave."""
+        return None
+
+    def _pause_sync(self) -> None:
         raise NotImplementedError
 
     def _close_sync(self) -> None:
         raise NotImplementedError
 
-    def _set_batch_size(self, count: int) -> None:
-        if self._started:
-            raise InvalidOperation("cannot change a cursor after iteration has started")
-        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
-            raise ValidationError("batch_size must be a positive int")
-        self._size = count
-        self._grow = False
+    # --- in a thread ------------------------------------------------------------------
 
-    async def _fetch(self, n: int, owner: Owner) -> list[Row]:
-        rows, last = await self._db._runner.run(on_behalf, owner, self._rows, n)
-        if last:
-            self._done = True
-        return rows  # type: ignore[no-any-return]
+    def _fetch(self, n: int) -> None:
+        """Get the next batch."""
+        rows: list[Row] = []
+        try:
+            done = self._rows(n, rows)
+        except BaseException as error:
+            self._error, done = error, True  # as a sync cursor ends after an error
+        self._next, self._done = rows, done
 
-    def _next_fetch(self) -> Coroutine[Any, Any, list[Row]]:
-        """The next batch, for whoever asks now."""
-        self._started = True
+    def _collect(self, most: int | None) -> list[Doc]:
+        """The next records for a list, up to ``most``: all that there are, or as many
+        as a thread gets in ``_TRIP``. Then those who wait have their turn, and a
+        caller who was cancelled ends."""
+        docs: list[Doc] = []
+        end = monotonic() + _TRIP
+        try:
+            found = self._found()
+            while most is None or len(docs) < most:
+                some = _LOOK if most is None else min(_LOOK, most - len(docs))
+                part = list(itertools.islice(found, some))
+                docs += part
+                if len(part) < some:
+                    self._done = True
+                    return docs
+                if monotonic() > end:
+                    break
+            self._pause_sync()
+        except BaseException as error:
+            self._error, self._done = error, True
+        return docs
+
+    # --- on the event loop ------------------------------------------------------------
+
+    def _trip(self) -> Coroutine[Any, Any, None]:
+        """To a thread that gets the next batch, for whoever asks now."""
         n = self._size
         if self._grow:
             self._size = min(n * 2, _MAX_BATCH)
-        return self._fetch(n, identity())
+        return self._db._runner.run(on_behalf, identity(), self._fetch, n)
 
-    def _start_fetch(self) -> asyncio.Task[list[Row]]:
-        # In a task, so that a caller who is cancelled does not lose records.
-        return asyncio.ensure_future(self._next_fetch())
+    def _enter(self) -> None:
+        if self._busy:
+            raise InvalidOperation(
+                "a cursor belongs to one task, and another one is reading from it"
+            )
+        self._busy = True
 
-    async def _next_row(self) -> Doc:
-        if not self._buffer:
-            if self._ahead is None:
-                if self._done:
-                    raise StopAsyncIteration
-                if route.get() is AT_ONCE:  # in a rule: there is no event loop for tasks
-                    self._buffer.extend(await self._next_fetch())
-                    return await self._next_row()
-                self._ahead = self._start_fetch()
-            task = self._ahead
-            try:
-                rows = await settle(task)
-            except asyncio.CancelledError:
-                raise  # the finished fetch keeps its records for the next call
-            except BaseException:
+    def _leave(self) -> None:
+        self._busy = False
+        if self._idle is not None and not self._idle.done():
+            self._idle.set_result(None)
+
+    async def _fill(self, on: bool = True) -> bool:
+        """Get the next batch into the buffer, and with ``on`` begin to fetch the one
+        after it. ``False``: there are no more records."""
+        self._enter()
+        try:
+            if self._ahead is not None:
+                await settle(self._ahead)
                 self._ahead = None
-                self._done = True  # as a sync cursor ends after an error
-                raise
-            self._ahead = None
-            self._buffer.extend(rows)
-            if not self._done and running.get() is None:
-                self._ahead = self._start_fetch()  # the next batch, while the caller works
-            if not self._buffer:
-                raise StopAsyncIteration
+            elif not self._next and not self._done:
+                await self._trip()  # not in a task of its own, which takes longer
+        except asyncio.CancelledError:
+            raise  # what was fetched stays here for the next call
+        except BaseException:  # the cluster was closed before a thread had its turn
+            self._ahead, self._done = None, True
+            raise
+        finally:
+            self._leave()
+        if self._closed:
+            return False
+        rows, self._next = self._next, []
+        if not rows:
+            self._raise()
+            return False
+        self._buffer.extend(rows)
+        if on and not self._done and running.get() is None:
+            self._ahead = asyncio.ensure_future(self._trip())  # while the caller works
+            self._ahead.add_done_callback(_look_at)
+        return True
+
+    def _raise(self) -> None:
+        """The error that ended the records, if there was one: once."""
+        error, self._error = self._error, None
+        if error is not None:
+            raise error
+
+    async def _list(self, length: int | None) -> list[Doc]:
+        """``to_list()``."""
+        count = None if length is None else _positive_arg("length", length)
+        docs: list[Doc] = []
+        while count is None or len(docs) < count:
+            if self._buffer or self._next or self._ahead is not None:  # read by a loop before
+                if self._buffer or await self._fill(on=False):
+                    doc, self._last = self._buffer.popleft()
+                    docs.append(doc)
+                continue
+            if self._done:
+                self._raise()
+                break
+            self._enter()
+            try:
+                more = None if count is None else count - len(docs)
+                found = await self._db._runner.run(self._collect, more)
+            finally:
+                self._leave()
+            if found:
+                docs += found
+                self._last = self._place()
+        return docs
+
+    async def __anext__(self) -> Doc:
+        if not self._buffer and not await self._fill():
+            raise StopAsyncIteration
         doc, self._last = self._buffer.popleft()
         return doc
 
     async def close(self) -> None:
         """Stop the cursor and release its snapshot. Waits for a fetch in
         flight; its records are dropped."""
-        task, self._ahead = self._ahead, None
+        self._closed = self._done = True
         try:
+            if self._busy:
+                self._idle = asyncio.get_running_loop().create_future()
+                await settle(self._idle)
+            task, self._ahead = self._ahead, None
             if task is not None:
                 with contextlib.suppress(Exception):
                     await settle(task)
         finally:
             self._buffer.clear()
+            self._next, self._error = [], None
             self._done = True
             self._close_sync()  # quick: nothing is fetching now
 
@@ -1226,19 +1334,6 @@ class _Fetching:
         tb: TracebackType | None,
     ) -> None:
         await self.close()
-
-
-async def _to_list(cursor: AsyncIterator[Doc], length: int | None) -> list[Doc]:
-    """``to_list()`` of the async cursors."""
-    if length is None:
-        return [doc async for doc in cursor]
-    count = _positive_arg("length", length)
-    out: list[Doc] = []
-    async for doc in cursor:
-        out.append(doc)
-        if len(out) == count:
-            break  # the cursor is its own iterator: breaking leaves it open
-    return out
 
 
 class AsyncCursor(_Fetching):
@@ -1282,8 +1377,9 @@ class AsyncCursor(_Fetching):
     def batch_size(self, count: int) -> Self:
         """Records fetched per trip to the thread pool, and read from the
         engine at a time (default: 64, doubling up to 1024)."""
-        self._set_batch_size(count)
-        self._sync.batch_size(count)
+        count = _positive_arg("batch_size", count)
+        self._sync.batch_size(count)  # which refuses once a record was read
+        self._size, self._grow = count, False
         return self
 
     @property
@@ -1298,30 +1394,34 @@ class AsyncCursor(_Fetching):
     async def to_list(self, length: int | None = None) -> list[Doc]:
         """The records not read yet. With ``length``, at most that many, and
         the cursor stays open for the rest."""
-        return await _to_list(self, length)
+        return await self._list(length)
 
     def __aiter__(self) -> Self:
         return self
 
-    async def __anext__(self) -> Doc:
-        return await self._next_row()
-
     def __repr__(self) -> str:
         return _async_repr(self._sync)
 
-    def _rows(self, n: int) -> tuple[list[Row], bool]:
-        cursor = self._sync
-        if isinstance(cursor, Later):
-            cursor = self._sync = cursor.made()
-        rows: list[Row] = []
-        size = 0
-        for doc in cursor._resume():
+    def _found(self) -> Iterator[Doc]:
+        if isinstance(self._sync, Later):
+            self._sync = self._sync.made()
+        return self._sync._resume()
+
+    def _rows(self, n: int, rows: list[Row]) -> bool:
+        found, cursor, size = self._found(), self._sync, 0
+        for doc in found:
             rows.append((doc, cursor._last))
             size += cursor._last_size
             if len(rows) >= n or size >= CHUNK_BYTES:
                 cursor._pause()
-                return rows, False
-        return rows, True
+                return False
+        return True
+
+    def _place(self) -> Match | None:
+        return self._sync._last
+
+    def _pause_sync(self) -> None:
+        self._sync._pause()
 
     def _close_sync(self) -> None:
         self._sync.close()
@@ -1338,8 +1438,9 @@ class AsyncAggregationCursor(_Fetching):
     def batch_size(self, count: int) -> Self:
         """Records fetched per trip to the thread pool, and read from the
         engine at a time (default: 64, doubling up to 1024)."""
-        self._set_batch_size(count)
-        self._sync.batch_size(count)
+        count = _positive_arg("batch_size", count)
+        self._sync.batch_size(count)  # which refuses once a record was read
+        self._size, self._grow = count, False
         return self
 
     async def explain(self) -> dict[str, Any]:
@@ -1349,26 +1450,28 @@ class AsyncAggregationCursor(_Fetching):
     async def to_list(self, length: int | None = None) -> list[Doc]:
         """The records not read yet. With ``length``, at most that many, and
         the cursor stays open for the rest."""
-        return await _to_list(self, length)
+        return await self._list(length)
 
     def __aiter__(self) -> Self:
         return self
 
-    async def __anext__(self) -> Doc:
-        return await self._next_row()
-
-    def _rows(self, n: int) -> tuple[list[Row], bool]:
+    def _found(self) -> Iterator[Doc]:
         if isinstance(self._sync, Later):
             self._sync = self._sync.made()
-        rows: list[Row] = []
+        return self._sync._resume()
+
+    def _rows(self, n: int, rows: list[Row]) -> bool:
         size = 0
-        for doc in self._sync._resume():
+        for doc in self._found():
             rows.append((doc, None))
             size += size_of(doc)
             if len(rows) >= n or size >= CHUNK_BYTES:
                 self._sync._pause()
-                return rows, False
-        return rows, True
+                return False
+        return True
+
+    def _pause_sync(self) -> None:
+        self._sync._pause()
 
     def _close_sync(self) -> None:
         self._sync.close()

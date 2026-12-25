@@ -24,6 +24,7 @@ import senorita.asyncio
 from senorita import InvalidOperation, NotFound, Record, ValidationError, WriteConflict
 from senorita._client import _async_functions as functions
 from senorita._client import _runner
+from senorita._client._functions import running
 from senorita._client.main import AsyncMainDatabase, MainDatabase
 
 from ._async_bridge import gather_gradually, run_in_debug_loop, start_gradually
@@ -264,6 +265,61 @@ async def test_a_function_that_is_cancelled(shop: Opener) -> None:
         assert await db.notes.count() == 1
 
 
+async def test_a_part_that_is_cancelled(shop: Opener) -> None:
+    async with shop() as db:
+
+        @db.transaction
+        async def part() -> None:
+            await db.notes.add(text="x")
+            await asyncio.sleep(60)
+
+        @db.transaction
+        async def whole() -> None:
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.1):
+                    await part()
+            await db.notes.add(text="y")
+
+        await whole()
+        assert [note.text async for note in db.notes.all()] == ["y"]
+        assert running.get() is None  # and this task is in no function any more
+
+
+async def test_functions_that_run_alone(shop: Opener, monkeypatch: pytest.MonkeyPatch) -> None:
+    alive: list[_runner.Runner] = []
+    most = 0
+
+    class Counted(_runner.Runner):
+        def __init__(self) -> None:
+            nonlocal most
+            alive.append(self)
+            most = max(most, len(alive))
+            super().__init__()
+
+        def shutdown(self) -> None:
+            alive.remove(self)
+            super().shutdown()
+
+    monkeypatch.setattr(functions, "Runner", Counted)
+    async with shop() as db:
+        runner, cluster = db._runner, db.cluster.sync
+
+        async def once() -> int:
+            await db.notes.add(text="x")
+            return 1
+
+        def alone() -> Awaitable[int]:
+            return functions._alone(runner, cluster, once)
+
+        # One after another, each with a thread that ends with it.
+        assert await gather_gradually([alone() for _ in range(10)]) == [1] * 10
+        assert most == 1 and alive == []
+        # One in another is alone already.
+        async with asyncio.timeout(20):
+            assert await functions._alone(runner, cluster, alone) == 1
+        assert most == 1
+
+
 async def test_cancelled_at_any_moment(shop: Opener) -> None:
     """All of it is stored, or nothing, whenever the cancellation comes."""
     async with shop() as db:
@@ -381,6 +437,7 @@ async def test_cursors_in_a_function(shop: Opener) -> None:
                     break
             found = aiter(db.items.all())
             await anext(found)
+            assert found._ahead is None  # type: ignore[attr-defined]  # one thing at a time
             kept.append(found)
             assert len(await db.items.find().to_list(100)) == 100
             assert len(await db.items.aggregate([{"$match": {}}]).to_list()) == 404
@@ -503,6 +560,37 @@ async def test_rules(shop: Opener) -> None:
         async def with_a_limit() -> None:
             async with asyncio.timeout(1):
                 await db.products.get("Mug")
+
+        # Also of more records than are fetched at once.
+        @db.items.rule
+        async def many_can_be_read(item: Any) -> bool:
+            return len([1 async for _ in db.many.all()]) == 300
+
+        await db.many.add([{"id": f"{n}"} for n in range(300)])
+        await db.items.add(v=0)
+
+        @db.broken.rule
+        async def it_is_broken(record: Any) -> None:
+            raise RuntimeError("a mistake in the rule")
+
+        with pytest.raises(RuntimeError, match="a mistake in the rule"):
+            await db.broken.add(v=0)
+
+        def define() -> None:
+            @db.later.rule
+            def uses_what_comes_later(record: Any) -> bool:
+                return helper(record)
+
+            def helper(record: Any) -> bool:
+                return record.v > 0  # type: ignore[no-any-return]
+
+        define()
+        await db.later.add(v=1)
+        with pytest.raises(ValidationError, match="uses db, so it has to be an async def"):
+
+            @db.later.rule
+            def awaits_nothing(record: Any) -> bool:
+                return all(map(lambda name: db.products.get(name), record.names))
 
         waits: list[Callable[[], Awaitable[Any]]] = [
             lambda: asyncio.sleep(0.01),
@@ -693,6 +781,8 @@ def test_a_cursor_that_is_not_read(main: Any, tmp_path: Path) -> None:
         await cursor.close()
         assert await cursor.to_list() == []
         assert not (tmp_path / "data").exists()
+        with pytest.raises(ValidationError, match="batch_size"):
+            main.products.find().batch_size(0)
         with pytest.raises(ValidationError, match="limit"):
             await main.products.find().limit(-1).to_list()
 
