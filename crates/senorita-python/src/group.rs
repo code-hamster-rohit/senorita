@@ -173,7 +173,7 @@ const EXACT: u128 = 1 << 53;
 /// `a / b` in Python: the float next to the exact quotient.
 fn quotient(a: i128, b: i128) -> Usual<f64> {
     let exact = a.unsigned_abs() <= EXACT && b.unsigned_abs() <= EXACT;
-    (exact && b != 0).then(|| a as f64 / b as f64)
+    (exact && b != 0).then_some(a as f64 / b as f64)
 }
 
 impl Number {
