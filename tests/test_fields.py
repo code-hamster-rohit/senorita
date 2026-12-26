@@ -17,11 +17,11 @@ from hypothesis import strategies as st
 import senorita
 from senorita import _core, trusted
 from senorita._client import _planner
+from senorita._client import cursor as cursors
 from senorita._client.records import Record, RecordPart
 from senorita._codec import decode_record, encode_record
 from senorita._query import compile_projection, compile_query, compiled_projection
 from senorita.errors import SenoritaError, ValidationError
-from senorita.storage import btree
 
 NAMES = ["_id", "a", "b", "c", "d"]
 scalars = st.one_of(
@@ -297,14 +297,13 @@ def spied(monkeypatch: pytest.MonkeyPatch) -> list[int]:
                 calls.append(1)
             return self.inner.decode(raw)
 
-    real = btree._Snapshot.documents
-
-    def documents(self: Any, *args: Any, decoder: Spy, **options: Any) -> Any:
-        if decoder.names:
+    def list_decoder(*args: Any, real: Any = cursors.list_decoder) -> Any:
+        spy = real(*args)
+        if spy is not None and spy.names:
             calls.append(1)
-        return real(self, *args, decoder=decoder.inner, **options)  # decoded by the engine
+        return spy and spy.inner  # for the engine
 
-    monkeypatch.setattr(btree._Snapshot, "documents", documents)
+    monkeypatch.setattr(cursors, "list_decoder", list_decoder)
     monkeypatch.setattr(_planner, "_decoder", Spy)
     return calls
 

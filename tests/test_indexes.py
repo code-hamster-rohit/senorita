@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import math
 import random
 import threading
@@ -14,12 +15,14 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import senorita
-from senorita import ASC, DESC, F
+from senorita import ASC, DESC, F, trusted
 from senorita._client import _catalog, _indexes, _texts, collection
 from senorita._client.transaction import AutoCommit
 from senorita._codec import decode_record, encode_record
 from senorita._keys import encode_key, tuple_key
+from senorita.storage import WriteBatch
 
+from ._clusters import unhurried
 from .conftest import DISK_CONFIG
 
 
@@ -365,6 +368,17 @@ def test_uniqueness_is_checked_in_record_order_within_a_batch(
     assert_consistent(coll)
 
 
+def test_a_unique_value_is_free_again_within_a_batch(coll: senorita.Collection) -> None:
+    coll.create_index("place", unique=True)
+    coll.insert_many([{"_id": n, "place": n} for n in range(1, 6)])
+    # Each one gets the place that the one before it has just left.
+    assert coll.update_many({}, {"$inc": {"place": -1}}).modified_count == 5
+    with pytest.raises(senorita.DuplicateKeyError):  # the second one is still there
+        coll.update_many({}, {"$inc": {"place": 1}})
+    assert [record["place"] for record in coll.find(sort="_id")] == [0, 1, 2, 3, 4]
+    assert_consistent(coll)
+
+
 #: What a record without an e-mail address can look like.
 WITHOUT: list[dict[str, Any]] = [{}, {"email": None}, {"email": []}, {"email": ()}]
 
@@ -539,6 +553,7 @@ def test_a_delete_and_a_build_at_the_same_moment(coll: senorita.Collection) -> N
     """The delete does not see the entry that the build is just writing."""
     coll.insert_many([{"_id": i, "email": email} for i, email in enumerate("ab")])
     real, done = AutoCommit._attempt, []
+    built: Any = None
 
     def attempt(self: AutoCommit, op: Any, sync: bool | None) -> Any:
         if op.__name__ != "chunk" or done:
@@ -546,22 +561,57 @@ def test_a_delete_and_a_build_at_the_same_moment(coll: senorita.Collection) -> N
         done.append(True)
 
         def slow(view: Any, batch: Any) -> Any:
+            nonlocal built
             found = coll._layout(view)
             assert found is not None
-            writer, _ = coll._index_writer(view, batch, found)
+            writer = coll._index_writer(view, batch, found)
             batch.delete(found.tree, encode_key(0))
-            writer.change(encode_key(0), {"_id": 0, "email": "a"}, None)
-            assert real(self, op, sync)  # the build goes on, before the delete is committed
-            return None
+            writer.change(encode_key(0), encode_record({"_id": 0, "email": "a"}), None)
+            _, built = real(self, op, sync)  # the build goes on, before the delete is committed
 
         with pytest.raises(senorita.WriteConflict):
             real(self, slow, None)
         coll.delete_one({"_id": 0})
-        return encode_key(1), None
+        return encode_key(1), built
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(AutoCommit, "_attempt", attempt)
         coll.create_index("email", unique=True)
+    assert_consistent(coll)
+
+
+@pytest.mark.sync_only
+@pytest.mark.parametrize("indexed", [False, True], ids=["the first one", "another one"])
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda c: c.insert_one({"_id": 9, "a": 9}),
+        lambda c: c.insert_many([{"_id": 8}, {"_id": 9, "a": 9}]),
+        lambda c: c.update_one({"_id": 1}, {"$set": {"a": 7}}),
+        lambda c: c.update_many({}, {"$inc": {"a": 1}}),
+        lambda c: c.replace_one({"_id": 1}, {"a": 7}),
+        lambda c: c.delete_one({"_id": 1}),
+    ],
+    ids=["one", "many", "$set", "$inc", "replace", "delete"],
+)
+def test_a_write_and_a_new_index_at_the_same_moment(
+    coll: senorita.Collection, monkeypatch: pytest.MonkeyPatch, write: Any, indexed: bool
+) -> None:
+    """The write began before there was the index, and must not go past it."""
+    coll.insert_many([{"_id": i, "a": i, "b": i} for i in range(3)])
+    if indexed:
+        coll.create_index("b")
+    real, done = senorita.Collection._index_writer, []
+
+    def index_writer(self: senorita.Collection, *args: Any) -> Any:
+        if not done:
+            done.append(True)
+            coll.create_index("a")
+        return real(self, *args)
+
+    monkeypatch.setattr(senorita.Collection, "_index_writer", index_writer)
+    write(coll)
+    assert done
     assert_consistent(coll)
 
 
@@ -599,6 +649,72 @@ def test_only_the_ends_of_a_build_wait_for_the_disk(
     monkeypatch.setattr(engine, "commit", commit)
     coll.create_index("a")
     assert waited == [None, False, False, None]
+
+
+@pytest.mark.sync_only
+def test_a_build_goes_on_in_smaller_steps(
+    coll: senorita.Collection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A step that conflicts with another writer is tried again with fewer records, and so
+    is one with more entries than a commit can hold."""
+    coll.insert_many([{"_id": i, "a": i} for i in range(4500)])
+    engine = coll.database.cluster._engine
+    real, steps, disturb = WriteBatch.check_many, list[int](), set[int]()
+
+    def check_many(self: WriteBatch, tree: int, keys: list[bytes]) -> None:
+        steps.append(len(keys))
+        if len(steps) in disturb:
+            coll.update_one({"_id": sum(steps[1:]) % 5}, {"$inc": {"b": 1}})
+        real(self, tree, keys)
+
+    monkeypatch.setattr(WriteBatch, "check_many", check_many)
+
+    def build() -> list[int]:
+        coll.drop_indexes()
+        steps.clear()
+        coll.create_index("a")
+        return steps
+
+    def undisturbed() -> None:
+        assert build() == [2000, 2000, 500]
+
+    def disturbed() -> None:
+        assert build() == [2000, 500, 125, 248, 496, 992, 1984, 655]
+
+    def too_much() -> None:  # an entry has 27 bytes
+        assert build()[:4] == [2000, 500, 125, 248]
+        assert max(steps[1:]) <= 500
+
+    unhurried(undisturbed)
+    disturb |= {1, 2}
+    unhurried(disturbed)
+    disturb.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "max_batch_bytes", 8000)
+        unhurried(too_much)
+        assert_consistent(coll)
+        coll.drop_indexes()
+        # The entries of one record alone are more than that.
+        coll.update_one({"_id": 4400}, {"$set": {"a": list(range(400))}})
+        with pytest.raises(senorita.ResourceLimitExceeded, match="one commit"):
+            build()
+        assert steps[-1] == 1
+        assert [index["name"] for index in coll.list_indexes()] == ["_id_"]
+    coll.create_index("a")
+    assert_consistent(coll)
+
+
+def test_an_index_that_is_larger_than_the_cache(tmp_path: Path) -> None:
+    """Each entry goes to another page, and a commit needs all of its pages in memory."""
+    config = DISK_CONFIG.with_overrides(cache_size="256KiB")
+    rng = random.Random(1)
+    with senorita.open_cluster(tmp_path / "c", create=True, config=config) as cluster:
+        coll = cluster["db"]["c"]
+        for _ in range(20):
+            coll.insert_many([{"text": rng.randbytes(150).hex()} for _ in range(100)])
+        coll.create_index("text", unique=True)
+        assert_consistent(coll)
+        assert cluster.check(deep=True)["ok"]
 
 
 @pytest.mark.sync_only
@@ -709,6 +825,117 @@ def test_dropping_frees_index_trees(cluster: senorita.Cluster) -> None:
     assert cluster._snapshot().count(tree2) == 0
 
 
+def test_a_change_of_other_fields_leaves_the_indexes_alone(
+    coll: senorita.Collection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coll.create_index("a")
+    coll.create_index("b.c", unique=True)
+    coll.insert_many([{"_id": i, "a": i, "b": {"c": i, "d": 0}, "n": 0} for i in range(5)])
+    real, asked = _indexes.IndexWriter.change, set()
+
+    def change(self: Any, *args: Any) -> None:
+        asked.update(spec.name for spec in self._specs)
+        real(self, *args)
+
+    updates: list[tuple[Any, set[str]]] = [
+        ({"$inc": {"n": 1}}, set()),
+        ({"$set": {"n": 5}, "$setOnInsert": {"a": 1}}, set()),
+        ({"$rename": {"n": "m"}}, set()),
+        ({"$rename": {"m": "a"}}, {"a_1"}),
+        ({"$inc": {"b.d": 1}}, {"b.c_1"}),  # it could be the other field of b
+        ({"$unset": {"b": ""}}, {"b.c_1"}),
+        ({"$set": {"a": [1, 2]}}, {"a_1"}),
+        ({"$set": {"a": 0, "b": 0}}, {"a_1", "b.c_1"}),
+    ]
+    for update, hear in updates:
+        with monkeypatch.context() as patch:
+            patch.setattr(_indexes.IndexWriter, "change", change)
+            asked.clear()
+            assert coll.update_many({}, update).modified_count == 5
+            assert asked == hear, update
+        assert_consistent(coll)
+    assert [index["name"] for index in coll.list_indexes()] == ["_id_", "a_1", "b.c_1"]
+    # A record that an update adds is new to every index.
+    new = coll.update_one({"_id": 9}, {"$set": {"n": 1}, "$setOnInsert": {"a": 7}}, upsert=True)
+    assert new.upserted_id == 9
+    assert_consistent(coll)
+    assert coll.find({"a": 7}).to_list() == [{"_id": 9, "n": 1, "a": 7}]
+    assert coll.find({"b.c": None}).to_list()[-1]["_id"] == 9
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda c: c.insert_one({"_id": 2, "tags": [1, 2]}),
+        lambda c: c.insert_many([{"_id": 2}, {"_id": 3, "tags": [1, 2]}]),
+        lambda c: c.insert_many([{"_id": 2, "n": 2**130}, {"_id": 3, "tags": [1, 2]}]),
+        lambda c: c.update_one({"_id": 1}, {"$push": {"tags": 1}}),
+        lambda c: c.update_many({}, {"$set": {"tags": [1, 2]}}),
+        lambda c: c.update_one({"_id": 2}, {"$set": {"tags": [1, 2]}}, upsert=True),
+        lambda c: c.replace_one({"_id": 1}, {"tags": [1, 2]}),
+        lambda c: c.find_one_and_update({"_id": 1}, {"$set": {"tags": [1, 2]}}),
+        lambda c: c.import_ndjson(io.StringIO('{"_id": 1, "tags": [1, 2]}'), mode="replace"),
+    ],
+    ids=["one", "many", "unusual", "$push", "$set", "upsert", "replace", "find and", "import"],
+)
+def test_every_write_says_that_an_index_has_lists(coll: senorita.Collection, write: Any) -> None:
+    """The planner reads such an index differently: or one record would come twice."""
+    coll.create_index("n")
+    coll.create_index("tags")
+    coll.insert_one({"_id": 1, "n": 0})
+    assert not any(index["multikey"] for index in coll.list_indexes()[1:])
+    write(coll)
+    assert [index["multikey"] for index in coll.list_indexes()[1:]] == [False, True]
+    found = coll.find({"tags": trusted({"$gte": 1, "$lte": 2})}).to_list()
+    assert len(found) == len({record["_id"] for record in found})
+    assert_consistent(coll)
+
+
+def test_many_new_records_come_into_the_indexes_at_once(
+    coll: senorita.Collection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coll.create_index([("a", DESC), ("tags", ASC)])
+    coll.create_index("u", unique=True)
+    real, answers = _indexes.IndexWriter.add, []
+
+    def add(self: Any, *args: Any) -> bool:
+        answers.append(real(self, *args))
+        return answers[-1]
+
+    monkeypatch.setattr(_indexes.IndexWriter, "add", add)
+
+    def insert(
+        records: list[dict[str, Any]], into: Any = coll, *, at_once: bool, wrong: Any = None
+    ) -> None:
+        answers.clear()
+        if wrong is None:
+            into.insert_many(records)
+        else:
+            with pytest.raises(senorita.DuplicateKeyError) as info:
+                into.insert_many(records)
+            place, value = wrong
+            assert info.value.key == {"u": value}
+            assert info.value.__notes__[0].startswith(f"This is about record {place} of ")
+        assert answers == [at_once]
+
+    insert([{"a": n % 3, "u": n, "tags": [n, "x"]} for n in range(10)], at_once=True)
+    assert coll.list_indexes()[1]["multikey"]
+    insert([{"a": 1}, {"a": 1, "u": None}, {"u": []}], at_once=True)  # none of them has a value
+    # It is taken, or two of them have it, or Rust leaves one of them to Python.
+    insert([{"u": 10}, {"u": 3}, {"u": 3}], at_once=False, wrong=(1, 3))
+    insert([{"u": 11}, {"u": 12}, {"u": 11.0}], at_once=False, wrong=(2, 11.0))
+    insert([{"u": 2**130}, {"u": 13}], at_once=False)
+    with pytest.raises(senorita.ValidationError, match="parallel arrays"):
+        coll.insert_many([{"a": 1}, {"a": [1], "tags": [1]}])
+    with coll.database.cluster.transaction() as txn:
+        mine = txn[coll.database.name][coll.name]
+        insert([{"u": 14}, {"u": 15}], mine, at_once=True)
+        insert([{"u": 16}, {"u": 14}], mine, at_once=False, wrong=(1, 14))
+        mine.delete_one({"u": 14})
+        insert([{"u": 16}, {"u": 14}], mine, at_once=True)
+    assert_consistent(coll)
+
+
 # --- randomized invariant -----------------------------------------------------------
 
 
@@ -720,6 +947,17 @@ def test_random_writes_keep_indexes_exact(cluster: senorita.Cluster, seed: int) 
     coll.create_index([("b", DESC), ("a", ASC)])
     coll.create_index("u", unique=True)
     coll.create_index("arr")
+    coll.create_index("in.a")
+    updates: list[Any] = [
+        {"$inc": {"free": 1}},
+        {"$inc": {"in.free": 1}},
+        {"$set": {"in": {"a": 1}, "free": 2}},
+        {"$set": {"in.a": 3}, "$unset": {"b": ""}},
+        {"$rename": {"free": "in.a"}},
+        {"$rename": {"in.a": "free"}},
+        {"$setOnInsert": {"b": "x", "in.a": 5}, "$inc": {"free": 1}},
+        {"$unset": {"in": "", "arr": ""}},
+    ]
 
     def record() -> dict[str, Any]:
         doc: dict[str, Any] = {"a": rng.randint(0, 5)}
@@ -732,7 +970,7 @@ def test_random_writes_keep_indexes_exact(cluster: senorita.Cluster, seed: int) 
         return doc
 
     for _ in range(120):
-        op = rng.randint(0, 5)
+        op = rng.randint(0, 7)
         try:
             if op == 0:
                 coll.insert_many([record() for _ in range(rng.randint(1, 4))])
@@ -744,6 +982,10 @@ def test_random_writes_keep_indexes_exact(cluster: senorita.Cluster, seed: int) 
                 coll.delete_many({"a": rng.randint(0, 5)})
             elif op == 4:
                 coll.update_one({"_id": rng.randint(0, 9)}, {"$inc": {"a": 1}}, upsert=True)
+            elif op == 5:
+                coll.update_one({"_id": rng.randint(0, 9)}, rng.choice(updates), upsert=True)
+            elif op == 6:
+                coll.update_many({"a": rng.randint(0, 5)}, rng.choice(updates))
             else:
                 coll.find_one_and_update({"b": "x"}, {"$push": {"arr": rng.randint(0, 3)}})
         except senorita.DuplicateKeyError:

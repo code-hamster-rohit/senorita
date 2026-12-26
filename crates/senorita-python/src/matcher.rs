@@ -422,6 +422,64 @@ pub(crate) fn resolve(data: &[u8], mut pos: usize, rest: &[Vec<u8>]) -> Found {
     Found::At(pos)
 }
 
+/// The position in a list that a part of a path names (`paths.position`).
+fn position(part: &[u8]) -> Option<usize> {
+    if part.is_empty() || part.len() > 9 || !part.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(
+        part.iter()
+            .fold(0, |n, digit| n * 10 + usize::from(digit - b'0')),
+    )
+}
+
+/// Adds to `found` where `rest` leads from the value at `pos`, also through lists
+/// (`paths._walk`). `seen`: the lists that it went into by a position, and how much of
+/// the path was left there.
+pub(crate) fn walk(
+    data: &[u8],
+    pos: usize,
+    rest: &[Vec<u8>],
+    found: &mut Vec<usize>,
+    seen: &mut HashSet<(usize, usize)>,
+) -> Option<()> {
+    let Some((part, after)) = rest.split_first() else {
+        found.push(pos);
+        return Some(());
+    };
+    match *data.get(pos)? {
+        T_DICT => {
+            if let Some(value) = field(data, pos, part)? {
+                walk(data, value, after, found, seen)?;
+            }
+        }
+        T_LIST => {
+            let (n, first) = count(data, pos + 1)?;
+            if let Some(index) = position(part)
+                && index < n
+            {
+                if !seen.insert((pos, rest.len())) {
+                    return Some(());
+                }
+                let mut item = first;
+                for _ in 0..index {
+                    item = skip(data, item)?;
+                }
+                walk(data, item, after, found, seen)?;
+            }
+            let mut item = first;
+            for _ in 0..n {
+                if *data.get(item)? == T_DICT {
+                    walk(data, item, rest, found, seen)?;
+                }
+                item = skip(data, item)?;
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
 /// The key of the stored value at `pos` (`keys.encode_key` of the decoded
 /// value), added to `out`; `None` for those whose key Python makes.
 pub(crate) fn key_of(data: &[u8], pos: usize, out: &mut Vec<u8>, depth: usize) -> Option<()> {

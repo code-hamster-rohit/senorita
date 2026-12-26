@@ -31,11 +31,13 @@ import hashlib
 import itertools
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from .._codec import decode_record
+from .._core import IndexKeys
 from .._keys import encode_key, invert
 from .._query.paths import resolve, split_path
 from .._query.shape import normalize_sort
@@ -46,11 +48,13 @@ if TYPE_CHECKING:
     from ._texts import TextNotes
 
 __all__ = [
+    "IDLE",
     "ID_INDEX",
     "MAX_INDEXES",
     "NOTHING",
     "IndexSpec",
     "IndexWriter",
+    "any_of",
     "default_name",
     "index_keys",
     "normalize_fields",
@@ -78,6 +82,15 @@ class IndexSpec:
     expire_after: float | None = None
     #: A setup file asked for it (``_setup.py``).
     setup: bool = False
+    #: Finds the entries of stored records, as ``index_keys()`` does of decoded ones.
+    entries: IndexKeys = field(init=False, repr=False, compare=False)
+    #: What of a record its entries can depend on: the fields that the paths begin with.
+    reads: frozenset[str] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "entries", IndexKeys(self.fields, self.unique))
+        reads = frozenset(split_path(path)[0] for path, _ in self.fields)
+        object.__setattr__(self, "reads", reads)
 
     @property
     def ready(self) -> bool:
@@ -136,7 +149,8 @@ def with_specs(meta: Mapping[str, Any], specs: Sequence[IndexSpec]) -> dict[str,
 
 
 def normalize_fields(keys: Any) -> Fields:
-    """``"a"``, ``[("a", 1), ("b", -1)]`` or ``{"a": 1}`` -> ``(("a", 1), ("b", -1))``."""
+    """``["a", "-b"]``, ``[("a", 1), ("b", -1)]`` or ``{"a": 1, "b": -1}`` ->
+    ``(("a", 1), ("b", -1))``."""
     try:
         normalized = normalize_sort(keys)
     except ValidationError as exc:
@@ -224,6 +238,36 @@ def index_keys(
     return keys, bool(multikey_fields), texts
 
 
+def _changes(
+    spec: IndexSpec, pk: bytes, old: bytes | None, new: bytes | None
+) -> tuple[list[bytes], list[bytes], bool, AbstractSet[str]]:
+    """``spec.entries.change()``, for the records that Rust leaves to Python."""
+    before: set[bytes] = set()
+    after: set[bytes] = set()
+    multikey, texts = False, set[str]()
+    if old is not None:
+        before = index_keys(spec, decode_record(old), pk)[0]
+    if new is not None:
+        after, multikey, texts = index_keys(spec, decode_record(new), pk)
+    return sorted(before - after), sorted(after - before), multikey, texts
+
+
+def any_of(view: Snapshot, tree: TreeId, keys: list[bytes]) -> bool:
+    """Whether ``tree`` has one of these ``keys``."""
+    if len(keys) <= 1:
+        return any(view.get(tree, key) is not None for key in keys)
+    # New keys mostly come after all others. Then one look is enough.
+    if not view.count(tree, lo=min(keys), hi=max(keys) + b"\x00", most=1):
+        return False
+    begin = 0
+    while begin < len(keys):
+        found = view.get_many(tree, keys[begin:])  # it can stop before the last one
+        if found.count(None) < len(found):
+            return True
+        begin += len(found)
+    return False
+
+
 def _display(spec: IndexSpec, doc: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for path, _ in spec.fields:
@@ -233,7 +277,9 @@ def _display(spec: IndexSpec, doc: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class IndexWriter:
-    """Keeps a collection's indexes in step with its records within one batch.
+    """Keeps a collection's indexes, ``specs``, in step with its records within one
+    batch. (Those that are still being built, too: see ``Collection._build_index()``.
+    But not those that the batch cannot change.) It hears of records as they are stored.
 
     Changes are applied record by record against the committed index plus
     everything earlier in the batch, so uniqueness holds inside a batch too.
@@ -266,31 +312,25 @@ class IndexWriter:
     def active(self) -> bool:
         return bool(self._specs)
 
-    @property
-    def specs(self) -> Sequence[IndexSpec]:
-        return self._specs
-
     def make_way(self, primary: TreeId, expired: Callable[[Mapping[str, Any]], bool]) -> None:
         """Records in the tree ``primary`` can expire: those that did are in
         nobody's way, and go when somebody needs their unique value."""
         self._primary = primary
         self._expired = expired
 
-    def expired(self, doc: Mapping[str, Any]) -> bool:
-        return self._expired is not None and self._expired(doc)
+    def expired(self, record: bytes) -> bool:
+        """Whether this record has expired."""
+        return self._expired is not None and self._expired(decode_record(record))
 
     def _evict(self, holder: bytes) -> bool:
         """Delete the record with the primary key ``holder``, if it is expired."""
         if self._primary is None or holder in self._written:  # it has been replaced
             return False
-        raw = self._view.get(self._primary, holder)
-        if raw is None:
-            return False
-        doc = decode_record(raw)
-        if not self.expired(doc):
+        record = self._view.get(self._primary, holder)
+        if record is None or not self.expired(record):
             return False
         self._batch.delete(self._primary, holder)
-        self.change(holder, doc, None)
+        self.change(holder, record, None)
         return True
 
     def _has(self, spec: IndexSpec, key: bytes, pk: bytes) -> bool:
@@ -308,46 +348,65 @@ class IndexWriter:
         self._batch.check(spec.tree, key)
         return False
 
+    def _note(self, spec: IndexSpec, multikey: bool, texts: AbstractSet[str]) -> None:
+        """What new records say about an index."""
+        if multikey and not spec.multikey:
+            self._became_multikey.add(spec.name)
+        if texts and spec.texts:
+            assert self.texts is not None
+            self.texts.saw(spec.tree, texts)
+
+    def add(
+        self, pks: list[bytes], records: list[bytes], specs: Sequence[IndexSpec] | None = None
+    ) -> bool:
+        """New records, all at once, and nothing else in this batch. ``False``: nothing was
+        done, and they have to come one by one (``change()``), since one is unusual, or a
+        unique value is taken already. With ``specs``, only they do not know the records
+        yet."""
+        found = []
+        for spec in self._specs if specs is None else specs:
+            entries = spec.entries.many(pks, records)
+            if entries is None or (spec.unique and any_of(self._view, spec.tree, entries[0])):
+                return False
+            found.append((spec, *entries))
+        for spec, keys, holders, multikey, texts in found:
+            self._note(spec, multikey, texts)
+            self._batch.put_many(spec.tree, keys, holders)
+        return True
+
     def change(
         self,
         pk: bytes,
-        old: Mapping[str, Any] | None,
-        new: Mapping[str, Any] | None,
+        old: bytes | None,
+        new: bytes | None,
         specs: Sequence[IndexSpec] | None = None,
     ) -> None:
-        """Record that the record with primary key ``pk`` went from ``old`` to ``new``.
-        With ``specs``, only they do not know the record yet."""
+        """The record with primary key ``pk`` went from ``old`` to ``new``. With ``specs``,
+        only they do not know the record yet."""
         if specs is None:
             specs = self._specs
             if new is not None and self._expired is not None:
                 self._written.add(pk)
         for spec in specs:
-            old_keys = index_keys(spec, old, pk)[0] if old is not None else set()
-            if new is not None:
-                new_keys, multikey, texts = index_keys(spec, new, pk)
-                if multikey and not spec.multikey:
-                    self._became_multikey.add(spec.name)
-                if texts and spec.texts:
-                    assert self.texts is not None
-                    self.texts.saw(spec.tree, texts)
-            else:
-                new_keys = set()
+            changes = spec.entries.change(pk, old, new) or _changes(spec, pk, old, new)
+            go, come, multikey, texts = changes
+            self._note(spec, multikey, texts)
             if not spec.unique:
-                for key in old_keys - new_keys:
+                for key in go:
                     self._batch.delete(spec.tree, key)
-                for key in sorted(new_keys - old_keys):
+                for key in come:
                     self._batch.put(spec.tree, key, pk)
                 continue
             overlay = self._overlay.setdefault(spec.tree, {})
-            for key in old_keys - new_keys:
+            for key in go:
                 if self._has(spec, key, pk):
                     self._batch.delete(spec.tree, key)
                     overlay[key] = None
-            for key in sorted(new_keys - old_keys):
+            for key in come:
                 holder = overlay[key] if key in overlay else self._view.get(spec.tree, key)
                 if holder is not None and holder != pk and not self._evict(holder):
                     assert new is not None
-                    values = _display(spec, new)
+                    values = _display(spec, decode_record(new))
                     fields = ", ".join(shown(path) for path, _ in spec.fields)
                     raise DuplicateKeyError(
                         f"duplicate {fields} in {self._collection}: there is a record with "
@@ -358,34 +417,19 @@ class IndexWriter:
                 self._batch.put(spec.tree, key, pk)
                 overlay[key] = pk
 
-    def updated_specs(self, specs: Sequence[IndexSpec]) -> list[IndexSpec] | None:
-        """``specs`` with what the records written say about them (``multikey``),
-        or ``None`` if nothing changed."""
+    def new_specs(self, specs: Sequence[IndexSpec]) -> list[IndexSpec] | None:
+        """All indexes of the collection, ``specs``, with what the records written say
+        about them (``multikey``), or ``None`` if nothing changed."""
         if not self._became_multikey:
             return None
-        return [replace(s, multikey=s.multikey or s.name in self._became_multikey) for s in specs]
+        return [self.now(spec) for spec in specs]
+
+    def now(self, spec: IndexSpec) -> IndexSpec:
+        """``spec`` with what the records written say about it."""
+        if spec.name not in self._became_multikey:
+            return spec
+        return replace(spec, multikey=True)
 
 
-def maintain(
-    collection: str,
-    view: Snapshot,
-    batch: WriteBatch,
-    meta: Mapping[str, Any] | None,
-    specs: Sequence[IndexSpec],
-) -> tuple[IndexWriter, Callable[[], dict[str, Any] | None]]:
-    """An ``IndexWriter`` for ``specs``, every index of the collection (from
-    ``meta``), plus a function that returns updated metadata (see
-    ``updated_specs``) to store, if any.
-
-    Indexes still being built are maintained too: an online build relies on
-    writers keeping up every record they touch (see ``Collection._build_index``).
-    """
-    writer = IndexWriter(collection, view, batch, specs)
-
-    def finished_meta() -> dict[str, Any] | None:
-        updated = writer.updated_specs(specs)
-        if updated is None or meta is None:
-            return None
-        return with_specs(meta, updated)
-
-    return writer, finished_meta
+#: For writes that no index hears of. It has nothing to remember, so they all share it.
+IDLE = IndexWriter("", None, None, ())  # type: ignore[arg-type]

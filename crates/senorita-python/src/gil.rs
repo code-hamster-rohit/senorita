@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use pyo3::prelude::*;
 
-use senorita_core::engine::{Engine, Found, HOLD, Limits, Reader, Span, TreeId, Ts, Want};
+use senorita_core::engine::{Engine, Found, HOLD, Key, Limits, Reader, Span, TreeId, Ts, Want};
 use senorita_core::{Error, Result};
 
 /// Reads of at most this many entries are small: they keep the GIL if they can.
@@ -135,7 +135,7 @@ pub(crate) fn read_span(
     span: &Span<'_>,
     limits: Limits,
     found: &mut Found,
-    mut want: impl FnMut(&[u8]) -> Want + Send,
+    mut want: impl FnMut(Key<'_>, &[u8]) -> Want + Send,
 ) -> Result<Option<Vec<u8>>> {
     let quick = Limits {
         time: HOLD,

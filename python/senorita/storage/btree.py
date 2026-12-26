@@ -38,6 +38,7 @@ from .base import (
     CHUNK_BYTES,
     COUNT_SLICE,
     DOCUMENTS_BYTES,
+    CheckMany,
     CreateTree,
     Delete,
     Documents,
@@ -45,6 +46,7 @@ from .base import (
     Entry,
     NotAtOnce,
     Put,
+    PutMany,
     Selected,
     TreeId,
     WriteBatch,
@@ -56,7 +58,7 @@ if TYPE_CHECKING:
 
 __all__ = ["BTreeEngine"]
 
-_PUT, _DELETE, _DROP, _CHECK, _CREATE = 0, 1, 2, 3, 4
+_PUT, _DELETE, _DROP, _CHECK, _CREATE, _PUT_MANY, _CHECK_MANY = range(7)
 
 
 class _Snapshot:
@@ -115,7 +117,7 @@ class _Snapshot:
         matcher: Matcher | None = None,
         docs: bool = True,
         records: TreeId | None = None,
-        into: _core.Grouper | None = None,
+        into: _core.Grouper | _core.Sorter | None = None,
     ) -> Selected:
         select = self._live().select
         ts = self.ts
@@ -279,16 +281,20 @@ class BTreeEngine:
     def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool | None = None) -> int:
         """Commit ``batch``; ``sync`` as in the storage protocol (``None``:
         the cluster's ``durability``)."""
-        ops: list[tuple[int, int, bytes | None, bytes | None]] = []
-        for op in batch:
+        ops: list[_core.Op] = []
+        for op in batch.ops:
             if isinstance(op, Put):
                 ops.append((_PUT, op.tree, op.key, op.value))
+            elif isinstance(op, PutMany):
+                ops.append((_PUT_MANY, op.tree, op.keys, op.values))
             elif isinstance(op, Delete):
                 ops.append((_DELETE, op.tree, op.key, None))
             elif isinstance(op, DropTree):
                 ops.append((_DROP, op.tree, None, None))
             elif isinstance(op, CreateTree):
                 ops.append((_CREATE, op.tree, None, None))
+            elif isinstance(op, CheckMany):
+                ops.append((_CHECK_MANY, op.tree, op.keys, None))
             else:
                 ops.append((_CHECK, op.tree, op.key, None))
         durability = None if sync is None else "group" if sync else "relaxed"

@@ -12,6 +12,7 @@ import itertools
 import random
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,13 @@ from senorita import Config, Encryption, trusted
 from senorita._codec import encode_record
 from senorita._core import Decoder, Matcher
 from senorita._query import compile_query
-from senorita.errors import InvalidOperation, SenoritaError, ValidationError, WriteConflict
+from senorita.errors import (
+    InvalidOperation,
+    ResourceLimitExceeded,
+    SenoritaError,
+    ValidationError,
+    WriteConflict,
+)
 from senorita.storage import (
     CHUNK_BYTES,
     MemoryEngine,
@@ -58,17 +65,27 @@ def check(tree: int, key: bytes) -> Op:
     return ("check", tree, key, b"")
 
 
-def batch(*ops: Op) -> WriteBatch:
+def batch(*ops: Op, together: bool = False) -> WriteBatch:
+    """With ``together``, puts that follow each other are added as one operation, and so
+    are checks."""
     b = WriteBatch()
-    for kind, tree, key, value in ops:
-        if kind == "put":
-            b.put(tree, key, value)
-        elif kind == "del":
-            b.delete(tree, key)
-        elif kind == "drop":
-            b.drop_tree(tree)
-        else:
-            b.check(tree, key)
+    for (kind, tree), some in itertools.groupby(ops, key=itemgetter(0, 1)):
+        entries = [(key, value) for *_, key, value in some]
+        if kind == "put" and together:
+            b.put_many(tree, *map(list, zip(*entries, strict=True)))
+            continue
+        if kind == "check" and together:
+            b.check_many(tree, [key for key, _ in entries])
+            continue
+        for key, value in entries:
+            if kind == "put":
+                b.put(tree, key, value)
+            elif kind == "del":
+                b.delete(tree, key)
+            elif kind == "drop":
+                b.drop_tree(tree)
+            else:
+                b.check(tree, key)
     return b
 
 
@@ -671,12 +688,50 @@ def test_it_does_not_wait_for_the_disk(
     engine.close()
 
 
+def test_many_puts_are_what_they_are_one_by_one(engine: StorageEngine) -> None:
+    ops = [put(1, b"a", b"1"), put(1, b"b", b"22"), put(1, b"a", b"3"), delete(1, b"b")]
+    ops += [put(2, b"x", b"4"), put(1, b"c", b"5"), check(1, b"q"), check(1, b"r")]
+    one_by_one, together = batch(*ops), batch(*ops, together=True)
+    assert (len(one_by_one.ops), len(together.ops)) == (8, 5)
+    assert list(together) == list(one_by_one)
+    assert len(together) == len(one_by_one) == 8
+    assert together.size == one_by_one.size == 12
+    before = engine.commit(batch(put(1, b"z", b"")), None)
+    engine.commit(together, before)
+    assert latest(engine, 1) == [(b"a", b"3"), (b"c", b"5"), (b"z", b"")]
+    assert latest(engine, 2) == [(b"x", b"4")]
+    late = batch(put(1, b"d", b""), put(1, b"c", b""), together=True)
+    with pytest.raises(WriteConflict):
+        engine.commit(late, before)
+    checks = batch(check(1, b"q"), check(1, b"c"), together=True)
+    assert not checks.writes
+    checks.put(1, b"d", b"")
+    with pytest.raises(WriteConflict):
+        engine.commit(checks, before)
+    engine.commit(checks, engine.snapshot().ts)
+    assert latest(engine, 1)[-2:] == [(b"d", b""), (b"z", b"")]
+    small = WriteBatch(max_bytes=6)
+    small.put_many(1, [], [])
+    assert not small.writes, "there is nothing to commit"
+    small.put_many(1, [b"a", b"b"], [b"12", b"34"])
+    with pytest.raises(ResourceLimitExceeded):
+        small.put_many(1, [b"a"], [b""])
+    with pytest.raises(ValueError, match="one value"):
+        small.put_many(1, [b"a", b"b"], [b"1"])
+
+
 def test_an_invalid_batch_applies_nothing(engine: StorageEngine) -> None:
     bad = WriteBatch()
     bad.put(1, b"a", b"1")
     bad.put(1, "not-bytes", b"2")  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        engine.commit(bad, None)
+    worse = WriteBatch()
+    worse.put_many(1, [b"a", b"b"], [b"1", "not-bytes"])  # type: ignore[list-item]
+    worst = WriteBatch()
+    worst.put(1, b"a", b"1")
+    worst.check_many(1, ["not-bytes"])  # type: ignore[list-item]
+    for refused in (bad, worse, worst):
+        with pytest.raises(TypeError):
+            engine.commit(refused, None)
     assert latest(engine, 1) == []
 
 
@@ -860,7 +915,7 @@ def test_random_histories_match_a_model(engine: StorageEngine, seed: int) -> Non
             # A batch of checks alone is not even validated.
             expect_conflict = writes and read_ts is not None and model.conflicts(ops, read_ts)
             try:
-                ts = engine.commit(batch(*ops), read_ts)
+                ts = engine.commit(batch(*ops, together=rng.random() < 0.5), read_ts)
             except WriteConflict:
                 assert expect_conflict, f"{context}: false conflict"
                 conflicts += 1

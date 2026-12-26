@@ -127,22 +127,40 @@ def check_not_half_gone(directory: Path) -> None:
         )
 
 
-def _locked(directory: Path) -> str:
-    """Why ``directory`` cannot be opened now, and what helps."""
+#: Seconds to wait for another program that has the folder open. If it was stopped a
+#: moment ago, as a server that starts again, Windows may not be through with it.
+_PATIENCE = 1.0
+
+
+def _once_free[R](directory: Path, opening: Callable[[], R]) -> R:
+    """What ``opening`` gives, once no other program has ``directory`` open."""
+    end = time.monotonic() + _PATIENCE
+    while True:
+        try:
+            return opening()
+        except ClusterLockedError:
+            owner = _owner(directory)
+        if owner.startswith(f"pid {os.getpid()} "):
+            raise ClusterLockedError(
+                f"this program has {directory} open already. Open it once and share it: all "
+                "modules and threads can use the same database, as they do with: from senorita "
+                "import db"
+            )
+        if time.monotonic() > end:
+            raise ClusterLockedError(
+                f"another program has {directory} open{f' ({owner})' if owner else ''}, and only "
+                "one at a time can. (A server with several worker processes is several programs, "
+                "and so is one that reloads itself.)"
+            )
+        time.sleep(0.02)
+
+
+def _owner(directory: Path) -> str:
+    """Who has ``directory`` open, if that is known."""
     try:
-        owner = (directory / "LOCK.owner").read_text("utf-8").strip()
+        return (directory / "LOCK.owner").read_text("utf-8").strip()
     except OSError, ValueError:
-        owner = ""
-    if owner.startswith(f"pid {os.getpid()} "):
-        return (
-            f"this program has {directory} open already. Open it once and share it: all modules "
-            "and threads can use the same database, as they do with: from senorita import db"
-        )
-    return (
-        f"another program has {directory} open{f' ({owner})' if owner else ''}, and only one at a "
-        "time can. (A server with several worker processes is several programs, and so is one "
-        "that reloads itself.)"
-    )
+        return ""
 
 
 def open_cluster(
@@ -247,10 +265,11 @@ def open_cluster(
             # administrators only. An existing directory keeps its permissions.
             directory.mkdir(0o700, exist_ok=True)
     try:
-        engine = BTreeEngine(directory, create=create, config=cfg, encryption=key)
+        engine = _once_free(
+            directory,
+            lambda: BTreeEngine(directory, create=create, config=cfg, encryption=key),
+        )
         cluster = Cluster(engine, cfg, key)
-    except ClusterLockedError:
-        raise ClusterLockedError(_locked(directory)) from None
     except CorruptionError as exc:
         exc.add_note(
             "Restore a backup with senorita.restore(), or bring what can still be read into a "

@@ -65,12 +65,19 @@ class Metrics:
         details: dict[str, Any] | None = None,
     ) -> None:
         """An operation is over."""
+        stats = None if budget is None else budget.stats
+        if (
+            error is None
+            and nanoseconds < self._threshold
+            and (stats is None or stats.records_examined < MANY)
+        ):  # as nearly always
+            self.latency[name].record(max(nanoseconds, 0))
+            return
         if isinstance(error, Exception):
             if isinstance(error, NotAtOnce):
                 return  # a thread begins it again
             self.count(f"errors.{name}")
         self.latency[name].record(max(nanoseconds, 0))
-        stats = None if budget is None else budget.stats
         if stats is not None and stats.records_examined >= MANY:
             assert coll is not None
             self.hints.note(coll, details or {}, stats)

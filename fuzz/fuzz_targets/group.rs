@@ -1,4 +1,4 @@
-//! Target 20 of the M7 design, step 6: see `senorita_fuzz::extension::group`.
+//! Target 23 of the M7 design, step 6: see `senorita_fuzz::extension::group`.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

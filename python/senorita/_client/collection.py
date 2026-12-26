@@ -9,6 +9,7 @@ import math
 import re
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import replace
 from decimal import Decimal
 from functools import cached_property, partial
@@ -26,7 +27,7 @@ from typing import (
 
 from .._codec import decode_record, encode_record
 from .._config import parse_duration
-from .._core import new_id, uuid7
+from .._core import new_id, new_records, uuid7
 from .._keys import encode_key
 from .._query import (
     Condition,
@@ -85,8 +86,21 @@ R = TypeVar("R")
 Rule = TypeVar("Rule", bound=Callable[..., Any])
 _ID_TYPES = (str, int, float, Decimal, bytes, uuid.UUID, _dt.date)
 
-#: What an update makes of a record: ``change(record, is_insert)``.
-Change = Callable[[dict[str, Any], bool], dict[str, Any]]
+#: What an update makes of a record, ``change(record, is_insert)``, and the only fields
+#: that it can change in one that exists, if that is known.
+Change = tuple[Callable[[dict[str, Any], bool], dict[str, Any]], AbstractSet[str] | None]
+
+
+#: The query of a write: ``query(view, budget, layout)``.
+_Query = Callable[[Snapshot, Budget, _catalog.Layout | None], Iterator[_planner.Match]]
+
+
+def _by_its_key(records: int, returned: int) -> _planner.Explain:
+    return _planner.Explain("IDHACK", _indexes.ID_INDEX, {}, False, False, 1, records, returned)
+
+
+#: What the log of slow operations says of a write to one record, by its key.
+_THE_RECORD, _EXPIRED_RECORD, _NO_RECORD = _by_its_key(1, 1), _by_its_key(1, 0), _by_its_key(0, 0)
 
 
 def _plain_id(value: Any) -> bool:
@@ -117,6 +131,14 @@ class _Prepared(NamedTuple):
     key: bytes
     raw: bytes
     doc: dict[str, Any]
+
+
+class _New(NamedTuple):
+    """New records, checked and encoded."""
+
+    ids: list[Any]
+    keys: list[bytes]
+    raws: list[bytes]
 
 
 class _Outcome(NamedTuple):
@@ -232,11 +254,11 @@ class Collection(Records):
 
     def _add(self, records: list[Any]) -> list[Record]:
         try:
-            prepared = self._insert(records, _catalog.SIMPLE_KEY)
+            added = self._insert(records, _catalog.SIMPLE_KEY)
         except SenoritaError as error:
             _say_which(error, len(records))
             raise
-        return [read_record(p.raw) for p in prepared]
+        return [read_record(raw) for raw in added.raws]
 
     def get(self, key: Any = ..., /, **values: Any) -> Record | None:
         """The record with this key, or ``None`` if there is none:
@@ -344,7 +366,7 @@ class Collection(Records):
 
         The caller's dict is not modified.
         """
-        return InsertOneResult(self._insert([record])[0].record_id)
+        return InsertOneResult(self._insert([record]).ids[0])
 
     def insert_many(self, records: Iterable[Mapping[str, Any]]) -> InsertManyResult:
         """Insert records atomically: if any one fails, none is inserted. A note of
@@ -353,49 +375,60 @@ class Collection(Records):
             raise ValidationError("insert_many needs an iterable of records, not a single record")
         records = list(records)
         try:
-            return InsertManyResult([p.record_id for p in self._insert(records)])
+            return InsertManyResult(self._insert(records).ids)
         except SenoritaError as error:
             _say_which(error, len(records))
             raise
 
-    def _insert(self, records: list[Any], new: str = _catalog.DEFAULT_KEY) -> list[_Prepared]:
+    def _insert(self, records: list[Any], new: str = _catalog.DEFAULT_KEY) -> _New:
         """Insert ``records``, all or none of them. If the collection does not
         exist, it is created with the key ``new``."""
         _are_records(records)
         if not records:
             with self._ctx._read():  # which finds out whether there is still a cluster
-                return []
+                return _New([], [], [])
         # Encode outside the lock.
-        key, prepared = self._for_key(partial(self._prepare_all, records), new)
+        key, added = self._for_key(partial(self._encode_new, records), new)
         cluster = self._db.cluster
 
         def op(view: Snapshot, batch: WriteBatch) -> None:
-            nonlocal key, prepared
+            nonlocal key, added
             layout = self._layout(view)
             now = new if layout is None else layout.key
             if now != key:  # the collection was made again, or is another one
-                key, prepared = now, self._prepare_all(records, now)
+                key, added = now, self._encode_new(records, now)
+            _, keys, raws = added
             if layout is None:
                 tree = cluster._ensure_collection(view, batch, self._db.name, self._name, new)
+                taken = False
             else:
                 tree = layout.tree
-            writer, finished_meta = self._index_writer(view, batch, layout)
+                taken = _indexes.any_of(view, tree, keys)
+            writer = self._index_writer(view, batch, layout)
             rules = rules_of(self)
             if rules:
-                obey(self, rules, [p.raw for p in prepared])
-            try:
-                for p in prepared:
-                    expired = self._check_unique(view, tree, p, writer)
-                    batch.put(tree, p.key, p.raw)
-                    writer.change(p.key, expired, p.doc)
-            except DuplicateKeyError as error:
-                error._at = (_position(prepared, p),)
-                raise
-            self._store_meta(batch, finished_meta())
+                obey(self, rules, raws)
+            if not taken:
+                batch.put_many(tree, keys, raws)
+                if not writer.active:
+                    return
+            if taken or len(keys) == 1 or not writer.add(keys, raws):
+                n = 0
+                try:
+                    for n, (pk, raw) in enumerate(zip(keys, raws, strict=True)):
+                        expired = None
+                        if taken:
+                            expired = self._check_unique(view, tree, key, added.ids[n], pk, writer)
+                            batch.put(tree, pk, raw)
+                        writer.change(pk, expired, raw)
+                except DuplicateKeyError as error:
+                    error._at = (n,)
+                    raise
+            self._store_specs(batch, layout, writer)
 
         with Timer(self, "insert", records=len(records)):
             self._ctx._write(op)
-        return prepared
+        return added
 
     def _insert_or_replace(self, records: list[Any]) -> int:
         """Insert ``records``, or put them in the place of those that have the same key:
@@ -414,7 +447,7 @@ class Collection(Records):
                 tree = cluster._ensure_collection(view, batch, self._db.name, self._name, now)
             else:
                 tree = layout.tree
-            writer, finished_meta = self._index_writer(view, batch, layout)
+            writer = self._index_writer(view, batch, layout)
             rules = rules_of(self)
             if rules:
                 obey(self, rules, [p.raw for p in prepared])
@@ -423,41 +456,56 @@ class Collection(Records):
             try:
                 for p in prepared:
                     raw = view.get(tree, p.key)
-                    old = None if raw is None or not writer.active else decode_record(raw)
                     if p.key in before:
-                        raw, old = before[p.key].raw, before[p.key].doc
+                        raw = before[p.key].raw
                         replaced += 1
-                    elif raw is not None and not (old is not None and writer.expired(old)):
+                    elif raw is not None and not writer.expired(raw):
                         replaced += 1
                     if raw != p.raw:
                         batch.put(tree, p.key, p.raw)
-                        writer.change(p.key, old, p.doc)
+                        writer.change(p.key, raw, p.raw)
                     before[p.key] = p
             except DuplicateKeyError as error:
                 error._at = (_position(prepared, p),)
                 raise
-            self._store_meta(batch, finished_meta())
+            self._store_specs(batch, layout, writer)
             return replaced
 
         with Timer(self, "insert", records=len(records)):
             return self._ctx._write(op)
 
-    def _prepare_all(self, records: list[Any], key: str) -> list[_Prepared]:
+    def _encode_new(self, records: list[Any], key: str) -> _New:
         """Check and encode ``records``."""
-        if len(records) == 1:
-            return [self._prepare(records[0], key)]
-        prepared = self._prepare_each(records, key)
-        seen: dict[bytes, int] = {}
-        for i, p in enumerate(prepared):
-            other = seen.setdefault(p.key, i)
-            if other != i:
-                error = DuplicateKeyError(
-                    f"duplicate {key} in the batch: records {other} and {i} (counted from 0)",
-                    key=p.record_id,
-                )
-                error._at = (other, i)
-                raise error
-        return prepared
+        config = self._db.cluster.config
+        size, depth = config.max_record_size, config.max_nesting_depth
+        new = _New(*new_records(records, 0, key, size, depth))
+        ids, keys, raws = new
+        while (n := len(ids)) < len(records):  # there are many, or unusual ones
+            some = new_records(records, n, key, size, depth)
+            if some[0]:
+                for these, more in zip(new, some, strict=True):
+                    these += more
+                continue
+            try:  # it is not one of the usual ones, or there is an error in it
+                p = self._prepare(records[n], key)
+            except SenoritaError as error:
+                error._at = (n,)
+                raise
+            ids.append(p.record_id)
+            keys.append(p.key)
+            raws.append(p.raw)
+        if len(set(keys)) < len(keys):
+            seen: dict[bytes, int] = {}
+            for i, pk in enumerate(keys):
+                other = seen.setdefault(pk, i)
+                if other != i:
+                    twice = DuplicateKeyError(
+                        f"duplicate {key} in the batch: records {other} and {i} (counted from 0)",
+                        key=ids[i],
+                    )
+                    twice._at = (other, i)
+                    raise twice
+        return new
 
     def _prepare_each(self, records: list[Any], key: str) -> list[_Prepared]:
         prepared: list[_Prepared] = []
@@ -489,9 +537,10 @@ class Collection(Records):
         ``F`` (``F.price < 100``). Operators in a dict need ``trusted()``, so
         that outside input cannot become one (``strict_values``).
 
-        ``hint`` forces a plan: an index name, ``"_id_"`` or ``"$natural"``.
+        ``sort`` is a field, ``"price"``, or ``"-price"`` for the highest first, or a
+        list of them. Without it, the order is unspecified (pages go in ``_id`` order).
         ``after`` continues from a previous page's ``cursor.last_token``.
-        Without ``sort`` the order is unspecified (pages go in ``_id`` order).
+        ``hint`` forces a plan: an index name, ``"_id_"`` or ``"$natural"``.
         """
         return Cursor(
             self,
@@ -858,7 +907,7 @@ class Collection(Records):
                     raise ValidationError(key_stays(key))
                 return {key: doc[key], **{k: v for k, v in replacement.items() if k != key}}
 
-            return change
+            return change, None
 
         return self._modify(
             filter,
@@ -916,7 +965,7 @@ class Collection(Records):
                 updater(doc, is_insert)
                 return doc
 
-            return change
+            return change, updater.fields
 
         return self._modify(
             filter,
@@ -982,11 +1031,11 @@ class Collection(Records):
             writer: _indexes.IndexWriter | None = None
             deleted, last = 0, None
             # As they are found: the matches may not all fit in memory.
-            for key, _, doc in query(view, budget):
+            for key, raw, doc in query(view, budget, layout):
                 if writer is None:
-                    writer, _ = self._index_writer(view, batch, layout)
+                    writer = self._index_writer(view, batch, layout)
                 batch.delete(tree, key)  # type: ignore[arg-type]
-                writer.change(key, doc, None)
+                writer.change(key, raw, None)
                 deleted, last = deleted + 1, doc
             return deleted, last
 
@@ -1003,7 +1052,7 @@ class Collection(Records):
             if layout is None or not ttl:
                 return 0
             tree = layout.tree
-            writer, _ = self._index_writer(view, batch, layout)
+            writer = self._index_writer(view, batch, layout)
             now = self._ctx._now()
             done: set[bytes] = set()
             for spec in ttl:
@@ -1013,7 +1062,7 @@ class Collection(Records):
                     raw = None if pk in done else view.get(tree, pk)
                     if raw is not None:
                         batch.delete(tree, pk)
-                        writer.change(pk, decode_record(raw), None)
+                        writer.change(pk, raw, None)
                         done.add(pk)
             return len(done)
 
@@ -1031,8 +1080,9 @@ class Collection(Records):
     ) -> str:
         """Create an index and return its name.
 
-        ``keys`` is ``"field"``, ``[("a", ASC), ("b", DESC)]`` or ``{"a": 1}``. A
-        field that holds an array is indexed by each of its elements.
+        ``keys`` is ``"field"``, or several: ``["a", "-b"]``, ``[("a", ASC), ("b", DESC)]``
+        or ``{"a": 1, "b": -1}``. A field that holds an array is indexed by each of its
+        elements.
 
         With ``unique=True``, no two records can have the same values. A write
         that would change that raises ``DuplicateKeyError``, and so does this
@@ -1195,6 +1245,9 @@ class Collection(Records):
         after the chunk read it, the chunk conflicts and runs again on a newer
         snapshot. (Watching the index entries alone is not enough: removing an
         entry the chunk has not written yet writes nothing to conflict with.)
+        A large chunk costs less for each record, but conflicts more often, and
+        its entries may be more than one commit can hold: so every other try of
+        it has fewer records.
         If the process dies midway, the index is still "building" and is
         removed when the cluster opens again. So a chunk need not be on the disk
         before the next one: the last step of the creation waits for all of them.
@@ -1204,37 +1257,43 @@ class Collection(Records):
         """
         auto = self._db.cluster._auto
         lo: bytes | None = None
+        tried = size = _BUILD_CHUNK
 
-        def chunk(
-            view: Snapshot, batch: WriteBatch
-        ) -> tuple[bytes | None, list[_indexes.IndexSpec] | None]:
+        def chunk(view: Snapshot, batch: WriteBatch) -> tuple[bytes | None, _indexes.IndexSpec]:
+            nonlocal tried, size
             layout = self._layout(view)
             if layout is None or not any(s.tree == spec.tree for s in layout.specs):
                 raise InvalidOperation(
                     f"index {shown(spec.name)} was dropped while it was being built"
                 )
-            rows, resume = view.chunk(tree, lo, None, limit=_BUILD_CHUNK)
-            writer, _ = self._index_writer(view, batch, layout)
-            for key, raw in rows:
-                # The entries come from this version of the record: conflict
-                # if a writer changed or deleted it since the snapshot.
-                batch.check(tree, key)
-                doc = decode_record(raw)
-                try:
-                    writer.change(key, None, doc, [spec])
-                except DuplicateKeyError:
-                    if not writer.expired(doc):
-                        raise
-                    batch.delete(tree, key)
-                    writer.change(key, doc, None)
-            return resume, writer.updated_specs([spec])
+            tried, size = size, max(size // 4, 1)
+            rows, resume = view.chunk(tree, lo, None, limit=tried)
+            writer = self._index_writer(view, batch, layout)
+            keys, raws = [key for key, _ in rows], [raw for _, raw in rows]
+            # The entries come from these versions of the records: conflict if a
+            # writer changed or deleted one of them since the snapshot.
+            batch.check_many(tree, keys)
+            if not writer.add(keys, raws, [spec]):
+                for key, raw in rows:
+                    try:
+                        writer.change(key, None, raw, [spec])
+                    except DuplicateKeyError:
+                        if not writer.expired(raw):
+                            raise
+                        batch.delete(tree, key)
+                        writer.change(key, raw, None)
+            return resume, writer.now(spec)
 
         while True:
-            lo, updated = auto._write(chunk, sync=False)
-            if updated is not None:
-                [spec] = updated
+            try:
+                lo, spec = auto._write(chunk, sync=False)
+            except ResourceLimitExceeded:
+                if tried == 1:
+                    raise
+                continue
             if lo is None:
                 return spec
+            size = min(size * 8, _BUILD_CHUNK)
 
     def _remove_index(self, name: str, tree: TreeId | None = None) -> bool:
         """Remove the index ``name``, if there is one (and it is still the one in
@@ -1445,10 +1504,10 @@ class Collection(Records):
         limit: int | None,
         skip: int = 0,
         decode: _planner.Decode = decode_record,
-    ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
-        """Validate the query of a write. The function returned runs it on a
-        view, with the planner, and yields the matching records one by one,
-        each as ``decode`` makes it."""
+    ) -> _Query:
+        """Validate the query of a write. The function returned runs it on a view, with
+        the planner, for the layout that the collection has there, and yields the
+        matching records one by one, each as ``decode`` makes it."""
         if isinstance(filter, (Condition, Template)):
             filter = filter_spec(filter)
         if not skip and type(filter) is dict and len(filter) == 1:
@@ -1461,13 +1520,14 @@ class Collection(Records):
 
     def _planned(
         self, filter: Filter, sort: Any, limit: int | None, skip: int, decode: _planner.Decode
-    ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
+    ) -> _Query:
         query = self._compiled(None if filter is None else filter_spec(filter))
         sort_fields = normalize_sort(sort) if sort is not None else None
         stop = skip + limit if limit else None
 
-        def run(view: Snapshot, budget: Budget) -> Iterator[_planner.Match]:
-            layout = self._layout(view)
+        def run(
+            view: Snapshot, budget: Budget, layout: _catalog.Layout | None
+        ) -> Iterator[_planner.Match]:
             if layout is None:
                 return iter(())
             found = _planner.execute(
@@ -1487,9 +1547,7 @@ class Collection(Records):
 
         return run
 
-    def _with_key(
-        self, key: Any, name: str, decode: _planner.Decode
-    ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
+    def _with_key(self, key: Any, name: str, decode: _planner.Decode) -> _Query:
         """The query of a write to the record with this ``key``, the field ``name``."""
         _check_id(key, name)
         return self._by_key({name: key}, name, key, 1, decode)
@@ -1501,62 +1559,74 @@ class Collection(Records):
         value: Any,
         limit: int | None,
         decode: _planner.Decode,
-    ) -> Callable[[Snapshot, Budget], Iterator[_planner.Match]]:
+    ) -> _Query:
         """The query of a write to ``{name: value}``, where ``name`` is the key
         (M6 design, step 2): the record by its key, as the planner's IDHACK
         plan reads it, without planning (see ``_plain_id``)."""
         pk = encode_key(value, self._naive)
-        plan = _planner.Plan(kind="IDHACK", keys=[pk], bounds={name: value})
 
-        def run(view: Snapshot, budget: Budget) -> Iterator[_planner.Match]:
-            layout = self._layout(view)
+        def run(
+            view: Snapshot, budget: Budget, layout: _catalog.Layout | None
+        ) -> Iterator[_planner.Match]:
             if layout is not None and layout.key != name:  # it has another key by now
-                return self._planned(filter, None, limit, 0, decode)(view, budget)
-            stats = _planner.explain_of(plan)
-            if budget.stats is None:  # the first attempt is the one logged
-                budget.stats = stats
-            if layout is None:
-                return iter(())
+                return self._planned(filter, None, limit, 0, decode)(view, budget, layout)
             if monotonic() > budget.deadline:
                 raise budget.out_of_time()
-            raw = view.get(layout.tree, pk)
-            stats.keys_examined += 1
-            if raw is None:
-                return iter(())
-            stats.records_examined += 1
-            doc = decode(raw)
-            ttl = layout.expiring
-            if ttl and _ttl.is_expired(ttl, doc, self._ctx._now()):
-                return iter(())
-            stats.returned += 1
-            return iter([(pk, raw, doc)])
+            raw = None if layout is None else view.get(layout.tree, pk)
+            found: list[_planner.Match] = []
+            stats = _NO_RECORD
+            if raw is not None:
+                doc = decode(raw)
+                stats = _EXPIRED_RECORD
+                ttl = layout.expiring  # type: ignore[union-attr]
+                if not (ttl and _ttl.is_expired(ttl, doc, self._ctx._now())):
+                    stats = _THE_RECORD
+                    found.append((pk, raw, doc))
+            if budget.stats is None:  # the first attempt is the one logged
+                budget.stats = stats
+            return iter(found)
 
         return run
 
     def _index_writer(
-        self, view: Snapshot, batch: WriteBatch, layout: _catalog.Layout | None
-    ) -> tuple[_indexes.IndexWriter, Callable[[], dict[str, Any] | None]]:
-        """``layout``: the collection's, from ``view``."""
+        self,
+        view: Snapshot,
+        batch: WriteBatch,
+        layout: _catalog.Layout | None,
+        fields: AbstractSet[str] | None = None,
+    ) -> _indexes.IndexWriter:
+        """``layout``: the collection's, from ``view``. ``fields``: the only ones that the
+        write changes in records that exist, if it is sure of that. Then an index that
+        does not read them has nothing to do."""
         if layout is None:  # a new collection
-            return _indexes.maintain(self.full_name, view, batch, None, ())
+            return _indexes.IDLE
         # The writes depend on the collection's indexes: conflict with any
         # change to them since the snapshot (an index build starting...).
         _catalog.check_coll(batch, self._db.name, self._name, self._catalog_key)
-        writer, finished_meta = _indexes.maintain(
-            self.full_name, view, batch, layout.meta, layout.specs
-        )
-        if layout.specs:
-            known = self._db.cluster._texts
-            writer.texts = TextNotes(view, self._ctx._committed(view), batch, known)
-        ttl = layout.expiring
+        specs, ttl = layout.specs, layout.expiring
+        if fields is not None:
+            touched = tuple(spec for spec in specs if not spec.reads.isdisjoint(fields))
+            if not touched or not ttl:  # or an expired record may have to go, from all
+                specs = touched
+        if not specs:
+            return _indexes.IDLE
+        writer = _indexes.IndexWriter(self.full_name, view, batch, specs)
+        known = self._db.cluster._texts
+        writer.texts = TextNotes(view, self._ctx._committed(view), batch, known)
         if ttl:
             now = self._ctx._now()
             writer.make_way(layout.tree, lambda doc: _ttl.is_expired(ttl, doc, now))
-        return writer, finished_meta
+        return writer
 
-    def _store_meta(self, batch: WriteBatch, meta: dict[str, Any] | None) -> None:
-        if meta is not None:
-            _catalog.put_coll(batch, self._db.name, self._name, meta)
+    def _store_specs(
+        self, batch: WriteBatch, layout: _catalog.Layout | None, writer: _indexes.IndexWriter
+    ) -> None:
+        """Store what the records written say about the indexes, if that is new."""
+        if layout is not None and (specs := writer.new_specs(layout.specs)) is not None:
+            self._store_meta(batch, _indexes.with_specs(layout.meta, specs))
+
+    def _store_meta(self, batch: WriteBatch, meta: dict[str, Any]) -> None:
+        _catalog.put_coll(batch, self._db.name, self._name, meta)
 
     def _encode(self, doc: Mapping[str, Any]) -> bytes:
         cfg = self._db.cluster.config
@@ -1585,21 +1655,23 @@ class Collection(Records):
         return _Prepared(record_id, encode_key(record_id, self._naive), self._encode(doc), doc)
 
     def _check_unique(
-        self, view: Snapshot, tree: TreeId, p: _Prepared, writer: _indexes.IndexWriter
-    ) -> dict[str, Any] | None:
-        """Raise if the key is taken. By an expired record it is not: that one
-        is returned, and the new one takes its place."""
-        raw = view.get(tree, p.key)
-        if raw is None:
-            return None
-        if _ttl.expiring(writer.specs):
-            doc = decode_record(raw)
-            if writer.expired(doc):
-                return doc
+        self,
+        view: Snapshot,
+        tree: TreeId,
+        name: str,
+        record_id: Any,
+        pk: bytes,
+        writer: _indexes.IndexWriter,
+    ) -> bytes | None:
+        """Raise if ``pk`` is taken, the key of ``{name: record_id}``. By an expired
+        record it is not: that one is returned, and the new one takes its place."""
+        raw = view.get(tree, pk)
+        if raw is None or writer.expired(raw):
+            return raw
         raise DuplicateKeyError(
-            f"duplicate {next(iter(p.doc))} in {self.full_name}: there is a record with this "
+            f"duplicate {name} in {self.full_name}: there is a record with this "
             "one already (the attribute 'key' of this error says which)",
-            key=p.record_id,
+            key=record_id,
         )
 
     def _modify(
@@ -1625,7 +1697,7 @@ class Collection(Records):
         the indexes need. ``skip`` and ``limit`` are for ``many``."""
         if filter is None:
             raise ValidationError("update needs a filter; use {} to match every record")
-        key, change = self._for_key(make)
+        key, (change, fields) = self._for_key(make)
         query = self._query(filter, sort, limit if many else 1, skip)
         budget = self._budget(timeout)
         cluster = self._db.cluster
@@ -1633,30 +1705,28 @@ class Collection(Records):
         returns = returning and not many
 
         def op(view: Snapshot, batch: WriteBatch) -> _Outcome:
-            nonlocal key, change
+            nonlocal key, change, fields
             layout = self._layout(view)
             tree = None if layout is None else layout.tree
             if layout is not None and layout.key != key:  # the collection was made again
-                key, change = layout.key, make(layout.key)
-            writer, finished_meta = self._index_writer(view, batch, layout)
+                key, (change, fields) = layout.key, make(layout.key)
+            writer = self._index_writer(view, batch, layout, fields)
             rules = rules_of(self)
             matched = modified = 0
             before = after = None
             upserted_id = None
             # As they are found: the matches may not all fit in memory.
-            for pk, raw, doc in query(view, budget):
+            for pk, raw, doc in query(view, budget, layout):
                 matched += 1
-                # change() changes doc: the indexes need the record as it was.
-                old = decode_record(raw) if (writer.active or returns) else None
                 if returns:
-                    before = old  # an independent copy
+                    before = decode_record(raw)  # change() changes doc
                 new_doc = change(doc, False)
                 new_raw = self._encode(new_doc)
                 if new_raw != raw:
                     if rules:
                         obey(self, rules, (new_raw,))
                     batch.put(tree, pk, new_raw)  # type: ignore[arg-type]
-                    writer.change(pk, old, new_doc)
+                    writer.change(pk, raw, new_raw)
                     modified += 1
                 if returns:
                     after = decode_record(new_raw)
@@ -1664,18 +1734,20 @@ class Collection(Records):
                 if layout is None:
                     tree = cluster._ensure_collection(view, batch, self._db.name, self._name)
                     if key != _catalog.DEFAULT_KEY:
-                        key, change = _catalog.DEFAULT_KEY, make(_catalog.DEFAULT_KEY)
+                        key, (change, fields) = _catalog.DEFAULT_KEY, make(_catalog.DEFAULT_KEY)
+                else:  # every index hears of a new record
+                    writer = self._index_writer(view, batch, layout)
                 p = self._prepare(change(_upsert_seed(filter), True), key)
                 assert tree is not None
                 if rules:
                     obey(self, rules, (p.raw,))
-                expired = self._check_unique(view, tree, p, writer)
+                expired = self._check_unique(view, tree, key, p.record_id, p.key, writer)
                 batch.put(tree, p.key, p.raw)
-                writer.change(p.key, expired, p.doc)
+                writer.change(p.key, expired, p.raw)
                 upserted_id = p.record_id
                 if returns:
                     after = decode_record(p.raw)
-            self._store_meta(batch, finished_meta())
+            self._store_specs(batch, layout, writer)
             return _Outcome(matched, modified, upserted_id, before, after)
 
         with Timer(self, "update", budget, filter=filter, update=update):
@@ -1683,7 +1755,7 @@ class Collection(Records):
             return self._ctx._write(op)
 
 
-_BUILD_CHUNK = 500  # records per batch while building an index
+_BUILD_CHUNK = 2000  # records per batch while building an index, at most
 
 
 def _expiry(fields: _indexes.Fields, expire_after: float | str | None, key: str) -> float | None:

@@ -40,6 +40,8 @@ from ._planner import (
     give_matches,
     in_order,
     list_decoder,
+    sorted_lists,
+    sorts_stored,
     whole_lists,
 )
 
@@ -294,9 +296,10 @@ class Cursor(Results):
             raise InvalidOperation("cannot change a cursor after iteration has started")
 
     def sort(self, key_or_list: Any, direction: int | None = None) -> Self:
-        """Set the order: ``"price"``, ``("price", DESC)``, a list of such pairs, or
-        ``-F.price``. Records with equal values come in the order of their key,
-        the ``_id``."""
+        """Set the order: ``"price"``, or ``"-price"`` for the highest first. The same as
+        ``("price", DESC)`` or ``-F.price``. Or a list of them, where the later ones
+        decide if the earlier ones are equal. Records with equal values come in the
+        order of their key, the ``_id``."""
         self._check_not_started()
         self._sort = normalize_sort(key_or_list, direction)
         return self
@@ -570,10 +573,41 @@ class Cursor(Results):
         self._cluster._check_open()
         return TransactionExpired(lease.expired or "")
 
+    def _as_lists(
+        self,
+        view: Any,
+        tree: int,
+        plan: Plan,
+        projected: Projection | None,
+        position: _paging.Position | None,
+        stats: Explain,
+    ) -> Generator[tuple[list[Any], Match], None, Rest | None] | None:
+        """The records in lists that the engine decodes, or ``None`` if it needs help: to
+        put them in order, or to tell whether they match, or for what is wanted of each."""
+        order, query = self._order(), self._query
+        whole = position is None and in_order(plan, order)
+        if not whole and not sorts_stored(plan, order):
+            return None
+        decoder, matcher = list_decoder(projected, self._shape), query.matcher()
+        if decoder is None or (matcher is None and query.pred is not always):
+            return None
+        size, grow = self._batch or self._first, self._batch is None
+        if whole:
+            return whole_lists(
+                *(view, tree, plan, self._skip, self._limit, self._budget, stats),
+                *(matcher, decoder, size, grow),
+            )
+        assert order is not None
+        decode, _ = decoding(projected, query.fields, order, (), self._shape)
+        return sorted_lists(
+            *(view, tree, plan, query.pred, order, self._skip, self._limit, position),
+            *(self._budget, stats, matcher, decode, decoder, size, grow),
+        )
+
     def _whole(
         self, lists: Generator[tuple[list[Any], Match], None, Rest | None]
     ) -> Generator[Any, None, Rest | None]:
-        """The records of ``whole_lists()``, and what it returns."""
+        """The records of ``lists``, and what it returns."""
         lease = self._lease
         try:
             while True:
@@ -651,24 +685,10 @@ class Cursor(Results):
             ranges: list[Range] | None = None
             skip = self._skip
             limit: int | None = self._limit
-            if self._lists and position is None and alive is None and in_order(plan, order):
-                decoder, matcher = list_decoder(projected, self._shape), self._query.matcher()
-                if decoder is not None and (matcher is not None or self._query.pred is always):
-                    left = yield from self._whole(
-                        whole_lists(
-                            snapshot,
-                            tree,
-                            plan,
-                            skip,
-                            limit,
-                            self._budget,
-                            stats,
-                            matcher,
-                            decoder,
-                            self._batch or self._first,
-                            self._batch is None,
-                        )
-                    )
+            if self._lists and alive is None:
+                lists = self._as_lists(snapshot, tree, plan, projected, position, stats)
+                if lists is not None:
+                    left = yield from self._whole(lists)
                     if left is None:
                         return
                     ranges, skip, limit = left

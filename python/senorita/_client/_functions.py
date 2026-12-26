@@ -32,7 +32,6 @@ from time import monotonic
 from types import CoroutineType
 from typing import TYPE_CHECKING, Any, Concatenate, Protocol, TypeVar, overload
 
-from .._codec import decode_record
 from .._keys import encode_key
 from .._query import Condition
 from .._query.limits import Budget
@@ -391,12 +390,12 @@ class Found:
     def matches(self, coll: Collection, view: Snapshot, budget: Budget) -> Iterator[Match]:
         """The records, each as a :class:`Draft`."""
         found = self.selection
-        if found is not None:
-            if found._limit == 0:
-                return iter(())
-            query = coll._query(found._spec(), found._order, found._limit, found._skip, read_draft)
-            return query(view, budget)
+        if found is not None and found._limit == 0:
+            return iter(())
         layout = coll._layout(view)
+        if found is not None:
+            query = coll._query(found._spec(), found._order, found._limit, found._skip, read_draft)
+            return query(view, budget, layout)
         if layout is None:
             return iter(())
         name, key = layout.key, self.key
@@ -406,7 +405,7 @@ class Found:
                     f"this record has no field {shown(name)}, which is the key of {coll.name}"
                 )
             key = key[name]
-        return coll._with_key(key, name, read_draft)(view, budget)
+        return coll._with_key(key, name, read_draft)(view, budget, layout)
 
 
 def _missing(coll: Collection, key: object) -> NotFound:
@@ -650,12 +649,11 @@ class Changes:
         def op(view: Snapshot, batch: WriteBatch) -> None:
             layout = coll._layout(view)
             assert layout is not None
-            writer, finished_meta = coll._index_writer(view, batch, layout)
+            writer = coll._index_writer(view, batch, layout)
             for pk, raw, new_raw in records:
                 batch.put(layout.tree, pk, new_raw)
-                if writer.active:
-                    writer.change(pk, decode_record(raw), decode_record(new_raw))
-            coll._store_meta(batch, finished_meta())
+                writer.change(pk, raw, new_raw)
+            coll._store_specs(batch, layout, writer)
 
         try:
             self._context.own._write(op)

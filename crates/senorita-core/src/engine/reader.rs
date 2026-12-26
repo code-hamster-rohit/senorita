@@ -63,10 +63,7 @@ impl Rows {
     }
 
     fn push(&mut self, key: Key<'_>, value: &[u8]) -> Result<()> {
-        match key {
-            Key::Escaped(key) => unescape_into(key, &mut self.bytes)?,
-            Key::Plain(key) => self.bytes.extend_from_slice(key),
-        }
+        key.append_to(&mut self.bytes)?;
         let key = self.bytes.len();
         self.bytes.extend_from_slice(value);
         self.ends.push((key, self.bytes.len()));
@@ -81,10 +78,24 @@ impl Rows {
 }
 
 /// The key of an entry as the reader comes by it.
-#[derive(Clone, Copy)]
-enum Key<'a> {
+#[derive(Clone, Copy, Debug)]
+pub enum Key<'a> {
+    /// As it is in the tree. Whoever wants to know it has to make it.
     Escaped(&'a [u8]),
     Plain(&'a [u8]),
+}
+
+impl Key<'_> {
+    /// Adds the key to `out`.
+    pub fn append_to(self, out: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Key::Escaped(key) => unescape_into(key, out),
+            Key::Plain(key) => {
+                out.extend_from_slice(key);
+                Ok(())
+            }
+        }
+    }
 }
 
 /// What a read goes through: the entries of `tree` with `lo <= key < hi` (each
@@ -197,8 +208,9 @@ impl Reader<'_> {
         }
     }
 
-    /// Go through the entries of `span`, and show each one's value to `want`,
-    /// where it lies: what that says is done with it, and added to `found`.
+    /// Go through the entries of `span`, and show each one to `want`, its key and
+    /// its value, where it lies: what that says is done with it, and added to
+    /// `found`.
     ///
     /// Stops at one of the `limits`, which count what `found` holds already, and
     /// returns where the rest of the range begins: the `lo` of the next read, or
@@ -212,7 +224,7 @@ impl Reader<'_> {
         span: &Span<'_>,
         limits: &Limits,
         found: &mut Found,
-        mut want: impl FnMut(&[u8]) -> Want,
+        mut want: impl FnMut(Key<'_>, &[u8]) -> Want,
     ) -> Result<Option<Vec<u8>>> {
         let (Some(tree), ts) = self.tree(span.tree, span.ts)? else {
             return Ok(None);
@@ -250,7 +262,7 @@ impl Reader<'_> {
                 Step::End => return Ok(None),
             }
             let mut take = |key: Key<'_>, value: &[u8]| {
-                let wanted = want(value);
+                let wanted = want(key, value);
                 if wanted == Want::Copy {
                     found.rows.push(key, value)?;
                 }
@@ -305,7 +317,7 @@ impl Reader<'_> {
                 records: None,
                 ts,
             };
-            self.read(&span, &limits, &mut found, |_| Want::Copy)?;
+            self.read(&span, &limits, &mut found, |_, _| Want::Copy)?;
         }
         Ok(found.rows)
     }
@@ -410,7 +422,7 @@ impl Engine {
         span: &Span<'_>,
         limits: &Limits,
         found: &mut Found,
-        mut want: impl FnMut(&[u8]) -> Want,
+        mut want: impl FnMut(Key<'_>, &[u8]) -> Want,
     ) -> Result<Option<Vec<u8>>> {
         let started = Instant::now();
         let mut rest: Option<Vec<u8>> = None;

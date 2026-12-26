@@ -401,7 +401,16 @@ impl<'a> Cells<'a> {
     /// Leaf: `Ok(i)` if cell `i` holds `key`, else `Err(i)`, the position
     /// where it would go.
     pub(crate) fn search(&self, key: &[u8]) -> Result<std::result::Result<usize, usize>> {
-        let (mut lo, mut hi) = (0, self.count);
+        self.search_from(0, key)
+    }
+
+    /// [`Cells::search`] for a key that comes after those of the first `lo` cells.
+    pub(crate) fn search_from(
+        &self,
+        mut lo: usize,
+        key: &[u8],
+    ) -> Result<std::result::Result<usize, usize>> {
+        let mut hi = self.count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             match self.leaf_key(mid)?.cmp(key) {

@@ -657,6 +657,10 @@ async def test_a_list_takes_few_trips_to_a_thread(
 
         monkeypatch.setattr(AsyncCursor, "_collect", collect)
         numbers = list(range(1000))
+        lists = coll.find(sort="_id")
+        assert [d["_id"] for d in await lists.to_list()] == numbers
+        assert lists.last_token == (await _token(coll, 999))
+        trips.clear()
         assert [d["_id"] for d in await coll.find(sort="_id").to_list()] == numbers
         assert trips == [1000]
         trips.clear()
@@ -673,7 +677,8 @@ async def test_a_list_takes_few_trips_to_a_thread(
         monkeypatch.setattr(aio_module, "_TRIP", 0.0)
         trips.clear()
         assert [d["_id"] for d in await coll.find(sort="_id").to_list()] == numbers
-        assert trips == [128] * 7 + [104]
+        assert len(trips) > 3  # one for each list: 64 records, 256, and so on
+        assert sum(trips) == 1000
         trips.clear()
         assert len(await coll.aggregate([{"$match": {}}]).to_list()) == 1000
 
@@ -1295,7 +1300,7 @@ async def test_a_thread_begins_again(
 
 
 async def test_a_try_that_stops_does_not_count_for_a_plan(
-    open_cluster: Opener, trips: list[str]
+    open_cluster: Opener, trips: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """How many entries its queries go through decides how long a plan is kept."""
     async with open_cluster() as cluster:
@@ -1309,6 +1314,16 @@ async def test_a_try_that_stops_does_not_count_for_a_plan(
         kept = cluster.sync._plans.compiled(coll._sync._catalog_key, {"a": 1})._plans
         [(_, plan)] = kept.values()
         assert (plan.runs, plan.seen) == (3, 2700)
+        monkeypatch.setattr(_plans, "_AT_ONCE", 10_000)  # otherwise, it is tried only once
+        coll = cluster["db"]["d"]
+        await coll.insert_many([{"_id": n, "a": 1, "n": -n} for n in range(2500)])
+        for _ in range(3):
+            trips.clear()
+            assert len(await coll.find({"a": 1}, sort="n").to_list()) == 2500
+            assert trips  # there are too many to be sorted at once
+        kept = cluster.sync._plans.compiled(coll._sync._catalog_key, {"a": 1})._plans
+        [(_, plan)] = kept.values()
+        assert (plan.runs, plan.seen) == (3, 7500)
 
 
 async def test_lookups_read_in_a_thread(open_cluster: Opener, trips: list[str]) -> None:

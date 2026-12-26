@@ -47,6 +47,9 @@ const KIND_TOMBSTONE: u8 = 1;
 /// A long value goes in steps ([`BTree::delete_run`]): this is the end of one
 /// that no snapshot can read any more. It is always in an overflow chain.
 pub(crate) const KIND_REST: u8 = 2;
+/// [`VersionedTree::put_many`] makes about this many bytes ready at once: they stay in
+/// the cache of the processor.
+const SOME_BYTES: usize = 64 << 10;
 /// A scan that met this many versions of one key which it does not want looks
 /// for the end of them with a descent.
 const MANY: usize = 48;
@@ -404,6 +407,47 @@ impl VersionedTree {
     /// write of the key at the same `ts` replaces the first.
     pub fn put(&self, key: &[u8], ts: Ts, value: &[u8]) -> Result<()> {
         self.write(key, ts, KIND_VALUE, value)
+    }
+
+    /// [`VersionedTree::put`] for each of `entries`, one after another. Returns how
+    /// many they are. If their keys ascend, this is much quicker than one by one.
+    pub fn put_many<'a>(
+        &self,
+        entries: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+        ts: Ts,
+    ) -> Result<usize> {
+        let mut entries = entries.fuse(); // it is asked again after its end
+        // The stored keys and values of some of them, one after another, and where
+        // each key begins and ends, and its value ends.
+        let (mut stored, mut places) = (Vec::new(), Vec::new());
+        let mut number = 0;
+        loop {
+            stored.clear();
+            places.clear();
+            while stored.len() < SOME_BYTES
+                && let Some((key, value)) = entries.next()
+            {
+                let start = stored.len();
+                escape_into(key, &mut stored);
+                stored.extend_from_slice(&suffix(ts));
+                let cut = stored.len();
+                stored.push(KIND_VALUE);
+                stored.extend_from_slice(value);
+                places.push((start, cut, stored.len()));
+            }
+            if places.is_empty() {
+                return Ok(number);
+            }
+            number += places.len();
+            let pairs: Vec<(&[u8], &[u8])> = places
+                .iter()
+                .map(|&(start, cut, end)| (&stored[start..cut], &stored[cut..end]))
+                .collect();
+            let mut rest = pairs.as_slice();
+            while !rest.is_empty() {
+                rest = &rest[self.tree.insert_run(rest)?..];
+            }
+        }
     }
 
     /// Write a tombstone version of `key`, committed at `ts`.

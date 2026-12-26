@@ -272,6 +272,35 @@ fn a_second_write_at_the_same_timestamp_replaces_the_first() {
 }
 
 #[test]
+fn many_puts_are_like_one_after_another() {
+    let mut rng = Rng(5);
+    let ([(_v, one), (_w, many)], mut most) = ([new_tree(), new_tree()], 0);
+    for ts in 1..=40 {
+        // In no order, some keys twice: the last value counts.
+        let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..rng.below(400))
+            .map(|_| {
+                let len = match rng.below(20) {
+                    0 => rng.below(5000),
+                    _ => rng.below(300),
+                };
+                let key = [rng.key(), rng.key()].concat();
+                (key, rng.bytes(len as usize))
+            })
+            .collect();
+        for (key, value) in &entries {
+            one.put(key, ts, value).unwrap();
+        }
+        let pairs = entries.iter().map(|(k, v)| (k.as_slice(), v.as_slice()));
+        assert_eq!(many.put_many(pairs, ts).unwrap(), entries.len());
+        most = most.max(entries.iter().map(|(k, v)| k.len() + v.len()).sum());
+        let all = |tree: &VersionedTree| tree.btree().iter().unwrap().collect::<Result<Vec<_>>>();
+        assert_eq!(all(&one).unwrap(), all(&many).unwrap());
+        many.btree().check().unwrap();
+    }
+    assert!(most > SOME_BYTES, "some come in more than one part");
+}
+
+#[test]
 fn groups_list_versions_newest_first_and_resume_by_key() {
     let (_vfs, tree) = new_tree();
     tree.put(b"a", 1, b"1").unwrap();

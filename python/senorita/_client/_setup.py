@@ -311,8 +311,7 @@ def _indexed(where: str, word: str, value: object) -> Iterator[_indexes.Fields]:
                 f'is one index on several fields: {word} = [["city", "age"]]. Got {types_of(item)}'
             )
         with errors_in(f"{where}: {word}"):
-            order = [(p.removeprefix("-"), -1 if p.startswith("-") else 1) for p in paths]
-            yield _indexes.normalize_fields(order)
+            yield _indexes.normalize_fields(paths)
 
 
 # --- doing what it says -------------------------------------------------------------------

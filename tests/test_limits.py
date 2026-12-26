@@ -27,6 +27,7 @@ from senorita._query import (
 )
 from senorita._query.limits import size_of
 from senorita._query.paths import resolve
+from senorita._query.update import Updater
 from senorita.storage import CHUNK_BYTES, Snapshot, btree
 
 from .conftest import DISK_CONFIG
@@ -86,6 +87,19 @@ def test_out_of_time(numbers: senorita.Collection, method: str) -> None:
     assert numbers.find({}, sort="_id").to_list() == before  # a write wrote nothing
     for enough in ("1m", 60, math.inf, "inf", None):
         TIMED[method](numbers, enough)
+
+
+def test_out_of_time_for_one_record(numbers: senorita.Collection) -> None:
+    """A write to a record that its key names has a shorter way, with the same limit."""
+    for write in (
+        lambda: numbers.update_one({"_id": 1}, {"$set": {"n": 0}}, timeout=NO_TIME),
+        lambda: numbers.replace_one({"_id": 1}, {}, timeout=NO_TIME),
+        lambda: numbers.find_one_and_update({"_id": 1}, {"$set": {"n": 0}}, timeout=NO_TIME),
+        lambda: numbers.delete_one({"_id": 1}, timeout=NO_TIME),
+    ):
+        with pytest.raises(ResourceLimitExceeded, match="time limit"):
+            write()
+    assert numbers.get(1) == {"_id": 1, "n": 1, "g": 1, "tags": ["a", "b"]}
 
 
 @pytest.mark.parametrize("bad", [0, -1, "soon", True, math.nan])
@@ -369,7 +383,8 @@ def test_big_writes_stop_before_they_fill_the_memory(tmp_path: Path) -> None:
             real(doc, insert)
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr("senorita._client.collection.compile_update", lambda *_: watch)
+            watched = Updater([watch], real.fields)
+            patch.setattr("senorita._client.collection.compile_update", lambda *_: watched)
             with pytest.raises(ResourceLimitExceeded, match="cache_size"):
                 coll.update_many({}, {"$set": {"y": 1}})
         assert 300 < seen < 500  # twice the cache: 2 MiB of the 3 MiB

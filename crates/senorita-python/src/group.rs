@@ -14,7 +14,6 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::ops::Range;
-use std::sync::{Mutex, PoisonError};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::intern;
@@ -28,8 +27,9 @@ use crate::keys::{
     END, K_BOOL, K_DICT, K_LIST, K_NAN, K_NULL, K_STR, digits_of, escaped, float_key, int_key,
     number,
 };
-use crate::matcher::{Found, array, count, field, fields_of, key_of, resolve, sized, skip};
+use crate::matcher::{Found, array, count, field, fields_of, key_of, resolve, sized, skip, walk};
 use crate::objects::decimal;
+use crate::shelf::{Lent, Shelf};
 
 /// `None`: this is for Python.
 type Usual<T = ()> = Option<T>;
@@ -541,34 +541,17 @@ fn elements(data: &[u8], pos: usize, out: &mut Vec<usize>) -> Usual {
     Some(())
 }
 
-/// Whether `paths.position` takes a part of a path for a position in a list.
-fn is_position(part: &[u8]) -> bool {
-    part.len() <= 9 && part.iter().all(u8::is_ascii_digit)
-}
-
 /// All values at `rest` from `pos`, a list counting for each of its elements
 /// (`selection._values`).
 fn each(data: &[u8], pos: usize, rest: &[Vec<u8>], out: &mut Vec<usize>) -> Usual {
-    let Some((part, after)) = rest.split_first() else {
-        return elements(data, pos, out);
-    };
-    match *data.get(pos)? {
-        T_DICT => match field(data, pos, part)? {
-            Some(value) => each(data, value, after, out),
-            None => Some(()),
-        },
-        T_LIST if is_position(part) => None,
-        T_LIST => {
-            let (n, mut element) = count(data, pos + 1)?;
-            for _ in 0..n {
-                if *data.get(element)? == T_DICT {
-                    each(data, element, rest, out)?;
-                }
-                element = skip(data, element)?;
-            }
-            Some(())
+    match resolve(data, pos, rest) {
+        Found::At(pos) => elements(data, pos, out),
+        Found::Missing => Some(()),
+        Found::Unknown => {
+            let mut found = Vec::new();
+            walk(data, pos, rest, &mut found, &mut HashSet::new())?;
+            found.iter().try_for_each(|&pos| elements(data, pos, out))
         }
-        _ => Some(()),
     }
 }
 
@@ -1087,7 +1070,7 @@ struct Values {
 }
 
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
     seen: Seen,
     values: Values,
     key: Vec<u8>,
@@ -1496,56 +1479,22 @@ impl Maker {
 #[pyclass(frozen, name = "Grouper", module = "senorita._core")]
 pub struct Grouper {
     program: Program,
-    /// Who works with it takes it out, so that nobody waits for the lock.
-    state: Mutex<Option<Box<State>>>,
-}
-
-/// The state of a grouper, for one call.
-pub(crate) struct Taking<'a> {
-    grouper: &'a Grouper,
-    state: Option<Box<State>>,
-}
-
-impl Taking<'_> {
-    /// Gives it a record that matches. `false`: it has given up.
-    pub(crate) fn take(&mut self, data: &[u8], checked: bool) -> bool {
-        match &mut self.state {
-            Some(state) => self.grouper.program.take(state, data, checked),
-            None => false,
-        }
-    }
-}
-
-impl Drop for Taking<'_> {
-    fn drop(&mut self) {
-        let state = self.state.take();
-        *self
-            .grouper
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = state;
-    }
+    state: Shelf<State>,
 }
 
 impl Grouper {
-    pub(crate) fn taking(&self) -> PyResult<Taking<'_>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = state.take();
-        if state.is_none() {
-            return Err(PyRuntimeError::new_err("the grouper is in use"));
-        }
-        Ok(Taking {
-            grouper: self,
-            state,
-        })
+    pub(crate) fn lend(&self) -> PyResult<Lent<'_, State>> {
+        self.state.lend()
+    }
+
+    /// Gives it a record that matches; `checked` if the matcher has looked at it. `false`:
+    /// it has given up.
+    pub(crate) fn give(&self, state: &mut State, record: &[u8], checked: bool) -> bool {
+        self.program.take(state, record, checked)
     }
 
     fn with<T>(&self, work: impl FnOnce(&mut State) -> T) -> PyResult<T> {
-        let mut taking = self.taking()?;
-        let state = taking.state.as_mut();
-        Ok(work(state.ok_or_else(|| {
-            PyRuntimeError::new_err("the grouper is in use")
-        })?))
+        Ok(work(&mut *self.lend()?))
     }
 }
 
@@ -1614,9 +1563,9 @@ impl Grouper {
     /// Gives it the next records. `False`: it has given up (see `over`), and none
     /// of its results count.
     fn take(&self, records: &Bound<'_, PyList>) -> PyResult<bool> {
-        let mut taking = self.taking()?;
+        let mut state = self.lend()?;
         for record in records.iter() {
-            if !taking.take(record.cast::<PyBytes>()?.as_bytes(), false) {
+            if !self.give(&mut state, record.cast::<PyBytes>()?.as_bytes(), false) {
                 return Ok(false);
             }
         }
@@ -1746,7 +1695,7 @@ impl Grouper {
                 most_groups: most,
                 memory,
             },
-            state: Mutex::new(Some(Box::default())),
+            state: Shelf::new(State::default()),
         }
     }
 }

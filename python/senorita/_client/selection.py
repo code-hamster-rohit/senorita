@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any, NoReturn, Protocol, cast
 from .._core import Grouper
 from .._keys import encode_key
 from .._query import (
-    DESC,
     Condition,
     Literal,
     Only,
@@ -411,22 +410,13 @@ class Records:
         """In the order of a field: ``sort("price")``, or ``sort("-price")`` for the
         highest first. With several, ``sort("city", "-age")``, the later ones
         decide where the earlier ones are equal."""
-        order: list[Any] = []
-        for field in fields:
-            if isinstance(field, str):
-                order.append((field[1:], DESC) if field.startswith("-") else field)
-            elif isinstance(field, (Field, Descending)):
-                order.append(field)
-            else:
-                order.clear()
-                break
-        if not order:
+        if not fields or not all(isinstance(f, (str, Field, Descending)) for f in fields):
             raise ValidationError(
                 'sort() takes names of fields: sort("price"), or sort("-price") for the highest '
                 'first, and sort("city", "-age") for several'
             )
         found = self._copy()
-        found._order = normalize_sort(order)
+        found._order = normalize_sort(fields)
         return found
 
     def limit(self, count: int) -> Selection:

@@ -84,7 +84,7 @@ def conditions() -> Iterator[bytes]:
 
 
 def queries() -> Iterator[bytes]:
-    """Queries for the grouper, as ``Maker`` in group.py reads them."""
+    """Queries for the grouper, as ``Maker`` in agree.py reads them."""
     a, b, c = (bytes([1, i]) for i in range(3))  # the first paths in the records
     field = bytes([0])
     yield bytes([1, 0]) + field + a + bytes([1, 0, 3, 1])  # by one field, and {"$sum": 1}
@@ -93,6 +93,15 @@ def queries() -> Iterator[bytes]:
     yield bytes([1, 0]) + field + a + bytes([1, 0, 7, 2, 1]) + field + b + field + c  # a product
     for word in range(6):
         yield bytes([0, 1]) + a + bytes([word]) + b
+
+
+def fields() -> Iterator[bytes]:
+    """The fields of an index, as ``entries`` in agree.py reads them."""
+    a, b, c = (bytes([1, i]) for i in range(3))  # the first paths in the record
+    yield bytes([0]) + a + bytes([0, 0])
+    yield bytes([0]) + b + bytes([1, 1])  # descending, and unique
+    yield bytes([1]) + a + bytes([0]) + c + bytes([1, 0])
+    yield bytes([2]) + c + bytes([1]) + b + bytes([0]) + bytes([0]) + piece(b"b.c") + bytes([0, 1])
 
 
 def seeds() -> dict[str, list[bytes]]:
@@ -167,6 +176,7 @@ def seeds() -> dict[str, list[bytes]]:
             for some in batched([raw for raw in encoded if len(raw) <= 1000][:9], 3, strict=True)
             for query in queries()
         ],
+        "entries": [piece(raw) + some for raw in encoded if len(raw) <= 4000 for some in fields()],
     }
     return out
 

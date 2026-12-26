@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import datetime as _dt
 import uuid
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Set as AbstractSet
 from decimal import Decimal
 from typing import Any
 
@@ -33,27 +34,46 @@ from .totals import in_one_kind, is_number
 
 __all__ = ["Steps", "Updater", "compile_update", "key_stays", "own_copy"]
 
-Updater = Callable[[dict[str, Any], bool], None]
-"""``updater(doc, is_insert)`` mutates ``doc`` in place."""
-
-_OPERATORS = (
-    "$set",
-    "$unset",
-    "$inc",
-    "$mul",
-    "$min",
-    "$max",
-    "$rename",
-    "$currentDate",
-    "$setOnInsert",
-    "$push",
-    "$addToSet",
-    "$pull",
-    "$pop",
+_OPERATORS = frozenset(
+    {
+        "$set",
+        "$unset",
+        "$inc",
+        "$mul",
+        "$min",
+        "$max",
+        "$rename",
+        "$currentDate",
+        "$setOnInsert",
+        "$push",
+        "$addToSet",
+        "$pull",
+        "$pop",
+    }
 )
 
 _Step = Callable[[dict[str, Any], bool], None]
+
+
+class Updater:
+    """``updater(doc, is_insert)`` mutates ``doc`` in place."""
+
+    __slots__ = ("fields", "steps")
+
+    def __init__(self, steps: Sequence[_Step], fields: AbstractSet[str]) -> None:
+        self.steps = steps
+        #: The fields that it can change in a record that exists, or in whose value it
+        #: can change something.
+        self.fields = fields
+
+    def __call__(self, doc: dict[str, Any], is_insert: bool) -> None:
+        for step in self.steps:
+            step(doc, is_insert)
+
+
 _DEFAULTS = Config()
+#: For ``isinstance()``: a ``MutableMapping`` (see ``paths.DICT``).
+_FIELDS = (dict, MutableMapping)
 #: Empty positions that writing past the end of an array may add.
 MAX_PADDING = 1_000
 
@@ -133,12 +153,8 @@ def compile_update(spec: Any, config: Config = _DEFAULTS, key: str = "_id") -> U
         # A later step may change what an earlier one put into the record, and
         # that value is also the next record's, and the next call's.
         updaters = [_compile(step, config, key, own_copy) for step in steps]
-
-        def apply(doc: dict[str, Any], is_insert: bool) -> None:
-            for updater in updaters:
-                updater(doc, is_insert)
-
-        return apply
+        every = [step for updater in updaters for step in updater.steps]
+        return Updater(every, {name for updater in updaters for name in updater.fields})
     if isinstance(spec, str):
         raise refuse_text("a change", 't"price *= {factor}"')
     return _compile(spec, config, key)
@@ -146,27 +162,34 @@ def compile_update(spec: Any, config: Config = _DEFAULTS, key: str = "_id") -> U
 
 def _compile(spec: Any, config: Config, key: str, own: Callable[[Any], Any] = _as_it_is) -> Updater:
     """``own`` makes what the record gets out of a value of the update."""
-    if not isinstance(spec, Mapping) or not spec:
+    if (type(spec) is not dict and not isinstance(spec, Mapping)) or not spec:
         raise ValidationError(
             "an update must be a non-empty dict of operators, e.g. {'$set': {...}}"
         )
     for op in spec:
-        if not (isinstance(op, str) and op.startswith("$")):
-            raise ValidationError(
-                f"update key {shown(op)} is not an operator; use {{'$set': ...}}, or replace_one() "
-                "to replace a whole record"
-            )
-        if op not in _OPERATORS:
+        if op in _OPERATORS:
+            continue
+        if isinstance(op, str) and op.startswith("$"):
             raise ValidationError(f"unknown update operator {shown(op)}")
+        raise ValidationError(
+            f"update key {shown(op)} is not an operator; use {{'$set': ...}}, or replace_one() "
+            "to replace a whole record"
+        )
 
     steps: list[_Step] = []
+    fields: set[str] = set()
     #: The paths so far, as a tree of their parts. A path ends where there is ``None``.
     claimed: dict[str, Any] = {}
 
-    def claim(path: Any) -> tuple[str, ...]:
+    def claim(path: Any, only_insert: bool = False) -> tuple[str, ...]:
         parts = split_path(path)
         if parts[0] == key:
             raise ValidationError(key_stays(key))
+        if not only_insert:
+            fields.add(parts[0])
+        if len(parts) == 1 and parts[0] not in claimed:
+            claimed[parts[0]] = None
+            return parts
         node = claimed
         for n, part in enumerate(parts, 1):
             last = n == len(parts)
@@ -184,17 +207,12 @@ def _compile(spec: Any, config: Config, key: str, own: Callable[[Any], Any] = _a
         return parts
 
     for op, args in spec.items():
-        if not isinstance(args, Mapping) or not args:
+        if (type(args) is not dict and not isinstance(args, Mapping)) or not args:
             raise ValidationError(f"{op} needs a non-empty dict of field paths")
         for path, arg in args.items():
-            parts = claim(path)
+            parts = claim(path, op == "$setOnInsert")
             steps.append(_compile_step(op, parts, arg, config, claim, own))
-
-    def apply(doc: dict[str, Any], is_insert: bool) -> None:
-        for step in steps:
-            step(doc, is_insert)
-
-    return apply
+    return Updater(steps, fields)
 
 
 def _compile_step(
@@ -382,7 +400,7 @@ def _set(doc: dict[str, Any], parts: tuple[str, ...], value: Any) -> None:
     container: Any = doc
     for i, part in enumerate(parts[:-1]):
         nxt: Any
-        if isinstance(container, MutableMapping):
+        if isinstance(container, _FIELDS):
             nxt = container.get(part)
             if nxt is None:
                 nxt = container[part] = {}
@@ -395,7 +413,7 @@ def _set(doc: dict[str, Any], parts: tuple[str, ...], value: Any) -> None:
             raise _blocked(container, parts, i)
         container = nxt
     last = parts[-1]
-    if isinstance(container, MutableMapping):
+    if isinstance(container, _FIELDS):
         container[last] = value
     elif isinstance(container, list) and (index := position(last)) is not None:
         _pad(container, index, parts)
@@ -409,7 +427,7 @@ def _unset(doc: dict[str, Any], parts: tuple[str, ...]) -> None:
     if not found:
         return
     last = parts[-1]
-    if isinstance(container, MutableMapping):
+    if isinstance(container, _FIELDS):
         container.pop(last, None)
     elif (
         isinstance(container, list)

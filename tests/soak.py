@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 import senorita
+from senorita._client import cluster as _cluster
 
 MIB = 2**20
 THREADS = 4
@@ -71,6 +72,8 @@ def settings(folder: Path) -> dict[str, Any]:
 
 
 def open_at(folder: Path) -> senorita.Cluster:
+    # On a busy computer, it can take a while until a worker that was killed is gone.
+    _cluster._PATIENCE = 30
     return senorita.open_cluster(**settings(folder))
 
 

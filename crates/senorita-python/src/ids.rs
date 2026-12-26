@@ -18,6 +18,7 @@ use pyo3::types::PyString;
 
 use senorita_core::crypto;
 
+use crate::errors::to_py;
 use crate::objects;
 
 fn since_1970() -> Duration {
@@ -62,7 +63,7 @@ impl LastUuid {
 /// A new UUID, greater than all that this process made before.
 #[pyfunction]
 pub fn uuid7(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-    let random = crypto::random().map_err(crate::to_py)?;
+    let random = crypto::random().map_err(to_py)?;
     let now = since_1970().as_millis() as u64;
     let id = lock(&LAST_UUID).next(now, random);
     objects::uuid(py, id)
@@ -119,7 +120,7 @@ fn write(place: &mut [u8], mut number: u64) {
 /// process made before.
 #[pyfunction]
 pub fn new_id(py: Python<'_>) -> PyResult<Bound<'_, PyString>> {
-    let random = u64::from_le_bytes(crypto::random().map_err(crate::to_py)?);
+    let random = u64::from_le_bytes(crypto::random().map_err(to_py)?);
     let now = (since_1970().as_millis() / STEP_MS) as u64;
     let id = lock(&LAST_TEXT).next(now, random);
     Ok(PyString::new(py, &String::from_utf8_lossy(&id)))

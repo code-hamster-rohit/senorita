@@ -10,6 +10,8 @@ __version__: str
 
 RawKey = tuple[str, bytes | None, str | None, str]
 Path = str | os.PathLike[str]
+#: What a batch does: (kind, tree, key or keys, value or values).
+Op = tuple[int, int, bytes | list[bytes] | None, bytes | list[bytes] | None]
 
 def crc32c(data: bytes | bytearray, crc: int = 0) -> int:
     """CRC32C (Castagnoli) of ``data``, optionally continuing from ``crc``."""
@@ -79,7 +81,7 @@ class BTreeEngine:
         docs: bool,
         records: int | None,
         ts: int,
-        into: Grouper | None = None,
+        into: Grouper | Sorter | None = None,
     ) -> tuple[list[tuple[bytes, bytes]], list[int] | None, int, int, bytes | None]:
         """``chunk`` without the entries that ``matcher`` rules out: see
         ``Snapshot.select`` in ``storage/base.py``."""
@@ -124,7 +126,7 @@ class BTreeEngine:
     def release(self, snapshot_id: int) -> bool: ...
     def commit(
         self,
-        ops: list[tuple[int, int, bytes | None, bytes | None]],
+        ops: list[Op],
         read_ts: int | None = None,
         durability: str | None = None,
     ) -> int:
@@ -210,6 +212,14 @@ def restore(
 def encode_record(doc: object, max_size: int, max_depth: int, check_names: bool) -> bytes | None:
     """The record codec (``senorita._codec``) in Rust: the bytes of a usual
     record, or ``None`` to leave it to the Python codec."""
+
+def new_records(
+    records: list[Any], start: int, name: str, max_size: int, max_depth: int
+) -> tuple[list[Any], list[bytes], list[bytes]]:
+    """Encode some new ``records``, from the one at ``start`` up to the first one that is
+    not usual. ``name`` is the field that identifies a record: it comes first, and a
+    record without it gets a new ``_id`` or ``id``. Returns what identifies each of them,
+    its key and its bytes."""
 
 def new_id() -> str:
     """See ``senorita.new_id``."""
@@ -311,6 +321,60 @@ class Matcher:
     def verdicts(self, items: list[Any]) -> bytes:
         """One answer per item: 1 matches, 0 does not (or ``None``: no record),
         2 the Python predicate has to decide."""
+
+class IndexKeys:
+    """The entries of stored records in the index on ``fields`` (paths, each with its
+    direction): what ``_indexes.index_keys()`` says of the decoded records. Both methods
+    return ``None`` if Python has to look at a record."""
+
+    def __init__(self, fields: tuple[tuple[str, int], ...], unique: bool) -> None: ...
+    def change(
+        self, pk: bytes, old: bytes | None, new: bytes | None
+    ) -> tuple[list[bytes], list[bytes], bool, frozenset[str]] | None:
+        """What the index has to change when the record with the primary key ``pk`` goes
+        from ``old`` to ``new``: the keys that go and those that come, in order. Then
+        whether ``new`` makes the index multikey, and the fields where it has a text."""
+    def many(
+        self, pks: list[bytes], records: list[bytes]
+    ) -> tuple[list[bytes], list[bytes], bool, frozenset[str]] | None:
+        """The entries of all these records, in order: the key of each, and the primary key
+        that it leads to. The rest as in :meth:`change`. ``None`` also if two of them have
+        the same key, in a unique index."""
+
+class Sorter:
+    """Puts stored records in the ``order`` of these fields, each with 1 or -1, without
+    decoding them (M7 design, step 10). It keeps the first ``most`` of them (``None``: all).
+    ``memory``: the bytes that the records which it keeps can have.
+
+    The *place* of a record in the order is what ``shape.compile_sort()`` says about it, its
+    parts joined. ``after``: a place, and the primary key of the record there; only what
+    comes after it counts."""
+
+    def __new__(
+        cls,
+        order: list[tuple[tuple[str, ...], int]],
+        most: int | None,
+        memory: int,
+        after: bytes | None = None,
+    ) -> Sorter: ...
+    def take(self, key: bytes, record: bytes) -> bool:
+        """Give it a record, with its primary key. ``False``: there is something in it that
+        only Python knows. Then it comes with :meth:`put`."""
+    def put(self, place: bytes, key: bytes, record: bytes) -> None:
+        """Give it a record with its place."""
+    @property
+    def full(self) -> bool:
+        """Whether its records are more than ``memory``. Then it takes no more."""
+    def finish(self, skip: int) -> None:
+        """It has all of them. What comes out begins after the first ``skip``."""
+    def rows(self, most: int) -> list[tuple[bytes, bytes]]:
+        """The next records in order, up to ``most``, each with its primary key."""
+    def documents(
+        self, most: int, decoder: Decoder
+    ) -> tuple[list[Any], tuple[bytes, bytes] | None]:
+        """The next records in order, up to ``most``, or fewer if they are large: what
+        ``decoder`` makes of them, and the last one as in :meth:`rows`. If one of them is
+        damaged, that is an error, once those before it are handed out."""
 
 class Grouper:
     """Groups stored records, and adds them up, without decoding them (M7 design,

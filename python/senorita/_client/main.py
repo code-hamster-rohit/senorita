@@ -53,7 +53,8 @@ def open_database(
     simpler: it opens itself, and all modules of the program can share it.
 
     Close it at the end, or use it in a ``with`` block. If it is left open, it is
-    closed when the program ends. One process at a time can have a folder open.
+    closed when the program ends. One process at a time can have a folder open. If
+    another one has it, this waits a second, because that one may be ending just now.
 
     The settings come from ``settings``, such as ``cache_size="1GiB"``, from
     environment variables and from a ``senorita.toml`` in the folder, which can also

@@ -1535,9 +1535,9 @@ class AsyncCursor(_Fetching):
         return self._made()._resume()
 
     def _lists(self, first: int) -> Iterator[list[Doc]] | None:
-        """The records in lists, if they can come so (``Cursor._in_lists``)."""
+        """The records in lists (``Cursor._in_lists``), if all of them go into one."""
         cursor = self._made()
-        return cursor._in_lists(first) if self._whole and not cursor._by_record() else None
+        return cursor._in_lists(first) if self._whole else None
 
     def _collect(self, most: int | None) -> list[Doc]:
         docs: list[Doc] = []
@@ -1557,15 +1557,16 @@ class AsyncCursor(_Fetching):
         return docs
 
     def _rows(self, n: int, rows: list[Row]) -> bool:
-        lists = self._lists(n)
+        lists, cursor = self._lists(n), self._sync
         if lists is not None:
-            for some in lists:
-                rows += zip(some, itertools.repeat(None))  # without an order, it leads nowhere
+            for *others, last in lists:
+                rows += zip(others, itertools.repeat(None))  # nobody asks where they are
+                rows.append((last, cursor._last))
                 if len(rows) >= n:
-                    self._sync._pause()
+                    cursor._pause()
                     return False
             return True
-        found, cursor, size = self._found(), self._sync, 0
+        found, size = self._found(), 0
         for doc in found:
             rows.append((doc, cursor._last))
             size += cursor._last_size

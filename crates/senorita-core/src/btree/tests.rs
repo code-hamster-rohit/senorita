@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
@@ -925,6 +925,163 @@ fn a_split_tells_the_page_of_the_new_cell_about_the_run() {
             assert_eq!(runs, want, "cell {new}, page {which}, up {up}");
         }
     }
+}
+
+#[test]
+fn a_run_of_inserts_makes_the_same_tree_as_one_by_one() {
+    let mut in_runs = 0;
+    for seed in 0..seeds(12) {
+        let [(_v, one), (_w, many)] = [new_tree(64), new_tree(64)];
+        let mut rng = Rng(seed);
+        // Keys that are long and begin alike make a tree of many levels.
+        let (prefix, steps, most) = match seed % 3 {
+            0 => (vec![b'k'; one.max_key_len() / 2], 20, 60),
+            _ => (Vec::new(), 60, 300),
+        };
+        for step in 0..steps {
+            // Keys close together or far apart, most often in order. Some come twice, or
+            // are in the tree already. A few values need a chain.
+            let (from, apart) = (rng.below(20_000), 1 + rng.below(400));
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = (0..rng.below(most))
+                .map(|_| {
+                    let place = from + rng.below(most) * apart;
+                    let key = [&prefix[..], &place.to_be_bytes()].concat();
+                    let len = match rng.below(60) {
+                        0 => 1000 + number(&mut rng, 9000),
+                        _ => number(&mut rng, 100),
+                    };
+                    (key, rng.bytes(len))
+                })
+                .collect();
+            if rng.below(5) != 0 {
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            for (key, value) in &entries {
+                one.insert(key, value).unwrap();
+            }
+            let pairs: Vec<(&[u8], &[u8])> =
+                entries.iter().map(|(k, v)| (&k[..], &v[..])).collect();
+            let mut rest = pairs.as_slice();
+            while !rest.is_empty() {
+                let done = many.insert_run(rest).unwrap();
+                in_runs += done - 1;
+                rest = &rest[done..];
+            }
+            let pages = leaves(&one);
+            assert_eq!(pages, leaves(&many), "seed {seed} step {step}");
+            for id in pages {
+                assert!(body(&one, id) == body(&many, id), "seed {seed} step {step}");
+            }
+        }
+        assert_eq!(all(&one), all(&many));
+        assert_eq!(checked(&one).unwrap(), checked(&many).unwrap());
+    }
+    assert!(in_runs > 0);
+}
+
+#[test]
+fn a_run_of_inserts_looks_for_each_leaf_once() {
+    let (_vfs, tree) = new_tree(64);
+    let keys: Vec<[u8; 4]> = (0..10_000u32).map(u32::to_be_bytes).collect();
+    let insert = |keys: &[[u8; 4]], value: &[u8]| {
+        let pairs: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (&k[..], value)).collect();
+        let (mut rest, mut calls) = (pairs.as_slice(), 0);
+        while !rest.is_empty() {
+            rest = &rest[tree.insert_run(rest).unwrap()..];
+            calls += 1;
+        }
+        calls
+    };
+    // Every tenth key, in many leaves, and then those between them. A leaf takes a call
+    // for the keys before its last one, another for those behind that, and one for each
+    // split.
+    let (some, others): (Vec<_>, Vec<_>) = (0..10_000).partition(|n| n % 10 == 0);
+    for (numbers, value) in [(some, &[7; 400][..]), (others, &[7])] {
+        let numbers: Vec<_> = numbers.iter().map(|&n: &usize| keys[n]).collect();
+        let calls = insert(&numbers, value);
+        let leaves = leaves(&tree).len();
+        assert!(calls <= 3 * leaves, "{calls} calls for {leaves} leaves");
+    }
+    assert_eq!(checked(&tree).unwrap().entries, 10_000);
+}
+
+#[test]
+fn a_run_of_inserts_ends_at_the_next_leaf() {
+    // Long keys that begin alike make a tree of several levels, so the next leaf can hang
+    // on another node.
+    let key = |n: u32| [&[b'k'; 900][..], &n.to_be_bytes()].concat();
+    let (_vfs, tree) = new_tree(64);
+    let mut numbers = BTreeSet::new();
+    let mut rng = Rng(3);
+    while numbers.len() < 600 {
+        let n = u32::try_from(rng.below(1000)).unwrap() * 100;
+        tree.insert(&key(n), b"").unwrap();
+        numbers.insert(n);
+    }
+    for id in leaves(&tree) {
+        let body = body(&tree, id);
+        let cells = Cells::new(&body, id).unwrap();
+        let last = cells.leaf_key(cells.len() - 1).unwrap();
+        let last = u32::from_be_bytes(*last.last_chunk().unwrap());
+        // Two keys behind the last one of the leaf, and one that belongs in the next.
+        let Some(&next) = numbers.range(last + 1..).next() else {
+            continue;
+        };
+        let more = [last + 1, last + 2, next + 1];
+        let keys = more.map(key);
+        let entries = keys.each_ref().map(|key| (&key[..], &b""[..]));
+        let mut rest = &entries[..];
+        while !rest.is_empty() {
+            let done = tree.insert_run(rest).unwrap();
+            assert!(done < 3, "the leaf after {last}");
+            rest = &rest[done..];
+        }
+        numbers.extend(more);
+    }
+    let keys: Vec<_> = numbers.into_iter().map(|n| (key(n), Vec::new())).collect();
+    assert!(all(&tree) == keys);
+    assert_eq!(checked(&tree).unwrap().entries, keys.len() as u64);
+}
+
+#[test]
+fn a_run_of_inserts_ends_where_it_has_to() {
+    let (_vfs, tree) = new_tree(16);
+    assert_eq!(tree.insert_run(&[]).unwrap(), 0);
+    tree.insert(b"c", b"0").unwrap();
+    let long = vec![b'x'; tree.max_key_len() + 1];
+    let large = vec![1; 5000];
+    let entries: [(&[u8], &[u8]); 8] = [
+        (b"a", b"1"),
+        (b"b", b"2"),
+        (b"c", b"3"), // is there: only the first one of a call replaces another
+        (b"d", b"4"),
+        (b"d", b"5"), // twice
+        (b"b", b"6"), // back
+        (b"e", &large),
+        (&long, b"7"),
+    ];
+    let mut rest = &entries[..];
+    let mut runs = Vec::new();
+    while rest.len() > 1 {
+        let done = tree.insert_run(rest).unwrap();
+        runs.push(done);
+        rest = &rest[done..];
+    }
+    assert_eq!(runs, [2, 2, 1, 1, 1]);
+    let too_long = tree.insert_run(rest);
+    assert!(
+        matches!(too_long, Err(Error::InvalidArgument(_))),
+        "{too_long:?}"
+    );
+    let want: [(&[u8], &[u8]); 5] = [
+        (b"a", b"1"),
+        (b"b", b"6"),
+        (b"c", b"3"),
+        (b"d", b"5"),
+        (b"e", &large),
+    ];
+    let want = want.map(|(key, value)| (key.to_vec(), value.to_vec()));
+    assert_eq!(all(&tree), want);
 }
 
 #[test]

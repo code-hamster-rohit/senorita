@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 import senorita
 from senorita import F, ReturnDocument, trusted
 from senorita.errors import DuplicateKeyError, InvalidOperation, ValidationError
+from senorita.storage import btree, memory
 
 
 @pytest.fixture
@@ -321,6 +323,67 @@ def test_which_of_many_records(coll: senorita.Collection) -> None:
         coll.insert_many([*good, good[1]])
     assert not hasattr(twice.value, "__notes__")
     assert coll.count() == 1
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_many_records_are_stored_as_one_by_one(cluster: senorita.Cluster, indexed: bool) -> None:
+    db = cluster["db"]
+
+    class Fields(dict[str, Any]):  # which Rust leaves to Python
+        pass
+
+    records: list[Any] = [{"n": n, "_id": n, "tags": [n % 3, "x"]} for n in range(40)]
+    records += [Fields(_id="a", n=1), {"_id": Decimal(50), "n": 10**60}, {"n": (1, 2), "_id": -1}]
+    records += [{"_id": n / 2, "n": None} for n in range(101, 140, 2)] + [Fields(_id=b"b")]
+    for name in ("one", "many", "own"):
+        if indexed:
+            db[name].create_index("n", unique=True, name="n")
+            db[name].create_index("tags")
+            records = [{**record, "n": [k, k]} for k, record in enumerate(records)]
+    for record in records:
+        assert db["one"].insert_one(record).inserted_id is record["_id"]
+    want = db["one"].find().to_list()
+    ids = [record["_id"] for record in records]
+    assert db["many"].insert_many(iter(records)).inserted_ids == ids
+    with cluster.transaction() as txn:
+        assert txn["db"]["own"].insert_many(records).inserted_ids == ids
+        assert txn["db"]["own"].find().to_list() == want
+    for name in ("many", "own"):
+        assert db[name].find().to_list() == want
+        assert [list(record) for record in db[name].find()] == [list(record) for record in want]
+    assert cluster.check(deep=True)["ok"]
+
+
+def test_all_keys_are_looked_at(cluster: senorita.Cluster, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A read of many keys ends early if it takes long, or if there is much."""
+    coll = cluster["db"]["c"]
+    coll.insert_many([{"_id": n, "x": "x" * n} for n in (100, 500)])
+    for snapshot in (btree._Snapshot, memory._Snapshot):
+
+        def a_few(self: Any, tree: int, keys: list[bytes], real: Any = snapshot.get_many) -> Any:
+            return real(self, tree, keys[:7])
+
+        monkeypatch.setattr(snapshot, "get_many", a_few)
+    others = [{"_id": n} for n in range(200, 250)]
+    for place in (0, 6, 7, 20, 49):
+        for taken in (100, 500):
+            records = [*others]
+            records[place] = {"_id": taken}
+            with pytest.raises(DuplicateKeyError) as info:
+                coll.insert_many(records)
+            assert info.value.key == taken
+            assert info.value.__notes__ == [f"This is about record {place} of 50, counted from 0"]
+    assert coll.count() == 2
+    with cluster.transaction() as txn:
+        mine = txn["db"]["c"]
+        mine.insert_one({"_id": 230})
+        with pytest.raises(DuplicateKeyError) as info:
+            mine.insert_many(others)
+        assert info.value.key == 230
+        mine.delete_one({"_id": 230})
+        mine.delete_one({"_id": 100})
+        mine.insert_many([*others, {"_id": 100}, {"_id": 501}])  # around the one with 500
+    assert coll.count() == 53
 
 
 def test_upsert_with_id_and_set_on_insert(coll: senorita.Collection) -> None:

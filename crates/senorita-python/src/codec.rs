@@ -14,9 +14,11 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess, PyDict, PyFloat,
-    PyInt, PyString, PyTimeAccess, PyTuple, PyType, PyTzInfo, PyTzInfoAccess,
+    PyInt, PyList, PyString, PyTimeAccess, PyTuple, PyType, PyTzInfo, PyTzInfoAccess,
 };
 
+use crate::ids::{new_id, uuid7};
+use crate::keys::id_key;
 use crate::matcher::{check, is_utf8};
 use crate::objects::{
     Items, MANY_NAMES, Shape, as_dict, as_list, decimal, decimal_text, known_name, unknown_classes,
@@ -138,6 +140,7 @@ pub(crate) fn small_int(raw: &[u8]) -> Option<i128> {
 struct Encoder {
     out: Vec<u8>,
     max_size: usize,
+    /// At least 1 (`senorita.Config`).
     max_depth: usize,
     check_names: bool,
 }
@@ -153,6 +156,44 @@ impl Encoder {
         self.out
             .extend_from_slice(&u32::try_from(n).ok()?.to_le_bytes());
         Some(())
+    }
+
+    fn name(&mut self, name: &str) -> Usual {
+        let bad = name.is_empty()
+            || name.starts_with('$')
+            || name.bytes().any(|byte| byte == b'.' || byte == 0);
+        if self.check_names && bad {
+            return None;
+        }
+        self.sized(name.as_bytes())
+    }
+
+    /// A new record: the field `name`, which identifies it, with `id`, and then the
+    /// others. `new`: the dict has no such field.
+    fn record(
+        &mut self,
+        dict: &Bound<'_, PyDict>,
+        name: &str,
+        id: &Bound<'_, PyAny>,
+        new: bool,
+    ) -> Usual {
+        let mut items = Items::of(dict);
+        self.out.push(FORMAT_VERSION);
+        self.out.push(T_DICT);
+        self.count(items.count() + usize::from(new))?;
+        self.name(name)?;
+        self.value(id, 1)?;
+        let mut found = false;
+        while let Some((this, item)) = items.next()? {
+            let this = this.cast_exact::<PyString>().ok()?.to_str().ok()?;
+            if this == name {
+                found = true;
+                continue;
+            }
+            self.name(this)?;
+            self.value(&item, 1)?;
+        }
+        (found != new).then_some(()) // or another thread has changed the dict
     }
 
     fn value(&mut self, v: &Bound<'_, PyAny>, depth: usize) -> Usual {
@@ -194,14 +235,7 @@ impl Encoder {
             self.out.push(T_DICT);
             self.count(items.count())?;
             while let Some((name, item)) = items.next()? {
-                let name = name.cast_exact::<PyString>().ok()?.to_str().ok()?;
-                let bad = name.is_empty()
-                    || name.starts_with('$')
-                    || name.bytes().any(|byte| byte == b'.' || byte == 0);
-                if self.check_names && bad {
-                    return None;
-                }
-                self.sized(name.as_bytes())?;
+                self.name(name.cast_exact::<PyString>().ok()?.to_str().ok()?)?;
                 self.value(&item, depth + 1)?;
             }
         } else if let Some(list) = as_list(v) {
@@ -263,6 +297,77 @@ pub fn encode_record<'py>(
     encoder.out.push(FORMAT_VERSION);
     encoder.value(doc, 0)?;
     Some(PyBytes::new(py, &encoder.out))
+}
+
+/// How much [`new_records`] does before it returns to Python, so that other threads can
+/// run: so many records, or bytes.
+const SOME_RECORDS: usize = 1024;
+const SOME_BYTES: usize = 1 << 19;
+
+/// New records as they are stored: some of `records`, from the one at `start` up to the
+/// first one that is left to Python. Returns what identifies each of them, the field
+/// `name`, and the keys and the bytes to store.
+///
+/// That field comes first. A record without it gets a new `_id` or `id`.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn new_records<'py>(
+    py: Python<'py>,
+    records: &Bound<'py, PyList>,
+    start: usize,
+    name: &Bound<'py, PyString>,
+    max_size: usize,
+    max_depth: usize,
+) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>, Bound<'py, PyList>)> {
+    let (ids, keys, stored) = (PyList::empty(py), PyList::empty(py), PyList::empty(py));
+    let mut encoder = Encoder {
+        out: Vec::with_capacity(256),
+        max_size,
+        max_depth,
+        check_names: true,
+    };
+    let (mut key, mut bytes) = (Vec::with_capacity(64), 0);
+    for at in start..start.saturating_add(SOME_RECORDS) {
+        // An error: that was the last one.
+        let Ok(record) = records.get_item(at) else {
+            break;
+        };
+        encoder.out.clear();
+        key.clear();
+        let Some(id) = new_record(&record, name, &mut key, &mut encoder) else {
+            break;
+        };
+        ids.append(id)?;
+        keys.append(PyBytes::new(py, &key))?;
+        stored.append(PyBytes::new(py, &encoder.out))?;
+        bytes += encoder.out.len();
+        if bytes >= SOME_BYTES {
+            break;
+        }
+    }
+    Ok((ids, keys, stored))
+}
+
+/// Puts the key of a new record into `key`, and its bytes into the `encoder`. Returns
+/// what identifies it.
+fn new_record<'py>(
+    record: &Bound<'py, PyAny>,
+    name: &Bound<'py, PyString>,
+    key: &mut Vec<u8>,
+    encoder: &mut Encoder,
+) -> Usual<Bound<'py, PyAny>> {
+    let (py, dict, text) = (record.py(), as_dict(record)?, name.to_str().ok()?);
+    let given = dict.get_item(name).ok()?;
+    let new = given.is_none();
+    let id = match given {
+        Some(id) => id,
+        None if text == "_id" => uuid7(py).ok()?,
+        None if text == "id" => new_id(py).ok()?.into_any(),
+        None => return None,
+    };
+    id_key(key, &id)?;
+    encoder.record(dict, text, &id, new)?;
+    Some(id)
 }
 
 // --- bytes to records ---------------------------------------------------------------------
@@ -475,7 +580,7 @@ impl Decoder {
     /// What the Python codec makes of a record that is unusual, or its error if
     /// the record is damaged.
     #[cold]
-    fn slowly<'py>(&self, data: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+    pub(crate) fn slowly<'py>(&self, data: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
         static PYTHON: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
         let py = data.py();
         let decode = PYTHON.import(py, "senorita._codec", "python_decode_record")?;

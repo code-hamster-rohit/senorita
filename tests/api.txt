@@ -731,6 +731,9 @@ CHUNK_BYTES = 4194304
 class Check()
     field tree: TreeId
     field key: bytes
+class CheckMany()
+    field tree: TreeId
+    field keys: list[bytes]
 class CreateTree()
     field tree: TreeId
 class Delete()
@@ -754,6 +757,10 @@ class Put()
     field tree: TreeId
     field key: bytes
     field value: bytes
+class PutMany()
+    field tree: TreeId
+    field keys: list[bytes]
+    field values: list[bytes]
 Selected: GenericAlias
 class Snapshot(Protocol)
     def __enter__(self) -> 'Self'
@@ -768,7 +775,7 @@ class Snapshot(Protocol)
     def release(self) -> 'None'
     property released
     def scan(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int | None' = None) -> 'Iterator[Entry]'
-    def select(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int', looks: 'int', matcher: 'Matcher | None' = None, docs: 'bool' = True, records: 'TreeId | None' = None, into: 'Grouper | None' = None) -> 'Selected'
+    def select(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int', looks: 'int', matcher: 'Matcher | None' = None, docs: 'bool' = True, records: 'TreeId | None' = None, into: 'Grouper | Sorter | None' = None) -> 'Selected'
     property ts
 class StorageEngine(Protocol)
     def __init__(self, *args, **kwargs)
@@ -784,11 +791,13 @@ class WriteBatch()
     def __init__(self, max_bytes: 'int | None' = None, too_big: 'Callable[[], Exception]' = <function _too_big_to_commit>) -> 'None'
     def __iter__(self) -> 'Iterator[WriteOp]'
     def check(self, tree: 'TreeId', key: 'bytes') -> 'None'
+    def check_many(self, tree: 'TreeId', keys: 'list[bytes]') -> 'None'
     def create_tree(self, tree: 'TreeId') -> 'None'
     def delete(self, tree: 'TreeId', key: 'bytes') -> 'None'
     def drop_tree(self, tree: 'TreeId') -> 'None'
     attribute ops: member_descriptor
     def put(self, tree: 'TreeId', key: 'bytes', value: 'bytes') -> 'None'
+    def put_many(self, tree: 'TreeId', keys: 'list[bytes]', values: 'list[bytes]') -> 'None'
     attribute size: member_descriptor
     attribute writes: member_descriptor
 WriteOp: Union

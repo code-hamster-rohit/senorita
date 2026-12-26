@@ -62,7 +62,7 @@ A collection has two sets of methods. The short words are for everyday work. The
 | `get(t"price > 100")`, `where(t"price > 100").first()` | `find_one(t"price > 100")` |
 | `where(t"price < 40")` | `find(t"price < 40")` |
 | `where(name="Mug", stock=0)` | `find({"name": "Mug", "stock": 0})` |
-| `.sort("-price")`, `.sort("tags", "-price")` | `sort=-F.price`, `sort=[("tags", ASC), ("price", DESC)]` |
+| `.sort("-price")`, `.sort("tags", "-price")` | `sort="-price"`, `sort=[("tags", 1), ("price", -1)]` |
 | `.skip(20).limit(10)` | `skip=20, limit=10` |
 | `.only("name", "price")` | `find(filter, {"name": 1, "price": 1, "_id": 0})` |
 | `.count()`, `.distinct("tags")` | `count(filter)`, `distinct("tags", filter)` |
@@ -434,19 +434,19 @@ Only the fields that a query needs are decoded, so a projection also makes readi
 
 ## Sorting and paging
 
-A sort is a field, or several, each ascending unless it says otherwise. With `F`, `-F.price` is descending. As text, a pair with `1` (`ASC`) or `-1` (`DESC`) says the direction:
+A sort is a field, or several. A minus sign before the name is for the highest first:
 
 ```python
->>> ids({}, sort=-F.price)
+>>> ids({}, sort="-price")
 ['chair', 'lamp', 'mug', 'pen']
->>> ids({}, sort=[("tags", 1), ("price", DESC)])
+>>> ids({}, sort=["tags", "-price"])
 ['lamp', 'chair', 'pen', 'mug']
 >>> [product._id for product in products.all().sort("tags", "-price")]
 ['lamp', 'chair', 'pen', 'mug']
 
 ```
 
-In the short word `sort()`, a minus sign before the name is for the highest first. `find()` takes the text as it is: `sort="-price"` would be about a field with that name.
+`-F.price` says the same with `F`, and so does a pair with `1` (`ASC`) or `-1` (`DESC`): `sort=[("tags", 1), ("price", DESC)]`. In a pair, the name is taken as it is, even if it begins with a minus sign.
 
 - Everything has a place: see [how values compare](#how-values-compare). A missing field sorts as `None`, first.
 - An array sorts by its smallest element, or by its largest if the order is descending. An empty one has none, and sorts as a list: after all text, like the mug's tags above.

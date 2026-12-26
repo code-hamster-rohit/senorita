@@ -46,6 +46,9 @@ def test_id_lookups_use_the_primary_tree(people: senorita.Collection) -> None:
     plan = people.find({"_id": trusted({"$in": [5, 7, 999]})}).explain()
     assert (plan.plan, plan.winning_index) == ("IDHACK", "_id_")
     assert (plan.keys_examined, plan.records_examined, plan.returned) == (3, 2, 2)
+    plan = people.find({"_id": trusted({"$in": [5, 7, 999]})}, sort=-F.age).explain()
+    assert (plan.plan, plan.sort_in_memory) == ("IDHACK", True)
+    assert (plan.keys_examined, plan.records_examined, plan.returned) == (3, 2, 2)
 
 
 def test_id_ranges_scan_only_that_slice(people: senorita.Collection) -> None:
@@ -240,16 +243,20 @@ def test_what_a_look_into_an_index_costs(coll: senorita.Collection) -> None:
         assert cost(60, 5, 50) == 45 + _planner._SEEK + 20  # but it is known what is through
 
 
-def test_an_index_that_saves_the_sort(coll: senorita.Collection) -> None:
-    """To sort in memory costs about as much as to read twice as many."""
+@pytest.mark.parametrize(("others", "index"), [(50, "a_1_day_1"), (100, "b_1")])
+def test_an_index_that_saves_the_sort(coll: senorita.Collection, others: int, index: str) -> None:
+    """To keep and sort three records costs about as much as to read one more."""
     coll.insert_many(
-        [{"_id": i, "a": i < 300, "b": 100 <= i < 300, "day": i * 7 % 601} for i in range(600)]
+        [
+            {"_id": i, "a": i < 200 + others, "b": others <= i < 200 + others, "day": i * 7 % 601}
+            for i in range(600)
+        ]
     )
     coll.create_index([("a", ASC), ("day", ASC)])
     coll.create_index("b")
     both = {"a": True, "b": True}
     assert coll.find(both).explain().winning_index == "b_1"
-    assert coll.find(both, sort="day").explain().winning_index == "a_1_day_1"
+    assert coll.find(both, sort="day").explain().winning_index == index
 
 
 def test_pages_through_several_values(orders: senorita.Collection) -> None:
@@ -397,7 +404,76 @@ def test_a_filter_that_seldom_matches(coll: senorita.Collection) -> None:
         assert coll.find(sort="day", limit=limit).explain().winning_index == "day_1"
 
 
-def test_a_sort_that_does_not_fit_uses_an_index_in_that_order() -> None:
+@pytest.mark.parametrize(
+    ("first", "limit", "index"),
+    [
+        (200, 20, "day_1"),  # 220 entries in the order of the days, or 1,200
+        (330, 20, "kind_1"),  # the other one has to save three quarters
+        (10, 250, "day_1"),  # 260, or 1,200 and 250 records to keep
+        (900, 250, "kind_1"),
+        (200, 0, "kind_1"),
+    ],
+)
+def test_what_a_sort_costs(coll: senorita.Collection, first: int, limit: int, index: str) -> None:
+    """The entries that it goes through, and something for each record that it keeps."""
+    coll.create_index("kind")
+    coll.create_index("day")
+    kinds = range(first, first + 1200)
+    coll.insert_many([{"_id": i, "kind": i in kinds, "day": i} for i in range(6000)])
+    query = coll.find({"kind": True}, sort="day", limit=limit)
+    for _ in range(30):  # after some of them, it looks again
+        plan = query.explain()
+        assert (plan.winning_index, plan.sort_in_memory) == (index, index == "kind_1")
+        assert plan.returned == (limit or 1200)
+
+
+@pytest.mark.parametrize(
+    ("first", "limit", "plan"),
+    [
+        (2500, 20, "COLLSCAN"),
+        (1300, 20, "IXSCAN"),  # a scan takes as long as 1,500 entries
+        (1000, 600, "IXSCAN"),  # and it would have to keep 600 records
+        (1300, 600, "COLLSCAN"),
+        (2500, 0, "IXSCAN"),
+    ],
+)
+def test_a_scan_with_a_sort(coll: senorita.Collection, first: int, limit: int, plan: str) -> None:
+    """The records that match come late in the order of the index."""
+    coll.create_index("day")
+    coll.insert_many([{"_id": i, "day": -i, "n": i} for i in range(4500)])
+    query = coll.find(F.n < 4500 - first, sort="day", limit=limit)
+    for turn in range(30):
+        found = query.explain()
+        assert found.returned == (limit or 4500 - first)
+        assert found.plan == plan or turn < 5  # it does not know better at first
+
+
+@pytest.mark.parametrize("limit", [0, 20])
+@pytest.mark.parametrize(("matches", "plan"), [(1400, "IXSCAN"), (1600, "COLLSCAN")])
+def test_a_sort_with_an_index_or_without(
+    coll: senorita.Collection, matches: int, limit: int, plan: str
+) -> None:
+    """If both plans have to keep the same records, only what they read makes a difference:
+    a scan takes as long as 1,500 entries."""
+    coll.create_index("kind")
+    coll.insert_many([{"_id": i, "kind": i < matches, "day": -i} for i in range(4500)])
+    query = coll.find({"kind": True}, sort="day", limit=limit)
+    for turn in range(30):
+        found = query.explain()
+        assert (found.sort_in_memory, found.returned) == (True, limit or matches)
+        assert found.plan == plan or turn < 5  # it does not know better at first
+
+
+def test_a_sort_that_does_not_fit_uses_an_index_in_that_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sorts = []
+
+    def sorting(*args: Any, real: Any = _planner._stored_in_order) -> Any:
+        sorts.append(args)
+        return real(*args)
+
+    monkeypatch.setattr(_planner, "_stored_in_order", sorting)
     with senorita.open_cluster(sort_memory_limit="100KB") as cluster:
         coll = cluster["db"]["c"]
         coll.create_index("kind")
@@ -412,6 +488,16 @@ def test_a_sort_that_does_not_fit_uses_an_index_in_that_order() -> None:
         coll.create_index("day")
         want = [d["_id"] for d in sorted(coll.find({"kind": "a"}), key=lambda d: d["day"])]
         for _ in range(3):
+            sorts.clear()
+            query = coll.find({"kind": "a"}, sort="day")
+            assert [d["_id"] for d in query.to_list()] == want
+            stats = query._budget.stats  # for the metrics, and the log of slow queries
+            assert stats is not None
+            assert (stats.winning_index, stats.sort_in_memory) == ("day_1", False)
+            assert len(sorts) < 2  # it tries only once
+        assert not sorts
+        cluster._plans.clear()
+        for _ in range(3):
             query = coll.find({"kind": "a"}, sort="day", skip=1)
             assert [d["_id"] for d in query] == want[1:]
             plan = query.explain()
@@ -420,6 +506,20 @@ def test_a_sort_that_does_not_fit_uses_an_index_in_that_order() -> None:
             assert plan.keys_examined == 500  # it does not try the other one again
         page = coll.find({"kind": "a"}, sort="day", limit=240)
         assert [d["_id"] for d in page] == want[:240]
+
+
+def test_a_sort_that_takes_too_long_keeps_its_plan(coll: senorita.Collection) -> None:
+    """Another plan is for sorts that need too much memory."""
+    coll.create_index("kind")
+    coll.create_index("day")
+    coll.insert_many([{"_id": i, "kind": i % 5, "day": i * 7 % 503} for i in range(500)])
+    for sort in ("day", [("day", 1), ("kind", 1)]):
+        for _ in range(2):
+            plan = coll.find({"kind": 1}, sort=sort).explain()
+            assert (plan.winning_index, plan.sort_in_memory) == ("kind_1", True)
+            for read in (lambda query: query.to_list(), lambda query: next(iter(query))):
+                with pytest.raises(senorita.ResourceLimitExceeded, match="time limit"):
+                    read(coll.find({"kind": 1}, sort=sort, timeout=1e-9))
 
 
 def test_long_lists_of_values(orders: senorita.Collection) -> None:

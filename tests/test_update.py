@@ -28,10 +28,14 @@ class Fraction(float):
 
 def apply(doc: dict[str, Any], spec: Any, *, insert: bool = False) -> dict[str, Any]:
     """``spec`` with its operators marked and, in lax mode, as they are: both must agree."""
-    lax = copy.deepcopy(doc)
-    compile_update(mark_update(spec))(doc, insert)
+    lax, before = copy.deepcopy(doc), copy.deepcopy(doc)
+    updater = compile_update(mark_update(spec))
+    updater(doc, insert)
     compile_update(spec, LAX)(lax, insert)
     assert lax == doc or "$currentDate" in spec
+    if not insert:  # it says which fields it can change
+        changed = {n for n in before.keys() | doc.keys() if before.get(n, ...) != doc.get(n, ...)}
+        assert changed <= updater.fields
     return doc
 
 
@@ -111,6 +115,23 @@ def test_a_record_holds_bytes_and_lists() -> None:
     found = apply({}, t"x = {data}; y = {(1, (data, [memoryview(data)]))}")
     data[0] = 0
     assert repr(found) == repr({"x": b"ab", "y": [1, [b"ab", [b"ab"]]]})
+
+
+@pytest.mark.parametrize(
+    ("spec", "fields"),
+    [
+        ({"$set": {"a": 1, "b.c": 2, "b.d": 3}, "$unset": {"e": ""}}, {"a", "b", "e"}),
+        ({"$rename": {"a.b": "c.d"}}, {"a", "c"}),
+        ({"$push": {"a": 1}, "$pop": {"b": 1}, "$currentDate": {"c": True}}, {"a", "b", "c"}),
+        ({"$setOnInsert": {"a": 1}}, set()),  # nothing in a record that exists
+        ({"$setOnInsert": {"a": 1, "b.c": 1}, "$set": {"b.d": 1}}, {"b"}),
+        ({"$set": {"b.d": 1}, "$setOnInsert": {"a": 1, "b.c": 1}}, {"b"}),
+        (t"a += 1", {"a"}),
+        (t"a += 1; b.c = 2; a -= 1; del d", {"a", "b", "d"}),
+    ],
+)
+def test_an_update_knows_its_fields(spec: Any, fields: set[str]) -> None:
+    assert compile_update(spec).fields == fields
 
 
 def test_set_on_insert_only_on_insert() -> None:

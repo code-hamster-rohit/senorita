@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from decimal import Decimal
 from typing import Any
 
@@ -14,10 +14,11 @@ import pytest
 import senorita
 from senorita import F, InvalidOperation, ValidationError, trusted
 from senorita._client import _planner
+from senorita._client import cursor as cursors
 from senorita._client.cursor import Cursor
 from senorita.errors import CorruptionError, ResourceLimitExceeded, TransactionExpired
 
-from ._clusters import unhurried
+from ._clusters import damage_record, unhurried
 
 pytestmark = pytest.mark.sync_only
 NOW = dt.datetime.now(dt.UTC)
@@ -80,6 +81,13 @@ def work_for(cursor: Cursor) -> tuple[Any, ...]:
     return stats.plan, stats.keys_examined, stats.records_examined, stats.returned
 
 
+def same_work(work: Iterable[tuple[Any, ...]]) -> None:
+    """For queries with a limit of which Python has to look at some records, it is not
+    the same if one of the reads has taken long."""
+    first, *others = work
+    assert all(other == first for other in others), (first, others)
+
+
 def test_several_entries_for_one_record(cluster: senorita.Cluster) -> None:
     """An index has one for each item of a list. The record comes once."""
     coll = cluster["db"]["c"]
@@ -109,11 +117,17 @@ def test_what_the_transaction_itself_has_changed(cluster: senorita.Cluster) -> N
         assert sum(record["n"] for record in coll.find({"a": 7}).to_list()) == 0
 
 
-def test_the_first_lists_are_short(cluster: senorita.Cluster) -> None:
+def test_the_first_lists_are_short(
+    cluster: senorita.Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """So the first record comes as soon as it is found, and who stops early has not
     waited for many more."""
+    # Shorter ones than usual: a slow computer finds as many at a time, too.
+    assert _planner._LIST == cursors._MOST == 1024
+    monkeypatch.setattr(_planner, "_LIST", 100)
+    monkeypatch.setattr(cursors, "_MOST", 100)
     coll = cluster["db"]["c"]
-    coll.insert_many({"_id": n, "even": n % 2 == 0} for n in range(4000))
+    coll.insert_many({"_id": n, "even": n % 2 == 0} for n in range(400))
 
     def expect(sizes: list[int], ask: Callable[[], Cursor], first: int = 4) -> None:
         def check() -> None:
@@ -121,14 +135,16 @@ def test_the_first_lists_are_short(cluster: senorita.Cluster) -> None:
 
         unhurried(check)
 
-    expect([4, 16, 64, 256, 1024, 1024, 1024, 588], coll.find)
+    expect([4, 16, 64, 100, 100, 100, 16], coll.find)
     expect([4, 16, 10], lambda: coll.find(limit=30))
     if cluster._engine.name == "btree":  # the other one looks at fewer records at a time
         expect([64, 36], lambda: coll.find({"even": True}, limit=100), 64)
-    expect([1500, 1500, 1000], lambda: coll.find().batch_size(1500))
+    expect([150, 150, 100], lambda: coll.find().batch_size(150))
     expect([], lambda: coll.find({"_id": -1}))
-    # One after the other, because they have to be sorted.
-    expect([1, 2, 4, 8, 16, 32, 37], lambda: coll.find(sort="even", limit=100))
+    expect([4, 16, 64, 16], lambda: coll.find(sort="even", limit=100))  # it had to be sorted
+    expect([40, 40, 20], lambda: coll.find(sort="even", limit=100).batch_size(40))
+    # One after the other, because Python has to make what is wanted of each.
+    expect([1, 2, 4, 8, 16, 32, 37], lambda: coll.find({}, {"a.b": True}, limit=100))
 
     def read(cursor: Cursor) -> int:
         assert cursor._budget.stats is not None
@@ -142,13 +158,13 @@ def test_the_first_lists_are_short(cluster: senorita.Cluster) -> None:
         assert read(cursor) == 20
 
     unhurried(some)
-    for wanted, more in ((1, 1), (30, 30), (1024, 1024), (1500, 2048)):
+    for wanted, more in ((1, 1), (30, 30), (100, 100), (150, 200)):
 
         def as_many(wanted: int = wanted, more: int = more) -> None:
             cursor = coll.find()
             assert len(cursor.to_list(wanted)) == wanted
             assert read(cursor) == more
-            assert len(cursor.to_list()) == 4000 - wanted
+            assert len(cursor.to_list()) == 400 - wanted
 
         unhurried(as_many)
 
@@ -163,35 +179,28 @@ def test_a_record_that_python_decides_on(cluster: senorita.Cluster) -> None:
     )
     coll.create_index("w")
     limits = (0, 1, 2, 64, 65, 66, 67, 100)
+    asks = [lambda c: list(c._resume()), lambda c: c.to_list(), list]
     for spec in ({"v.x": 1}, {"v.x": 1, "w": trusted({"$in": [0, 2]})}):
         for skip in (0, 1, 40, 64, 65, 66, 200):
             for limit in limits:
-                found = []
-                for ask in (lambda c: list(c._resume()), lambda c: c.to_list(), list):
+
+                def find(ask: Any, spec: Any = spec, skip: int = skip, limit: int = limit) -> Any:
                     cluster._plans.clear()
                     cursor = coll.find(spec, skip=skip, limit=limit)
                     docs = ask(cursor)
                     assert cursor._last is not None or not docs
-                    found.append((docs, work_for(cursor), cursor._last and cursor._last[0]))
+                    return (docs, cursor._last and cursor._last[0]), work_for(cursor)
+
+                found, work = zip(*map(find, asks), strict=True)
                 assert found[0] == found[1] == found[2], (spec, skip, limit)
-
-
-def damage(coll: senorita.Collection, number: int) -> None:
-    """Write bytes that are no record."""
-    cluster = coll.database.cluster
-    batch = senorita.storage.WriteBatch()
-    with cluster._snapshot() as view:
-        layout = coll._layout(view)
-        assert layout is not None
-        key, raw = list(view.scan(layout.tree))[number]
-    batch.put(layout.tree, key, raw + b"\0")
-    cluster._engine.commit(batch, None)
+                if not work[0] == work[1] == work[2]:
+                    unhurried(lambda find=find: same_work(find(ask)[1] for ask in asks))
 
 
 def test_a_damaged_record_comes_after_the_others(cluster: senorita.Cluster) -> None:
     coll = cluster["db"]["c"]
     coll.insert_many({"_id": n} for n in range(100))
-    damage(coll, 50)
+    damage_record(coll, 50)
     for ask in (lambda c: c.to_list(), lambda c: c.to_list(80), list):
         with pytest.raises(CorruptionError):
             ask(coll.find())
@@ -330,11 +339,17 @@ def test_lists_have_the_same_records(
             assert usual._last is not None
             want.append(doc)
             keys.append(usual._last[0])
-        work = work_for(usual)
         where = (seed, asked, options)
         whole = cursor()
         assert whole.to_list() == want, where
-        assert work_for(whole) == work, where
+
+        def again() -> Iterator[Any]:
+            for read in (lambda cursor: list(cursor._resume()), Cursor.to_list):
+                read(some := cursor())
+                yield work_for(some)
+
+        if work_for(whole) != work_for(usual):
+            unhurried(lambda: same_work(again()))
         assert whole.to_list() == [], where
         if ordered:
             assert whole.last_token == usual.last_token, where

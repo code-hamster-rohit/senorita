@@ -218,6 +218,27 @@ def test_slow_operations(
     assert cluster.metrics()["slow"] >= 4
 
 
+def test_slow_writes_to_one_record(
+    everything_is_slow: senorita.Cluster, caplog: pytest.LogCaptureFixture
+) -> None:
+    coll = everything_is_slow["db"]["c"]
+    coll.create_index("at", expire_after="1h")
+    now = dt.datetime.now(dt.UTC)
+    coll.insert_many([{"_id": 1, "at": now}, {"_id": 2, "at": now - dt.timedelta(hours=2)}])
+    for write in (
+        lambda which: coll.update_one(which, {"$set": {"n": 1}}).matched_count,
+        lambda which: coll.delete_one(which).deleted_count,
+    ):
+        # A record that is there, one that has expired, and none.
+        for key, there, found in ((1, 1, 1), (2, 1, 0), (3, 0, 0)):
+            caplog.clear()
+            assert write({"_id": key}) == found
+            facts = facts_of(caplog)[-1]
+            assert (facts["plan"], facts["index"]) == ("IDHACK", "_id_")
+            assert facts["keys_examined"] == 1
+            assert (facts["records_examined"], facts["returned"]) == (there, found)
+
+
 @pytest.mark.parametrize("redact", [True, False])
 def test_the_log_shows_no_values(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, redact: bool

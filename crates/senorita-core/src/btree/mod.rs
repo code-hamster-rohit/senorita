@@ -475,6 +475,28 @@ impl BTree {
 
     /// Insert or replace. Returns `true` if the key already existed.
     pub fn insert(&self, key: &[u8], value: &[u8]) -> Result<bool> {
+        Ok(self.insert_with(key, value, &[])?.0)
+    }
+
+    /// Insert or replace the first of `entries`, and insert those after it for as
+    /// long as their keys ascend, and each belongs in the same leaf and fits there.
+    /// Returns how many it did. Whoever has many entries calls this until all are in
+    /// the tree: that looks for a leaf once, and not for each key.
+    pub fn insert_run(&self, entries: &[(&[u8], &[u8])]) -> Result<usize> {
+        let Some((&(key, value), more)) = entries.split_first() else {
+            return Ok(0);
+        };
+        Ok(1 + self.insert_with(key, value, more)?.1)
+    }
+
+    /// Insert or replace, and go on with `more` ([`BTree::insert_run`]). Returns
+    /// whether the key already existed, and how many of `more` it did.
+    fn insert_with(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        more: &[(&[u8], &[u8])],
+    ) -> Result<(bool, usize)> {
         self.check_key(key)?;
         let _w = self.write_lock();
         let value = if node::leaf_cell_size(key, ValueRef::Inline(value)) <= self.max_cell {
@@ -487,26 +509,33 @@ impl BTree {
                 first: overflow::write_chain(&self.pager, self.owner, value)?,
             }
         };
-        let (leaf_id, found) = {
+        let (leaf_id, found, at_the_end) = {
             let page = self.descend(To::Key(key), None)?;
-            let found = Cells::new(page.body(), page.id())?.search(key)?;
-            (page.id(), found)
+            let cells = Cells::new(page.body(), page.id())?;
+            let found = cells.search(key)?;
+            (page.id(), found, found == Err(cells.len()))
+        };
+        let fence = match at_the_end && !more.is_empty() {
+            true => self.fence(key)?,
+            false => None,
         };
         let (Ok(i) | Err(i)) = found;
         // In place if the leaf has room: the new cell and the slots after it
         // change, and nothing else.
-        let (old, done) = {
+        let (old, done, others) = {
             let mut page = self.write(leaf_id)?;
             let body = page.body_mut();
-            if found.is_ok() && node::replace_leaf_value(body, i, value, leaf_id)? {
-                return Ok(true);
-            }
+            let replaced = found.is_ok() && node::replace_leaf_value(body, i, value, leaf_id)?;
             let old = match found {
-                Ok(_) => node::remove_leaf_cell(body, i, leaf_id)?,
-                Err(_) => None,
+                Ok(_) if !replaced => node::remove_leaf_cell(body, i, leaf_id)?,
+                _ => None,
             };
-            let done = node::insert_leaf_cell(body, i, key, value, leaf_id)?;
-            (old, done)
+            let done = replaced || node::insert_leaf_cell(body, i, key, value, leaf_id)?;
+            let others = match done {
+                true => self.insert_after(body, leaf_id, (i, key), more, fence.as_deref())?,
+                false => 0,
+            };
+            (old, done, others)
         };
         if !done {
             self.pack_or_split(leaf_id, i, key, value)?;
@@ -514,7 +543,58 @@ impl BTree {
         if let Some(first) = old {
             overflow::free_chain(&self.pager, first)?;
         }
-        Ok(found.is_ok())
+        Ok((found.is_ok(), others))
+    }
+
+    /// The separator behind the leaf of `key`: keys less than that belong in the leaf.
+    /// `None` for the last leaf of the tree.
+    fn fence(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut path = Path::new();
+        self.descend(To::Key(key), Some(&mut path))?;
+        for (id, index) in path.into_iter().rev() {
+            let page = self.pager.read(id)?;
+            let cells = Cells::new(page.body(), id)?;
+            if index < cells.len() {
+                return Ok(Some(cells.internal(index)?.0.to_vec()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Go on in leaf `id`, after the key `last` at slot `i`, with those of `more` that
+    /// [`BTree::insert_run`] can do there. Returns how many these are. Without the
+    /// `fence` behind the leaf, it stops where the leaf ends.
+    fn insert_after<'e>(
+        &self,
+        body: &mut [u8],
+        id: PageId,
+        (mut i, mut last): (usize, &'e [u8]),
+        more: &[(&'e [u8], &[u8])],
+        fence: Option<&[u8]>,
+    ) -> Result<usize> {
+        for (n, &(key, value)) in more.iter().enumerate() {
+            let value = ValueRef::Inline(value);
+            if key <= last
+                || self.check_key(key).is_err()
+                || node::leaf_cell_size(key, value) > self.max_cell
+            {
+                return Ok(n);
+            }
+            let cells = Cells::new(body, id)?;
+            let Err(at) = cells.search_from(i + 1, key)? else {
+                return Ok(n); // to be replaced
+            };
+            // Between two keys of the leaf, it belongs there. After all of them, only
+            // before the fence, or if there is no leaf after this one.
+            if at == cells.len() && cells.link() != 0 && fence.is_none_or(|fence| key >= fence) {
+                return Ok(n);
+            }
+            if !node::insert_leaf_cell(body, at, key, value, id)? {
+                return Ok(n);
+            }
+            (i, last) = (at, key);
+        }
+        Ok(more.len())
     }
 
     /// Insert an entry at `i` into a leaf that has no room for it beside its

@@ -650,12 +650,11 @@ def test_a_loop_reads_ahead_in_small_groups(quick: senorita.Database) -> None:
     assert groups(quick.numbers) == [4, 16, 64, 216]
     assert groups(quick.numbers.limit(3)) == [3]
     assert groups(quick.numbers.where(n=-1)) == []
-    # One after the other, because they have to be sorted.
-    assert groups(quick.numbers.sort("-n")) == [1, 2, 4, 8, 16, 32, 64, 64, 64, 45]
+    assert groups(quick.numbers.sort("-n")) == [4, 16, 64, 216]
     # Big records: about a megabyte at a time.
     quick.pictures.add({"data": bytes(400_000)} for _ in range(12))
     assert groups(quick.pictures) == [4, 8]
-    assert groups(quick.pictures.sort("-data")) == [1, 2, 3, 3, 3]
+    assert groups(quick.pictures.sort("-data")) == [3, 3, 3, 3]
     for size in (0, 1, 2, 3, 4, 7, 8, 63, 64, 65, 300):
         assert [r.n for r in quick.numbers.sort("n").limit(size)] == list(range(size))
 

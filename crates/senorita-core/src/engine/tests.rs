@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -220,7 +221,7 @@ fn read_in_chunks(
         versions: 100,
         ..Limits::NONE
     };
-    read_in_parts(engine, span, limits, |_| Want::Copy).0
+    read_in_parts(engine, span, limits, |_, _| Want::Copy).0
 }
 
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
@@ -231,7 +232,7 @@ fn read_in_parts(
     engine: &Engine,
     span: Span<'_>,
     limits: Limits,
-    want: impl Fn(&[u8]) -> Want,
+    want: impl Fn(Key<'_>, &[u8]) -> Want,
 ) -> (Pairs, usize) {
     let (mut all, mut parts) = (Vec::new(), 0);
     let mut begins: Option<Vec<u8>> = None;
@@ -293,7 +294,7 @@ fn chunks_stop_at_a_size() {
         let mut found = Found::default();
         let rest = engine
             .reader()
-            .read(&span, &limits, &mut found, |_| Want::Copy);
+            .read(&span, &limits, &mut found, |_, _| Want::Copy);
         (found.rows.len(), rest.unwrap().is_some())
     };
     assert_eq!(chunk("k0", 100, 2500), (3, true)); // one entry past the size, at most
@@ -451,7 +452,7 @@ fn get_many_and_records_by_index() {
         let mut shown = Vec::new();
         let rest = engine
             .reader()
-            .read(&span, &limits, &mut found, |record| {
+            .read(&span, &limits, &mut found, |_, record| {
                 shown.push(record.to_vec());
                 Want::Copy
             })
@@ -492,7 +493,7 @@ fn get_many_and_records_by_index() {
         let mut found = Found::default();
         let rest = engine
             .reader()
-            .read(&span, &Limits::NONE, &mut found, |_| Want::Copy);
+            .read(&span, &Limits::NONE, &mut found, |_, _| Want::Copy);
         assert_eq!((rest.unwrap(), found.wanted), (None, 0));
     }
 }
@@ -755,7 +756,7 @@ fn snapshots_read_one_moment() {
         ..Span::default()
     };
     assert_eq!(
-        read_in_parts(&engine, by_index, Limits::NONE, |_| Want::Copy).0,
+        read_in_parts(&engine, by_index, Limits::NONE, |_, _| Want::Copy).0,
         [
             (b"a".to_vec(), b"a1".to_vec()),
             (b"b".to_vec(), b"b1".to_vec())
@@ -1182,6 +1183,37 @@ fn concurrent_transfers_keep_every_snapshot_consistent() {
     engine.check().unwrap();
 }
 
+#[test]
+fn a_batch_is_written_in_the_order_of_its_keys() {
+    let order = |ops: &[Op]| -> Vec<usize> {
+        let place = |op: &Op| ops.iter().position(|other| std::ptr::eq(op, other));
+        in_order(ops)
+            .into_iter()
+            .map(|op| place(op).unwrap())
+            .collect()
+    };
+    let mut ops = vec![
+        put(2, "b", "1"),
+        put(1, "z", "2"),
+        check(1, "a"),
+        put(2, "a", "3"),
+        del(2, "b"),
+        put(1, "y", "4"),
+        put(2, "b", "5"),
+    ];
+    // What happens to one key stays in its order.
+    assert_eq!(order(&ops), [5, 1, 3, 0, 4, 6]);
+    for op in [Op::DropTree { tree: 3 }, Op::CreateTree { tree: 3 }] {
+        ops.push(op);
+        assert_eq!(
+            order(&ops),
+            [0, 1, 3, 4, 5, 6, 7],
+            "nothing changes its place"
+        );
+        ops.pop();
+    }
+}
+
 /// splitmix64
 struct Rng(u64);
 
@@ -1343,16 +1375,18 @@ fn random_batches_snapshots_vacuum_and_crashes_match_a_model() {
                 }
                 _ => {
                     let mut ops = Vec::new();
-                    for _ in 0..rng.next() % 12 + 1 {
+                    // Now and then a big batch, and then of writes to keys alone.
+                    let big = rng.next().is_multiple_of(8);
+                    for _ in 0..rng.next() % (if big { 300 } else { 12 }) + 1 {
                         let tree = rng.next() % 4;
                         // Three of the keys are written all the time.
                         let keys = if rng.next().is_multiple_of(3) { 3 } else { 200 };
                         let key = format!("{:03}", rng.next() % keys).into_bytes();
                         match rng.next() % 11 {
-                            0 => ops.push(Op::DropTree { tree }),
+                            0 if !big => ops.push(Op::DropTree { tree }),
                             1..=2 => ops.push(Op::Delete { tree, key }),
                             3 => ops.push(Op::Check { tree, key }),
-                            4 => ops.push(Op::CreateTree { tree }),
+                            4 if !big => ops.push(Op::CreateTree { tree }),
                             _ => {
                                 let len = if rng.next().is_multiple_of(30) {
                                     9000
@@ -1675,8 +1709,44 @@ fn records_with_an_index() -> (MemVfs, Engine) {
     (vfs, engine)
 }
 
+#[test]
+fn a_read_shows_the_key_of_each_entry() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs, true).unwrap();
+    // Some keys are stored in another form than they come in.
+    let keys = ["a", "a\0", "a\0b", "\0", "", "b\0\0c", "d"];
+    let ops = keys.map(|key| {
+        [
+            put(1, key, &format!("{key}!")),
+            put(2, &format!("x{key}"), key),
+        ]
+    });
+    commit(&engine, &ops.concat());
+    for (tree, records) in [(1, None), (2, Some(1))] {
+        for reverse in [false, true] {
+            let span = Span {
+                tree,
+                records,
+                reverse,
+                ..Span::default()
+            };
+            let shown = RefCell::new(Pairs::new());
+            let look = |key: Key<'_>, value: &[u8]| {
+                let mut plain = b"before".to_vec();
+                key.append_to(&mut plain).unwrap();
+                let key = plain.strip_prefix(b"before").unwrap().to_vec();
+                shown.borrow_mut().push((key, value.to_vec()));
+                Want::Copy
+            };
+            let (rows, _) = read_in_parts(&engine, span, Limits::NONE, look);
+            assert_eq!(rows.len(), keys.len());
+            assert_eq!(shown.into_inner(), rows);
+        }
+    }
+}
+
 /// Copy the values that begin with a plus.
-fn plus(value: &[u8]) -> Want {
+fn plus(_: Key<'_>, value: &[u8]) -> Want {
     if value[0] == b'+' {
         Want::Copy
     } else {
@@ -1756,7 +1826,7 @@ fn a_read_stops_at_each_of_its_limits() {
             assert_eq!(read(limits).0, want);
         }
         // Those that are only counted are rows, too.
-        let counted = |value: &[u8]| match value {
+        let counted = |_: Key<'_>, value: &[u8]| match value {
             [b'+', .., b'0', b'0'] => Want::Copy,
             [b'+', ..] => Want::Count,
             _ => Want::No,
@@ -1777,7 +1847,7 @@ fn a_read_stops_at_each_of_its_limits() {
             records,
             ..Span::default()
         };
-        let nothing = |limits| read_in_parts(&engine, span, limits, |_| Want::No);
+        let nothing = |limits| read_in_parts(&engine, span, limits, |_, _| Want::No);
         assert_eq!(nothing(at_once), (Vec::new(), 21));
         assert_eq!(nothing(none), (Vec::new(), 1));
     }
@@ -1814,12 +1884,12 @@ fn a_read_in_parts_finds_what_one_read_finds() {
         let (want, _) = read_in_parts(&engine, span, Limits::NONE, plus);
         assert_eq!(want.len(), 100);
         // Between any two entries it may have to stop, because its time is up.
-        let slow = |value: &[u8]| {
+        let slow = |key: Key<'_>, value: &[u8]| {
             let start = Instant::now();
             while start.elapsed() < Duration::from_micros(20) {
                 std::hint::spin_loop();
             }
-            plus(value)
+            plus(key, value)
         };
         let mut found = Found::default();
         let rest = engine.read_on(&span, &Limits::NONE, &mut found, slow);
@@ -1896,7 +1966,7 @@ fn a_reader_that_does_not_wait_for_the_disk_says_where_it_stopped() {
             snapshots.push(engine.snapshot().ts);
         }
     }
-    let want = |value: &[u8]| match value[0] {
+    let want = |_: Key<'_>, value: &[u8]| match value[0] {
         b'+' => Want::Copy,
         b'#' => Want::Count,
         _ => Want::No,
@@ -2037,7 +2107,7 @@ fn commits_do_not_wait_for_a_long_read() {
                 ..Span::default()
             };
             let mut found = Found::default();
-            let rest = engine.read_on(&span, &Limits::NONE, &mut found, |_| {
+            let rest = engine.read_on(&span, &Limits::NONE, &mut found, |_, _| {
                 reading.store(true, Ordering::Release);
                 std::thread::sleep(Duration::from_micros(200)); // half a second or more in all
                 Want::Count

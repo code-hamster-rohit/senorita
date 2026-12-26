@@ -22,13 +22,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from itertools import repeat
 from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 
 from .._core import NotAtOnce
 from ..errors import ResourceLimitExceeded, SenoritaError
 
 if TYPE_CHECKING:
-    from .._core import Decoder, Grouper, Matcher
+    from .._core import Decoder, Grouper, Matcher, Sorter
 
 __all__ = [
     "CHUNK_BYTES",
@@ -83,6 +84,16 @@ class Put:
 
 
 @dataclass(frozen=True, slots=True)
+class PutMany:
+    """Many puts of one tree in one operation: each of the ``values`` under its one of
+    ``keys``. ``WriteBatch.__iter__`` makes single ones of it."""
+
+    tree: TreeId
+    keys: list[bytes]
+    values: list[bytes]
+
+
+@dataclass(frozen=True, slots=True)
 class Delete:
     """Delete ``key``, if it is there."""
 
@@ -117,7 +128,17 @@ class Check:
     key: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class CheckMany:
+    """Many checks of one tree in one operation, for engines that take them together.
+    ``WriteBatch.__iter__`` makes single ones of it."""
+
+    tree: TreeId
+    keys: list[bytes]
+
+
 WriteOp = Put | Delete | CreateTree | DropTree | Check
+"""What a batch does, one after the other (``WriteBatch.__iter__``)."""
 
 
 def _too_big_to_commit() -> Exception:
@@ -142,7 +163,8 @@ class WriteBatch:
         max_bytes: int | None = None,
         too_big: Callable[[], Exception] = _too_big_to_commit,
     ) -> None:
-        self.ops: list[WriteOp] = []
+        #: The operations as they were added: many puts or checks can be one of them.
+        self.ops: list[WriteOp | PutMany | CheckMany] = []
         #: Whether the batch changes anything (holds an op other than a check).
         self.writes = False
         #: Bytes of keys and values written; a key written twice counts twice.
@@ -159,6 +181,17 @@ class WriteBatch:
         """Write ``value`` under ``key``."""
         self._grow(len(key) + len(value))
         self.ops.append(Put(tree, key, value))
+        self.writes = True
+
+    def put_many(self, tree: TreeId, keys: list[bytes], values: list[bytes]) -> None:
+        """:meth:`put` for each of ``keys`` and its value. The lists are for the batch: do
+        not change them any more."""
+        if len(keys) != len(values):
+            raise ValueError("each key needs one value")
+        if not keys:
+            return
+        self._grow(sum(map(len, keys)) + sum(map(len, values)))
+        self.ops.append(PutMany(tree, keys, values))
         self.writes = True
 
     def delete(self, tree: TreeId, key: bytes) -> None:
@@ -181,11 +214,23 @@ class WriteBatch:
         """Depend on ``key`` without writing it (see :class:`Check`)."""
         self.ops.append(Check(tree, key))
 
+    def check_many(self, tree: TreeId, keys: list[bytes]) -> None:
+        """:meth:`check` for each of ``keys``. The list is for the batch: do not change it
+        any more."""
+        self.ops.append(CheckMany(tree, keys))
+
     def __len__(self) -> int:
-        return len(self.ops)
+        many = PutMany, CheckMany
+        return sum(len(op.keys) if isinstance(op, many) else 1 for op in self.ops)
 
     def __iter__(self) -> Iterator[WriteOp]:
-        return iter(self.ops)
+        for op in self.ops:
+            if isinstance(op, PutMany):
+                yield from map(Put, repeat(op.tree), op.keys, op.values)
+            elif isinstance(op, CheckMany):
+                yield from map(Check, repeat(op.tree), op.keys)
+            else:
+                yield op
 
 
 @runtime_checkable
@@ -251,7 +296,7 @@ class Snapshot(Protocol):
         matcher: Matcher | None = None,
         docs: bool = True,
         records: TreeId | None = None,
-        into: Grouper | None = None,
+        into: Grouper | Sorter | None = None,
     ) -> Selected:
         """A ``chunk`` without the entries that ``matcher`` rules out, which the
         engine need not even copy. It looks at about ``looks`` of them at most,

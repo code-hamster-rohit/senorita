@@ -7,12 +7,12 @@
 //! the boundary rarely, and never let a Rust panic reach Python.
 
 use std::borrow::Cow;
-use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 mod codec;
+mod entries;
 mod errors;
 mod gil;
 mod group;
@@ -21,7 +21,10 @@ mod keys;
 mod matcher;
 mod objects;
 mod pattern;
+mod shelf;
+mod sort;
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
@@ -29,8 +32,8 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use senorita_core::Error;
 use senorita_core::crypto::{Cipher, Cost, KeySource, Secret, Zeroizing};
 use senorita_core::engine::{
-    ArchiveStart, Durability, Engine, EngineOptions, Found, Holder, KeyOptions, Limits, Op, Reader,
-    Span, Trouble, Want, hex,
+    ArchiveStart, Durability, Engine, EngineOptions, Found, Holder, Key, KeyOptions, Limits, Op,
+    Reader, Span, Trouble, Want, hex,
 };
 use senorita_core::metrics::{Histogram, Summary};
 use senorita_core::pager::PagerOptions;
@@ -40,10 +43,12 @@ use senorita_core::store::StoreOptions;
 use senorita_core::vfs::{OsVfs, Vfs};
 use senorita_core::wal::WalOptions;
 
-use crate::errors::senorita_error;
+use crate::errors::{senorita_error, to_py};
 use crate::gil::{LONGEST, SMALL_READ, SMALL_SEARCH, if_small, read, read_span, without_gil};
 use crate::group::Grouper;
 use crate::matcher::{Matcher, Scratch, Truth};
+use crate::shelf::Lent;
+use crate::sort::Sorter;
 
 /// mimalloc serves the allocations of the Rust code (M6 design, step 3): pages,
 /// keys, records and log records. Python's objects keep Python's allocator.
@@ -69,37 +74,6 @@ fn crc32c(py: Python<'_>, data: Cow<'_, [u8]>, crc: u32) -> u32 {
     }
 }
 
-/// The matching exception of `senorita.errors` (readme, "Errors"), and what it
-/// says.
-fn class_of(e: &Error) -> (&'static str, String) {
-    match e {
-        Error::Corruption(_) => ("CorruptionError", e.to_string()),
-        Error::Format(_) => ("IncompatibleFormatError", e.to_string()),
-        Error::InvalidArgument(m) => ("ValidationError", m.clone()),
-        Error::PoolExhausted => (
-            "ResourceLimitExceeded",
-            "the transaction touches more pages than the cache holds; raise cache_size \
-             or split the batch"
-                .to_string(),
-        ),
-        Error::WriteConflict(m) => ("WriteConflict", m.clone()),
-        Error::Key(m) => ("EncryptionKeyError", m.clone()),
-        Error::SnapshotTooOld(_) => ("InvalidOperation", e.to_string()),
-        Error::Io(io) => match io.kind() {
-            ErrorKind::WouldBlock => ("ClusterLockedError", io.to_string()),
-            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => ("DiskFullError", io.to_string()),
-            _ => ("StorageError", e.to_string()),
-        },
-        // Never: see `raise`.
-        Error::NotInCache(_) => ("StorageError", e.to_string()),
-    }
-}
-
-fn to_py(e: Error) -> PyErr {
-    let (class, message) = class_of(&e);
-    senorita_error(class, message)
-}
-
 pyo3::create_exception!(
     senorita._core,
     NotAtOnce,
@@ -123,8 +97,89 @@ fn closed_error() -> PyErr {
     senorita_error("InvalidOperation", "storage engine is closed".to_string())
 }
 
-/// An operation as Python sends it: (kind, tree, key, value).
-type RawOp = (u8, u64, Option<Vec<u8>>, Option<Vec<u8>>);
+/// Who gets the records that a `select` finds, in place of Python.
+enum Taker<'a> {
+    Grouper(&'a Grouper, Lent<'a, group::State>),
+    Sorter(&'a Sorter, Lent<'a, sort::State>),
+}
+
+impl<'a> Taker<'a> {
+    fn of(taker: &'a Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(grouper) = taker.cast::<Grouper>() {
+            let grouper = grouper.get();
+            return Ok(Self::Grouper(grouper, grouper.lend()?));
+        }
+        let sorter = taker.cast::<Sorter>()?.get();
+        Ok(Self::Sorter(sorter, sorter.open()?))
+    }
+
+    /// Whether it needs the records in the order in which they come.
+    fn in_order(&self) -> bool {
+        matches!(self, Self::Grouper(..))
+    }
+
+    /// Gives it a record that matches. `false`: this one is for Python.
+    fn take(&mut self, key: Key<'_>, record: &[u8], checked: bool) -> bool {
+        match self {
+            Self::Grouper(grouper, state) => grouper.give(state, record, checked),
+            Self::Sorter(sorter, state) => sorter.take(state, key, record, checked),
+        }
+    }
+}
+
+/// The operations of a batch, as Python sends them: each is (kind, tree, key, value).
+fn read_ops(ops: &Bound<'_, PyList>) -> PyResult<Vec<Op>> {
+    let bytes = |value: &Bound<'_, PyAny>| -> PyResult<Vec<u8>> {
+        Ok(value.cast::<PyBytes>()?.as_bytes().to_vec())
+    };
+    let mut read = Vec::with_capacity(ops.len());
+    for op in ops.iter() {
+        let (kind, tree, key, value): (u8, u64, Bound<'_, PyAny>, Bound<'_, PyAny>) =
+            op.extract()?;
+        read.push(match (kind, key.is_none(), value.is_none()) {
+            (0, false, false) => Op::Put {
+                tree,
+                key: bytes(&key)?,
+                value: bytes(&value)?,
+            },
+            (1, false, true) => Op::Delete {
+                tree,
+                key: bytes(&key)?,
+            },
+            (2, true, true) => Op::DropTree { tree },
+            (3, false, true) => Op::Check {
+                tree,
+                key: bytes(&key)?,
+            },
+            (4, true, true) => Op::CreateTree { tree },
+            (5, false, false) => {
+                let (keys, values) = (key.cast::<PyList>()?, value.cast::<PyList>()?);
+                if keys.len() != values.len() {
+                    return Err(PyValueError::new_err("each key needs one value"));
+                }
+                read.reserve(keys.len());
+                for (key, value) in keys.iter().zip(values.iter()) {
+                    let (key, value) = (bytes(&key)?, bytes(&value)?);
+                    read.push(Op::Put { tree, key, value });
+                }
+                continue;
+            }
+            (6, false, true) => {
+                for key in key.cast::<PyList>()?.iter() {
+                    let key = bytes(&key)?;
+                    read.push(Op::Check { tree, key });
+                }
+                continue;
+            }
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "malformed operation of kind {kind}"
+                )));
+            }
+        });
+    }
+    Ok(read)
+}
 
 /// The durable `btree` storage engine.
 #[pyclass(frozen, name = "BTreeEngine", module = "senorita._core")]
@@ -153,7 +208,7 @@ fn parse_durability(name: &str) -> PyResult<Durability> {
     match name {
         "group" => Ok(Durability::Group),
         "relaxed" => Ok(Durability::Relaxed),
-        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+        other => Err(PyValueError::new_err(format!(
             "unknown durability {other:?}; use \"group\" or \"relaxed\""
         ))),
     }
@@ -173,7 +228,7 @@ fn key_source(provider: &str, secret: Option<&[u8]>) -> PyResult<KeySource> {
             secret.and_then(|s| s.try_into().ok()).ok_or_else(missing)?,
         )),
         other => {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "unknown key provider {other:?}"
             )));
         }
@@ -185,9 +240,7 @@ fn parse_cipher(name: &str) -> PyResult<Cipher> {
         "auto" => Ok(Cipher::best()),
         "aes-256-gcm" => Ok(Cipher::Aes256Gcm),
         "xchacha20-poly1305" => Ok(Cipher::XChaCha20Poly1305),
-        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unknown cipher {other:?}"
-        ))),
+        other => Err(PyValueError::new_err(format!("unknown cipher {other:?}"))),
     }
 }
 
@@ -281,7 +334,7 @@ impl PyEngine {
             .ok()
             .filter(|d| !d.is_zero())
             .ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(format!(
+                PyValueError::new_err(format!(
                     "sync_interval must be a positive number of seconds, got {sync_interval}"
                 ))
             })?;
@@ -407,7 +460,7 @@ impl PyEngine {
         };
         let mut found = Found::default();
         let small = limit <= SMALL_READ;
-        let want = |_: &[u8]| Want::Copy;
+        let want = |_: Key<'_>, _: &[u8]| Want::Copy;
         let at_once = self.at_once;
         let rest = read_span(py, &engine, at_once, small, &span, limits, &mut found, want)
             .map_err(|e| raise(&engine, e))?;
@@ -427,9 +480,9 @@ impl PyEngine {
     /// Without `docs`, those that match are only counted (`sure`).
     ///
     /// `into` gets those that match (without a matcher: all of them), and they are
-    /// only counted, too: up to the first one that it cannot take, or that the
-    /// Python predicate has to decide. From there on they are for Python, because
-    /// their order can make a difference.
+    /// only counted, too. Those that it cannot take, or that the Python predicate has
+    /// to decide, are for Python; if it is a `Grouper`, all others after the first one
+    /// of them, too, because their order can make a difference.
     #[pyo3(signature = (
         tree, lo, hi, reverse, limit, max_bytes, looks, matcher, docs, records, ts, into = None
     ))]
@@ -448,7 +501,7 @@ impl PyEngine {
         docs: bool,
         records: Option<u64>,
         ts: u64,
-        into: Option<&Bound<'py, Grouper>>,
+        into: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Selected<'py>> {
         let engine = self.engine()?;
         let span = Span {
@@ -466,11 +519,11 @@ impl PyEngine {
             time: LONGEST,
         };
         let matcher = matcher.map(Bound::get);
-        let mut into = into.map(|into| into.get().taking()).transpose()?;
+        let mut into = into.map(Taker::of).transpose()?;
         let picking = matcher.is_some() || into.is_some();
         let mut scratch = Scratch::default();
         let (mut found, mut picks, mut examined) = (Found::default(), Vec::new(), 0i64);
-        let want = |value: &[u8]| {
+        let want = |key: Key<'_>, value: &[u8]| {
             let this = examined;
             examined += 1;
             let verdict = match matcher {
@@ -481,8 +534,8 @@ impl PyEngine {
             match verdict {
                 Truth::No => return Want::No,
                 Truth::Yes => {
-                    if let Some(grouper) = &mut into {
-                        if grouper.take(value, matcher.is_some()) {
+                    if let Some(taker) = &mut into {
+                        if taker.take(key, value, matcher.is_some()) {
                             return Want::Count;
                         }
                     } else if !docs {
@@ -491,7 +544,7 @@ impl PyEngine {
                     picks.push(this);
                 }
                 Truth::Unknown => {
-                    into = None;
+                    into = into.take().filter(|taker| !taker.in_order());
                     picks.push(!this);
                 }
             }
@@ -551,7 +604,7 @@ impl PyEngine {
         let matcher = matcher.map(Bound::get);
         let mut scratch = Scratch::default();
         let (mut found, mut examined, mut sure) = (Found::default(), 0u64, true);
-        let want = |value: &[u8]| {
+        let want = |_: Key<'_>, value: &[u8]| {
             examined += 1;
             match matcher.map_or(Truth::Yes, |m| m.verdict(value, &mut scratch)) {
                 Truth::Yes if sure => Want::Copy,
@@ -663,34 +716,23 @@ impl PyEngine {
     /// Commit a batch atomically; returns its commit timestamp. Each op is
     /// (0, tree, key, value) for put, (1, tree, key, None) for delete,
     /// (2, tree, None, None) for drop, (3, tree, key, None) for a check
-    /// (validated, never written) or (4, tree, None, None) to create an empty
-    /// tree if there is none. With `read_ts` (the batch's snapshot),
-    /// raises WriteConflict if a later commit wrote one of its keys; None
-    /// skips that check. `durability` ("group": return once durable, or
+    /// (validated, never written), (4, tree, None, None) to create an empty
+    /// tree if there is none, (5, tree, keys, values) for many puts, as two
+    /// lists, or (6, tree, keys, None) for many checks. With `read_ts` (the
+    /// batch's snapshot), raises WriteConflict if a later commit wrote one of
+    /// its keys; None skips that check. `durability` ("group": return once durable, or
     /// "relaxed": once written) overrides the engine's mode for this commit.
     #[pyo3(signature = (ops, read_ts = None, durability = None))]
     fn commit(
         &self,
         py: Python<'_>,
-        ops: Vec<RawOp>,
+        ops: &Bound<'_, PyList>,
         read_ts: Option<u64>,
         durability: Option<&str>,
     ) -> PyResult<u64> {
         let engine = self.engine()?;
         let durability = durability.map(parse_durability).transpose()?;
-        let ops = ops
-            .into_iter()
-            .map(|(kind, tree, key, value)| match (kind, key, value) {
-                (0, Some(key), Some(value)) => Ok(Op::Put { tree, key, value }),
-                (1, Some(key), None) => Ok(Op::Delete { tree, key }),
-                (2, None, None) => Ok(Op::DropTree { tree }),
-                (3, Some(key), None) => Ok(Op::Check { tree, key }),
-                (4, None, None) => Ok(Op::CreateTree { tree }),
-                _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "malformed operation of kind {kind}"
-                ))),
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let ops = read_ops(ops)?;
         py.detach(|| match durability {
             Some(durability) => engine.commit_with(&ops, read_ts, durability),
             None => engine.commit(&ops, read_ts),
@@ -1109,7 +1151,7 @@ fn restore(
     let until = until.map(|(kind, value)| match kind.as_str() {
         "time" => Ok(Until::Time(value)),
         "ts" => Ok(Until::Ts(value)),
-        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+        other => Err(PyValueError::new_err(format!(
             "unknown point {other:?}; use \"time\" or \"ts\""
         ))),
     });
@@ -1271,11 +1313,13 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", senorita_core::VERSION)?;
     m.add_function(wrap_pyfunction!(crc32c, m)?)?;
     m.add_function(wrap_pyfunction!(codec::encode_record, m)?)?;
+    m.add_function(wrap_pyfunction!(codec::new_records, m)?)?;
     m.add_class::<codec::Decoder>()?;
     m.add_function(wrap_pyfunction!(keys::encode_key, m)?)?;
     m.add_function(wrap_pyfunction!(ids::new_id, m)?)?;
     m.add_function(wrap_pyfunction!(ids::uuid7, m)?)?;
     m.add_class::<group::Grouper>()?;
+    m.add_class::<entries::IndexKeys>()?;
     m.add_class::<matcher::Matcher>()?;
     m.add_function(wrap_pyfunction!(objects::use_classes, m)?)?;
     m.add_function(wrap_pyfunction!(objects::as_record, m)?)?;
@@ -1285,24 +1329,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NotAtOnce", m.py().get_type::<NotAtOnce>())?;
     m.add_class::<PyHistogram>()?;
     m.add_class::<pattern::PyRegex>()?;
+    m.add_class::<Sorter>()?;
     m.add_class::<PySalvage>()?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io;
-
-    use super::*;
-
-    /// As the system reports them.
-    #[test]
-    fn a_full_disk_is_told_apart_from_other_failures() {
-        let class = |code| class_of(&Error::Io(io::Error::from_raw_os_error(code))).0;
-        assert_eq!(class(39), "DiskFullError"); // ERROR_HANDLE_DISK_FULL
-        assert_eq!(class(112), "DiskFullError"); // ERROR_DISK_FULL
-        assert_eq!(class(1295), "DiskFullError"); // ERROR_DISK_QUOTA_EXCEEDED
-        assert_eq!(class(5), "StorageError"); // ERROR_ACCESS_DENIED
-        assert_eq!(class(1117), "StorageError"); // ERROR_IO_DEVICE
-    }
 }

@@ -385,6 +385,7 @@ actions = st.lists(
     st.one_of(
         st.tuples(st.just("insert"), st.integers(0, 8), moments, st.integers(0, 4)),
         st.tuples(st.just("touch"), st.integers(0, 8), moments, st.integers(0, 4)),
+        st.tuples(st.just("count"), st.integers(0, 8), st.none(), st.just(0)),
         st.tuples(st.just("delete"), st.integers(0, 4), st.none(), st.just(0)),
         st.tuples(st.just("reap"), st.integers(1, 5), st.none(), st.just(0)),
     ),
@@ -393,7 +394,7 @@ actions = st.lists(
 
 
 def live(record: dict[str, Any]) -> bool:
-    at = record["at"]
+    at = record.get("at")
     dates = [v for v in (at if isinstance(at, list) else [at]) if isinstance(v, dt.datetime)]
     return not any(date <= NOW - HOUR for date in dates)
 
@@ -409,7 +410,7 @@ def test_like_a_collection_without_the_expired_ones(actions: list[Any]) -> None:
         model: dict[int, dict[str, Any]] = {}  # only what can be seen
 
         def taken(u: int, by: int) -> bool:
-            return any(r["u"] == u and key != by for key, r in model.items())
+            return any(r.get("u") == u and key != by for key, r in model.items())
 
         for action, n, at, u in actions:
             if action == "insert":
@@ -429,11 +430,16 @@ def test_like_a_collection_without_the_expired_ones(actions: list[Any]) -> None:
                     continue
                 assert coll.update_one({"_id": n}, change).matched_count == (n in model)
                 if n in model:
-                    model[n] = {"_id": n, "at": at, "u": u}
+                    model[n] |= {"at": at, "u": u}
                     if not live(model[n]):
                         del model[n]
+            elif action == "count":  # nothing that an index knows, unless it is a new record
+                done = coll.update_one({"_id": n}, {"$inc": {"times": 1}}, upsert=True)
+                assert done.matched_count == (n in model)
+                model.setdefault(n, {"_id": n, "times": 0}).setdefault("times", 0)
+                model[n]["times"] += 1
             elif action == "delete":
-                gone = [key for key, r in model.items() if r["u"] == n]
+                gone = [key for key, r in model.items() if r.get("u") == n]
                 assert coll.delete_many({"u": n}).deleted_count == len(gone)
                 for key in gone:
                     del model[key]

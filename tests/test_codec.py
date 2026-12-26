@@ -14,10 +14,11 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from senorita import F, _core
+from senorita._client.collection import _check_id
 from senorita._client.records import Draft, Record, RecordList, RecordPart, read_draft, read_record
 from senorita._codec import (
     FORMAT_VERSION,
@@ -302,6 +303,64 @@ def test_the_rust_encoder_writes_what_python_writes(
         assert encode_record(doc, max_size=size, max_depth=depth, check_names=check_names) == want
 
 
+@settings(max_examples=500)
+@given(
+    st.lists(
+        st.dictionaries(st.sampled_from(["_id", "id", "a", "b", "$c"]), wide_values, max_size=4)
+        | st.fixed_dictionaries({"a": wide_values, "_id": scalars, "id": scalars}),
+        max_size=5,
+    ),
+    st.integers(0, 2),
+    st.sampled_from(["_id", "id", "a"]),
+    st.integers(1, 6),
+    st.integers(8, 3000),
+)
+@example([{}], 0, "_id", 1, 22)  # with the new key, it is too large
+def test_new_records_are_what_python_makes_of_them(
+    docs: list[dict[str, Any]], start: int, name: str, depth: int, size: int
+) -> None:
+    ids, keys, raws = _core.new_records(docs, start, name, size, depth)
+    assert len(ids) == len(keys) == len(raws)
+    left = docs[start:]
+    for doc, this, key, raw in zip(left, ids, keys, raws, strict=False):
+        if name in doc:
+            assert this is doc[name]
+        else:
+            assert type(this) is {"_id": uuid.UUID, "id": str}[name]
+        _check_id(this, name)
+        assert key == python_encode_key(this)
+        # The field that identifies it is the first one.
+        assert raw == python_encode_record({name: this} | doc, max_size=size, max_depth=depth)
+    # The one after them is left to Python, because one of its parts is, or is an error.
+    made = {"_id": uuid.UUID(int=1), "id": _core.new_id(), "a": None}[name]
+    for doc in left[len(ids) : len(ids) + 1]:
+        with contextlib.suppress(SenoritaError):
+            this = doc.get(name, made)
+            _check_id(this, name)
+            parts = (
+                _core.encode_key(this),
+                _core.encode_record({name: this} | doc, size, depth, True),
+            )
+            assert None in parts
+
+
+def test_new_records_come_in_parts() -> None:
+    """Python goes on after each, so that other threads can run."""
+
+    def sizes(docs: list[dict[str, Any]]) -> list[int]:
+        found: list[int] = []
+        while sum(found) < len(docs):
+            ids, *_ = _core.new_records(docs, sum(found), "_id", 2**24, 100)
+            assert ids == [doc["_id"] for doc in docs[sum(found) :][: len(ids)]]
+            found.append(len(ids))
+        return found
+
+    assert sizes([{"_id": n} for n in range(2500)]) == [1024, 1024, 452]
+    assert sizes([{"_id": n, "x": b"1" * 200_000} for n in range(7)]) == [3, 3, 1]
+    assert _core.new_records([], 0, "_id", 2**24, 100) == ([], [], [])
+    assert _core.new_records([{"_id": 1}], 1, "_id", 2**24, 100) == ([], [], [])
+
+
 offsets = st.integers(-1439, 1439).map(lambda m: dt.timezone(dt.timedelta(minutes=m)))
 usual_scalars = st.one_of(
     st.none(),
@@ -389,6 +448,7 @@ def test_a_record_that_changes_while_it_is_stored() -> None:
     items: list[int] = [1] * 50
     fields: dict[str, Any] = {f"n{i}": i for i in range(50)}
     doc = {"items": items, "fields": fields}
+    record = {"a": 1, "_id": 1, "b": 2}
     done = threading.Event()
 
     def change() -> None:
@@ -399,9 +459,11 @@ def test_a_record_that_changes_while_it_is_stored() -> None:
                 del items[10:]
                 fields.pop("n7", None)
                 fields.pop("n8", None)
+                record.pop("_id", None)
             else:
                 items.extend([2] * 40)
                 fields.update(n7=n, n8=n)
+                record["_id"] = 1
 
     thread = threading.Thread(target=change)
     thread.start()
@@ -414,6 +476,8 @@ def test_a_record_that_changes_while_it_is_stored() -> None:
             for key_of in (encode_key, python_encode_key):
                 with contextlib.suppress(RuntimeError):
                     assert key_of(doc)
+            for new, _, raw in zip(*_core.new_records([record] * 5, 0, "_id", 999, 9), strict=True):
+                assert python_decode_record(raw) == {"_id": new, "a": 1, "b": 2}
     finally:
         done.set()
         thread.join()

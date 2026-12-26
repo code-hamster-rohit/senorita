@@ -56,7 +56,7 @@ pub use backup::{BackupFile, BackupReport, hex};
 pub use compact::Compacted;
 pub use keys::{EncryptionInfo, KeyOptions, Reencryption};
 pub use latch::{HOLDERS, Holder, LatchStats};
-pub use reader::{Found, HOLD, Limits, Reader, Rows, Span, Want};
+pub use reader::{Found, HOLD, Key, Limits, Reader, Rows, Span, Want};
 pub use scrub::Scrubbed;
 pub use vacuum::VacuumReport;
 
@@ -550,6 +550,23 @@ pub(crate) fn give_name(vfs: &dyn Vfs, dir: &Path) -> Result<()> {
     Ok(vfs.sync_dir(dir)?)
 }
 
+/// The writes of a batch in the order that costs least: by tree, and in each tree by
+/// key. What happens to one key stays in its order. In a batch that creates or drops a
+/// tree everything does: what comes before that is not what comes after it.
+fn in_order(ops: &[Op]) -> Vec<&Op> {
+    fn place(op: &Op) -> Option<(TreeId, &[u8])> {
+        match op {
+            Op::Put { tree, key, .. } | Op::Delete { tree, key } => Some((*tree, key)),
+            Op::DropTree { .. } | Op::CreateTree { .. } | Op::Check { .. } => None,
+        }
+    }
+    let mut order: Vec<&Op> = ops.iter().filter(|op| op.writes()).collect();
+    if order.iter().all(|op| place(op).is_some()) {
+        order.sort_by(|a, b| place(a).cmp(&place(b)));
+    }
+    order
+}
+
 fn conflict(what: &str, ts: Ts, read_ts: Ts) -> Error {
     Error::WriteConflict(format!(
         "{what} by a commit at timestamp {ts}, after this batch's snapshot at {read_ts}; \
@@ -939,6 +956,7 @@ impl Engine {
         }
         self.check_keys(ops)?;
         if let Some(read_ts) = read_ts
+            && read_ts < self.last_ts() // or nobody has committed since then
             && let Some((what, winner)) = self.validate(ops, read_ts)?
         {
             // The winner may still be syncing. Report the conflict once it is
@@ -1092,9 +1110,13 @@ impl Engine {
             Some(change) => Ok(change.root),
             None => self.newest_dir(tree).map(|entry| entry.root),
         };
-        for op in ops {
+        let ops = in_order(ops);
+        let mut rest = ops.as_slice();
+        while let Some((op, others)) = rest.split_first() {
+            let same_tree = rest;
+            rest = others;
             match op {
-                Op::Put { tree, key, value } => {
+                Op::Put { tree, .. } => {
                     let root = match current(*tree, &changes)? {
                         Some(root) => root,
                         None => {
@@ -1115,8 +1137,16 @@ impl Engine {
                             created.root()
                         }
                     };
-                    self.tree_to_write(*tree, root)?
-                        .put(key, commit_ts, value)?;
+                    let puts = same_tree.iter().map_while(|op| match op {
+                        Op::Put {
+                            tree: this,
+                            key,
+                            value,
+                        } if this == tree => Some((key.as_slice(), value.as_slice())),
+                        _ => None,
+                    });
+                    let done = self.tree_to_write(*tree, root)?.put_many(puts, commit_ts)?;
+                    rest = &same_tree[done..];
                 }
                 Op::Delete { tree, key } => {
                     if let Some(root) = current(*tree, &changes)? {

@@ -20,18 +20,27 @@ mod windows;
 
 pub use windows::init;
 
-// The extension's record codec, keys, matcher and grouper, and what they need
-// (`crates/senorita-python`), as its build compiles them: they name each other
-// as `crate::codec` and so on, so they sit at the root here too.
+// Whatever of the extension reads the bytes of records, and what that needs
+// (`crates/senorita-python`), as its build compiles it: these files name each other as
+// `crate::codec` and so on, so they sit at the root here too.
 #[path = "../../crates/senorita-python/src/codec.rs"]
 #[allow(dead_code, clippy::all)]
 mod codec;
+#[path = "../../crates/senorita-python/src/entries.rs"]
+#[allow(dead_code, clippy::all)]
+mod entries;
 #[path = "../../crates/senorita-python/src/errors.rs"]
 #[allow(dead_code, clippy::all)]
 mod errors;
+#[path = "../../crates/senorita-python/src/gil.rs"]
+#[allow(dead_code, clippy::all)]
+mod gil;
 #[path = "../../crates/senorita-python/src/group.rs"]
 #[allow(dead_code, clippy::all)]
 mod group;
+#[path = "../../crates/senorita-python/src/ids.rs"]
+#[allow(dead_code, clippy::all)]
+mod ids;
 #[path = "../../crates/senorita-python/src/keys.rs"]
 #[allow(dead_code, clippy::all)]
 mod keys;
@@ -44,3 +53,9 @@ mod objects;
 #[path = "../../crates/senorita-python/src/pattern.rs"]
 #[allow(dead_code, clippy::all)]
 mod pattern;
+#[path = "../../crates/senorita-python/src/shelf.rs"]
+#[allow(dead_code, clippy::all)]
+mod shelf;
+#[path = "../../crates/senorita-python/src/sort.rs"]
+#[allow(dead_code, clippy::all)]
+mod sort;

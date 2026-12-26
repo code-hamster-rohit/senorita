@@ -55,7 +55,7 @@ from ..storage._pmap import SortedMap
 from . import _catalog
 
 if TYPE_CHECKING:
-    from .._core import Decoder, Grouper, Matcher
+    from .._core import Decoder, Grouper, Matcher, Sorter
     from .cluster import Cluster
     from .collection import Collection
     from .database import Database
@@ -143,6 +143,12 @@ class _Alone:
         self.until = time.monotonic() + seconds
 
 
+class _Held(threading.local):
+    """How often each thread holds a gate."""
+
+    depth = 0
+
+
 class _Gate:
     """Keeps operations from starving under contention.
 
@@ -157,16 +163,14 @@ class _Gate:
     """
 
     def __init__(self) -> None:
-        self._cond = threading.Condition(threading.Lock())
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._shared = 0
         self._alone: _Alone | None = None
         self._waiting = 0  # threads waiting to run alone
         self._queue = 0  # threads waiting to run with others
         self._first = 0  # how many of these go before the next that runs alone
-        self._held = threading.local()
-
-    def _depth(self) -> int:
-        return getattr(self._held, "depth", 0)
+        self._held = _Held()
 
     def _wait_while(self, busy: Callable[[], object]) -> None:
         """Wait, with the lock, until ``busy()`` is false."""
@@ -184,10 +188,11 @@ class _Gate:
         self._cond.notify_all()
 
     def enter_shared(self) -> None:
-        if self._depth():
-            self._held.depth += 1
+        held = self._held
+        if held.depth:
+            held.depth += 1
             return
-        with self._cond:
+        with self._lock:
             if self._alone is not None or self._waiting:
                 self._queue += 1
                 try:
@@ -200,15 +205,16 @@ class _Gate:
                         self._first -= 1
                         self._cond.notify_all()
             self._shared += 1
-        self._held.depth = 1
+        held.depth = 1
 
     def exit_shared(self) -> None:
-        self._held.depth -= 1
-        if self._held.depth:
+        held = self._held
+        held.depth -= 1
+        if held.depth:
             return
-        with self._cond:
+        with self._lock:
             self._shared -= 1
-            if not self._shared:
+            if self._waiting and not self._shared:
                 self._cond.notify_all()
 
     def enter_exclusive(self, seconds: float = math.inf) -> _Alone | None:
@@ -216,7 +222,7 @@ class _Gate:
         many ``seconds`` at most. Returns what ``exit_exclusive()`` needs, or
         ``None`` (and holds nothing more) if this thread already holds it:
         waiting for itself would deadlock."""
-        if self._depth():
+        if self._held.depth:
             return None
         with self._cond:
             self._waiting += 1
@@ -492,7 +498,7 @@ class _TxnView:
         matcher: Matcher | None = None,
         docs: bool = True,
         records: TreeId | None = None,
-        into: Grouper | None = None,
+        into: Grouper | Sorter | None = None,
     ) -> Selected:
         written = self._tree(tree) is not None or records in self._writes
         if written:

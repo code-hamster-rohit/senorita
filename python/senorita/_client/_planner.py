@@ -46,7 +46,7 @@ from time import monotonic
 from typing import Any, Literal, NamedTuple
 
 from .._codec import NaivePolicy, decode_record
-from .._core import Decoder, Grouper, Matcher, NotAtOnce, as_record
+from .._core import Decoder, Grouper, Matcher, NotAtOnce, Sorter, as_record
 from .._keys import K_LIST, K_NAN, K_NULL, K_POS_INF, encode_key, invert
 from .._query import Predicate, always, compile_sort, filter_spec
 from .._query.limits import Budget
@@ -73,6 +73,8 @@ __all__ = [
     "list_decoder",
     "plan_query",
     "points_range",
+    "sorted_lists",
+    "sorts_stored",
     "whole_lists",
 ]
 
@@ -671,7 +673,8 @@ class Trial:
     What it finds holds for the moment. So a plan is made again after a while, and
     what the last one has really cost counts more than what it was expected to.
 
-    Costs are in entries of an index that a query goes through."""
+    Costs are in entries of an index that a query goes through. A record of a scan costs
+    less (``_APART``), and as much as that again if a sort has to keep it."""
 
     view: Snapshot
     tree: TreeId
@@ -702,7 +705,7 @@ class Trial:
         if last is not None:
             for plan in (*plans, scan):
                 if plan.index is last.index:
-                    best, cost = plan, self._was(last)
+                    best, cost = plan, self._was(plan, last, order)
         elif (
             len(narrow) < 2
             and len(best.ranges) <= _SOME
@@ -718,45 +721,58 @@ class Trial:
                     best, cost = plan, needs
                     if needs <= _GOOD:
                         return best, cost
-            if cost <= most:
-                break
             for plan in early:
-                looks = self._looks(plan, most // 4)
+                looks = self._looks(plan, int(min(cost, most) / 4))
                 if looks is not None and looks < cost:
                     return plan, looks
+            if cost <= most:
+                break
             most *= 4
 
         # Or read everything, if that is quicker.
-        entries, apart = cost, float(_APART)
+        entries = cost
         if order and not best.provides_sort:
-            entries = cost / 2  # both have to sort
+            entries = self._unsorted(cost)  # both have to sort
         elif order and not scan.provides_sort:
-            if stop is None:
-                return best, cost
-            apart = 1 / (1 / _APART + min(stop / cost, 1))  # it sorts what it finds
+            entries = cost - self._most_kept / _APART  # only the scan has to
         if best is scan or entries <= 4 * _SOME:
             return best, cost
-        limit = math.ceil(apart * entries)
+        limit = math.ceil(_APART * entries)
         records = self.view.count(self.tree, self.check, most=limit)
         return (scan, records / _APART) if records < limit else (best, cost)
 
-    def _was(self, last: Plan) -> float:
-        """What a query with the plan ``last`` cost, on average."""
+    @property
+    def _most_kept(self) -> float:
+        """How many records a sort keeps at most."""
+        return math.inf if self.stop is None else self.stop
+
+    def _was(self, plan: Plan, last: Plan, order: SortFields | None) -> float:
+        """What a query with ``plan`` cost on average, when it was the ``last`` one."""
         seen = last.seen / max(last.runs, 1)
-        return seen if last.index is not None else seen / _APART
+        if last.index is None:
+            return seen / _APART
+        return seen if not order or plan.provides_sort else self._sorted(seen)
+
+    def _sorted(self, entries: float) -> float:
+        """The cost of so many entries whose records have to be sorted."""
+        return entries + min(entries, self._most_kept) / _APART
+
+    def _unsorted(self, cost: float) -> float:
+        """How many entries cost this much if their records have to be sorted."""
+        return max(cost / (1 + 1 / _APART), cost - self._most_kept / _APART)
 
     def _entries(self, plan: Plan, order: SortFields | None, most: float) -> float:
-        """The cost of reading all that ``plan`` leads to, with the ranges and a sort.
-        If it is ``most`` or more, it is not known how much more."""
+        """The cost of reading all that ``plan`` leads to, with the way to each range and a
+        sort. If it is ``most`` or more, it is not known how much more."""
         assert plan.index is not None
         ranges = plan.ranges
         some = ranges[:: len(ranges) // _SAMPLE + 1]
         times = len(ranges) / max(len(some), 1)
-        weight = 2 if order and not plan.provides_sort else 1
-        cost = _SEEK * len(ranges)
+        sorts = bool(order) and not plan.provides_sort
+        room = (self._unsorted(most) if sorts else most) - _SEEK * len(ranges)
         entries = 0
         for lo, hi, _ in some:
-            left = most / weight - cost - times * entries
+            left = room - times * entries
             if left <= 0:
                 break
             entries += self.view.count(
@@ -764,7 +780,8 @@ class Trial:
             )
         if plan.candidates:
             plan.candidates[0]["entries"] = round(times * entries)
-        return weight * (cost + times * entries)
+        cost = _SEEK * len(ranges) + times * entries
+        return self._sorted(cost) if sorts else cost
 
     def _looks(self, plan: Plan, most: int) -> float | None:
         """The cost of ``plan`` until there are ``stop`` matches, or until it is through.
@@ -935,7 +952,7 @@ class _Parts:
         batch: int | None = None,
         docs: bool = True,
         first: int = _FIRST,
-        into: Grouper | None = None,
+        into: Grouper | Sorter | None = None,
     ) -> None:
         self._view = view
         self._tree = tree
@@ -1378,6 +1395,61 @@ def _sorted(source: Iterator[Match], key: SortKey, stop: int | None, budget: Bud
     return [match for _, match in first]
 
 
+def sorts_stored(plan: Plan, order: SortFields | None) -> bool:
+    """Whether the records that ``plan`` leads to have to be sorted, and a ``Sorter`` can do
+    it, if none of them can expire: each has to come once."""
+    return (
+        order is not None and not plan.provides_sort and plan.kind != "IDHACK" and not plan.repeats
+    )
+
+
+def _handed_out(sorter: Sorter, decode: Decode) -> Iterator[Match]:
+    """What ``sorter`` has, in its order."""
+    while rows := sorter.rows(_FIRST):
+        for pk, raw in rows:
+            yield pk, raw, decode(raw)
+
+
+def _stored_in_order(
+    view: Snapshot,
+    tree: TreeId,
+    plan: Plan,
+    pred: Predicate,
+    order: SortFields,
+    skip: int,
+    limit: int | None,
+    after: Position | None,
+    matcher: Matcher | None,
+    budget: Budget,
+    stats: Explain,
+    decode: Decode,
+) -> Sorter:
+    """``_sorted()`` of what ``plan`` leads to, without decoding it: the engine gives the
+    records that match to a ``Sorter``. Those that come back are for Python, which has to
+    decide whether they match, or what their place is."""
+    place = None if after is None else b"".join(after[0]) + after[1]
+    sorter = Sorter(order, skip + limit if limit else None, budget.memory, place)
+    key = compile_sort(order)
+    into = sorter if pred is always or matcher is not None else None
+    parts = _Parts(view, tree, plan.index, plan.ranges, matcher, budget, None, into=into)
+    for rows, picks, _, examined in parts:
+        for some in batched(zip(picks, rows, strict=True), _CHECK_EVERY, strict=False):
+            if monotonic() > budget.deadline:
+                raise budget.out_of_time()
+            for pick, (pk, raw) in some:
+                if pick < 0 and not pred(decode(raw)):
+                    continue
+                if not sorter.take(pk, raw):
+                    sorter.put(b"".join(key(decode(raw))), pk, raw)
+        if sorter.full:
+            raise budget.out_of_memory("sorting")
+        stats.records_examined += examined
+        if plan.index is not None:
+            stats.keys_examined = stats.records_examined
+    sorter.finish(skip)
+    return sorter
+
+
 #: Records that are read and decoded together for a list, at most.
 _LIST = 1024
 
@@ -1496,6 +1568,57 @@ def whole_lists(
             plan.ran(stats)
 
 
+def sorted_lists(
+    view: Snapshot,
+    tree: TreeId,
+    plan: Plan,
+    pred: Predicate,
+    order: SortFields,
+    skip: int,
+    limit: int | None,
+    after: Position | None,
+    budget: Budget,
+    stats: Explain,
+    matcher: Matcher | None,
+    decode: Decode,
+    decoder: Decoder,
+    size: int,
+    grow: bool = True,
+) -> Generator[tuple[list[dict[str, Any]], Match], None, Rest | None]:
+    """``whole_lists()`` of records that ``plan`` does not lead to in order, if a ``Sorter``
+    can put them in order (``sorts_stored()``). ``decode`` is for what the filter and the
+    order read, ``decoder`` for the reader.
+
+    If they do not fit into memory, all of it is left for ``execute()``, and the other
+    plan."""
+    done = True
+    try:
+        try:
+            sorter = _stored_in_order(
+                *(view, tree, plan, pred, order, skip, limit, after),
+                *(matcher, budget, stats, decode),
+            )
+        except ResourceLimitExceeded:
+            if plan.ordered is None or monotonic() > budget.deadline:
+                raise
+            plan.too_large = True
+            return Rest(plan.ranges, skip, limit)
+        while True:
+            docs, last = sorter.documents(size, decoder)
+            if last is None:
+                return None
+            stats.returned += len(docs)
+            yield docs, (*last, docs[-1])
+            if grow:
+                size = min(4 * size, _LIST)
+    except NotAtOnce:
+        done = False  # a thread begins it again
+        raise
+    finally:
+        if done:
+            plan.ran(stats)
+
+
 def execute(
     view: Snapshot,
     tree: TreeId,
@@ -1529,6 +1652,10 @@ def execute(
 
     ``ranges``: those of ``plan`` that are left, if ``whole_lists()`` has read others.
     """
+    if plan.too_large and plan.ordered is not None:
+        plan, ranges = plan.ordered, None
+        if stats is not None:
+            _describe(stats, plan, sort_fields)
     stats = stats if stats is not None else explain_of(plan, sort_fields)
     if budget.stats is None:
         budget.stats = stats
@@ -1552,8 +1679,11 @@ def execute(
         and not plan.ties_in_pk_order
     )
     most = None if in_memory_sort or regroup else stop
+    stored = in_memory_sort and alive is None and sorts_stored(plan, sort_fields)
     source: Iterator[Match]
-    if plan.kind == "IDHACK" or plan.repeats:
+    if stored:
+        source = iter(())
+    elif plan.kind == "IDHACK" or plan.repeats:
         source = _by_keys(
             view, tree, plan, accept, rest, matcher_of, stats, budget, decode, True, batch, most
         )
@@ -1590,17 +1720,26 @@ def execute(
     try:
         if in_memory_sort:
             assert key is not None
+            result: Iterator[Match]
             try:
-                result: Iterator[Match] = iter(_sorted(source, key, stop, budget)[skip:])
+                if stored:
+                    assert sort_fields is not None
+                    matcher = None if matcher_of is None else matcher_of()
+                    sorter = _stored_in_order(
+                        *(view, tree, plan, pred, sort_fields, skip, limit, after),
+                        *(matcher, budget, stats, decode),
+                    )
+                    result = _handed_out(sorter, decode)
+                else:
+                    result = iter(_sorted(source, key, stop, budget)[skip:])
             except ResourceLimitExceeded:
-                if plan.ordered is None:
+                if plan.ordered is None or monotonic() > budget.deadline:
                     raise
-                plan.too_large = True
-                _describe(stats, plan.ordered, sort_fields)
+                plan.too_large = True  # so the other plan does it
                 yield from execute(
                     view,
                     tree,
-                    plan.ordered,
+                    plan,
                     pred,
                     sort_fields,
                     skip,

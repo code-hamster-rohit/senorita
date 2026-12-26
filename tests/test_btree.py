@@ -6,12 +6,14 @@ import os
 import random
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 import senorita
 from senorita import F, _core
+from senorita._client import cluster as cluster_module
 
 from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
 
@@ -95,12 +97,43 @@ def test_a_cluster_whose_data_file_is_missing(tmp_path: Path) -> None:
         assert cluster.list_databases() == []
 
 
-def test_second_open_is_locked_out(tmp_path: Path) -> None:
+def test_second_open_is_locked_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cluster_module, "_PATIENCE", 60)  # for other programs, not for this one
     path = tmp_path / "c"
     again = pytest.raises(senorita.ClusterLockedError, match=r"this program has .* open already")
+    began = time.monotonic()
     with open_disk(path, create=True), again:
         open_disk(path)
     open_disk(path).close()  # released on close
+    assert time.monotonic() - began < 30
+
+
+def test_a_program_that_is_just_ending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server that starts again waits for the one before to let go of the folder."""
+    path = tmp_path / "c"
+    code = (
+        "import sys, time, senorita\n"
+        "cluster = senorita.open_cluster(sys.argv[1], create=True, encryption='none')\n"
+        "print('open', flush=True)\n"
+        "sys.stdin.readline()\n"
+        "time.sleep(0.3)\n"
+        "cluster.close()\n"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", code, str(path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as other:
+        assert other.stdout is not None and other.stdin is not None
+        assert other.stdout.readline() == "open\n"
+        monkeypatch.setattr(cluster_module, "_PATIENCE", 0.1)
+        with pytest.raises(senorita.ClusterLockedError, match=r"another program has .* \(pid "):
+            open_disk(path)
+        monkeypatch.setattr(cluster_module, "_PATIENCE", 60)
+        other.stdin.write("\n")
+        other.stdin.flush()
+        open_disk(path).close()
 
 
 def test_config_file_in_the_cluster_directory(tmp_path: Path) -> None:
@@ -180,9 +213,18 @@ def test_core_engine_refuses_what_it_does_not_know(tmp_path: Path) -> None:
         (0, 7, b"a", None),
         (1, 7, None, None),
         (2, 7, b"", None),
+        (3, 7, b"a", b""),
+        (4, 7, b"", None),
+        (5, 7, [b"a"], None),
+        (6, 7, [b"a"], [b""]),
+        (6, 7, None, None),
+        (7, 7, None, None),
     ]:
         with pytest.raises(ValueError, match="malformed operation"):
             engine.commit([operation])
+    with pytest.raises(ValueError, match="one value"):
+        engine.commit([(5, 7, [b"a", b"b"], [b""])])
+    assert engine.count(7) == 0
     with pytest.raises(ValueError, match='unknown durability "quick"'):
         engine.commit([], durability="quick")
     with pytest.raises(ValueError, match='unknown key provider "paper"'):

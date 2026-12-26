@@ -77,7 +77,8 @@ A program needs one database, as a rule. Then `from senorita import db` is
 simpler: it opens itself, and all modules of the program can share it.
 
 Close it at the end, or use it in a `with` block. If it is left open, it is
-closed when the program ends. One process at a time can have a folder open.
+closed when the program ends. One process at a time can have a folder open. If
+another one has it, this waits a second, because that one may be ending just now.
 
 The settings come from `settings`, such as `cache_size="1GiB"`, from
 environment variables and from a `senorita.toml` in the folder, which can also
@@ -867,9 +868,10 @@ Return a lazy cursor over matching records (`limit=0` means no limit).
 `F` (`F.price < 100`). Operators in a dict need `trusted()`, so
 that outside input cannot become one (`strict_values`).
 
-`hint` forces a plan: an index name, `"_id_"` or `"$natural"`.
+`sort` is a field, `"price"`, or `"-price"` for the highest first, or a
+list of them. Without it, the order is unspecified (pages go in `_id` order).
 `after` continues from a previous page's `cursor.last_token`.
-Without `sort` the order is unspecified (pages go in `_id` order).
+`hint` forces a plan: an index name, `"_id_"` or `"$natural"`.
 
 #### Collection.find_one
 
@@ -1071,8 +1073,9 @@ create_index(
 
 Create an index and return its name.
 
-`keys` is `"field"`, `[("a", ASC), ("b", DESC)]` or `{"a": 1}`. A
-field that holds an array is indexed by each of its elements.
+`keys` is `"field"`, or several: `["a", "-b"]`, `[("a", ASC), ("b", DESC)]`
+or `{"a": 1, "b": -1}`. A field that holds an array is indexed by each of its
+elements.
 
 With `unique=True`, no two records can have the same values. A write
 that would change that raises `DuplicateKeyError`, and so does this
@@ -1358,9 +1361,10 @@ To go through pages, pass the `last_token` of one to
 sort(key_or_list: Any, direction: int | None = None) -> Self
 ```
 
-Set the order: `"price"`, `("price", DESC)`, a list of such pairs, or
-`-F.price`. Records with equal values come in the order of their key,
-the `_id`.
+Set the order: `"price"`, or `"-price"` for the highest first. The same as
+`("price", DESC)` or `-F.price`. Or a list of them, where the later ones
+decide if the earlier ones are equal. Records with equal values come in the
+order of their key, the `_id`.
 
 #### Cursor.skip
 
@@ -2499,6 +2503,7 @@ The interface between the client and a storage engine, for engines of one's own.
 
 - `CHUNK_BYTES`: The size, in bytes, after which a chunk of entries ends.
 - `Check`: Not a write: a key the batch's writes depend on. A commit with `read_ts` fails with `WriteConflict` if the key was written after it, as if the batch wrote the key, but nothing is written.
+- `CheckMany`: Many checks of one tree in one operation, for engines that take them together. `WriteBatch.__iter__` makes single ones of it.
 - `CreateTree`: An empty tree, if there is none of that number: so that concurrent first writes into it conflict only on their keys. With `read_ts`, the commit fails with `WriteConflict` if the tree was created or dropped after it.
 - `Delete`: Delete `key`, if it is there.
 - `Documents`: Built-in immutable sequence.
@@ -2506,6 +2511,7 @@ The interface between the client and a storage engine, for engines of one's own.
 - `MemoryEngine`: The trees in memory, as sorted maps. They are gone once it is closed.
 - `NotAtOnce`: A read for the thread of an event loop would have to wait, or would take long.
 - `Put`: Write `value` under `key`.
+- `PutMany`: Many puts of one tree in one operation: each of the `values` under its one of `keys`. `WriteBatch.__iter__` makes single ones of it.
 - `Selected`: Built-in immutable sequence.
 - `Snapshot`: The database as of commit timestamp `ts`.
 - `StorageEngine`: Where a cluster keeps its trees. See the module for what one must promise.

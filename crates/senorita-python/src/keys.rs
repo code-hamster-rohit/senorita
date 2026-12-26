@@ -338,6 +338,13 @@ fn key(out: &mut Vec<u8>, v: &Bound<'_, PyAny>, depth: usize) -> Usual {
     Some(())
 }
 
+/// The key of a value that identifies a record. `None` also for those that must not:
+/// `None`, a bool, a list, a dict, or NaN.
+pub(crate) fn id_key(out: &mut Vec<u8>, v: &Bound<'_, PyAny>) -> Usual {
+    key(out, v, 0)?;
+    (!matches!(out.first()?, &(K_NULL | K_BOOL | K_LIST | K_DICT | K_NAN))).then_some(())
+}
+
 /// The key of one value, or `None` to leave it to the Python code.
 #[pyfunction]
 pub fn encode_key<'py>(py: Python<'py>, value: &Bound<'py, PyAny>) -> Option<Bound<'py, PyBytes>> {

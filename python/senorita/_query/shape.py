@@ -248,22 +248,23 @@ class Order(list[tuple[tuple[str, ...], int]]):
 
 
 def normalize_sort(spec: Any, direction: int | None = None) -> Order:
-    """Accepts ``"price"``, ``("price", -1)``, ``[("a", 1), ("b", -1)]`` or ``{"a": 1}``,
-    and with ``F``: ``F.price``, ``-F.price`` or ``[F.city, -F.price]``."""
+    """Accepts ``"price"``, or ``"-price"`` for the highest first, ``("price", -1)``,
+    ``["a", "-b"]`` or ``{"a": 1}``, and with ``F``: ``F.price``, ``-F.price`` or
+    ``[F.city, -F.price]``. A name that comes with a direction, or from ``F``, can begin
+    with a minus sign itself."""
     if type(spec) is Order and direction is None:
         return spec
     items: list[Any]
-    spec = _plain(spec)
-    if isinstance(spec, str):
-        items = [(spec, ASC if direction is None else direction)]
-    elif direction is not None:
-        raise ValidationError("direction is only allowed with a single field name")
+    if direction is not None:
+        if not isinstance(spec, (str, Field)):
+            raise ValidationError("direction is only allowed with a single field name")
+        items = [(str(spec), direction)]
     elif isinstance(spec, Mapping):
         items = list(spec.items())
-    elif isinstance(spec, tuple) and len(spec) == 2 and isinstance(spec[0], str):
-        items = [spec]
+    elif isinstance(spec, (str, Field, Descending)) or _is_pair(spec):
+        items = [_pair(spec)]
     elif isinstance(spec, (list, tuple)):
-        items = [(s, ASC) if isinstance(s, str) else s for s in map(_plain, spec)]
+        items = [_pair(item) for item in spec]
     else:
         raise ValidationError(f"invalid sort specification: {types_of(spec)}")
     result = Order()
@@ -279,16 +280,21 @@ def normalize_sort(spec: Any, direction: int | None = None) -> Order:
     return result
 
 
-def _plain(item: Any) -> Any:
-    """A sort key built with ``F``, as a field name or a (field name, direction) pair."""
+def _is_pair(item: Any) -> bool:
+    """Whether this is one field and its direction, and not two fields."""
+    return isinstance(item, (tuple, list)) and len(item) == 2 and isinstance(item[1], int)
+
+
+def _pair(item: Any) -> Any:
+    """One part of an order as a (field name, direction) pair, if it can be one."""
+    if isinstance(item, str):
+        return (item[1:], DESC) if item.startswith("-") else (item, ASC)
     if isinstance(item, Field):
-        return str(item)
+        return str(item), ASC
     if isinstance(item, Descending):
         return str(item.field), DESC
-    if isinstance(item, (tuple, list)) and len(item) == 2:
-        field, way = item
-        if isinstance(field, Field) and isinstance(way, int):
-            return str(field), way
+    if _is_pair(item) and isinstance(item[0], Field):
+        return str(item[0]), item[1]
     return item
 
 
