@@ -7,6 +7,9 @@ import inspect
 import io
 import math
 import random
+import subprocess
+import sys
+import textwrap
 import time
 import tracemalloc
 from collections.abc import Callable, Iterator
@@ -305,6 +308,38 @@ def test_big_records_do_not_fill_the_memory(tmp_path: Path, spec: dict[str, Any]
         finally:
             tracemalloc.stop()
         assert peak < 3 * CHUNK_BYTES
+
+
+def test_threads_keep_no_memory_of_long_lists(tmp_path: Path) -> None:
+    """The room for what a read finds is shared (``buffers.rs``). When each thread had its
+    own, it kept 14 MiB after its first long list, for as long as it lived."""
+    program = """
+        import sys, threading
+        import senorita
+        from soak import memory
+
+        with senorita.open_cluster(sys.argv[1], create=True, encryption="none") as cluster:
+            coll = cluster["db"]["c"]
+            coll.insert_many([{"_id": i, "text": "x" * 900} for i in range(1000)])
+            coll.find().to_list()
+            done, end = threading.Semaphore(0), threading.Event()
+
+            def read():
+                coll.find().to_list()
+                done.release()
+                end.wait()
+
+            before = memory()
+            for _ in range(8):
+                threading.Thread(target=read).start()
+                done.acquire()
+            print((memory() - before) / 8 / 2**20)
+            end.set()
+    """
+    run = [sys.executable, "-c", textwrap.dedent(program), str(tmp_path / "c")]
+    done = subprocess.run(run, capture_output=True, text=True, cwd=Path(__file__).parent)
+    assert done.returncode == 0, done.stderr
+    assert float(done.stdout) < 5
 
 
 def test_chunks_join_up_to_the_whole_scan(cluster: senorita.Cluster) -> None:

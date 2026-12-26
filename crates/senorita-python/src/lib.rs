@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
+mod buffers;
 mod codec;
 mod entries;
 mod errors;
@@ -32,8 +33,8 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use senorita_core::Error;
 use senorita_core::crypto::{Cipher, Cost, KeySource, Secret, Zeroizing};
 use senorita_core::engine::{
-    ArchiveStart, Durability, Engine, EngineOptions, Found, Holder, Key, KeyOptions, Limits, Op,
-    Reader, Span, Trouble, Want, hex,
+    ArchiveStart, Durability, Engine, EngineOptions, Holder, Key, KeyOptions, Limits, Op, Reader,
+    Span, Trouble, Want, hex,
 };
 use senorita_core::metrics::{Histogram, Summary};
 use senorita_core::pager::PagerOptions;
@@ -43,6 +44,7 @@ use senorita_core::store::StoreOptions;
 use senorita_core::vfs::{OsVfs, Vfs};
 use senorita_core::wal::WalOptions;
 
+use crate::buffers::Finds;
 use crate::errors::{senorita_error, to_py};
 use crate::gil::{LONGEST, SMALL_READ, SMALL_SEARCH, if_small, read, read_span, without_gil};
 use crate::group::Grouper;
@@ -458,7 +460,7 @@ impl PyEngine {
             versions: limit.max(SMALL_READ).saturating_mul(16),
             time: LONGEST,
         };
-        let mut found = Found::default();
+        let mut found = Finds::new();
         let small = limit <= SMALL_READ;
         let want = |_: Key<'_>, _: &[u8]| Want::Copy;
         let at_once = self.at_once;
@@ -522,7 +524,7 @@ impl PyEngine {
         let mut into = into.map(Taker::of).transpose()?;
         let picking = matcher.is_some() || into.is_some();
         let mut scratch = Scratch::default();
-        let (mut found, mut picks, mut examined) = (Found::default(), Vec::new(), 0i64);
+        let (mut found, mut picks, mut examined) = (Finds::new(), Vec::new(), 0i64);
         let want = |key: Key<'_>, value: &[u8]| {
             let this = examined;
             examined += 1;
@@ -603,7 +605,7 @@ impl PyEngine {
         };
         let matcher = matcher.map(Bound::get);
         let mut scratch = Scratch::default();
-        let (mut found, mut examined, mut sure) = (Found::default(), 0u64, true);
+        let (mut found, mut examined, mut sure) = (Finds::new(), 0u64, true);
         let want = |_: Key<'_>, value: &[u8]| {
             examined += 1;
             match matcher.map_or(Truth::Yes, |m| m.verdict(value, &mut scratch)) {

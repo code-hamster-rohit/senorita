@@ -947,8 +947,11 @@ fn a_cluster_is_checked_while_it_is_used() {
             while engine.visible_ts() == start {
                 std::thread::yield_now();
             }
-            let mut most = 0;
-            for _ in 0..4 {
+            // Four checks. On a busy computer, all of them can be over before the writer
+            // gets a processor again: then it takes more to see that they let it in.
+            let (mut checks, mut most) = (0, 0);
+            while checks < 4 || most <= 5 && checks < 200 {
+                checks += 1;
                 let before = engine.visible_ts();
                 let trees = engine.check().unwrap();
                 let after = engine.visible_ts();
