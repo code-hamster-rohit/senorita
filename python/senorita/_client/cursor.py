@@ -11,7 +11,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
 from .._codec import decode_record
-from .._core import Grouper
+from .._core import Grouper, NotAtOnce
 from .._query import (
     Predicate,
     always,
@@ -601,6 +601,8 @@ class Cursor(Results):
                     full, group, size = group, [], 0
                     most = min(2 * most, _AHEAD)
                     yield full
+        except NotAtOnce:
+            raise  # a thread begins again, also with these
         except Exception:
             if group:
                 yield group  # those that came before the error

@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import gc
 import inspect
+import itertools
 import subprocess
 import sys
 import threading
@@ -20,7 +22,14 @@ from typing import Any
 import pytest
 
 import senorita
-from senorita import F, InvalidOperation, Migration, ResourceLimitExceeded, ValidationError
+from senorita import (
+    F,
+    InvalidOperation,
+    Migration,
+    ResourceLimitExceeded,
+    ValidationError,
+    trusted,
+)
 from senorita._client import _plans, _runner
 from senorita._client import aio as aio_module
 from senorita._client import main as main_module
@@ -41,7 +50,7 @@ from senorita._client.cursor import Cursor
 from senorita._client.encryption import ClusterEncryption
 from senorita._client.selection import Groups
 from senorita.errors import CorruptionError
-from senorita.storage import NotAtOnce, WriteBatch
+from senorita.storage import NotAtOnce, WriteBatch, btree, memory
 
 from ._async_bridge import blocked, gather_gradually, run_in_debug_loop
 from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
@@ -1129,6 +1138,55 @@ async def test_small_reads_need_no_thread(
         after = (await cluster.metrics())["operations"]
         counts = {kind: after[kind]["count"] - before[kind]["count"] for kind in after}
         assert sum(counts.values()) == len(SMALL_READS), counts
+
+
+async def test_a_small_read_can_go_to_a_thread_at_any_moment(
+    open_cluster: Opener, trips: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each look into the engine can be the one that takes too long. Then a thread begins
+    again, and nobody notices."""
+    lists: dict[str, Callable[[AsyncCollection], Any]] = {
+        f"{name} by {size}": lambda c, spec=spec, size=size: c.find(spec).batch_size(size).to_list()
+        for name, spec in {
+            "some": F.n > 5,
+            "by a list": {"tags": trusted({"$in": [0, 1, 2]})},
+            "by keys": {"_id": trusted({"$in": list(range(9))})},
+            "for Python": {"tags.0": trusted({"$gt": 0})},  # a position in a list
+        }.items()
+        for size in (1, 4, 5)
+    }
+    loop = threading.get_ident()
+    looks, late = 0, 0
+
+    def look(self: Any, *args: Any, real: Any) -> Any:
+        nonlocal looks
+        if threading.get_ident() == loop and self.at_once:
+            looks += 1
+            if looks == late:
+                raise NotAtOnce
+        return real(self, *args)
+
+    for snapshot, name in ((btree._ForLoop, "_live"), (memory._ForLoop, "_tree")):
+        real = getattr(snapshot, name)
+        monkeypatch.setattr(snapshot, name, functools.partialmethod(look, real=real))
+    async with open_cluster() as cluster:
+        coll = cluster["db"]["c"]
+        await coll.insert_many(
+            {"_id": n, "n": n, "city": "ab"[n % 2], "tags": [n % 3, n % 4]} for n in range(20)
+        )
+        await coll.create_index("n")
+        await coll.create_index("tags")
+        for name, ask in (SMALL_READS | lists).items():
+            late = 0
+            want = await ask(coll)
+            for moment in itertools.count(1):
+                trips.clear()
+                looks, late = 0, moment
+                assert await ask(coll) == want, (name, moment)
+                if looks < late:
+                    break
+                assert trips, (name, moment)
+            assert moment > 2, name
 
 
 async def test_large_reads_go_to_a_thread(open_cluster: Opener, trips: list[str]) -> None:
