@@ -1416,6 +1416,12 @@ explain() -> Explain
 Run the query, and report the plan and the work it did. The cursor
 itself stays as it is, and so does its time limit.
 
+#### Cursor.close
+
+```python
+close() -> None
+```
+
 #### Cursor.batch_size
 
 ```python
@@ -1433,14 +1439,6 @@ to_list(length: int | None = None) -> list[dict[str, Any]]
 
 The records not read yet. With `length`, at most that many, and
 the cursor stays open for the rest.
-
-#### Cursor.close
-
-```python
-close() -> None
-```
-
-Stop iterating and release the cursor's snapshot, at once.
 
 ### AggregationCursor
 
@@ -2503,6 +2501,7 @@ The interface between the client and a storage engine, for engines of one's own.
 - `Check`: Not a write: a key the batch's writes depend on. A commit with `read_ts` fails with `WriteConflict` if the key was written after it, as if the batch wrote the key, but nothing is written.
 - `CreateTree`: An empty tree, if there is none of that number: so that concurrent first writes into it conflict only on their keys. With `read_ts`, the commit fails with `WriteConflict` if the tree was created or dropped after it.
 - `Delete`: Delete `key`, if it is there.
+- `Documents`: Built-in immutable sequence.
 - `DropTree`: Delete a tree with all its keys, if it is there.
 - `MemoryEngine`: The trees in memory, as sorted maps. They are gone once it is closed.
 - `NotAtOnce`: A read for the thread of an event loop would have to wait, or would take long.
@@ -2513,4 +2512,5 @@ The interface between the client and a storage engine, for engines of one's own.
 - `TreeId`: The number of a tree: an `int`.
 - `WriteBatch`: An ordered list of writes that an engine applies atomically: all or nothing.
 - `WriteOp`: What a batch can hold: `Put`, `Delete`, `CreateTree`, `DropTree` or `Check`.
+- `documents_from_select`: `Snapshot.documents` made of `select`.
 - `select_from_chunk`: `Snapshot.select` made of `chunk` and `get_many`, for a view that has its entries as Python objects: only the matcher runs in the engine.

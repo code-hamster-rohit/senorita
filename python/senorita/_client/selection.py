@@ -740,7 +740,7 @@ class Selection(Records):
             if answers is not None:
                 return answers[()] if answers else answer.answer()
             add = answer.add
-            for doc in records._resume():
+            for doc in records._flow():
                 for value in _values(doc, parts):
                     add(value)
             return answer.answer()
@@ -815,7 +815,7 @@ class Groups:
             if answers is not None:
                 return answers
             make, memory = _ANSWERS[word], _Memory(budget)
-            for doc in records._resume():
+            for doc in records._flow():
                 values = _values(doc, parts) if parts else (None,)
                 for key in self._keys(doc):
                     group = groups.get(key)

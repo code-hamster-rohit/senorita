@@ -106,7 +106,7 @@ class AggregationCursor(Results):
             count = self._find._count()
             docs, stages = iter([{self._stages.count: count}] if count else ()), stages[1:]
         if docs is None:
-            docs = self._find._resume()
+            docs = self._find._flow()
         for name, stage in stages:
             docs = stage(docs)
             if name in ("$unwind", "$group", "$sort"):

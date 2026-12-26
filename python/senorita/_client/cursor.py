@@ -14,6 +14,7 @@ from .._codec import decode_record
 from .._core import Grouper
 from .._query import (
     Predicate,
+    always,
     compile_sort,
     compiled_projection,
     filter_spec,
@@ -28,6 +29,8 @@ from ._planner import (
     Explain,
     Match,
     Plan,
+    Range,
+    Rest,
     Shape,
     SortFields,
     count_matches,
@@ -35,6 +38,9 @@ from ._planner import (
     execute,
     explain_of,
     give_matches,
+    in_order,
+    list_decoder,
+    whole_lists,
 )
 
 if TYPE_CHECKING:
@@ -47,6 +53,9 @@ __all__ = ["Cursor"]
 #: or as many as have so many bytes. The first groups are smaller.
 _AHEAD = 64
 _AHEAD_BYTES = 1 << 20
+#: Records in the first list that the engine decodes: for a loop, which may end soon,
+#: and for ``to_list()``. The next ones are longer.
+_FEW, _LIST, _MOST = 4, 64, 1024
 
 
 def _count_arg(name: str, value: object) -> int:
@@ -183,8 +192,15 @@ class Results:
         the cursor stays open for the rest."""
         self._cluster._check_open()
         if length is None:
-            return list(self._resume())
-        count = _positive_arg("length", length)
+            return self._all()
+        return self._some(_positive_arg("length", length))
+
+    def _all(self) -> list[dict[str, Any]]:
+        """The records not read yet."""
+        return list(self._resume())
+
+    def _some(self, count: int) -> list[dict[str, Any]]:
+        """The next ``count`` records."""
         records = list(itertools.islice(self._resume(), count))
         if not self._part and self._iter is not None:
             self._pause()  # the caller has them: the clock stands still
@@ -253,7 +269,12 @@ class Cursor(Results):
         self._after = after
         #: The last record returned: its key in the tree, and as it is stored.
         self._last: Match | None = None
-        self._ahead = False  # see _each()
+        #: Whether the generator gives lists of records (``_in_lists()``), and how many
+        #: the first one has.
+        self._lists = False
+        self._first = _FEW
+        #: What ``__next__`` has left of such a list.
+        self._rows: Iterator[dict[str, Any]] | None = None
         #: How long its snapshot stays open (``None``: not begun, or as long as
         #: the transaction).
         self._lease: Lease | None = None
@@ -462,12 +483,10 @@ class Cursor(Results):
         at twice for each group, and not for each record as in ``__next__``.
         Apart from that there is no difference: an error comes after the records
         before it, and an expired cursor fails at once."""
-        self._ahead = True
         self._cluster._check_open()
         budget = self._budget
         try:
-            groups: Iterator[Any] = self._resume()
-            for group in groups:
+            for group in self._in_lists(_FEW):
                 paused = self._paused = monotonic()
                 self._waiting = True
                 lease = self._lease
@@ -489,10 +508,84 @@ class Cursor(Results):
             if not self._closed:
                 self.close()
 
+    def _in_lists(self, first: int) -> Iterator[list[Any]]:
+        """``_resume()`` for somebody who has a use for many records at once: they come
+        in lists. The first one has up to ``first`` records, and the next ones have more."""
+        if self._iter is None:
+            self._lists, self._first = True, first
+        assert self._lists
+        return self._resume()  # type: ignore[return-value]
+
+    def _flow(self) -> Iterator[dict[str, Any]]:
+        """The records one after the other, for a reader who takes them all or stops for
+        good: ``_in_lists()`` as one stream."""
+        return itertools.chain.from_iterable(self._in_lists(_FEW))
+
+    def _by_record(self) -> bool:
+        """Whether the records have to come one after the other: if they have an order,
+        the reader can ask for ``last_token`` after each one."""
+        return self._order() is not None
+
+    def __next__(self) -> dict[str, Any]:
+        rows = self._rows
+        if rows is not None:
+            for record in rows:
+                lease = self._lease
+                if lease is None:
+                    self._cluster._check_open()
+                elif lease.expired is not None:
+                    raise self._over(lease)
+                else:
+                    lease.read = True
+                return record
+        elif self._closed or self._by_record():
+            return super().__next__()
+        self._cluster._check_open()
+        self._rows = rows = iter(next(self._in_lists(_FEW)))
+        self._pause()
+        return next(rows)
+
+    def _all(self) -> list[dict[str, Any]]:
+        if self._iter is not None and not self._lists:
+            return super()._all()
+        records = list(self._rows or ())
+        for some in self._in_lists(_LIST):
+            records += some
+        return records
+
+    def _some(self, count: int) -> list[dict[str, Any]]:
+        if self._by_record():
+            return super()._some(count)
+        if self._iter is None:
+            self._rows = iter(next(self._in_lists(min(count, _MOST)), ()))
+            self._pause()
+        return list(itertools.islice(self, count))
+
+    def close(self) -> None:
+        self._rows = None
+        super().close()
+
     def _over(self, lease: Lease) -> TransactionExpired:
         """The error for a cursor whose snapshot is gone."""
         self._cluster._check_open()
         return TransactionExpired(lease.expired or "")
+
+    def _whole(
+        self, lists: Generator[tuple[list[Any], Match], None, Rest | None]
+    ) -> Generator[Any, None, Rest | None]:
+        """The records of ``whole_lists()``, and what it returns."""
+        lease = self._lease
+        try:
+            while True:
+                records, self._last = next(lists)
+                yield records
+                if lease is not None:  # as in ``_run()``
+                    if lease.expired is not None:
+                        raise self._over(lease)
+                    lease.read = True
+        except StopIteration as end:
+            left: Rest | None = end.value
+            return left
 
     def _groups(self, found: Iterator[Match], finish: Callable[[Any], Any] | None) -> Iterator[Any]:
         """The records in lists of 1, 2, 4 and so on: a reader who stops early has
@@ -501,6 +594,7 @@ class Cursor(Results):
         most, size = 1, 0
         try:
             for match in found:
+                self._last = match
                 group.append(match[2] if finish is None else finish(match[2]))
                 size += len(match[1])
                 if len(group) >= most or size >= _AHEAD_BYTES:
@@ -549,6 +643,33 @@ class Cursor(Results):
             projected = self._projected
             if self._reads is not None:
                 projected = Projection(dict, self._reads, True, True)
+            stats = explain_of(plan, order)
+            if self._budget.stats is None:
+                self._budget.stats = stats
+            ranges: list[Range] | None = None
+            skip = self._skip
+            limit: int | None = self._limit
+            if self._lists and position is None and alive is None and in_order(plan, order):
+                decoder, matcher = list_decoder(projected, self._shape), self._query.matcher()
+                if decoder is not None and (matcher is not None or self._query.pred is always):
+                    left = yield from self._whole(
+                        whole_lists(
+                            snapshot,
+                            tree,
+                            plan,
+                            skip,
+                            limit,
+                            self._budget,
+                            stats,
+                            matcher,
+                            decoder,
+                            self._batch or self._first,
+                            self._batch is None,
+                        )
+                    )
+                    if left is None:
+                        return
+                    ranges, skip, limit = left
             decode, finish = decoding(projected, self._query.fields, order, expiring, self._shape)
             if self._reads is not None:
                 finish = None  # it does not mind what else there is
@@ -558,17 +679,18 @@ class Cursor(Results):
                 plan,
                 self._query.pred,
                 order,
-                self._skip,
-                self._limit,
+                skip,
+                limit,
                 self._budget,
-                None,
+                stats,
                 position,
                 alive=alive,
                 matcher_of=self._query.matcher,
                 decode=decode,
                 batch=self._batch,
+                ranges=ranges,
             )
-            if self._ahead:
+            if self._lists:
                 yield from self._groups(found, finish)
                 return
             for match in found:

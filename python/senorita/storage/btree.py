@@ -37,8 +37,10 @@ from .base import (
     AT_ONCE_ENTRIES,
     CHUNK_BYTES,
     COUNT_SLICE,
+    DOCUMENTS_BYTES,
     CreateTree,
     Delete,
+    Documents,
     DropTree,
     Entry,
     NotAtOnce,
@@ -50,7 +52,7 @@ from .base import (
 
 if TYPE_CHECKING:
     from .._client.encryption import Encryption
-    from .._core import Matcher
+    from .._core import Decoder, Matcher
 
 __all__ = ["BTreeEngine"]
 
@@ -120,6 +122,23 @@ class _Snapshot:
         return select(
             tree, lo, hi, reverse, limit, CHUNK_BYTES, looks, matcher, docs, records, ts, into
         )
+
+    def documents(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+        looks: int,
+        matcher: Matcher | None = None,
+        records: TreeId | None = None,
+        decoder: Decoder,
+    ) -> Documents | None:
+        documents = self._live().documents
+        most, ts = DOCUMENTS_BYTES, self.ts
+        return documents(tree, lo, hi, reverse, limit, most, looks, matcher, records, ts, decoder)
 
     def count(
         self,

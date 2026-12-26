@@ -22,19 +22,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 
 from .._core import NotAtOnce
-from ..errors import ResourceLimitExceeded
+from ..errors import ResourceLimitExceeded, SenoritaError
 
 if TYPE_CHECKING:
-    from .._core import Grouper, Matcher
+    from .._core import Decoder, Grouper, Matcher
 
 __all__ = [
     "CHUNK_BYTES",
     "Check",
     "CreateTree",
     "Delete",
+    "Documents",
     "DropTree",
     "NotAtOnce",
     "Put",
@@ -44,6 +45,7 @@ __all__ = [
     "TreeId",
     "WriteBatch",
     "WriteOp",
+    "documents_from_select",
     "select_from_chunk",
 ]
 
@@ -52,6 +54,8 @@ Entry = tuple[bytes, bytes]
 """A key and its value."""
 Selected = tuple[list[Entry], list[int] | None, int, int, bytes | None]
 """What ``Snapshot.select`` returns."""
+Documents = tuple[list[dict[str, Any]], Entry | None, int, bytes | None]
+"""What ``Snapshot.documents`` returns."""
 
 #: How long a thread that must not wait goes on reading from one snapshot, in seconds.
 AT_ONCE = 0.00025
@@ -62,6 +66,9 @@ AT_ONCE_BYTES = 2**16
 #: A chunk of entries ends once it holds this much (see ``Snapshot.chunk``),
 #: so reading a collection of big records takes no more memory than others.
 CHUNK_BYTES = 4 * 2**20
+#: A part of ``Snapshot.documents`` ends sooner: until its records are decoded, no other
+#: thread can run.
+DOCUMENTS_BYTES = 2**19
 #: Stored versions a count looks at before it lets commits in.
 COUNT_SLICE = 4_096
 
@@ -267,6 +274,27 @@ class Snapshot(Protocol):
         decide, they are returned as without it."""
         ...
 
+    def documents(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+        looks: int,
+        matcher: Matcher | None = None,
+        records: TreeId | None = None,
+        decoder: Decoder,
+    ) -> Documents | None:
+        """``select`` for somebody who wants all records that match (without a
+        matcher: all of them), decoded by ``decoder``.
+
+        Returns ``(records, last, examined, resume)``, where ``last`` is the last record as
+        it is stored, with its key. ``None`` if the Python predicate has to decide on one
+        of them, or if one is damaged: that part has to be read with ``select``."""
+        ...
+
     def count(
         self,
         tree: TreeId,
@@ -345,6 +373,39 @@ def select_from_chunk(
         picks = unsure
     found = [row for pick in picks if (row := rows[max(pick, ~pick)]) is not None]
     return found, None if matcher is None else picks, sure, examined, resume
+
+
+def documents_from_select(
+    view: Snapshot,
+    tree: TreeId,
+    lo: bytes | None,
+    hi: bytes | None,
+    *,
+    reverse: bool,
+    limit: int,
+    looks: int,
+    matcher: Matcher | None,
+    records: TreeId | None,
+    decoder: Decoder,
+) -> Documents | None:
+    """``Snapshot.documents`` made of ``select``."""
+    rows, picks, _, examined, resume = view.select(
+        tree,
+        lo,
+        hi,
+        reverse=reverse,
+        limit=limit,
+        looks=looks,
+        matcher=matcher,
+        records=records,
+    )
+    if picks is not None and any(pick < 0 for pick in picks):
+        return None
+    try:
+        found = [decoder.decode(raw) for _, raw in rows]
+    except SenoritaError:
+        return None
+    return found, rows[-1] if rows else None, examined, resume
 
 
 @runtime_checkable

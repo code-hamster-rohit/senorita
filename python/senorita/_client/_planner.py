@@ -43,7 +43,7 @@ from functools import lru_cache
 from itertools import batched, islice, repeat
 from operator import itemgetter
 from time import monotonic
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from .._codec import NaivePolicy, decode_record
 from .._core import Decoder, Grouper, Matcher, NotAtOnce, as_record
@@ -69,8 +69,11 @@ __all__ = [
     "execute",
     "extract_bounds",
     "give_matches",
+    "in_order",
+    "list_decoder",
     "plan_query",
     "points_range",
+    "whole_lists",
 ]
 
 HINT_NATURAL = "$natural"
@@ -774,24 +777,29 @@ class Trial:
             tree, records = plan.index.tree, self.tree
         found = cost = 0
         for lo, hi, reverse in plan.ranges:
-            if cost >= most:
-                return None
-            _, _, sure, examined, resume = self.view.select(
-                tree,
-                lo,
-                hi,
-                reverse=reverse,
-                limit=stop - found,
-                looks=most - cost,
-                matcher=matcher,
-                docs=False,
-                records=records,
-            )
-            found, cost = found + sure, cost + examined
+            while found < stop:
+                if cost >= most:
+                    return None
+                unsure, _, sure, examined, resume = self.view.select(
+                    tree,
+                    lo,
+                    hi,
+                    reverse=reverse,
+                    limit=stop - found,
+                    looks=most - cost,
+                    matcher=matcher,
+                    docs=False,
+                    records=records,
+                )
+                found, cost = found + sure, cost + examined
+                if resume is None:
+                    break
+                if unsure:
+                    return None
+                # It has taken long, on a busy computer. That says nothing about the plan.
+                lo, hi = (lo, resume) if reverse else (resume, hi)
             if found >= stop:
                 break
-            if resume is not None:
-                return None
             cost += _SEEK
         return cost if plan.index is not None else cost / _APART
 
@@ -1014,7 +1022,8 @@ def _scanned(
 def _first(
     view: Snapshot,
     tree: TreeId,
-    plan: Plan,
+    index: IndexSpec | None,
+    span: Range,
     matcher: Matcher | None,
     accept: Accept | None,
     rest: Accept | None,
@@ -1022,13 +1031,11 @@ def _first(
     budget: Budget,
     decode: Decode,
 ) -> tuple[Match | None, Range | None]:
-    """The first match in the one range of ``plan``, if it is in the first part, as
-    ``_scanned`` finds it. And what is left of the range after that part (``None``:
-    nothing)."""
+    """The first match in ``span``, if it is in the first part, as ``_scanned`` finds it.
+    And what is left of it after that part (``None``: nothing)."""
     if monotonic() > budget.deadline:
         raise budget.out_of_time()
-    [(lo, hi, reverse)] = plan.ranges
-    index = plan.index
+    lo, hi, reverse = span
     searched, records = (tree, None) if index is None else (index.tree, tree)
     rows, picks, _, examined, resume = view.select(
         *(searched, lo, hi),
@@ -1046,9 +1053,9 @@ def _first(
         doc = decode(raw)
         if check is None or check(pk, doc):
             match = (pk, raw, doc)
-    stats.records_examined = examined
+    stats.records_examined += examined
     if index is not None:
-        stats.keys_examined = examined
+        stats.keys_examined = stats.records_examined
     if resume is None:
         return match, None
     return match, (lo, resume, True) if reverse else (resume, hi, False)
@@ -1185,6 +1192,14 @@ def decoding(
 
 
 _NO_NAMES: frozenset[str] = frozenset()
+
+
+def list_decoder(projection: Projection | None, shape: Shape) -> Decoder | None:
+    """What makes of records what their reader gets, if there is nothing else to do with
+    each of them."""
+    if projection is None:
+        return _decoder(_NO_NAMES, False, shape)
+    return _decoder(projection.names, projection.keep, shape) if projection.flat else None
 
 
 @lru_cache(maxsize=512)
@@ -1363,6 +1378,124 @@ def _sorted(source: Iterator[Match], key: SortKey, stop: int | None, budget: Bud
     return [match for _, match in first]
 
 
+#: Records that are read and decoded together for a list, at most.
+_LIST = 1024
+
+
+class Rest(NamedTuple):
+    """What is left of a query."""
+
+    ranges: list[Range]
+    skip: int
+    limit: int | None
+
+
+def in_order(plan: Plan, sort_fields: SortFields | None) -> bool:
+    """Whether ``plan`` leads to the records in the order that is asked for, and to each
+    of them once: nothing is left to do but to read them."""
+    if plan.kind == "IDHACK" or plan.repeats:
+        return False
+    return not sort_fields or (
+        plan.provides_sort and (plan.kind != "IXSCAN" or plan.ties_in_pk_order)
+    )
+
+
+def whole_lists(
+    view: Snapshot,
+    tree: TreeId,
+    plan: Plan,
+    skip: int,
+    limit: int | None,
+    budget: Budget,
+    stats: Explain,
+    matcher: Matcher | None,
+    decoder: Decoder,
+    size: int,
+    grow: bool = True,
+) -> Generator[tuple[list[dict[str, Any]], Match], None, Rest | None]:
+    """``execute()`` for somebody who wants all matches and not one after the other: they
+    come in lists, each with its last match. The engine decodes them, so that
+    Python does nothing for each one. ``plan`` is ``in_order()``. Without a ``matcher``,
+    all its entries match. The first list has ``size`` records, and with ``grow`` the next
+    ones have more.
+
+    Returns what is left for ``execute()`` if Python has to decide on some of them."""
+    index = plan.index
+    searched, records = (tree, None) if index is None else (index.tree, tree)
+    limit, looks = limit or None, _LOOKS
+    done = True
+    try:
+        for number, (lo, hi, reverse) in enumerate(plan.ranges):
+            while True:
+                if monotonic() > budget.deadline:
+                    raise budget.out_of_time()
+                last = None
+                if skip:
+                    most = min(skip, _MOST)
+                    rows, _, found, examined, resume = view.select(
+                        searched,
+                        lo,
+                        hi,
+                        reverse=reverse,
+                        limit=most,
+                        looks=max(looks, most),
+                        matcher=matcher or _EVERY,
+                        docs=False,
+                        records=records,
+                    )
+                    left = bool(rows)
+                    docs: list[dict[str, Any]] = []
+                else:
+                    most = size if limit is None else min(size, limit)
+                    part = view.documents(
+                        searched,
+                        lo,
+                        hi,
+                        reverse=reverse,
+                        limit=most,
+                        looks=max(looks, most),
+                        matcher=matcher,
+                        records=records,
+                        decoder=decoder,
+                    )
+                    left = part is None
+                    if part is not None:
+                        docs, last, examined, resume = part
+                        found = len(docs)
+                        if grow:
+                            size = min(4 * size, _LIST)
+                if left:
+                    done = False
+                    return Rest([(lo, hi, reverse), *plan.ranges[number + 1 :]], skip, limit)
+                stats.records_examined += examined
+                if index is not None:
+                    stats.keys_examined = stats.records_examined
+                if last is None:
+                    skip -= found
+                else:
+                    stats.returned += found
+                    yield docs, (*last, docs[-1])
+                    if limit is not None:
+                        limit -= found
+                        if not limit:
+                            return None
+                if resume is None:
+                    break
+                if reverse:
+                    hi = resume
+                else:
+                    lo = resume
+                if found < most:
+                    looks = min(4 * looks, _MOST_LOOKS)
+        return None
+    except NotAtOnce:
+        done = False  # a thread begins it again
+        raise
+    finally:
+        if done:
+            plan.ran(stats)
+
+
 def execute(
     view: Snapshot,
     tree: TreeId,
@@ -1379,6 +1512,7 @@ def execute(
     matcher_of: Callable[[], Matcher | None] | None = None,
     decode: Decode = decode_record,
     batch: int | None = None,
+    ranges: list[Range] | None = None,
 ) -> Generator[Match]:
     """Run ``plan``, within ``budget``; ``limit=None`` or ``0`` means no limit.
 
@@ -1392,6 +1526,8 @@ def execute(
 
     ``batch``: matches read from the engine at a time (``batch_size()`` of a
     cursor); by default 64, doubling up to 4,096.
+
+    ``ranges``: those of ``plan`` that are left, if ``whole_lists()`` has read others.
     """
     stats = stats if stats is not None else explain_of(plan, sort_fields)
     if budget.stats is None:
@@ -1403,6 +1539,8 @@ def execute(
         plan, exact = _seek(plan, after)
         if exact:
             after = None
+    if ranges is None:
+        ranges = plan.ranges
     rest = _rest_of(alive, key, after)
     accept = _accepting(pred, rest)
     stop = skip + limit if limit else None
@@ -1421,18 +1559,20 @@ def execute(
         )
     else:
         matcher = None if matcher_of is None else matcher_of()
-        if most == 1 and batch is None and len(plan.ranges) == 1:
+        if most == 1 and batch is None and len(ranges) == 1:
             # What most queries for one record need is the first part, or nothing.
-            match, left = _first(view, tree, plan, matcher, accept, rest, stats, budget, decode)
+            match, left = _first(
+                view, tree, plan.index, ranges[0], matcher, accept, rest, stats, budget, decode
+            )
             if match is not None:
-                stats.returned = 1
+                stats.returned += 1
                 asked.ran(stats)
                 yield match
                 return
             if left is None:
                 asked.ran(stats)
                 return
-            plan = replace(plan, ranges=[left])
+            ranges = [left]
 
         def read(ranges: list[Range], most: int | None, first: int = _FIRST) -> Iterator[Match]:
             index = plan.index
@@ -1445,7 +1585,7 @@ def execute(
             source = _newest_first(plan, lambda part, most: read([part], most, first), key, stop)
             regroup = False
         else:
-            source = read(plan.ranges, most)
+            source = read(ranges, most)
     done = True
     try:
         if in_memory_sort:

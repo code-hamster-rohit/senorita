@@ -21,6 +21,7 @@ from senorita._client.records import Record, RecordPart
 from senorita._codec import decode_record, encode_record
 from senorita._query import compile_projection, compile_query, compiled_projection
 from senorita.errors import SenoritaError, ValidationError
+from senorita.storage import btree
 
 NAMES = ["_id", "a", "b", "c", "d"]
 scalars = st.one_of(
@@ -282,7 +283,7 @@ def test_what_a_query_decodes() -> None:
 
 @pytest.fixture
 def spied(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Counts the records decoded in part, by any query."""
+    """Counts the records decoded in part, by any query. (Lists of them count once.)"""
     calls: list[int] = []
 
     class Spy:
@@ -296,6 +297,14 @@ def spied(monkeypatch: pytest.MonkeyPatch) -> list[int]:
                 calls.append(1)
             return self.inner.decode(raw)
 
+    real = btree._Snapshot.documents
+
+    def documents(self: Any, *args: Any, decoder: Spy, **options: Any) -> Any:
+        if decoder.names:
+            calls.append(1)
+        return real(self, *args, decoder=decoder.inner, **options)  # decoded by the engine
+
+    monkeypatch.setattr(btree._Snapshot, "documents", documents)
     monkeypatch.setattr(_planner, "_decoder", Spy)
     return calls
 

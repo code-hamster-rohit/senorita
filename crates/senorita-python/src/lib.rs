@@ -237,6 +237,14 @@ fn bytes_list<'py, 'a>(
     PyList::new(py, items)
 }
 
+/// What `BTreeEngine.documents` returns.
+type Documents<'py> = (
+    Bound<'py, PyList>,
+    Option<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)>,
+    u64,
+    Option<Bound<'py, PyBytes>>,
+);
+
 /// What `BTreeEngine.select` returns.
 type Selected<'py> = (
     Bound<'py, PyList>,
@@ -500,6 +508,91 @@ impl PyEngine {
             examined,
             rest.map(|key| PyBytes::new(py, &key)),
         ))
+    }
+
+    /// A `select` whose records come decoded, for somebody who wants them all: what
+    /// `decoder` makes of each one that matches, the key and the bytes of the last one,
+    /// how many entries were examined, and where the rest begins.
+    ///
+    /// `None` if the Python predicate has to decide on one of them, or if one is
+    /// damaged: then `select` goes through that part, and Python takes one after the
+    /// other.
+    #[allow(clippy::too_many_arguments)]
+    fn documents<'py>(
+        &self,
+        py: Python<'py>,
+        tree: u64,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        reverse: bool,
+        limit: usize,
+        max_bytes: usize,
+        looks: usize,
+        matcher: Option<&Bound<'py, Matcher>>,
+        records: Option<u64>,
+        ts: u64,
+        decoder: &Bound<'py, codec::Decoder>,
+    ) -> PyResult<Option<Documents<'py>>> {
+        let engine = self.engine()?;
+        let span = Span {
+            tree,
+            lo,
+            hi,
+            reverse,
+            records,
+            ts: Some(ts),
+        };
+        let limits = Limits {
+            rows: limit,
+            bytes: max_bytes,
+            versions: looks,
+            time: LONGEST,
+        };
+        let matcher = matcher.map(Bound::get);
+        let mut scratch = Scratch::default();
+        let (mut found, mut examined, mut sure) = (Found::default(), 0u64, true);
+        let want = |value: &[u8]| {
+            examined += 1;
+            match matcher.map_or(Truth::Yes, |m| m.verdict(value, &mut scratch)) {
+                Truth::Yes if sure => Want::Copy,
+                Truth::Unknown => {
+                    sure = false;
+                    Want::No
+                }
+                _ => Want::No,
+            }
+        };
+        let small = looks <= SMALL_SEARCH;
+        let rest = read_span(
+            py,
+            &engine,
+            self.at_once,
+            small,
+            &span,
+            limits,
+            &mut found,
+            want,
+        )
+        .map_err(|e| raise(&engine, e))?;
+        if !sure {
+            return Ok(None);
+        }
+        let decoder = decoder.get();
+        let mut records = Vec::with_capacity(found.rows.len());
+        let mut last = None;
+        for (key, value) in found.rows.iter() {
+            let Some(record) = decoder.usual(py, value) else {
+                return Ok(None);
+            };
+            records.push(record);
+            last = Some((key, value));
+        }
+        Ok(Some((
+            PyList::new(py, records)?,
+            last.map(|(key, value)| (PyBytes::new(py, key), PyBytes::new(py, value))),
+            examined,
+            rest.map(|key| PyBytes::new(py, &key)),
+        )))
     }
 
     /// Several point reads at one timestamp; missing keys give None. Stops

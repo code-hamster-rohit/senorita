@@ -42,18 +42,20 @@ from ..storage import (
     Check,
     CreateTree,
     Delete,
+    Documents,
     DropTree,
     Selected,
     Snapshot,
     TreeId,
     WriteBatch,
+    documents_from_select,
     select_from_chunk,
 )
 from ..storage._pmap import SortedMap
 from . import _catalog
 
 if TYPE_CHECKING:
-    from .._core import Grouper, Matcher
+    from .._core import Decoder, Grouper, Matcher
     from .cluster import Cluster
     from .collection import Collection
     from .database import Database
@@ -507,6 +509,33 @@ class _TxnView:
             matcher=matcher,
             docs=docs,
             records=records,
+        )
+
+    def documents(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+        looks: int,
+        matcher: Matcher | None = None,
+        records: TreeId | None = None,
+        decoder: Decoder,
+    ) -> Documents | None:
+        written = self._tree(tree) is not None or records in self._writes
+        documents = partial(documents_from_select, self) if written else self._snapshot.documents
+        return documents(
+            tree,
+            lo,
+            hi,
+            reverse=reverse,
+            limit=limit,
+            looks=looks,
+            matcher=matcher,
+            records=records,
+            decoder=decoder,
         )
 
     def count(

@@ -40,7 +40,8 @@ from senorita._client.aio import (
 from senorita._client.cursor import Cursor
 from senorita._client.encryption import ClusterEncryption
 from senorita._client.selection import Groups
-from senorita.storage import NotAtOnce
+from senorita.errors import CorruptionError
+from senorita.storage import NotAtOnce, WriteBatch
 
 from ._async_bridge import blocked, gather_gradually, run_in_debug_loop
 from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
@@ -809,6 +810,72 @@ async def test_a_slow_reader_takes_none_of_the_time(
             assert len(await cursor.to_list()) == 1000
 
 
+@pytest.mark.parametrize("trip", [0.0, 60.0])
+async def test_a_list_of_everything(
+    open_cluster: Opener, monkeypatch: pytest.MonkeyPatch, trip: float
+) -> None:
+    """Its records come in lists, whoever began, and in as many trips as it takes."""
+    monkeypatch.setattr(aio_module, "_TRIP", trip)
+    trips = 0
+    real = AsyncCursor._collect
+
+    def collect(self: Any, most: int | None) -> Any:
+        nonlocal trips
+        trips += 1
+        return real(self, most)
+
+    monkeypatch.setattr(AsyncCursor, "_collect", collect)
+    records = [{"_id": n, "a": n % 3} for n in range(3000)]
+    async with open_cluster() as cluster:
+        coll = cluster["db"]["c"]
+        await coll.insert_many(records)
+        assert await coll.find().to_list() == records
+        assert (trips > 2) == (trip == 0)
+        assert await coll.find({"a": 1}, skip=5, limit=700).to_list() == records[16:2116:3]
+        assert await coll.find({"a": 7}).to_list() == []
+        cursor = coll.find()
+        assert await cursor.to_list(10) == records[:10]
+        assert await cursor.to_list() == records[10:]
+        cursor = coll.find()
+        assert [await anext(cursor), *await cursor.to_list()] == records
+        assert await cursor.to_list() == []
+        with pytest.raises(InvalidOperation, match="order"):
+            _ = cursor.last_token
+        # Somebody can go on after each record of a list in order.
+        page = coll.find(sort=("_id", -1), limit=100)
+        assert await page.to_list() == records[:-101:-1]
+        following = coll.find(sort=("_id", -1), after=page.last_token)
+        assert await following.to_list() == records[-101::-1]
+
+
+async def test_a_list_up_to_a_damaged_record(
+    open_cluster: Opener, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(aio_module, "_TRIP", 0.0)
+    async with open_cluster() as cluster:
+        coll = cluster["db"]["c"]
+        await coll.insert_many([{"_id": n} for n in range(1000)])
+
+        def damage() -> None:
+            with cluster._sync._snapshot() as view:
+                layout = coll._sync._layout(view)
+                assert layout is not None
+                [*_, (key, raw)] = view.scan(layout.tree)
+            batch = WriteBatch()
+            batch.put(layout.tree, key, raw + b"\0")
+            cluster._sync._engine.commit(batch, None)
+
+        await asyncio.to_thread(damage)
+        cursor = coll.find()
+        with pytest.raises(CorruptionError):
+            await cursor.to_list()
+        assert await cursor.to_list() == []
+        cursor = coll.find()
+        assert [await anext(cursor) for _ in range(999)] == [{"_id": n} for n in range(999)]
+        with pytest.raises(CorruptionError):
+            await anext(cursor)
+
+
 async def test_the_work_for_all_batches_counts(
     open_cluster: Opener, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -816,10 +883,12 @@ async def test_the_work_for_all_batches_counts(
     for cursors in (Cursor, AggregationCursor):
 
         def slowly(self: Any, real: Any = cursors._execute) -> Any:
-            for n, record in enumerate(real(self)):
-                if n % 100 == 0:
+            for n, found in enumerate(real(self)):
+                if isinstance(found, list):  # many records at once
+                    time.sleep(0.1)
+                elif n % 100 == 0:
                     time.sleep(0.04)
-                yield record
+                yield found
 
         monkeypatch.setattr(cursors, "_execute", slowly)
     monkeypatch.setattr(aio_module, "_TRIP", 0.0)
@@ -1006,6 +1075,8 @@ SMALL_READS: dict[str, Callable[[AsyncCollection], Any]] = {
     "distinct": lambda c: c.distinct("city"),
     "to_list": lambda c: c.find(F.n > 5, sort=[("n", -1)]).to_list(),
     "to_list of some": lambda c: c.find(sort="n", limit=5).to_list(),
+    "to_list without an order": lambda c: c.find(F.n > 5).to_list(),
+    "to_list of any": lambda c: c.find(F.n > 5, skip=2, limit=5).to_list(),
     "aggregate": lambda c: c.aggregate(
         [{"$group": {"_id": "$city", "n": {"$sum": "$n"}}}]
     ).to_list(),

@@ -35,6 +35,7 @@ from .base import (
     Check,
     CreateTree,
     Delete,
+    Documents,
     DropTree,
     Entry,
     NotAtOnce,
@@ -42,11 +43,12 @@ from .base import (
     Selected,
     TreeId,
     WriteBatch,
+    documents_from_select,
     select_from_chunk,
 )
 
 if TYPE_CHECKING:
-    from .._core import Grouper, Matcher
+    from .._core import Decoder, Grouper, Matcher
 
 __all__ = ["MemoryEngine"]
 
@@ -147,6 +149,32 @@ class _Snapshot:
             matcher=matcher,
             docs=docs,
             records=records,
+        )
+
+    def documents(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+        looks: int,
+        matcher: Matcher | None = None,
+        records: TreeId | None = None,
+        decoder: Decoder,
+    ) -> Documents | None:
+        return documents_from_select(
+            self,
+            tree,
+            lo,
+            hi,
+            reverse=reverse,
+            limit=limit,
+            looks=looks,
+            matcher=matcher,
+            records=records,
+            decoder=decoder,
         )
 
     def count(

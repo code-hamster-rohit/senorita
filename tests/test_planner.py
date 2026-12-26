@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import random
 from decimal import Decimal
@@ -13,7 +14,9 @@ import senorita
 from senorita import ASC, DESC, F, trusted
 from senorita._client import _paging, _planner
 from senorita._client._planner import _after, fixed_beginning
+from senorita._keys import encode_key
 from senorita._query import compile_filter
+from senorita.storage import btree, memory
 
 from ._operators import mark
 
@@ -176,6 +179,65 @@ def test_an_index_that_has_enough_of_them_soon(orders: senorita.Collection) -> N
         assert (few.winning_index, few.keys_examined) == ("customer_1", 10)
         everything = orders.find({"status": "done"}, sort=[("day", way)]).explain()
         assert (everything.winning_index, everything.sort_in_memory) == ("status_1", True)
+
+
+def test_a_choice_does_not_depend_on_the_time(
+    orders: senorita.Collection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read that has taken long gives what it has found so far. On a busy computer,
+    that can be after any record."""
+    orders.insert_one({"_id": -1, "status": ["done"], "customer": 5, "day": 1})
+    specs: list[Any] = [
+        {"status": "done"},
+        {"status": "new"},
+        {"status": "done", "zone": 3},
+        {"customer": trusted({"$gte": 20}), "zone": trusted({"$in": [1, 2, 9]})},
+        {"tags": "t3", "status": "done"},
+        {"zone": 5, "tags": trusted({"$elemMatch": trusted({"$eq": "t3"})})},  # Python decides
+    ]
+    sorts: list[Any] = [None, "day", ("day", DESC), "_id", ("_id", DESC)]
+    asked = list(itertools.product(specs, sorts, (0, 1, 5, 100)))
+
+    def choices() -> list[Any]:
+        orders.database.cluster._plans.clear()
+        plans = [orders.find(s, sort=sort, limit=n).explain() for s, sort, n in asked]
+        return [(plan.winning_index, plan.sort_in_memory, plan.returned) for plan in plans]
+
+    want = choices()
+    assert len({index for index, _, _ in want}) > 4
+    for snapshot in (btree._Snapshot, memory._Snapshot):
+
+        def in_a_hurry(
+            self: Any, *args: Any, looks: int, real: Any = snapshot.select, **options: Any
+        ) -> Any:
+            return real(self, *args, looks=min(looks, 3), **options)
+
+        monkeypatch.setattr(snapshot, "select", in_a_hurry)
+    assert choices() == want
+
+
+def test_what_a_look_into_an_index_costs(coll: senorita.Collection) -> None:
+    coll.insert_many({"_id": n, "l": [{"x": 1}] if n < 10 else {"x": 1}} for n in range(100))
+    with coll._ctx._read() as view:
+        layout = coll._layout(view)
+        assert layout is not None
+
+        def cost(stop: int, *bounds: int) -> float | None:
+            """To look for {"l.x": 1} from each of these keys on, in entries of an index."""
+            matcher = coll._compiled({"l.x": 1}).matcher
+            keys = [None if n == 100 else encode_key(n) for n in (*bounds, 100)]
+            ranges = [(lo, hi, False) for lo, hi in itertools.pairwise(keys)]
+            trial = _planner.Trial(view, layout.tree, matcher, stop)
+            looks = trial._looks(_planner.Plan(kind="COLLSCAN", ranges=ranges), 1000)
+            return None if looks is None else looks * _planner._APART
+
+        assert cost(5, 50) == 5
+        assert cost(5, 50, 60) == 5  # it does not begin with the second part
+        assert cost(15, 50, 60) == 15 + _planner._SEEK
+        assert cost(60, 50) == 50 + _planner._SEEK  # there are no more
+        # Python decides on a list, so it is not known when there are enough.
+        assert cost(5, 5) is None
+        assert cost(60, 5, 50) == 45 + _planner._SEEK + 20  # but it is known what is through
 
 
 def test_an_index_that_saves_the_sort(coll: senorita.Collection) -> None:

@@ -1244,6 +1244,7 @@ class _Fetching:
         self._ahead: asyncio.Task[None] | None = None  # is fetching it
         self._size = _FIRST_BATCH
         self._grow = True
+        self._whole = False  # all records go into one list, and nothing was read before
         self._done = False  # no fetch after the last one started
         self._closed = False
         self._last: Match | None = None  # the last record returned
@@ -1399,6 +1400,7 @@ class _Fetching:
     async def _list(self, length: int | None) -> list[Doc]:
         """``to_list()``."""
         count = None if length is None else _positive_arg("length", length)
+        self._whole = count is None and not self._begun
         docs: list[Doc] = []
         while count is None or len(docs) < count:
             if self._buffer or self._next or self._ahead is not None:  # read by a loop before
@@ -1524,12 +1526,45 @@ class AsyncCursor(_Fetching):
     def __repr__(self) -> str:
         return _async_repr(self._sync)
 
-    def _found(self) -> Iterator[Doc]:
+    def _made(self) -> Cursor:
         if isinstance(self._sync, Later):
             self._sync = self._sync.made()
-        return self._sync._resume()
+        return self._sync
+
+    def _found(self) -> Iterator[Doc]:
+        return self._made()._resume()
+
+    def _lists(self, first: int) -> Iterator[list[Doc]] | None:
+        """The records in lists, if they can come so (``Cursor._in_lists``)."""
+        cursor = self._made()
+        return cursor._in_lists(first) if self._whole and not cursor._by_record() else None
+
+    def _collect(self, most: int | None) -> list[Doc]:
+        docs: list[Doc] = []
+        try:
+            lists = self._lists(_FIRST_BATCH)
+            if lists is None:
+                return super()._collect(most)
+            end = monotonic() + _TRIP
+            for some in lists:
+                docs += some
+                if monotonic() > end:
+                    self._pause_sync()
+                    return docs
+            self._done = True
+        except BaseException as error:
+            self._error, self._done = error, True
+        return docs
 
     def _rows(self, n: int, rows: list[Row]) -> bool:
+        lists = self._lists(n)
+        if lists is not None:
+            for some in lists:
+                rows += zip(some, itertools.repeat(None))  # without an order, it leads nowhere
+                if len(rows) >= n:
+                    self._sync._pause()
+                    return False
+            return True
         found, cursor, size = self._found(), self._sync, 0
         for doc in found:
             rows.append((doc, cursor._last))

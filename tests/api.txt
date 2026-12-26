@@ -736,6 +736,7 @@ class CreateTree()
 class Delete()
     field tree: TreeId
     field key: bytes
+Documents: GenericAlias
 class DropTree()
     field tree: TreeId
 class MemoryEngine()
@@ -760,6 +761,7 @@ class Snapshot(Protocol)
     def __init__(self, *args, **kwargs)
     def chunk(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int') -> 'tuple[list[Entry], bytes | None]'
     def count(self, tree: 'TreeId', check: 'Callable[[], None] | None' = None, *, lo: 'bytes | None' = None, hi: 'bytes | None' = None, most: 'int | None' = None) -> 'int'
+    def documents(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int', looks: 'int', matcher: 'Matcher | None' = None, records: 'TreeId | None' = None, decoder: 'Decoder') -> 'Documents | None'
     def expire(self, message: 'str') -> 'None'
     def get(self, tree: 'TreeId', key: 'bytes') -> 'bytes | None'
     def get_many(self, tree: 'TreeId', keys: 'list[bytes]') -> 'list[bytes | None]'
@@ -790,4 +792,5 @@ class WriteBatch()
     attribute size: member_descriptor
     attribute writes: member_descriptor
 WriteOp: Union
+def documents_from_select(view: 'Snapshot', tree: 'TreeId', lo: 'bytes | None', hi: 'bytes | None', *, reverse: 'bool', limit: 'int', looks: 'int', matcher: 'Matcher | None', records: 'TreeId | None', decoder: 'Decoder') -> 'Documents | None'
 def select_from_chunk(view: 'Snapshot', tree: 'TreeId', lo: 'bytes | None', hi: 'bytes | None', *, reverse: 'bool', limit: 'int', looks: 'int', matcher: 'Matcher | None', docs: 'bool', records: 'TreeId | None') -> 'Selected'

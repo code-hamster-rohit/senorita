@@ -5,6 +5,7 @@ from .base import (
     Check,
     CreateTree,
     Delete,
+    Documents,
     DropTree,
     NotAtOnce,
     Put,
@@ -14,6 +15,7 @@ from .base import (
     TreeId,
     WriteBatch,
     WriteOp,
+    documents_from_select,
     select_from_chunk,
 )
 from .memory import MemoryEngine
@@ -23,6 +25,7 @@ __all__ = [
     "Check",
     "CreateTree",
     "Delete",
+    "Documents",
     "DropTree",
     "MemoryEngine",
     "NotAtOnce",
@@ -33,5 +36,6 @@ __all__ = [
     "TreeId",
     "WriteBatch",
     "WriteOp",
+    "documents_from_select",
     "select_from_chunk",
 ]

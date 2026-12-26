@@ -18,11 +18,13 @@ from typing import Any
 import pytest
 
 from senorita import _core
-from senorita._codec import encode_record
+from senorita._codec import decode_record, encode_record
 from senorita._query import compile_query
 
+WHOLE = _core.Decoder(frozenset(), False, "dict")
 RECORDS, INDEX = 5, 6  # trees
 COUNT = 4000
+LONGEST = 0.02  # a read that takes so many seconds ends early
 
 
 def key(i: int) -> bytes:
@@ -85,27 +87,41 @@ def test_reads_that_leave_the_cache_on_their_way(engine: _core.BTreeEngine) -> N
         seen, begins = 0, (hi if reverse else lo)
         for _ in range(rng.choice([3, 10_000])):  # not always up to the end
             bounds = (lo, begins) if reverse else (begins, hi)
+            began = time.perf_counter()
             rows, picks, sure, examined, rest = engine.select(
                 tree, *bounds, reverse, limit, max_bytes, looks, matcher, docs, joined, ts
             )
+            slow = time.perf_counter() - began >= LONGEST
             part = records[seen : seen + examined]
             wanted = [i for i, k in enumerate(part) if k in matching]
             if docs:
                 assert picks == wanted and sure == 0
                 assert rows == [(part[i], VALUES[part[i]]) for i in wanted]
+                decoded = engine.documents(
+                    *(tree, *bounds, reverse, limit, max_bytes, looks, matcher, joined, ts),
+                    WHOLE,
+                )
+                assert decoded is not None
+                found, last, examined, rest = decoded
+                part = records[seen : seen + examined]
+                rows = [(k, VALUES[k]) for k in part if k in matching]
+                assert found == [decode_record(raw) for _, raw in rows]
+                assert last == (rows[-1] if rows else None)
             else:
                 assert (rows, picks, sure) == ([], [], len(wanted))
             seen, begins = seen + examined, rest
             if rest is None:
                 assert seen == len(inside)
                 break
-            assert examined or looks == 40
+            assert examined or looks == 40 or slow
         some = rng.sample(ordered, 60)
         for _ in range(2):  # the second time, the first ones are in the cache
+            began = time.perf_counter()
             values = engine.get_many(RECORDS, some, ts, max_bytes)
+            slow = time.perf_counter() - began >= LONGEST
             assert values == [VALUES[k] for k in some[: len(values)]]
             sizes = [len(v) for v in values if v is not None]
-            assert len(sizes) == 60 or sum(sizes) >= max_bytes
+            assert len(sizes) == 60 or sum(sizes) >= max_bytes or slow
             assert sum(sizes[:-1]) < max_bytes
         rows, rest = engine.chunk(RECORDS, lo, hi, reverse, limit, max_bytes, ts)
         assert rows == [(k, VALUES[k]) for k in inside[: len(rows)]]
@@ -126,6 +142,10 @@ READS: dict[str, Read] = {
     "select": lambda engine, rng, ts: engine.select(
         *(INDEX, None, key(rng.randrange(COUNT)), True, 20, 1 << 20, 1024),
         *(None, True, RECORDS, ts),
+    ),
+    "documents": lambda engine, rng, ts: engine.documents(
+        *(INDEX, None, key(rng.randrange(COUNT)), True, 20, 1 << 20, 1024),
+        *(None, RECORDS, ts, WHOLE),
     ),
     "scan": lambda engine, rng, ts: engine.scan(
         RECORDS, key(rng.randrange(COUNT)), None, False, 20, ts

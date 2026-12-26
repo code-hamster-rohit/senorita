@@ -643,18 +643,19 @@ def quick() -> Iterator[senorita.Database]:
 
 def test_a_loop_reads_ahead_in_small_groups(quick: senorita.Database) -> None:
     def groups(records: Any) -> list[int]:
-        cursor = records._selected()._cursor()
-        cursor._ahead = True
-        return [len(group) for group in cursor._resume()]
+        return [len(group) for group in records._selected()._cursor()._in_lists(4)]
 
     # So the first record comes as soon as it is found, and who stops early has
     # not waited for many more.
-    assert groups(quick.numbers) == [1, 2, 4, 8, 16, 32, 64, 64, 64, 45]
-    assert groups(quick.numbers.limit(3)) == [1, 2]
+    assert groups(quick.numbers) == [4, 16, 64, 216]
+    assert groups(quick.numbers.limit(3)) == [3]
     assert groups(quick.numbers.where(n=-1)) == []
+    # One after the other, because they have to be sorted.
+    assert groups(quick.numbers.sort("-n")) == [1, 2, 4, 8, 16, 32, 64, 64, 64, 45]
     # Big records: about a megabyte at a time.
     quick.pictures.add({"data": bytes(400_000)} for _ in range(12))
-    assert groups(quick.pictures) == [1, 2, 3, 3, 3]
+    assert groups(quick.pictures) == [4, 8]
+    assert groups(quick.pictures.sort("-data")) == [1, 2, 3, 3, 3]
     for size in (0, 1, 2, 3, 4, 7, 8, 63, 64, 65, 300):
         assert [r.n for r in quick.numbers.sort("n").limit(size)] == list(range(size))
 

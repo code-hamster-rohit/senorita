@@ -17,6 +17,22 @@ CATALOG, RECORDS = 0, 1  # the catalog's tree, and that of the first collection
 
 Contents = dict[str, dict[Any, dict[str, Any]]]
 
+
+def unhurried(check: Callable[[], object]) -> None:
+    """Run a ``check`` of how much a read finds at a time. A read that takes 20 ms ends
+    early, and on a busy computer any of them can. That is no mistake, and the check
+    runs again."""
+    for _ in range(50):
+        began = time.perf_counter()
+        try:
+            check()
+            return
+        except AssertionError:
+            if time.perf_counter() - began < 0.02:
+                raise
+    check()
+
+
 #: Both kinds of files: the settings, and what opens them.
 KINDS: dict[str, tuple[senorita.Config, senorita.Encryption | None]] = {
     "plain": (DISK_CONFIG, None),

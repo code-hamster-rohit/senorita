@@ -83,6 +83,22 @@ class BTreeEngine:
     ) -> tuple[list[tuple[bytes, bytes]], list[int] | None, int, int, bytes | None]:
         """``chunk`` without the entries that ``matcher`` rules out: see
         ``Snapshot.select`` in ``storage/base.py``."""
+    def documents(
+        self,
+        tree: int,
+        lo: bytes | None,
+        hi: bytes | None,
+        reverse: bool,
+        limit: int,
+        max_bytes: int,
+        looks: int,
+        matcher: Matcher | None,
+        records: int | None,
+        ts: int,
+        decoder: Decoder,
+    ) -> tuple[list[dict[str, Any]], tuple[bytes, bytes] | None, int, bytes | None] | None:
+        """A ``select`` whose records come decoded: see ``Snapshot.documents`` in
+        ``storage/base.py``."""
     def get_many(
         self,
         tree: int,

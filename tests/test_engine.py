@@ -8,6 +8,7 @@ conflicts and vacuum behave identically on both.
 from __future__ import annotations
 
 import gc
+import itertools
 import random
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -18,9 +19,9 @@ import pytest
 
 from senorita import Config, Encryption, trusted
 from senorita._codec import encode_record
-from senorita._core import Matcher
+from senorita._core import Decoder, Matcher
 from senorita._query import compile_query
-from senorita.errors import InvalidOperation, ValidationError, WriteConflict
+from senorita.errors import InvalidOperation, SenoritaError, ValidationError, WriteConflict
 from senorita.storage import (
     CHUNK_BYTES,
     MemoryEngine,
@@ -249,6 +250,90 @@ def test_select_stops_at_the_last_one_it_needs(engine: StorageEngine) -> None:
         assert resume == records[42 + examined][0] or resume == records[41 + examined][0] + b"\0"
 
 
+#: Makes of a record what is in it.
+WHOLE = Decoder(frozenset(), False, "dict")
+
+
+@pytest.mark.parametrize("decoder", [WHOLE, Decoder(frozenset({"_id", "v"}), True, "record")])
+def test_documents_are_what_select_finds(engine: StorageEngine, decoder: Decoder) -> None:
+    """In parts of any size, but not where Python has to look at a record itself."""
+    rng = random.Random(9)
+    records: list[tuple[bytes, bytes]] = []
+    for n in range(700):
+        found: Any = rng.choice([{"x": 1}, {"x": 2}, {"x": 2}, None])
+        if n % 100 == 50:
+            found = [{"x": 1}]  # the matcher does not look into arrays
+        pad: Any = "p" * rng.choice([0, 10, 100, 9_000 if n % 50 == 0 else 50])
+        if n % 100 == 30:
+            pad = 10**40  # Python decodes it, and the others stay in one list with it
+        raw = encode_record({"_id": n, "v": found, "pad": pad})
+        records.append((b"%05d" % n, raw[:-1] if n % 200 == 120 else raw))
+    order = rng.sample(range(700), 700)
+    index = [(b"i%05d" % at, records[n][0]) for at, n in enumerate(order)]
+    engine.commit(batch(*(put(1, k, v) for k, v in records), *(put(2, k, v) for k, v in index)), 0)
+    by_key = dict(records)
+    matcher = Matcher(compile_query({"v.x": 1}, Config())[1])
+    refused = given = 0
+    with engine.snapshot() as snap:
+        engine.commit(batch(delete(1, b"00007"), put(1, b"00008", b"not a record")), None)
+        for (tree, through), (limit, looks), (a, b, reverse), sieve in itertools.product(
+            ((1, records), (2, index)),
+            ((1, 1), (5, 1024), (64, 256), (5_000, 2**18)),
+            ((0, 700, False), (30, 500, False), (90, 690, True)),
+            (None, matcher),
+        ):
+            where: Any = {"reverse": reverse, "limit": limit, "looks": looks, "matcher": sieve}
+            if tree == 2:
+                where["records"] = 1
+            pks = [entry[tree - 1] for entry in through[a:b]]
+            span = [(pk, by_key[pk]) for pk in (reversed(pks) if reverse else pks)]
+            lo: bytes | None = through[a][0]
+            hi = None if b == 700 else through[b][0]
+            seen = 0
+            while True:
+                part = snap.documents(tree, lo, hi, decoder=decoder, **where)
+                if part is None:
+                    refused += 1
+                    near = span[seen : seen + looks + 64]
+                    assert any(for_python(raw, sieve) for _, raw in near)
+                    _, _, _, examined, resume = snap.select(tree, lo, hi, **where)
+                else:
+                    docs, last, examined, resume = part
+                    rows = span[seen : seen + examined]
+                    rows = [row for row in rows if sieve is None or sieve.matches(row[1])]
+                    given += len(rows)
+                    assert docs == [decoder.decode(raw) for _, raw in rows]
+                    assert {type(doc) for doc in docs} <= {type(decoder.decode(records[0][1]))}
+                    assert last == (rows[-1] if rows else None)
+                    assert len(docs) <= limit
+                seen += examined
+                if resume is None:
+                    break
+                assert examined
+                lo, hi = (lo, resume) if reverse else (resume, hi)
+            assert seen == len(span)
+        assert snap.documents(9, limit=5, looks=9, decoder=decoder) == ([], None, 0, None)
+        assert snap.documents(1, limit=1, looks=9, decoder=decoder) == (
+            [decoder.decode(records[0][1])],
+            records[0],
+            1,
+            snap.select(1, limit=1, looks=9)[4],
+        )
+    assert refused > 50
+    assert given > 5_000
+
+
+def for_python(raw: bytes, sieve: Matcher | None) -> bool:
+    """Whether ``documents`` leaves this record to Python."""
+    verdict = True if sieve is None else sieve.matches(raw)
+    if verdict:
+        try:
+            WHOLE.decode(raw)
+        except SenoritaError:
+            return True
+    return verdict is None
+
+
 def test_big_records_come_in_small_parts(engine: StorageEngine) -> None:
     big = encode_record({"n": 1, "blob": b"x" * 2**20})
     for n in range(10):
@@ -260,6 +345,10 @@ def test_big_records_come_in_small_parts(engine: StorageEngine) -> None:
             rows, _, _, _, resume = snap.select(tree, limit=100, looks=100, **more)  # type: ignore[arg-type]
             assert 1 <= len(rows) <= CHUNK_BYTES // 2**20
             assert resume is not None
+            part = snap.documents(tree, limit=100, looks=100, decoder=WHOLE, **more)
+            assert part is not None
+            assert part[0] == [{"n": 1, "blob": b"x" * 2**20}]
+            assert part[3] is not None
         rows, resume = snap.chunk(1, limit=100)
         assert 1 <= len(rows) <= CHUNK_BYTES // 2**20
         assert resume is not None
@@ -364,22 +453,16 @@ def test_read_timestamps_from_the_future_are_refused(engine: StorageEngine) -> N
 
 
 def test_released_snapshots_cannot_be_read(engine: StorageEngine) -> None:
-    engine.commit(batch(put(1, b"a", b"1")), None)
-    snap = engine.snapshot()
-    snap.release()
-    snap.release()  # idempotent
-    reads: list[Callable[[], object]] = [
-        lambda: snap.get(1, b"a"),
-        lambda: list(snap.scan(1)),
-        lambda: snap.count(1),
-    ]
-    for read in reads:
-        with pytest.raises(InvalidOperation, match="released"):
-            read()
-    with engine.snapshot() as snap:
-        assert snap.get(1, b"a") == b"1"
-    with pytest.raises(InvalidOperation, match="released"):
-        snap.get(1, b"a")  # leaving the block released it
+    some_keys(engine)
+    released = engine.snapshot()
+    released.release()
+    released.release()  # idempotent
+    with engine.snapshot() as left:  # leaving the block releases it
+        assert left.get(1, b"007") == encode_record({"n": 7})
+    for snapshot in (released, left):
+        for read in READS.values():
+            with pytest.raises(InvalidOperation, match="released"):
+                read(snapshot)
 
 
 def test_vacuum_keeps_registered_snapshots_and_forgets_released_ones(
@@ -442,6 +525,7 @@ READS: dict[str, Read] = {
     "chunk": lambda s: s.chunk(1, b"003", b"020", limit=5),
     "chunk, reversed": lambda s: s.chunk(1, reverse=True, limit=5),
     "select": lambda s: s.select(1, limit=3, looks=5),
+    "documents": lambda s: s.documents(1, limit=3, looks=5, decoder=WHOLE),
     "count": lambda s: s.count(1),
     "count some": lambda s: s.count(1, lo=b"003", hi=b"009"),
     "count at most": lambda s: s.count(1, lo=b"003", most=9),
@@ -450,7 +534,8 @@ READS: dict[str, Read] = {
 
 
 def some_keys(engine: StorageEngine) -> None:
-    engine.commit(batch(*(put(1, b"%03d" % n, b"v%d" % n) for n in range(100))), None)
+    records = (put(1, b"%03d" % n, encode_record({"n": n})) for n in range(100))
+    engine.commit(batch(*records), None)
 
 
 def test_a_snapshot_for_an_event_loop_reads_the_same(engine: StorageEngine, no_hurry: None) -> None:
@@ -460,7 +545,7 @@ def test_a_snapshot_for_an_event_loop_reads_the_same(engine: StorageEngine, no_h
         for name, read in READS.items():
             assert read(quick) == read(usual), name
         engine.commit(batch(put(1, b"007", b"new")), None)
-        assert quick.get(1, b"007") == b"v7"
+        assert quick.get(1, b"007") == encode_record({"n": 7})
     with pytest.raises(InvalidOperation, match="released"):
         quick.get(1, b"007")
     engine.close()
@@ -489,6 +574,7 @@ def test_what_it_reads_is_small(
     engine.commit(batch(put(1, b"a", large), put(1, b"b", large[1:]), put(1, b"c", b"x")), None)
     keys = [b"%04d" % n for n in range(2 * AT_ONCE_ENTRIES)]
     engine.commit(batch(*(put(2, key, b"") for key in keys)), None)
+    engine.commit(batch(*(put(3, key, encode_record({})) for key in keys)), None)
     with engine.snapshot() as usual, engine.snapshot(at_once=True) as quick:
         few: list[Read] = [
             lambda s: s.get(1, b"b"),
@@ -496,6 +582,7 @@ def test_what_it_reads_is_small(
             lambda s: s.get_many(2, keys[:200]),
             lambda s: s.chunk(1, b"c", limit=2),
             lambda s: s.select(2, limit=200, looks=200),
+            lambda s: s.documents(3, limit=200, looks=200, decoder=WHOLE),
             lambda s: s.count(2, hi=keys[1000]),
             lambda s: s.count(2, lo=b"0", most=5),
             lambda s: s.count(2, lo=b"0", most=1000),
@@ -510,6 +597,7 @@ def test_what_it_reads_is_small(
             lambda s: s.chunk(1, limit=1),
             lambda s: s.chunk(1, b"b", limit=2),
             lambda s: s.select(1, limit=1, looks=1),
+            lambda s: s.documents(1, limit=1, looks=1, decoder=WHOLE),
             lambda s: s.count(2, lo=b"0"),
             lambda s: s.count(2, hi=b"9"),
             lambda s: s.count(2, lo=b"0", most=1500),
@@ -562,7 +650,8 @@ def test_it_does_not_wait_for_the_disk(
 
     keys = [b"%04d" % n for n in range(2000)]
     engine = opened(create=True)
-    engine.commit(batch(*(put(1, key, b"x" * 100) for key in keys)), None)
+    record = encode_record({"x": "x" * 100})
+    engine.commit(batch(*(put(1, key, record) for key in keys)), None)
     engine.close()
     engine = opened(create=False)
     reads: list[Read] = [
@@ -570,6 +659,7 @@ def test_it_does_not_wait_for_the_disk(
         lambda s: s.get_many(1, [keys[700]]),
         lambda s: s.chunk(1, keys[1100], limit=1),
         lambda s: s.select(1, keys[1500], limit=1, looks=1),
+        lambda s: s.documents(1, keys[1700], limit=1, looks=1, decoder=WHOLE),
         lambda s: s.count(1, lo=keys[1900], hi=keys[1901]),
     ]
     with engine.snapshot(at_once=True) as snap:

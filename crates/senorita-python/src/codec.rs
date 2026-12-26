@@ -522,8 +522,25 @@ impl Decoder {
     /// too, if a decimal there is not as `str(Decimal)` writes it: Python reads
     /// more spellings than the check vouches for.
     fn quickly<'py>(&self, data: &Bound<'py, PyAny>) -> Option<Bound<'py, PyDict>> {
-        let py = data.py();
-        let bytes = data.cast_exact::<PyBytes>().ok()?.as_bytes();
+        self.usual(data.py(), data.cast_exact::<PyBytes>().ok()?.as_bytes())
+    }
+
+    /// Those fields of a record that was decoded in the same shape, with more.
+    fn pick<'py>(&self, record: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
+        let picked = self.shape.dict(record.py(), true);
+        let picked = picked.ok_or_else(unknown_classes)?;
+        for (name, value) in record.iter() {
+            if self.keeps(name.cast::<PyString>()?.to_str()?.as_bytes()) {
+                picked.set_item(name, value)?;
+            }
+        }
+        Ok(picked)
+    }
+}
+
+impl Decoder {
+    /// The same for a usual record. `None`: that is for the Python codec.
+    pub(crate) fn usual<'py>(&self, py: Python<'py>, bytes: &[u8]) -> Usual<Bound<'py, PyDict>> {
         let (mut reader, n) = Reader::new(py, bytes, self.shape)?;
         let record = if !self.keep && matches!(&self.names, Names::Few(names) if names.is_empty()) {
             reader.fields(n, 0)?
@@ -544,18 +561,6 @@ impl Decoder {
             record
         };
         (reader.pos == bytes.len()).then_some(record)
-    }
-
-    /// Those fields of a record that was decoded in the same shape, with more.
-    fn pick<'py>(&self, record: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
-        let picked = self.shape.dict(record.py(), true);
-        let picked = picked.ok_or_else(unknown_classes)?;
-        for (name, value) in record.iter() {
-            if self.keeps(name.cast::<PyString>()?.to_str()?.as_bytes()) {
-                picked.set_item(name, value)?;
-            }
-        }
-        Ok(picked)
     }
 }
 
