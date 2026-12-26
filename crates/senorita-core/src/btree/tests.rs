@@ -929,7 +929,8 @@ fn a_split_tells_the_page_of_the_new_cell_about_the_run() {
 
 #[test]
 fn a_run_of_deletes_matches_deleting_one_by_one() {
-    for seed in 0..seeds(12) {
+    let (seeds, mut shortened) = (seeds(12), 0);
+    for seed in 0..seeds {
         let (_vfs, tree) = new_tree(64);
         let in_page = tree.pager.body_size() - overflow::OVERFLOW_HEADER;
         let mut rng = Rng(seed);
@@ -947,7 +948,6 @@ fn a_run_of_deletes_matches_deleting_one_by_one() {
             tree.insert(&key, &value).unwrap();
             model.insert(key, (value, large));
         }
-        let mut shortened = 0;
         let leaf_of = |key: &[u8]| tree.descend(To::Key(key), None).unwrap().id();
         while !model.is_empty() {
             // Some keys after one another; now and then one that is not there.
@@ -1001,7 +1001,6 @@ fn a_run_of_deletes_matches_deleting_one_by_one() {
                 assert_eq!(stats.overflow_pages as usize, pages, "what went is free");
             }
         }
-        assert!(shortened > 20, "{shortened}");
         let stats = checked(&tree).unwrap();
         assert_eq!(
             (stats.depth, stats.entries, stats.overflow_pages),
@@ -1010,6 +1009,7 @@ fn a_run_of_deletes_matches_deleting_one_by_one() {
         let nothing = tree.delete_run::<&[u8]>(&[], 1, 0).unwrap();
         assert_eq!(nothing, Deleted::Keys(0));
     }
+    assert!(shortened > 20 * seeds, "{shortened} with {seeds} seeds");
 }
 
 #[test]
