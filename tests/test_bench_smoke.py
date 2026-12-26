@@ -12,8 +12,9 @@ BENCH = Path(__file__).resolve().parent.parent / "benchmarks" / "bench.py"
 
 
 def test_harness_runs_every_workload_on_every_system(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.syspath_prepend(BENCH.parent)  # as for a program: it imports others.py
     spec = importlib.util.spec_from_file_location("senorita_bench", BENCH)
     assert spec is not None and spec.loader is not None
     bench = importlib.util.module_from_spec(spec)
@@ -27,6 +28,8 @@ def test_harness_runs_every_workload_on_every_system(
             "5",
             "--queries",
             "40",
+            "--seconds",
+            "0.1",
             "--repeat",
             "2",
             "--dir",
@@ -50,18 +53,21 @@ def test_harness_runs_every_workload_on_every_system(
         of[r.system] = of.get(r.system, 0) + 1
     uncached = {w for w in runs if w.startswith("uncached: ")}
     asyncs = {w for w in runs if w.startswith("async: ")}
+    features = {w for w in runs if w.startswith("features: ")}
     rotation = {"change the data key (pages)"}
-    everywhere = runs.keys() - uncached - asyncs - rotation
-    # On every system: eight single-threaded workloads, and one per concurrent
-    # thread count. Through the async API: three, and one per concurrent task
-    # count.
-    assert len(everywhere) == 8 + len(bench.CONCURRENT_THREADS)
+    everywhere = runs.keys() - uncached - asyncs - features - rotation
+    # On every system: nine single-threaded workloads, one per concurrent thread
+    # count, and the mixed ones. Through the async API: three, and one per
+    # concurrent task count.
+    assert len(everywhere) == 9 + len(bench.CONCURRENT_THREADS) + len(bench.MIXES)
+    assert len(features) == 14
     assert len(asyncs) == 3 + len(bench.CONCURRENT_TASKS)
     assert len(uncached) == 2
     encrypted = {"senorita-btree-encrypted"}
     for names, where in (
         (everywhere, systems),
         (asyncs, {"senorita-btree", "senorita-btree-relaxed", "senorita-memory"}),
+        (features, {"senorita-btree", "senorita-memory"}),
         (uncached, {"senorita-btree", *encrypted}),
         (rotation, encrypted),
     ):
