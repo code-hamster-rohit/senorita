@@ -46,7 +46,7 @@ from time import monotonic
 from typing import Any, Literal
 
 from .._codec import NaivePolicy, decode_record
-from .._core import Decoder, Grouper, Matcher, as_record
+from .._core import Decoder, Grouper, Matcher, NotAtOnce, as_record
 from .._keys import K_LIST, K_NAN, K_NULL, K_POS_INF, encode_key, invert
 from .._query import Predicate, always, compile_sort, filter_spec
 from .._query.limits import Budget
@@ -70,6 +70,7 @@ __all__ = [
     "extract_bounds",
     "give_matches",
     "plan_query",
+    "points_range",
 ]
 
 HINT_NATURAL = "$natural"
@@ -477,6 +478,13 @@ def _range_bytes(prefix: bytes, b: Bounds, direction: int, multikey: bool) -> tu
         else:
             end = prefix + invert(lower[0]) + (_TOP if lower[1] else b"")
     return start, end
+
+
+def points_range(components: Iterable[tuple[bytes, int]]) -> Range:
+    """The entries of an index that begin with the values which have these keys, each
+    with the direction of its field."""
+    prefix = b"".join([_component(key, direction) for key, direction in components])
+    return prefix, prefix + _TOP, False
 
 
 def _sort_order(
@@ -1003,6 +1011,49 @@ def _scanned(
             parts.most -= found
 
 
+def _first(
+    view: Snapshot,
+    tree: TreeId,
+    plan: Plan,
+    matcher: Matcher | None,
+    accept: Accept | None,
+    rest: Accept | None,
+    stats: Explain,
+    budget: Budget,
+    decode: Decode,
+) -> tuple[Match | None, Range | None]:
+    """The first match in the one range of ``plan``, if it is in the first part, as
+    ``_scanned`` finds it. And what is left of the range after that part (``None``:
+    nothing)."""
+    if monotonic() > budget.deadline:
+        raise budget.out_of_time()
+    [(lo, hi, reverse)] = plan.ranges
+    index = plan.index
+    searched, records = (tree, None) if index is None else (index.tree, tree)
+    rows, picks, _, examined, resume = view.select(
+        *(searched, lo, hi),
+        reverse=reverse,
+        limit=1,
+        looks=_LOOKS,
+        matcher=matcher,
+        records=records,
+    )
+    match = None
+    if rows:
+        [(pk, raw)] = rows
+        [pick] = (-1,) if picks is None else picks
+        pick, check = (pick, rest) if pick >= 0 else (~pick, accept)
+        doc = decode(raw)
+        if check is None or check(pk, doc):
+            match = (pk, raw, doc)
+    stats.records_examined = examined
+    if index is not None:
+        stats.keys_examined = examined
+    if resume is None:
+        return match, None
+    return match, (lo, resume, True) if reverse else (resume, hi, False)
+
+
 def _scan_chunks(
     view: Snapshot,
     tree: TreeId,
@@ -1370,6 +1421,18 @@ def execute(
         )
     else:
         matcher = None if matcher_of is None else matcher_of()
+        if most == 1 and batch is None and len(plan.ranges) == 1:
+            # What most queries for one record need is the first part, or nothing.
+            match, left = _first(view, tree, plan, matcher, accept, rest, stats, budget, decode)
+            if match is not None:
+                stats.returned = 1
+                asked.ran(stats)
+                yield match
+                return
+            if left is None:
+                asked.ran(stats)
+                return
+            plan = replace(plan, ranges=[left])
 
         def read(ranges: list[Range], most: int | None, first: int = _FIRST) -> Iterator[Match]:
             index = plan.index
@@ -1383,6 +1446,7 @@ def execute(
             regroup = False
         else:
             source = read(plan.ranges, most)
+    done = True
     try:
         if in_memory_sort:
             assert key is not None
@@ -1418,8 +1482,12 @@ def execute(
         for match in result:
             stats.returned += 1
             yield match
+    except NotAtOnce:
+        done = False  # a thread begins it again
+        raise
     finally:
-        asked.ran(stats)
+        if done:
+            asked.ran(stats)
 
 
 #: It matches every record.

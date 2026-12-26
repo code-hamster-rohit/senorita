@@ -118,6 +118,11 @@ class Context(Protocol):
         """A view to read from; use it in a ``with`` block."""
         ...
 
+    def _look(self) -> Snapshot:
+        """``_read()`` for a moment, to find one record: it may be in no list of the
+        snapshots that are open."""
+        ...
+
     def _write(self, op: Operation[T]) -> T:
         """Run ``op`` (see the module docstring) and return its result."""
         ...
@@ -245,6 +250,10 @@ class AutoCommit:
     def _read(self) -> Snapshot:
         return self._cluster._snapshot()
 
+    def _look(self) -> Snapshot:
+        self._cluster._check_open()
+        return self._cluster._engine.snapshot()
+
     def _committed(self, view: Snapshot) -> Snapshot:
         return view
 
@@ -299,6 +308,10 @@ class AtOnce(AutoCommit):
 
     def _read(self) -> Snapshot:
         return self._cluster._snapshot(at_once=True)
+
+    def _look(self) -> Snapshot:
+        self._cluster._check_open()
+        return self._cluster._engine.snapshot(True)
 
     def _write(self, op: Operation[T], sync: bool | None = None) -> T:
         raise NotAtOnce
@@ -680,6 +693,8 @@ class Transaction:
             return _TxnView(self, self._snapshot, dict(self._writes))
         finally:
             self._exit()
+
+    _look = _read
 
     def _committed(self, view: Snapshot) -> Snapshot:
         return self._snapshot

@@ -101,6 +101,11 @@ def _plain_id(value: Any) -> bool:
     return kind is _dt.datetime and value.utcoffset() is not None
 
 
+#: Entries of an index that ``Collection._find_by_key()`` looks at, at most: some may be
+#: of records that are deleted now.
+_LOOKS = 256
+
+
 def _bare(value: Any) -> Any:
     """The value that a filter compares with, as conditions in t-strings and with
     ``F`` hold it."""
@@ -531,12 +536,16 @@ class Collection(Records):
                 filter = filter_spec(filter)
             if type(filter) is dict and len(filter) == 1:
                 [(name, value)] = filter.items()
-                if name == self._key and _plain_id(value := _bare(value)):
-                    is_key, found = self._find_by_key(
-                        filter, name, value, projection, timeout, shape
-                    )
-                    if is_key:
-                        return found
+                if _plain_id(value := _bare(value)):
+                    place = None
+                    if name != self._key:
+                        place = self._db.cluster._plans.place(self._catalog_key, name)
+                    if name == self._key or place is not None:
+                        done, found = self._find_by_key(
+                            filter, name, value, projection, timeout, shape, place
+                        )
+                        if done:
+                            return found
         return self._find_first(filter, projection, sort, skip, hint, timeout, shape)
 
     def _find_first(
@@ -610,51 +619,74 @@ class Collection(Records):
         projection: Projection,
         timeout: Timeout,
         shape: _planner.Shape,
+        place: _plans.Known | None = None,
     ) -> tuple[bool, Any]:
         """``find_one({name: value})`` without a planner or a cursor (M6 design,
-        step 2): the record by its key. It is counted, timed and logged as the
-        find that it is, and its plan is the one the planner would choose.
+        step 2): the record by its key, or by the index that ``place`` tells
+        (``Plans.place()``). It is counted, timed and logged as the find that it is,
+        and its plan is the one the planner would choose.
 
-        ``(False, None)``, and nothing is counted, if ``name`` is not the
-        collection's key."""
+        ``(False, None)``, and nothing is counted, if it has to go the usual way:
+        ``name`` is not the collection's key, or that is no longer the place."""
         budget = self._budget(timeout)
+        entry = encode_key(value, self._naive)
         key, projected = self._projection(projection)
-        if key != name:
+        if place is None and key != name:
             return False, None
-        pk = encode_key(value, self._naive)
-        plan = _planner.Plan(kind="IDHACK", keys=[pk], bounds={name: value})
-        budget.stats = stats = _planner.explain_of(plan)
         budget.start()
         error: Exception | None = None
-        is_key = True
+        done = True
+        keys = records = returned = 0
         try:
-            with self._ctx._read() as view:
+            with self._ctx._look() as view:
                 if monotonic() > budget.deadline:
                     raise budget.out_of_time()
                 layout = self._layout(view)
-                if layout is not None and layout.key != name:
-                    is_key = False
-                    return False, None
-                raw = None if layout is None else view.get(layout.tree, pk)
-                stats.keys_examined = int(layout is not None)
+                raw: bytes | None = None
+                if place is not None:
+                    known, plan, [(_, way)] = place
+                    assert plan.index is not None
+                    if layout is not known or layout.key != key:
+                        done = False
+                        return False, None
+                    lo, hi, _ = _planner.points_range([(entry, way)])
+                    rows, _, _, keys, rest = view.select(
+                        plan.index.tree, lo, hi, limit=1, looks=_LOOKS, records=layout.tree
+                    )
+                    if rows:
+                        [(_, raw)] = rows
+                    elif rest is not None:
+                        done = False
+                        return False, None
+                elif layout is not None:
+                    if layout.key != name:
+                        done = False
+                        return False, None
+                    keys, raw = 1, view.get(layout.tree, entry)
                 if layout is None or raw is None:
                     return True, None
-                stats.records_examined = 1
+                records = 1
                 ttl = layout.expiring
                 decode, finish = _planner.decoding(projected, (), None, ttl, shape)
                 doc = decode(raw)
                 if ttl and _ttl.is_expired(ttl, doc, self._ctx._now()):
-                    return True, None
-                stats.returned = 1
+                    done = place is None  # or there may be another one
+                    return done, None
+                returned = 1
                 return True, doc if finish is None else finish(doc)
         except Exception as exc:
             error = exc
             raise
         finally:
-            if is_key:
+            if done:
                 took = int((monotonic() - budget.began) * 1e9)
-                details = {"filter": filter, "sort": None}
-                self._db.cluster._metrics.finish("find", took, error, self, budget, details)
+                metrics = self._db.cluster._metrics
+                if metrics.slow(took):  # nobody else asks how it was found
+                    plan = _planner.Plan(kind="IDHACK") if place is None else place[1]
+                    budget.stats = stats = _planner.explain_of(plan)
+                    stats.keys_examined, stats.records_examined = keys, records
+                    stats.returned = returned
+                metrics.finish("find", took, error, self, budget, {"filter": filter, "sort": None})
 
     def aggregate(
         self,

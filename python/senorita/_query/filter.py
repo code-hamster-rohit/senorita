@@ -30,7 +30,7 @@ import datetime as _dt
 import enum
 import re
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from decimal import Decimal
 from operator import ge, gt, le, lt
 from typing import Any
@@ -304,6 +304,16 @@ def compile_query(
     if spec is None:
         return always, ("and", [])
     return _Compiler(config, fields=fields).filter(spec, 0)
+
+
+def equalities(
+    paths: Sequence[tuple[str, ...]], values: Sequence[Any], config: Config
+) -> tuple[Predicate, Node, list[bytes]]:
+    """``compile_query()`` of a filter that gives the field at each path the value next
+    to it, which is no list and no operator. Also the values' keys."""
+    compiler = _Compiler(config)
+    compiled = list(map(compiler.eq, paths, values, strict=True))
+    return *_both(compiled), [node[2] for _, node in compiled]
 
 
 def _plain(value: Any) -> int | float | str | None:

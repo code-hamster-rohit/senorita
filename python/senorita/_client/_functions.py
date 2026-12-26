@@ -193,6 +193,8 @@ class Joined:
         self.store()
         return self.own._read()
 
+    _look = _read
+
     def _write(self, op: Operation[T]) -> T:
         self.store()
         return self.own._write(op)
@@ -218,6 +220,9 @@ class ReadOnly:
 
     def _read(self) -> Snapshot:
         return self.own._read()
+
+    def _look(self) -> Snapshot:
+        return self.own._look()
 
     def _write(self, op: Operation[T]) -> T:
         raise InvalidOperation(

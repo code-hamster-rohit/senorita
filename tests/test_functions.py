@@ -1245,6 +1245,24 @@ def test_a_function_sees_what_it_has_done_before(db: senorita.Database) -> None:
     assert db.items.count() == 199 + 4
 
 
+def test_a_function_finds_what_it_has_changed(db: senorita.Database) -> None:
+    """By the key, and by a value that an index has."""
+    db.items.add([{"id": n, "v": n} for n in range(20)])
+    db.items.create_index("v")
+    assert db.items.find_one({"v": 3}) == {"id": 3, "v": 3}
+
+    @db.items.update
+    def move(item: Any) -> None:
+        if item.id > 0:
+            before = {"id": item.id - 1, "v": item.id + 99}
+            assert db.items.get(item.id - 1) == before
+            assert db.items.find_one({"v": item.id + 99}) == before
+            assert db.items.find_one({"v": item.id - 1}) is None
+        item.v += 100
+
+    assert move(db.items.all().sort("id")) == 20
+
+
 @pytest.mark.parametrize("size", [10, 20_000])
 def test_many_records(db: senorita.Database, size: int) -> None:
     text = "x" * size

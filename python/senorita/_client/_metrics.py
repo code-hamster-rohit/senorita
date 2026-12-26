@@ -51,6 +51,10 @@ class Metrics:
         with self._lock:
             return self._counts.copy()
 
+    def slow(self, nanoseconds: int) -> bool:
+        """Whether an operation that took so long is for the log."""
+        return nanoseconds >= self._threshold
+
     def finish(
         self,
         name: str,
@@ -70,7 +74,7 @@ class Metrics:
         if stats is not None and stats.records_examined >= MANY:
             assert coll is not None
             self.hints.note(coll, details or {}, stats)
-        if nanoseconds >= self._threshold:
+        if self.slow(nanoseconds):
             self.count("slow")
             if logs.slow.isEnabledFor(logging.WARNING):
                 self._log(name, nanoseconds, error, coll, budget, details or {})

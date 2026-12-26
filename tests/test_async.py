@@ -1165,6 +1165,23 @@ async def test_a_thread_begins_again(
         assert len(hints._missing) == 1
 
 
+async def test_a_try_that_stops_does_not_count_for_a_plan(
+    open_cluster: Opener, trips: list[str]
+) -> None:
+    """How many entries its queries go through decides how long a plan is kept."""
+    async with open_cluster() as cluster:
+        coll = cluster["db"]["c"]
+        await coll.insert_many([{"_id": n, "a": 1, "text": "x" * 200} for n in range(900)])
+        await coll.create_index("a")
+        for _ in range(3):
+            trips.clear()
+            assert len(await coll.find({"a": 1}).to_list()) == 900
+            assert trips  # they are too large to be read at once
+        kept = cluster.sync._plans.compiled(coll._sync._catalog_key, {"a": 1})._plans
+        [(_, plan)] = kept.values()
+        assert (plan.runs, plan.seen) == (3, 2700)
+
+
 async def test_lookups_read_in_a_thread(open_cluster: Opener, trips: list[str]) -> None:
     async with open_cluster() as cluster:
         db = cluster["db"]
