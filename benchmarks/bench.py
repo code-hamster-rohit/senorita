@@ -75,6 +75,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -139,6 +140,7 @@ class System(Protocol):
     def by_city(self, city: str) -> int: ...
     def age_range(self, low: int) -> int: ...
     def scan_filter(self, threshold: float) -> int: ...
+    def top_scores(self) -> int: ...
     def group_by_city(self) -> int: ...
     def close(self) -> None: ...
 
@@ -192,6 +194,9 @@ class SenoritaSystem:
 
     def scan_filter(self, threshold: float) -> int:
         return len(self.coll.find(F.score > threshold).to_list())
+
+    def top_scores(self) -> int:
+        return len(self.coll.find(sort=[("score", -1)], limit=20).to_list())
 
     def group_by_city(self) -> int:
         out = self.coll.aggregate(
@@ -294,6 +299,12 @@ class SqliteSystem(_SqliteConnection):
     def scan_filter(self, threshold: float) -> int:
         rows = self.db.execute(
             "SELECT body FROM people WHERE json_extract(body, '$.score') > ?", (threshold,)
+        ).fetchall()
+        return len([json.loads(r[0]) for r in rows])
+
+    def top_scores(self) -> int:
+        rows = self.db.execute(
+            "SELECT body FROM people ORDER BY json_extract(body, '$.score') DESC, id LIMIT 20"
         ).fetchall()
         return len([json.loads(r[0]) for r in rows])
 
@@ -459,7 +470,9 @@ def run_workloads(
         if (result := measure_threads(sut, workload, [inserts(share) for share in shares])) is None:
             break
         results.append(result)
-    sut.create_indexes()
+    made = measure(sut.name, "two indexes for these records", [sut.create_indexes], next_id)
+    if sut.name != "tinydb":  # it has none
+        results.append(made)
     ids = [rng.randrange(size) for _ in range(queries)]
     results.append(measure(sut.name, "point read by _id", [lambda i=i: sut.get(i) for i in ids]))
     upd = [rng.randrange(size) for _ in range(durable_ops)]
@@ -492,6 +505,9 @@ def run_workloads(
     scans = [rng.random() * 1000 for _ in range(max(3, few // 4))]
     results.append(
         measure(sut.name, "full scan + filter", [lambda t=t: sut.scan_filter(t) for t in scans])
+    )
+    results.append(
+        measure(sut.name, "sorted without an index, limit 20", [sut.top_scores] * max(3, few // 4))
     )
     results.append(
         measure(
@@ -540,9 +556,9 @@ def run_features(sut: SenoritaSystem, size: int, durable_ops: int, queries: int)
             [lambda: people.find({}, {"name": 1, "age": 1}).to_list()] * few,
         ),
         "distinct values": (total, [lambda: people.distinct("city")] * few),
-        "sorted without an index, the first 20": (
+        "sorted without an index, all of them": (
             total,
-            [lambda: people.find(sort=[("score", -1)], limit=20).to_list()] * few,
+            [lambda: people.find(sort="score").to_list()] * few,
         ),
         "a regular expression": (
             total,
@@ -745,6 +761,14 @@ def other_systems(args: argparse.Namespace, base: Path) -> Iterator[tuple[Factor
         server.close()
 
 
+def without_home(directory: Path) -> str:
+    """A folder as the results can name it, which others read: not who ran this."""
+    try:
+        return str(Path("~", directory.resolve().relative_to(Path.home().resolve())))
+    except ValueError:
+        return str(directory)
+
+
 def environment(directory: Path) -> dict[str, Any]:
     return {
         "platform": platform.platform(),
@@ -754,7 +778,7 @@ def environment(directory: Path) -> dict[str, Any]:
         "python": sys.version.split()[0],
         "senorita": senorita.__version__,
         "sqlite": sqlite3.sqlite_version,
-        "data_directory": str(directory),
+        "data_directory": without_home(directory),
         "date": time.strftime("%Y-%m-%d"),
     }
 
@@ -772,7 +796,9 @@ def main(argv: list[str] | None = None) -> Report:
     parser.add_argument("--dir", type=Path, help="where to put data (default: a temp dir)")
     parser.add_argument("--others", action="store_true", help="LMDB, TinyDB and MongoDB, too")
     parser.add_argument("--mongod", type=Path, help="the server program of MongoDB")
-    parser.add_argument("--only", action="append", metavar="SYSTEM", help="may be repeated")
+    parser.add_argument(
+        "--only", action="append", metavar="SYSTEM", help="may be repeated, or a pattern (sqlite*)"
+    )
     args = parser.parse_args(argv)
     if args.quick:
         args.size, args.durable_ops, args.queries, args.seconds = 2_000, 20, 100, 0.2
@@ -799,7 +825,7 @@ def main(argv: list[str] | None = None) -> Report:
     key = senorita.Encryption("env")
 
     def wanted(name: str) -> bool:
-        return not args.only or name in args.only
+        return not args.only or any(fnmatch(name, only) for only in args.only)
 
     for run in range(args.repeat):
         with (

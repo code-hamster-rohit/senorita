@@ -40,8 +40,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-#: Enough of every workload to count its paths, in well under a minute.
-TRAINING = ["--size", "5000", "--durable-ops", "200", "--queries", "1000"]
+#: Enough of every workload to count its paths, in about a minute, on Senorita alone.
+TRAINING = ["--size", "5000", "--durable-ops", "200", "--queries", "1000", "--seconds", "0.5"]
+TRAINING += ["--only", "senorita*"]
 
 
 def run(cmd: list[str], *, cwd: Path = ROOT, env: dict[str, str] | None = None) -> None:

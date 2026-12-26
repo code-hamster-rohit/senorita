@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -56,10 +57,10 @@ def test_harness_runs_every_workload_on_every_system(
     features = {w for w in runs if w.startswith("features: ")}
     rotation = {"change the data key (pages)"}
     everywhere = runs.keys() - uncached - asyncs - features - rotation
-    # On every system: nine single-threaded workloads, one per concurrent thread
+    # On every system: eleven single-threaded workloads, one per concurrent thread
     # count, and the mixed ones. Through the async API: three, and one per
     # concurrent task count.
-    assert len(everywhere) == 9 + len(bench.CONCURRENT_THREADS) + len(bench.MIXES)
+    assert len(everywhere) == 11 + len(bench.CONCURRENT_THREADS) + len(bench.MIXES)
     assert len(features) == 14
     assert len(asyncs) == 3 + len(bench.CONCURRENT_TASKS)
     assert len(uncached) == 2
@@ -74,7 +75,11 @@ def test_harness_runs_every_workload_on_every_system(
         for name in names:
             assert runs[name] == dict.fromkeys(where, 2), name
     assert all(r.ops > 0 and r.ops_per_sec > 0 for r in report.results)
-    assert out.exists() and '"environment"' in out.read_text(encoding="utf-8")
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert len(written["results"]) == len(report.results)
+    # Results get published: the home folder has the name of whoever ran this in it.
+    assert bench.without_home(Path.home() / "x" / "y") == str(Path("~", "x", "y"))
+    assert written["environment"]["data_directory"] == bench.without_home(tmp_path)
     assert "| Workload |" in capsys.readouterr().out
 
 

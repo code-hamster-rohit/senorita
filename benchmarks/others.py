@@ -25,6 +25,8 @@ import struct
 import subprocess
 from collections import defaultdict
 from collections.abc import Iterable
+from heapq import nlargest
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -137,6 +139,9 @@ class MongoSystem:
     def scan_filter(self, threshold: float) -> int:
         return len(self.coll.find({"score": {"$gt": threshold}}).to_list())
 
+    def top_scores(self) -> int:
+        return len(self.coll.find().sort("score", -1).limit(20).to_list())
+
     def group_by_city(self) -> int:
         group = {"_id": "$city", "n": {"$sum": 1}, "avg": {"$avg": "$score"}}
         return len(self.coll.aggregate([{"$group": group}]).to_list())
@@ -240,6 +245,11 @@ class LmdbSystem:
             every = map(json.loads, txn.cursor(db=self.people).iternext(keys=False))
             return len([record for record in every if record["score"] > threshold])
 
+    def top_scores(self) -> int:
+        with self.env.begin() as txn:
+            every = map(json.loads, txn.cursor(db=self.people).iternext(keys=False))
+            return len(nlargest(20, every, key=itemgetter("score")))
+
     def group_by_city(self) -> int:
         groups: dict[str, list[float]] = defaultdict(list)
         with self.env.begin() as txn:
@@ -300,6 +310,9 @@ class TinySystem:
 
     def scan_filter(self, threshold: float) -> int:
         return len(self.db.search(self.where("score") > threshold))
+
+    def top_scores(self) -> int:
+        return len(nlargest(20, self.db.all(), key=itemgetter("score")))
 
     def group_by_city(self) -> int:
         groups: dict[str, list[float]] = defaultdict(list)
