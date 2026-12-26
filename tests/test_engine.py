@@ -10,6 +10,7 @@ from __future__ import annotations
 import gc
 import random
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,18 @@ from senorita._codec import encode_record
 from senorita._core import Matcher
 from senorita._query import compile_query
 from senorita.errors import InvalidOperation, ValidationError, WriteConflict
-from senorita.storage import CHUNK_BYTES, MemoryEngine, Snapshot, StorageEngine, WriteBatch
+from senorita.storage import (
+    CHUNK_BYTES,
+    MemoryEngine,
+    NotAtOnce,
+    Snapshot,
+    StorageEngine,
+    WriteBatch,
+    btree,
+    memory,
+)
 from senorita.storage._pmap import SortedMap
+from senorita.storage.base import AT_ONCE_BYTES, AT_ONCE_ENTRIES
 from senorita.storage.btree import BTreeEngine
 
 from .conftest import DISK_CONFIG
@@ -402,6 +413,172 @@ def test_garbage_collected_snapshots_are_released(engine: StorageEngine) -> None
     engine.vacuum()
     with pytest.raises(InvalidOperation, match="too old"):
         engine.commit(batch(put(1, b"a", b"3")), ts)
+
+
+# --- snapshots for the thread of an event loop --------------------------------------------
+
+
+@pytest.fixture
+def no_hurry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On a busy machine, any read can take long."""
+    for module in (btree, memory):
+        monkeypatch.setattr(module, "AT_ONCE", 3600)
+
+
+@pytest.fixture
+def thread() -> Iterator[ThreadPoolExecutor]:
+    with ThreadPoolExecutor(1) as pool:
+        yield pool
+
+
+Read = Callable[[Snapshot], object]
+
+#: Small reads of tree 1, which has the keys 000 to 099.
+READS: dict[str, Read] = {
+    "get": lambda s: s.get(1, b"007"),
+    "get nothing": lambda s: s.get(1, b"x"),
+    "get_many": lambda s: s.get_many(1, [b"001", b"x", b"002"]),
+    "scan": lambda s: list(s.scan(1, b"003", limit=4)),
+    "chunk": lambda s: s.chunk(1, b"003", b"020", limit=5),
+    "chunk, reversed": lambda s: s.chunk(1, reverse=True, limit=5),
+    "select": lambda s: s.select(1, limit=3, looks=5),
+    "count": lambda s: s.count(1),
+    "count some": lambda s: s.count(1, lo=b"003", hi=b"009"),
+    "count at most": lambda s: s.count(1, lo=b"003", most=9),
+    "count nothing": lambda s: s.count(9),
+}
+
+
+def some_keys(engine: StorageEngine) -> None:
+    engine.commit(batch(*(put(1, b"%03d" % n, b"v%d" % n) for n in range(100))), None)
+
+
+def test_a_snapshot_for_an_event_loop_reads_the_same(engine: StorageEngine, no_hurry: None) -> None:
+    some_keys(engine)
+    with engine.snapshot() as usual, engine.snapshot(at_once=True) as quick:
+        assert quick.ts == usual.ts
+        for name, read in READS.items():
+            assert read(quick) == read(usual), name
+        engine.commit(batch(put(1, b"007", b"new")), None)
+        assert quick.get(1, b"007") == b"v7"
+    with pytest.raises(InvalidOperation, match="released"):
+        quick.get(1, b"007")
+    engine.close()
+    with pytest.raises(InvalidOperation, match="closed"):
+        engine.snapshot(at_once=True)
+
+
+def test_it_stops_when_its_time_is_up(
+    engine: StorageEngine, monkeypatch: pytest.MonkeyPatch, thread: ThreadPoolExecutor
+) -> None:
+    some_keys(engine)
+    for module in (btree, memory):
+        monkeypatch.setattr(module, "AT_ONCE", -1)
+    with engine.snapshot() as usual, engine.snapshot(at_once=True) as quick:
+        for name, read in READS.items():
+            with pytest.raises(NotAtOnce):
+                read(quick)
+            # Another thread may take as long as it likes.
+            assert thread.submit(read, quick).result() == read(usual), name
+
+
+def test_what_it_reads_is_small(
+    engine: StorageEngine, no_hurry: None, thread: ThreadPoolExecutor
+) -> None:
+    large = b"x" * AT_ONCE_BYTES
+    engine.commit(batch(put(1, b"a", large), put(1, b"b", large[1:]), put(1, b"c", b"x")), None)
+    keys = [b"%04d" % n for n in range(2 * AT_ONCE_ENTRIES)]
+    engine.commit(batch(*(put(2, key, b"") for key in keys)), None)
+    with engine.snapshot() as usual, engine.snapshot(at_once=True) as quick:
+        few: list[Read] = [
+            lambda s: s.get(1, b"b"),
+            lambda s: s.get_many(1, [b"b"]),
+            lambda s: s.get_many(2, keys[:200]),
+            lambda s: s.chunk(1, b"c", limit=2),
+            lambda s: s.select(2, limit=200, looks=200),
+            lambda s: s.count(2, hi=keys[1000]),
+            lambda s: s.count(2, lo=b"0", most=5),
+            lambda s: s.count(2, lo=b"0", most=1000),
+        ]
+        for n, read in enumerate(few):
+            assert read(quick) == read(usual), n
+        much: list[Read] = [
+            lambda s: s.get(1, b"a"),
+            lambda s: s.get_many(1, [b"a"]),
+            lambda s: s.get_many(1, [b"b", b"c"]),
+            lambda s: s.get_many(2, keys),
+            lambda s: s.chunk(1, limit=1),
+            lambda s: s.chunk(1, b"b", limit=2),
+            lambda s: s.select(1, limit=1, looks=1),
+            lambda s: s.count(2, lo=b"0"),
+            lambda s: s.count(2, hi=b"9"),
+            lambda s: s.count(2, lo=b"0", most=1500),
+        ]
+        for n, read in enumerate(much):
+            with pytest.raises(NotAtOnce):
+                print(n, read(quick))
+            assert thread.submit(read, quick).result() == read(usual), n
+
+
+def test_the_memory_engine_has_no_large_reads_for_it(
+    no_hurry: None, thread: ThreadPoolExecutor
+) -> None:
+    engine = MemoryEngine()
+    keys = [b"%04d" % n for n in range(AT_ONCE_ENTRIES + 1)]
+    engine.commit(batch(*(put(1, key, b"") for key in keys)), None)
+    with engine.snapshot(at_once=True) as snap:
+        assert snap.count(1) == len(keys)  # the number is at hand
+        assert snap.count(1, lo=keys[1]) == AT_ONCE_ENTRIES
+        assert snap.count(1, lo=keys[0], most=AT_ONCE_ENTRIES) == AT_ONCE_ENTRIES
+        for most in (None, AT_ONCE_ENTRIES + 1):
+            with pytest.raises(NotAtOnce):
+                snap.count(1, lo=keys[0], most=most)
+        assert len(snap.get_many(1, keys[1:])) == AT_ONCE_ENTRIES
+        with pytest.raises(NotAtOnce):
+            snap.get_many(1, keys)
+        rows, resume = snap.chunk(1, limit=2 * AT_ONCE_ENTRIES)
+        assert [key for key, _ in rows] == keys[:-1]
+        assert resume is not None
+        assert snap.chunk(1, resume, limit=2 * AT_ONCE_ENTRIES) == ([(keys[-1], b"")], None)
+        rows, resume = thread.submit(snap.chunk, 1, limit=2 * AT_ONCE_ENTRIES).result()
+        assert (len(rows), resume) == (len(keys), None)
+
+
+def test_it_does_not_wait_for_a_commit(no_hurry: None) -> None:
+    engine = MemoryEngine()
+    with engine._lock, pytest.raises(NotAtOnce):
+        engine.snapshot(at_once=True)
+    with engine.snapshot(at_once=True) as snap:
+        assert snap.count(1) == 0
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_it_does_not_wait_for_the_disk(
+    tmp_path: Path, no_hurry: None, thread: ThreadPoolExecutor, encrypted: bool
+) -> None:
+    def opened(create: bool) -> BTreeEngine:
+        key = Encryption("env") if encrypted else None
+        return BTreeEngine(tmp_path / "e", create=create, config=DISK_CONFIG, encryption=key)
+
+    keys = [b"%04d" % n for n in range(2000)]
+    engine = opened(create=True)
+    engine.commit(batch(*(put(1, key, b"x" * 100) for key in keys)), None)
+    engine.close()
+    engine = opened(create=False)
+    reads: list[Read] = [
+        lambda s: s.get(1, keys[300]),
+        lambda s: s.get_many(1, [keys[700]]),
+        lambda s: s.chunk(1, keys[1100], limit=1),
+        lambda s: s.select(1, keys[1500], limit=1, looks=1),
+        lambda s: s.count(1, lo=keys[1900], hi=keys[1901]),
+    ]
+    with engine.snapshot(at_once=True) as snap:
+        for n, read in enumerate(reads):
+            with pytest.raises(NotAtOnce):
+                print(n, read(snap))
+            found = thread.submit(read, snap).result()
+            assert read(snap) == found  # it is in the cache now
+    engine.close()
 
 
 def test_an_invalid_batch_applies_nothing(engine: StorageEngine) -> None:

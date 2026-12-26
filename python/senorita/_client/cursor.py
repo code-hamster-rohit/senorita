@@ -116,6 +116,16 @@ class Results:
             self._kind, took, error, self._collection, self._budget, self._details()
         )
 
+    def _on(self, collection: Collection) -> Self:
+        """The same query, which has not begun, on another handle of the collection."""
+        twin = object.__new__(type(self))
+        twin.__dict__.update(self.__dict__)
+        twin._move_to(collection)
+        return twin
+
+    def _move_to(self, collection: Collection) -> None:
+        self._collection = collection
+
     def _resume(self) -> Iterator[dict[str, Any]]:
         """The generator. The clock starts, or goes on from ``_pause()``."""
         if self._closed:

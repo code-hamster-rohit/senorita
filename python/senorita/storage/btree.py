@@ -25,18 +25,23 @@ import os
 import socket
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from threading import get_ident
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, Self
 
 from .. import _core
 from .._config import Config
 from ..errors import InvalidOperation, TransactionExpired
 from .base import (
+    AT_ONCE,
+    AT_ONCE_ENTRIES,
     CHUNK_BYTES,
     COUNT_SLICE,
     CreateTree,
     Delete,
     DropTree,
     Entry,
+    NotAtOnce,
     Put,
     Selected,
     TreeId,
@@ -164,6 +169,47 @@ class _Snapshot:
         self.release()
 
 
+class _ForLoop(_Snapshot):
+    """One that the thread of an event loop asked for (see ``StorageEngine.snapshot``)."""
+
+    __slots__ = ("_quick", "_thread", "_until")
+
+    def __init__(self, core: _core.BTreeEngine, quick: _core.BTreeEngine) -> None:
+        super().__init__(core)
+        self._quick = quick
+        self._thread = get_ident()
+        self._until = perf_counter() + AT_ONCE
+
+    @property
+    def at_once(self) -> bool:
+        return get_ident() == self._thread
+
+    def _live(self) -> _core.BTreeEngine:
+        core = super()._live()
+        if get_ident() != self._thread:
+            return core
+        if perf_counter() > self._until:
+            raise NotAtOnce
+        return self._quick
+
+    def count(
+        self,
+        tree: TreeId,
+        check: Callable[[], None] | None = None,
+        *,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        most: int | None = None,
+    ) -> int:
+        if not self.at_once:
+            return super().count(tree, check, lo=lo, hi=hi, most=most)
+        looks = AT_ONCE_ENTRIES if most is None else min(AT_ONCE_ENTRIES, most)
+        count, rest = self._live().count_from(tree, lo, looks, self.ts, hi)
+        if rest is not None and count != most:
+            raise NotAtOnce
+        return count
+
+
 class BTreeEngine:
     name = "btree"
 
@@ -195,6 +241,7 @@ class BTreeEngine:
             # The end of the log before a crash must reach the archive.
             keep_log=config.wal_archive is not None,
         )
+        self._quick = self._core.at_once()
 
     @property
     def core(self) -> _core.BTreeEngine:
@@ -205,10 +252,10 @@ class BTreeEngine:
     def closed(self) -> bool:
         return self._core.closed
 
-    def snapshot(self) -> _Snapshot:
+    def snapshot(self, at_once: bool = False) -> _Snapshot:
         if self._core.closed:
             raise InvalidOperation("storage engine is closed")
-        return _Snapshot(self._core)
+        return _ForLoop(self._core, self._quick) if at_once else _Snapshot(self._core)
 
     def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool | None = None) -> int:
         """Commit ``batch``; ``sync`` as in the storage protocol (``None``:

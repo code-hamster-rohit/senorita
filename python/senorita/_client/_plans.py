@@ -21,7 +21,7 @@ from collections.abc import Callable, Hashable, Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 from .._config import Config
-from .._core import Matcher
+from .._core import Matcher, NotAtOnce
 from .._query import Node, Predicate, compile_query, filter_key, knows_something
 from ..errors import ValidationError, types_of
 from ..storage import Snapshot
@@ -50,6 +50,9 @@ _TEXT = 8192
 #: Plans kept for one query, one for each sort, limit (``_size``) and hint it is
 #: used with.
 _PLANS = 16
+#: A plan that usually goes through more entries than this is not for a thread that
+#: must not wait (``transaction.AtOnce``).
+_AT_ONCE = 1024
 _NONE: Lists = frozenset()
 
 
@@ -118,6 +121,8 @@ class Compiled:
         if kept is not None and kept[0] is layout:
             last = kept[1]
             if last.seen <= last.enough and not last.too_large:
+                if last.seen > _AT_ONCE * last.runs and getattr(view, "at_once", False):
+                    raise NotAtOnce  # it would begin in vain
                 return last
         if last is not None and last.too_large and last.ordered is not None:
             plan = last.ordered

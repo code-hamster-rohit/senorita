@@ -176,6 +176,7 @@ def test_a_long_count_can_be_stopped(
     cluster: senorita.Cluster, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(btree, "COUNT_SLICE", 10)
+    monkeypatch.setattr(btree, "AT_ONCE_ENTRIES", 10)
     coll = cluster["db"]["c"]
     coll.insert_many([{"_id": i} for i in range(95)])
     assert coll.count() == 95

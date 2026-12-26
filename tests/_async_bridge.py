@@ -15,7 +15,8 @@ them too, see conftest):
 * **Storage engine calls on the loop's thread.** Every read or write a
   storage engine makes on a thread that is running an event loop is
   recorded, however quick it was. Releasing a snapshot is allowed: closing a
-  cursor and rolling back do it inline, and it only updates a registry.
+  cursor and rolling back do it inline, and it only updates a registry. So are
+  the reads of a snapshot that never waits (``at_once``).
 * **Slow callbacks.** Every callback of the loop is timed. One that keeps the
   loop's thread computing for :data:`SLOW_CALLBACK` seconds, or holds the
   loop for :data:`STALL_LIMIT` seconds in all, fails the test (see
@@ -73,10 +74,12 @@ def _guard(cls: type, name: str) -> None:
     real = getattr(cls, name)
 
     @functools.wraps(real)
-    def guarded(*args: Any, **kwargs: Any) -> Any:
+    def guarded(self: Any, *args: Any, **kwargs: Any) -> Any:
         if asyncio._get_running_loop() is not None:
-            LOOP_ENGINE_CALLS.append(f"{cls.__module__}.{cls.__qualname__}.{name}")
-        return real(*args, **kwargs)
+            at_once = args == (True,) if name == "snapshot" else getattr(self, "at_once", False)
+            if not at_once:
+                LOOP_ENGINE_CALLS.append(f"{cls.__module__}.{cls.__qualname__}.{name}")
+        return real(self, *args, **kwargs)
 
     setattr(cls, name, guarded)
 

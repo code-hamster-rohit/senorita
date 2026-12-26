@@ -58,6 +58,7 @@ from .integrity import RepairReport
 from .transaction import (
     FUNCTION_ALONE,
     OPTIMISTIC_ATTEMPTS,
+    AtOnce,
     AutoCommit,
     Transaction,
     _backoff,
@@ -302,6 +303,7 @@ class Cluster:
         self._encryption = ClusterEncryption(self, encryption)
         self._gate = _Gate()
         self._auto = AutoCommit(self)
+        self._at_once = AtOnce(self)
         self._metrics = Metrics(config.slow_query_threshold, config.redact_literals)
         #: Compiled filters and their plans (M6 design, step 4).
         self._plans = Plans(config)
@@ -762,11 +764,11 @@ class Cluster:
         self._commits += 1
         return ts
 
-    def _snapshot(self, kind: LeaseKind = "operation") -> Snapshot:
+    def _snapshot(self, kind: LeaseKind = "operation", at_once: bool = False) -> Snapshot:
         """A snapshot of the newest state, for one ``kind`` of use (see
-        ``Lease``). Release it when done (``with``)."""
+        ``Lease``). Release it when done (``with``). ``at_once``: see ``AtOnce``."""
         self._check_open()
-        snapshot = self._engine.snapshot()
+        snapshot = self._engine.snapshot(at_once)
         with self._snapshots_lock:
             self._snapshots[snapshot] = Lease(kind)
         return snapshot

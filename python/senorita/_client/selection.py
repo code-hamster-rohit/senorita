@@ -606,6 +606,12 @@ class Selection(Records):
             self._changeable,
         )
 
+    def _on(self, collection: Collection) -> Selection:
+        """The same on another handle of the collection."""
+        twin = self._copy()
+        twin._collection = collection
+        return twin
+
     def _selected(self) -> Selection:
         return self
 
@@ -763,6 +769,12 @@ class Groups:
     def __init__(self, selection: Selection, fields: tuple[str, ...]) -> None:
         self._selection = selection
         self._fields = tuple(split_path(field) for field in fields)
+
+    def _on(self, collection: Collection) -> Groups:
+        """The same on another handle of the collection."""
+        twin = Groups(self._selection._on(collection), ())
+        twin._fields = self._fields
+        return twin
 
     def __repr__(self) -> str:
         names = ", ".join(shown(".".join(parts)) for parts in self._fields)

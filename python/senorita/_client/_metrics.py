@@ -16,7 +16,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
 from .. import _logs as logs
-from .._core import Histogram
+from .._core import Histogram, NotAtOnce
 from .._query.text import Template, changes, condition
 from ._hints import MANY, Hints
 
@@ -61,9 +61,11 @@ class Metrics:
         details: dict[str, Any] | None = None,
     ) -> None:
         """An operation is over."""
-        self.latency[name].record(max(nanoseconds, 0))
         if isinstance(error, Exception):
+            if isinstance(error, NotAtOnce):
+                return  # a thread begins it again
             self.count(f"errors.{name}")
+        self.latency[name].record(max(nanoseconds, 0))
         stats = None if budget is None else budget.stats
         if stats is not None and stats.records_examined >= MANY:
             assert coll is not None

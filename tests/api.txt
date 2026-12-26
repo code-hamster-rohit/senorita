@@ -745,9 +745,10 @@ class MemoryEngine()
     property closed
     def commit(self, batch: 'WriteBatch', read_ts: 'int | None', *, sync: 'bool | None' = None) -> 'int'
     attribute name: str
-    def snapshot(self) -> '_Snapshot'
+    def snapshot(self, at_once: 'bool' = False) -> '_Snapshot'
     def vacuum(self) -> 'None'
     def vacuum_step(self, budget: 'int') -> 'bool'
+class NotAtOnce(Exception)
 class Put()
     field tree: TreeId
     field key: bytes
@@ -773,7 +774,7 @@ class StorageEngine(Protocol)
     def close(self) -> 'None'
     property closed
     def commit(self, batch: 'WriteBatch', read_ts: 'int | None', *, sync: 'bool | None' = None) -> 'int'
-    def snapshot(self) -> 'Snapshot'
+    def snapshot(self, at_once: 'bool' = False) -> 'Snapshot'
     def vacuum(self) -> 'None'
     def vacuum_step(self, budget: 'int') -> 'bool'
 class TreeId()

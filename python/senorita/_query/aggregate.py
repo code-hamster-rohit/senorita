@@ -472,6 +472,8 @@ def _group(spec: Any, budget: Budget, reads: _Reads) -> Stage:
     def run(docs: Iterator[Doc]) -> Iterator[Doc]:
         groups: dict[bytes, tuple[Any, dict[str, Any]]] = {}
         held = 0  # by the groups themselves
+        for acc in keeping:  # it can begin twice: see ``transaction.AtOnce``
+            acc.held = 0
         for doc in docs:
             key = key_expr(doc)
             key = None if key is MISSING else key

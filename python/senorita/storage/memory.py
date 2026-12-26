@@ -19,19 +19,25 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from itertools import islice
+from threading import get_ident
+from time import perf_counter
 from typing import TYPE_CHECKING, Self
 
 from ..errors import InvalidOperation, TransactionExpired, ValidationError, WriteConflict
 from ._pmap import SortedMap
 from .base import (
+    AT_ONCE,
+    AT_ONCE_BYTES,
+    AT_ONCE_ENTRIES,
     COUNT_SLICE,
     Check,
     CreateTree,
     Delete,
     DropTree,
     Entry,
+    NotAtOnce,
     Put,
     Selected,
     TreeId,
@@ -158,11 +164,9 @@ class _Snapshot:
         if lo is None and hi is None:  # no walk, so nothing to check
             return len(t) if most is None else min(len(t), most)
         total = 0
-        entries = t.scan(lo, hi)
+        entries = islice(t.scan(lo, hi), most)
         while some := sum(1 for _ in islice(entries, COUNT_SLICE)):
             total += some
-            if most is not None and total >= most:
-                return most
             if check is not None:
                 check()
         return total
@@ -190,6 +194,72 @@ class _Snapshot:
 
     def __exit__(self, *exc: object) -> None:
         self.release()
+
+
+class _ForLoop(_Snapshot):
+    """One that the thread of an event loop asked for (see ``StorageEngine.snapshot``)."""
+
+    __slots__ = ("_thread", "_until")
+
+    def __init__(self, engine: MemoryEngine, trees: Trees, ts: int, snapshot_id: int) -> None:
+        super().__init__(engine, trees, ts, snapshot_id)
+        self._thread = get_ident()
+        self._until = perf_counter() + AT_ONCE
+
+    @property
+    def at_once(self) -> bool:
+        return get_ident() == self._thread
+
+    def _tree(self, tree: TreeId) -> SortedMap[bytes] | None:
+        if self.at_once and perf_counter() > self._until:
+            raise NotAtOnce
+        return super()._tree(tree)
+
+    def _if_small[T](self, found: T, values: Iterable[bytes | None]) -> T:
+        if self.at_once and sum(map(len, filter(None, values))) >= AT_ONCE_BYTES:
+            raise NotAtOnce
+        return found
+
+    def get(self, tree: TreeId, key: bytes) -> bytes | None:
+        value = super().get(tree, key)
+        return self._if_small(value, (value,))
+
+    def get_many(self, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
+        if self.at_once and len(keys) > AT_ONCE_ENTRIES:
+            raise NotAtOnce
+        values = super().get_many(tree, keys)
+        return self._if_small(values, values)
+
+    def chunk(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+    ) -> tuple[list[Entry], bytes | None]:
+        if self.at_once:
+            limit = min(limit, AT_ONCE_ENTRIES)
+        found = super().chunk(tree, lo, hi, reverse=reverse, limit=limit)
+        return self._if_small(found, (value for _, value in found[0]))
+
+    def count(
+        self,
+        tree: TreeId,
+        check: Callable[[], None] | None = None,
+        *,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        most: int | None = None,
+    ) -> int:
+        if self.at_once and (lo is not None or hi is not None):
+            most = min(AT_ONCE_ENTRIES + 1, AT_ONCE_ENTRIES + 1 if most is None else most)
+            count = super().count(tree, check, lo=lo, hi=hi, most=most)
+            if count > AT_ONCE_ENTRIES:
+                raise NotAtOnce
+            return count
+        return super().count(tree, check, lo=lo, hi=hi, most=most)
 
 
 class MemoryEngine:
@@ -234,13 +304,18 @@ class MemoryEngine:
 
     # --- snapshots ----------------------------------------------------------------------
 
-    def snapshot(self) -> _Snapshot:
-        with self._lock:
+    def snapshot(self, at_once: bool = False) -> _Snapshot:
+        if not self._lock.acquire(blocking=not at_once):
+            raise NotAtOnce  # a commit holds it
+        try:
             self._check_open()
             self._tidy_registry()
             self._next_id += 1
             self._snapshots[self._next_id] = self._ts
-            return _Snapshot(self, self._trees, self._ts, self._next_id)
+            made = _ForLoop if at_once else _Snapshot
+            return made(self, self._trees, self._ts, self._next_id)
+        finally:
+            self._lock.release()
 
     def _forget(self, snapshot_id: int) -> None:
         self._released.append(snapshot_id)

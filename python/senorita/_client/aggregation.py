@@ -6,6 +6,7 @@ from collections.abc import Generator, Iterator
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Self
 
+from .._core import NotAtOnce
 from .._names import validate_collection_name
 from .._query import trusted
 from .._query.aggregate import Doc, compile_stages, split_pipeline
@@ -47,6 +48,18 @@ class AggregationCursor(Results):
             running=True,
             reads=self._stages.reads,
         )
+
+    def _on(self, collection: Collection) -> Self:
+        if any(name == "$lookup" for name, _ in self._stages.run):
+            raise NotAtOnce  # that reads other collections, and not on this handle
+        twin = object.__new__(type(self))
+        twin.__dict__.update(self.__dict__)
+        twin._collection, twin._find = collection, self._find._on(collection)
+        return twin
+
+    def _move_to(self, collection: Collection) -> None:
+        self._collection = collection
+        self._find._move_to(collection)
 
     def batch_size(self, count: int) -> Self:
         """How many records the ``find()`` at the start reads at a time."""

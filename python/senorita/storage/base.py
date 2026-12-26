@@ -24,6 +24,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, Self, runtime_checkable
 
+from .._core import NotAtOnce
 from ..errors import ResourceLimitExceeded
 
 if TYPE_CHECKING:
@@ -35,6 +36,7 @@ __all__ = [
     "CreateTree",
     "Delete",
     "DropTree",
+    "NotAtOnce",
     "Put",
     "Selected",
     "Snapshot",
@@ -50,6 +52,12 @@ Entry = tuple[bytes, bytes]
 """A key and its value."""
 Selected = tuple[list[Entry], list[int] | None, int, int, bytes | None]
 """What ``Snapshot.select`` returns."""
+
+#: How long a thread that must not wait goes on reading from one snapshot, in seconds.
+AT_ONCE = 0.00025
+#: Entries that it reads at a time, and what they may hold.
+AT_ONCE_ENTRIES = 1024
+AT_ONCE_BYTES = 2**16
 
 #: A chunk of entries ends once it holds this much (see ``Snapshot.chunk``),
 #: so reading a collection of big records takes no more memory than others.
@@ -349,8 +357,15 @@ class StorageEngine(Protocol):
     #: such limit). A smaller one may still be too big.
     max_batch_bytes: int | None
 
-    def snapshot(self) -> Snapshot:
-        """Register a snapshot of the newest committed state."""
+    def snapshot(self, at_once: bool = False) -> Snapshot:
+        """Register a snapshot of the newest committed state.
+
+        ``at_once``: the thread that asks for it runs an event loop, which must not
+        wait. Where a read by this thread would have to, or takes longer than a
+        moment, it raises ``NotAtOnce``, and so may this method. Other threads can
+        read the snapshot as usual. (It says so itself: its attribute ``at_once`` is
+        true in that thread.)
+        """
         ...
 
     def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool | None = None) -> int:

@@ -6,6 +6,12 @@ the storage engine or a file is a coroutine that runs the sync implementation
 in the cluster's own thread pool, so the event loop is never blocked; the
 engine releases the GIL for real work, so those threads run in parallel.
 
+Most reads find what they need in the cache, and take less time than it takes to
+wake a thread. So a read is first tried on the event loop's own thread, on a
+snapshot that never waits (``transaction.AtOnce``). Where it would have to, for the
+disk or for a commit, or if it is more than a moment's work, it stops, and
+the thread pool does it from the beginning (``AsyncDatabase._read``).
+
 * **Handles stay synchronous:** ``cluster["shop"]["orders"]`` needs no
   ``await``, and neither do cursor modifiers such as ``sort`` or ``limit``.
   ``find()`` and ``aggregate()`` validate their arguments at once, as in the
@@ -59,6 +65,7 @@ from typing import (
 )
 
 from .._config import Config
+from .._core import NotAtOnce
 from .._query import Condition
 from .._query.builder import Descending, Field
 from .._query.limits import size_of
@@ -85,7 +92,7 @@ from .migrations import AppliedMigration, Migration
 from .records import Record
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
 from .selection import Groups, Selection, every_record
-from .transaction import Transaction
+from .transaction import AutoCommit, Transaction
 
 __all__ = [
     "AsyncAggregationCursor",
@@ -111,6 +118,8 @@ Row = tuple[Doc, Match | None]
 #: so a query that stops early reads little, then more.
 _FIRST_BATCH = 64
 _MAX_BATCH = 1024
+#: Handles that a cluster keeps for ``AsyncDatabase._quick()``.
+_QUICKS = 1000
 #: A thread collects the records of a list for so many seconds at a time, and looks at
 #: the clock after so many records.
 _TRIP = 0.05
@@ -430,6 +439,38 @@ class AsyncDatabase:
     def _runner(self) -> Runner:
         return self._cluster._runner
 
+    def _quick(self, collection: Collection) -> Collection | None:
+        """A handle of ``collection``, one of its own, for reads on the thread of the
+        event loop: they raise ``NotAtOnce`` where they would hold it up. ``None``: it
+        has to be a thread, because the database is not open yet, or is one of a
+        transaction."""
+        has = self._sync.__dict__  # it opens itself if it is asked for more
+        context, database, name = has.get("_own"), has.get("_name"), collection._name
+        if type(context) is not AutoCommit or database is None:
+            return None
+        cluster = context._cluster
+        kept = cluster._at_once.kept
+        quick = kept.get((database, name))
+        if quick is None:
+            if len(kept) >= _QUICKS:
+                kept.clear()
+            quick = Collection(Database(cluster, database, cluster._at_once), name)
+            kept[database, name] = quick
+        return quick
+
+    async def _read(self, collection: Collection, read: Callable[[Collection], T]) -> T:
+        """``read(collection)``: here and now if that takes no time, else in a
+        thread."""
+        runner, quick = self._runner, self._quick(collection)
+        if quick is not None:
+            try:
+                found = await runner.at_once(read, quick)
+                collection._key = quick._key  # it may have learnt that
+                return found
+            except NotAtOnce:
+                pass
+        return await runner.run(read, collection)
+
     async def _ready(self) -> None:
         """Open it, if it is one that opens itself."""
 
@@ -589,6 +630,11 @@ class AsyncRecords:
     async def _run(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
         return await self._home._runner.run(fn, *args, **kwargs)
 
+    async def _ask(self, ask: Callable[[Selection], T]) -> T:
+        """``ask(selection)``, which only reads (see ``AsyncDatabase._read``)."""
+        records = self._selected()
+        return await self._home._read(records._collection, lambda coll: ask(records._on(coll)))
+
     # --- which records ----------------------------------------------------------------
 
     def where(self, /, *conditions: Template | Condition, **values: Any) -> AsyncSelection:
@@ -629,7 +675,7 @@ class AsyncRecords:
 
     async def first(self) -> Record | None:
         """The first record, or ``None`` if there is none."""
-        return await self._run(self._selected().first)
+        return await self._ask(Selection.first)
 
     async def show(self, count: int = 20) -> None:
         """Print the first ``count`` records as a table, and how many more there
@@ -640,28 +686,28 @@ class AsyncRecords:
 
     async def count(self) -> int:
         """How many records there are."""
-        return await self._run(self._selected().count)
+        return await self._ask(Selection.count)
 
     async def sum(self, field: str) -> Any:
         """The sum of the numbers in ``field`` (see :meth:`Selection.sum`)."""
-        return await self._run(self._selected().sum, field)
+        return await self._ask(lambda records: records.sum(field))
 
     async def average(self, field: str) -> Any:
         """The average of the numbers in ``field`` (see
         :meth:`Selection.average`)."""
-        return await self._run(self._selected().average, field)
+        return await self._ask(lambda records: records.average(field))
 
     async def min(self, field: str) -> Any:
         """The least value of ``field`` (see :meth:`Selection.min`)."""
-        return await self._run(self._selected().min, field)
+        return await self._ask(lambda records: records.min(field))
 
     async def max(self, field: str) -> Any:
         """The greatest value of ``field`` (see :meth:`Selection.max`)."""
-        return await self._run(self._selected().max, field)
+        return await self._ask(lambda records: records.max(field))
 
     async def distinct(self, field: str) -> list[Any]:
         """The different values of ``field`` (see :meth:`Selection.distinct`)."""
-        return await self._run(self._selected().distinct, field)
+        return await self._ask(lambda records: records.distinct(field))
 
     def group(self, /, *fields: str) -> AsyncGroups:
         """The records by the value of a field:
@@ -714,30 +760,35 @@ class AsyncGroups:
         self._db = database
         self._sync = groups
 
+    async def _ask(self, ask: Callable[[Groups], T]) -> T:
+        groups = self._sync
+        coll = groups._selection._collection
+        return await self._db._read(coll, lambda coll: ask(groups._on(coll)))
+
     async def count(self) -> dict[Any, int]:
         """How many records each group has."""
-        return await self._db._run(self._sync.count)
+        return await self._ask(Groups.count)
 
     async def sum(self, field: str) -> dict[Any, Any]:
         """The sum of the numbers in ``field`` (see :meth:`Selection.sum`)."""
-        return await self._db._run(self._sync.sum, field)
+        return await self._ask(lambda groups: groups.sum(field))
 
     async def average(self, field: str) -> dict[Any, Any]:
         """The average of the numbers in ``field`` (see
         :meth:`Selection.average`)."""
-        return await self._db._run(self._sync.average, field)
+        return await self._ask(lambda groups: groups.average(field))
 
     async def min(self, field: str) -> dict[Any, Any]:
         """The least value of ``field`` (see :meth:`Selection.min`)."""
-        return await self._db._run(self._sync.min, field)
+        return await self._ask(lambda groups: groups.min(field))
 
     async def max(self, field: str) -> dict[Any, Any]:
         """The greatest value of ``field`` (see :meth:`Selection.max`)."""
-        return await self._db._run(self._sync.max, field)
+        return await self._ask(lambda groups: groups.max(field))
 
     async def distinct(self, field: str) -> dict[Any, list[Any]]:
         """The different values of ``field`` (see :meth:`Selection.distinct`)."""
-        return await self._db._run(self._sync.distinct, field)
+        return await self._ask(lambda groups: groups.distinct(field))
 
     def __repr__(self) -> str:
         return _async_repr(self._sync)
@@ -807,7 +858,7 @@ class AsyncCollection(AsyncRecords):
     async def get(self, key: Any = ..., /, **values: Any) -> Record | None:
         """The record with this key, or the first that matches, or ``None`` (see
         :meth:`Collection.get`)."""
-        return await self._run(self._sync.get, key, **values)
+        return await self._db._read(self._sync, lambda coll: coll.get(key, **values))
 
     @overload
     def update(
@@ -888,15 +939,11 @@ class AsyncCollection(AsyncRecords):
     ) -> dict[str, Any] | None:
         """The first record that ``find()`` would return, or ``None`` (see
         :meth:`Collection.find_one`)."""
-        return await self._run(
-            self._sync.find_one,
-            filter,
-            projection,
-            sort=sort,
-            skip=skip,
-            hint=hint,
-            timeout=timeout,
+        args = (filter, projection, sort, skip, hint, timeout)
+        found: dict[str, Any] | None = await self._db._read(
+            self._sync, lambda coll: coll._find_one(*args)
         )
+        return found
 
     def aggregate(
         self,
@@ -912,13 +959,15 @@ class AsyncCollection(AsyncRecords):
 
     async def count(self, filter: Filter = None, *, timeout: Timeout = None) -> int:
         """How many records match (see :meth:`Collection.count`)."""
-        return await self._run(self._sync.count, filter, timeout=timeout)
+        return await self._db._read(self._sync, lambda coll: coll.count(filter, timeout=timeout))
 
     async def distinct(
         self, field: str, filter: Filter = None, *, timeout: Timeout = None
     ) -> list[Any]:
         """The distinct values of a field (see :meth:`Collection.distinct`)."""
-        return await self._run(self._sync.distinct, field, filter, timeout=timeout)
+        return await self._db._read(
+            self._sync, lambda coll: coll.distinct(field, filter, timeout=timeout)
+        )
 
     # --- writes -----------------------------------------------------------------------
 
@@ -1176,13 +1225,17 @@ class _Fetching:
     batches fetched in the thread pool. While the caller works through one
     batch, the next is fetched; at most those two batches are held, and a
     batch of big records ends early (``CHUNK_BYTES``). In a decorated function,
-    nothing is fetched ahead: its transaction does one thing at a time.
+    nothing is fetched ahead: its transaction does one thing at a time. The first
+    batch comes without a thread if it can (see ``AsyncDatabase._read``).
 
     A list is no matter of batches: its records come in as few trips to a thread
     as possible."""
 
+    _sync: Any  #: The sync cursor, or a ``Later``.
+
     def __init__(self, database: AsyncDatabase) -> None:
         self._db = database
+        self._begun = False
         self._buffer: deque[Row] = deque()  # the batch being returned
         # The next one, and the error that came after it. A thread puts them here, so
         # a caller who is cancelled meanwhile does not lose them.
@@ -1251,12 +1304,50 @@ class _Fetching:
 
     # --- on the event loop ------------------------------------------------------------
 
-    def _trip(self) -> Coroutine[Any, Any, None]:
-        """To a thread that gets the next batch, for whoever asks now."""
+    async def _begin(self, most: int | None = None) -> bool:
+        """Get the first batch without a thread, if nothing was read yet: up to
+        ``most`` records. ``False``: that needs a thread."""
+        if self._begun:
+            return False
+        self._begun = True
+        own = self._sync
+        quick = None if isinstance(own, Later) else self._db._quick(own._collection)
+        if quick is not None:
+            size = min(self._size, _FIRST_BATCH, most or _FIRST_BATCH)
+            try:
+                await self._db._runner.at_once(self._fetch_at_once, own, quick, size)
+                return True
+            except NotAtOnce:
+                own._budget.stats = None  # it did nothing
+        return False
+
+    def _fetch_at_once(self, own: Any, quick: Collection, n: int) -> None:
+        cursor = own._on(quick)
+        rows: list[Row] = []
+        self._sync = cursor
+        try:
+            done = self._rows(n, rows)
+        except NotAtOnce:
+            self._sync = own
+            raise
+        except Exception as error:
+            self._error, done = error, True
+        own._collection._key = quick._key
+        # The rest is for threads, which read on from the same snapshot.
+        cursor._move_to(own._collection)
+        self._next, self._done = rows, done
+        self._sized()
+
+    def _sized(self) -> int:
+        """How many records the next batch has. The one after it has more."""
         n = self._size
         if self._grow:
             self._size = min(n * 2, _MAX_BATCH)
-        return self._db._runner.run(on_behalf, identity(), self._fetch, n)
+        return n
+
+    def _trip(self) -> Coroutine[Any, Any, None]:
+        """To a thread that gets the next batch, for whoever asks now."""
+        return self._db._runner.run(on_behalf, identity(), self._fetch, self._sized())
 
     def _enter(self) -> None:
         if self._busy:
@@ -1278,7 +1369,7 @@ class _Fetching:
             if self._ahead is not None:
                 await settle(self._ahead)
                 self._ahead = None
-            elif not self._next and not self._done:
+            elif not self._next and not self._done and not await self._begin():
                 await self._trip()  # not in a task of its own, which takes longer
         except asyncio.CancelledError:
             raise  # what was fetched stays here for the next call
@@ -1321,6 +1412,8 @@ class _Fetching:
             self._enter()
             try:
                 more = None if count is None else count - len(docs)
+                if await self._begin(more):
+                    continue
                 found = await self._db._runner.run(self._collect, more)
             finally:
                 self._leave()
@@ -1462,7 +1555,7 @@ class AsyncAggregationCursor(_Fetching):
 
     def __init__(self, database: AsyncDatabase, cursor: AggregationCursor) -> None:
         super().__init__(database)
-        self._sync = cursor
+        self._sync: AggregationCursor = cursor
 
     def batch_size(self, count: int) -> Self:
         """Records fetched per trip to the thread pool, and read from the

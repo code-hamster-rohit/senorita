@@ -104,7 +104,7 @@ pyo3::create_exception!(
     senorita._core,
     NotAtOnce,
     pyo3::exceptions::PyException,
-    "A read of `BTreeEngine.at_once()` would have to wait, or would take long."
+    "A read for the thread of an event loop would have to wait, or would take long."
 );
 
 /// Raise `e`. The engine remembers damage, because the cluster goes read-only

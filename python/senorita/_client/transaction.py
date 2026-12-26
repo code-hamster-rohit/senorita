@@ -35,6 +35,7 @@ from itertools import batched, islice, repeat
 from types import TracebackType
 from typing import TYPE_CHECKING, Protocol, Self, TypeVar
 
+from .._core import NotAtOnce
 from .._names import validate_database_name
 from ..errors import InvalidOperation, TransactionExpired, TransactionTooLarge, WriteConflict
 from ..storage import (
@@ -54,9 +55,10 @@ from . import _catalog
 if TYPE_CHECKING:
     from .._core import Grouper, Matcher
     from .cluster import Cluster
+    from .collection import Collection
     from .database import Database
 
-__all__ = ["AutoCommit", "Context", "Transaction"]
+__all__ = ["AtOnce", "AutoCommit", "Context", "Transaction"]
 
 T = TypeVar("T")
 Operation = Callable[[Snapshot, WriteBatch], T]
@@ -281,6 +283,25 @@ class AutoCommit:
             if batch.writes:
                 self._cluster._commit(batch, view.ts, sync)
             return result
+
+
+class AtOnce(AutoCommit):
+    """The cluster's context for the thread of an event loop, which must not wait. It
+    only reads. Where a read would have to wait, or takes longer than a moment, it raises
+    ``NotAtOnce``: then it is for a thread (``aio.py``)."""
+
+    __slots__ = ("kept",)
+
+    def __init__(self, cluster: Cluster) -> None:
+        super().__init__(cluster)
+        #: Handles that read this way, by database and collection.
+        self.kept: dict[tuple[str, str], Collection] = {}
+
+    def _read(self) -> Snapshot:
+        return self._cluster._snapshot(at_once=True)
+
+    def _write(self, op: Operation[T], sync: bool | None = None) -> T:
+        raise NotAtOnce
 
 
 class _Deleted:

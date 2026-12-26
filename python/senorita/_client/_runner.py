@@ -14,14 +14,20 @@ import threading
 import weakref
 from collections.abc import Callable
 from contextvars import ContextVar
+from time import perf_counter
 from typing import Any, TypeVar
 
+from .._core import NotAtOnce
 from ..errors import InvalidOperation
 from ._functions import Owner, identity, on_behalf, running
 
 __all__ = ["AT_ONCE", "Lane", "Runner", "route", "settle"]
 
 T = TypeVar("T")
+
+#: How long reads may keep the thread of an event loop in each turn of the loop, in
+#: seconds. The tasks that read share it.
+_TURN = 0.0005
 
 
 def _threads() -> int:
@@ -95,7 +101,18 @@ class _Inbox:
     """The calls finished for one event loop. The loop takes all of them
     each time it is woken, so under load many calls share one wakeup."""
 
-    __slots__ = ("alone", "calls", "lock", "loop", "slots", "woken")
+    __slots__ = (
+        "alone",
+        "busy",
+        "calls",
+        "lock",
+        "loop",
+        "reader",
+        "readers",
+        "share",
+        "slots",
+        "woken",
+    )
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop = loop
@@ -106,6 +123,17 @@ class _Inbox:
         self.slots: asyncio.Semaphore | None = None
         #: For functions that run alone: one after another.
         self.alone = asyncio.Lock()
+        #: For the reads on its thread (``Runner.at_once``): the task that read last in
+        #: this turn of the loop, for how long, how many have, and how long each may.
+        self.reader: asyncio.Task[Any] | None = None
+        self.busy = 0.0
+        self.readers = 0
+        self.share = _TURN
+
+    def turn(self) -> None:
+        """A new turn of the loop: every task may read again."""
+        self.share = _TURN / self.readers
+        self.reader, self.readers = None, 0
 
     def put(self, call: _Call) -> None:
         """From a runner's thread: hand over a finished call."""
@@ -238,6 +266,28 @@ class Runner:
         if inbox.slots is None and self._ops is not None:
             inbox.slots = asyncio.Semaphore(self._ops)
         return inbox
+
+    async def at_once(self, read: Callable[..., T], /, *args: Any) -> T:
+        """``read()`` here, on the thread of the event loop, because to have another
+        thread do it takes ten times as long as most reads. It has to raise
+        ``NotAtOnce`` if it is not one of these (``transaction.AtOnce``)."""
+        if running.get() is not None:
+            raise NotAtOnce  # it is for the thread of a function, or of a rule
+        loop = asyncio.get_running_loop()
+        inbox, task = self.inbox(loop), asyncio.current_task()
+        if inbox.reader is task and inbox.busy > inbox.share:
+            await asyncio.sleep(0)  # it reads and reads, and never waits for anything
+        if inbox.reader is not task:
+            if inbox.reader is None:
+                loop.call_soon(inbox.turn)
+            inbox.reader, inbox.busy = task, 0.0
+            inbox.readers += 1
+            inbox.share = min(inbox.share, _TURN / inbox.readers)
+        began = perf_counter()
+        try:
+            return read(*args)
+        finally:
+            inbox.busy += perf_counter() - began
 
     async def run(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
         runner = self

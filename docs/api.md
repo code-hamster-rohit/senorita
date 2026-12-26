@@ -2222,13 +2222,15 @@ What differs:
   records. It can await the database, but nothing else.
 - [`AsyncCluster.sync`](#asyncclustersync) is the `Cluster` underneath.
 
-Every coroutine does its work in one of the cluster's threads, so nothing holds up the event
-loop. If it is cancelled, it ends once the thread is done: a commit that has started is
-completed, and nothing goes on behind the caller's back. (Only `rotate_data_key()` and
-`enable()` of its encryption do, in the background.) At most `max_concurrent_ops` operations are
-under way at once for each event loop, and others wait their turn. Several event loops can share
-a cluster, each in a thread of its own. A cursor and a transaction stay in the one that they
-began in.
+Nothing holds up the event loop: a coroutine does its work in one of the cluster's threads. Only
+a small read that finds its records in the cache is done at once, because that takes less time
+than it takes to wake a thread. (The tasks that read share half a millisecond. Then all others
+have their turn.) If a coroutine is cancelled, it ends once the thread is done: a commit that
+has started is completed, and nothing goes on behind the caller's back. (Only
+`rotate_data_key()` and `enable()` of its encryption do, in the background.) At most
+`max_concurrent_ops` operations are under way at once for each event loop, and others wait their
+turn. Several event loops can share a cluster, each in a thread of its own. A cursor and a
+transaction stay in the one that they began in.
 
 #### AsyncCluster.sync
 
@@ -2503,6 +2505,7 @@ The interface between the client and a storage engine, for engines of one's own.
 - `Delete`: Delete `key`, if it is there.
 - `DropTree`: Delete a tree with all its keys, if it is there.
 - `MemoryEngine`: The trees in memory, as sorted maps. They are gone once it is closed.
+- `NotAtOnce`: A read for the thread of an event loop would have to wait, or would take long.
 - `Put`: Write `value` under `key`.
 - `Selected`: Built-in immutable sequence.
 - `Snapshot`: The database as of commit timestamp `ts`.

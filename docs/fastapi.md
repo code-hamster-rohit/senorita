@@ -613,12 +613,12 @@ FastAPI takes both kinds of endpoints, and Senorita has a side for each:
 
 | Your endpoint | The database | How it runs |
 |---|---|---|
-| `async def` | `from senorita.asyncio import db`, with `await` | On the event loop. Each call to the database is handed to a thread and back |
+| `async def` | `from senorita.asyncio import db`, with `await` | On the event loop. A small read is done at once, and everything else is handed to a thread and back |
 | `def` | `from senorita import db`, without `await` | FastAPI gives the whole endpoint a thread |
 
 It is one database, with two doors. You can use both in the same application. **If you are not sure, take `async def`,** as we did.
 
-Handing a call over and back costs a little, about 0.1 ms. So an endpoint that asks the database many times in a row can be faster as a plain `def`, because it is handed over only once. This one asks twice, just to show how it looks:
+Handing a call over and back costs a little, about 0.1 ms. So an endpoint that writes many times in a row, or reads a lot in many steps, can be faster as a plain `def`, because it is handed over only once. This one only reads a little, just to show how it looks:
 
 ```python
 @app.get("/orders/{key}/products", response_model=list[Product])

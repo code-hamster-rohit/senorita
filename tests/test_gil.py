@@ -184,6 +184,35 @@ def test_reads_beside_a_thread_that_only_computes(engine: _core.BTreeEngine) -> 
     assert took < 5
 
 
+def test_reads_at_once_do_not_wait_for_the_disk_either(engine: _core.BTreeEngine) -> None:
+    """Who had to wait long for the GIL keeps it as long, even while it reads from the
+    disk. But not in a read that never waits (``at_once()``)."""
+    _, ts = engine.snapshot()
+    quick = engine.at_once()
+    stop = False
+
+    def compute() -> None:
+        while not stop:
+            sum(range(100))
+
+    thread = threading.Thread(target=compute)
+    thread.start()
+    rng, refused = random.Random(4), 0
+    try:
+        for _ in range(60):
+            READS["get"](engine, rng, ts)  # now it may keep the GIL
+            for _ in range(5):
+                k = key(rng.randrange(COUNT))
+                try:
+                    assert quick.get(RECORDS, k, ts) == VALUES[k]
+                except _core.NotAtOnce:
+                    refused += 1
+    finally:
+        stop = True
+        thread.join()
+    assert refused > 240  # of 300, because a tenth of the pages is in the cache
+
+
 CLOSED = """
 import sys, threading
 from senorita import _core, errors

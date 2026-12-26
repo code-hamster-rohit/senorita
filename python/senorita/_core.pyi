@@ -14,6 +14,9 @@ Path = str | os.PathLike[str]
 def crc32c(data: bytes | bytearray, crc: int = 0) -> int:
     """CRC32C (Castagnoli) of ``data``, optionally continuing from ``crc``."""
 
+class NotAtOnce(Exception):
+    """A read for the thread of an event loop would have to wait, or would take long."""
+
 class BTreeEngine:
     def __init__(
         self,
@@ -35,6 +38,10 @@ class BTreeEngine:
         ``keep_log``: delete nothing of the log until ``start_archive()``."""
     @property
     def closed(self) -> bool: ...
+    def at_once(self) -> BTreeEngine:
+        """The same engine for the thread of an event loop: a read raises
+        ``NotAtOnce`` where it would have to wait for a commit or for the disk, or if
+        it is not small, or finds much."""
     # Reads see the state as of ``ts`` (from ``snapshot()``), or as of the
     # newest visible commit when ``ts`` is None.
     def get(self, tree: int, key: bytes, ts: int | None = None) -> bytes | None: ...
