@@ -1185,9 +1185,12 @@ async def test_a_small_read_can_go_to_a_thread_at_any_moment(
             late = 0
             want = await ask(coll)
             for moment in itertools.count(1):
-                trips.clear()
-                looks, late = 0, moment
-                assert await ask(coll) == want, (name, moment)
+                for _ in range(50):
+                    trips.clear()
+                    looks, late = 0, moment
+                    assert await ask(coll) == want, (name, moment)
+                    if looks >= late or not trips:
+                        break  # otherwise it went to a thread by itself: the computer is busy
                 if looks < late:
                     break
                 assert trips, (name, moment)
