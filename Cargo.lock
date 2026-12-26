@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "senorita-core"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -523,8 +523,9 @@ dependencies = [
 
 [[package]]
 name = "senorita-python"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
+ "memchr",
  "mimalloc",
  "pyo3",
  "regex",

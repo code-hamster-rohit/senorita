@@ -1,5 +1,5 @@
 """Limits: no single request may take the server's time or memory for itself
-(readme 8.10; M4 design 5.1)."""
+(plan 8.10; M4 design 5.1)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,11 @@ import inspect
 import io
 import math
 import random
+import subprocess
+import sys
+import textwrap
 import time
+import tracemalloc
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -16,11 +20,21 @@ import pytest
 
 import senorita
 from senorita import F, ResourceLimitExceeded, ValidationError, trusted
-from senorita.query import compile_filter, compile_update
-from senorita.query.limits import size_of
+from senorita._core import Matcher
+from senorita._query import (
+    compile_filter,
+    compile_query,
+    compile_sort,
+    compile_update,
+    normalize_sort,
+)
+from senorita._query.limits import size_of
+from senorita._query.paths import resolve
+from senorita._query.update import Updater
 from senorita.storage import CHUNK_BYTES, Snapshot, btree
 
 from .conftest import DISK_CONFIG
+from .test_engine import selected
 
 Call = Callable[[senorita.Collection, Any], Any]
 
@@ -34,6 +48,7 @@ TIMED: dict[str, Call] = {
     "update_one": lambda c, t: c.update_one(F.n >= 0, {"$set": {"x": 1}}, timeout=t),
     "update_many": lambda c, t: c.update_many(F.n >= 0, {"$set": {"x": 1}}, timeout=t),
     "replace_one": lambda c, t: c.replace_one(F.n >= 0, {"x": 1}, timeout=t),
+    "find_one_and_replace": lambda c, t: c.find_one_and_replace(F.n >= 0, {"x": 1}, timeout=t),
     "find_one_and_update": lambda c, t: c.find_one_and_update(
         F.n >= 0, {"$set": {"x": 1}}, timeout=t
     ),
@@ -77,6 +92,19 @@ def test_out_of_time(numbers: senorita.Collection, method: str) -> None:
         TIMED[method](numbers, enough)
 
 
+def test_out_of_time_for_one_record(numbers: senorita.Collection) -> None:
+    """A write to a record that its key names has a shorter way, with the same limit."""
+    for write in (
+        lambda: numbers.update_one({"_id": 1}, {"$set": {"n": 0}}, timeout=NO_TIME),
+        lambda: numbers.replace_one({"_id": 1}, {}, timeout=NO_TIME),
+        lambda: numbers.find_one_and_update({"_id": 1}, {"$set": {"n": 0}}, timeout=NO_TIME),
+        lambda: numbers.delete_one({"_id": 1}, timeout=NO_TIME),
+    ):
+        with pytest.raises(ResourceLimitExceeded, match="time limit"):
+            write()
+    assert numbers.get(1) == {"_id": 1, "n": 1, "g": 1, "tags": ["a", "b"]}
+
+
 @pytest.mark.parametrize("bad", [0, -1, "soon", True, math.nan])
 def test_invalid_timeouts(numbers: senorita.Collection, bad: Any) -> None:
     with pytest.raises(ValidationError, match="timeout"):
@@ -84,7 +112,7 @@ def test_invalid_timeouts(numbers: senorita.Collection, bad: Any) -> None:
 
 
 def test_the_default_time_limit_comes_from_the_configuration(tmp_path: Path) -> None:
-    with senorita.open(query_timeout=NO_TIME) as cluster:
+    with senorita.open_cluster(query_timeout=NO_TIME) as cluster:
         coll = cluster["db"]["c"]
         coll.insert_many([{"_id": i} for i in range(10)])  # an insert has no limit
         for call in (lambda: coll.find().to_list(), lambda: coll.find().explain()):
@@ -115,9 +143,21 @@ def test_the_readers_time_does_not_count(numbers: senorita.Collection) -> None:
         assert seen in (300, 600)
 
 
-def test_time_is_checked_after_the_last_record_was_read(numbers: senorita.Collection) -> None:
-    """``$group`` has read everything before the next stage starts."""
-    cursor = numbers.aggregate([{"$group": {"_id": "$_id"}}, {"$match": {"a": 1}}], timeout=60)
+@pytest.mark.parametrize(
+    "stage",
+    [{"$group": {"_id": "$_id"}}, {"$sort": {"x": 1}}, {"$unwind": "$many"}],
+    ids=["group", "sort", "unwind"],
+)
+def test_time_is_checked_after_the_last_record_was_read(
+    numbers: senorita.Collection, stage: dict[str, Any]
+) -> None:
+    """These have read everything before the next stage starts, or make many of one."""
+    if "$unwind" in stage:
+        numbers.delete_many(F._id > 0)
+        numbers.update_many({}, {"$set": {"many": list(range(400))}})
+    # The first stage keeps what follows from becoming a part of the find().
+    pipeline = [{"$addFields": {"x": 1}}, stage, {"$match": {"a": 1}}]
+    cursor = numbers.aggregate(pipeline, timeout=60)
     budget = getattr(cursor, "_sync", cursor)._budget
     real = budget.start
 
@@ -136,6 +176,9 @@ def test_time_is_checked_after_the_last_record_was_read(numbers: senorita.Collec
             self.looks += 1
             return math.inf if self.looks <= 300 else 0.0
 
+        def check(self) -> None:
+            """For the planner, which has nothing to choose here."""
+
         def out_of_time(self) -> Exception:
             return budget.out_of_time()  # type: ignore[no-any-return]
 
@@ -150,6 +193,7 @@ def test_a_long_count_can_be_stopped(
     cluster: senorita.Cluster, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(btree, "COUNT_SLICE", 10)
+    monkeypatch.setattr(btree, "AT_ONCE_ENTRIES", 10)
     coll = cluster["db"]["c"]
     coll.insert_many([{"_id": i} for i in range(95)])
     assert coll.count() == 95
@@ -165,10 +209,10 @@ def test_a_long_count_can_be_stopped(
 def small(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[senorita.Collection]:
     """300 records of about 100 bytes, where a sort may hold 10 KiB."""
     if request.param == "memory":
-        cluster = senorita.open(sort_memory_limit="10KiB")
+        cluster = senorita.open_cluster(sort_memory_limit="10KiB")
     else:
         config = DISK_CONFIG.with_overrides(sort_memory_limit="10KiB")
-        cluster = senorita.open(tmp_path / "c", create=True, config=config)
+        cluster = senorita.open_cluster(tmp_path / "c", create=True, config=config)
     with cluster:
         coll = cluster["db"]["c"]
         coll.insert_many([{"_id": i, "g": i % 2, "n": -i, "pad": f"{i:080}"} for i in range(300)])
@@ -181,9 +225,10 @@ def test_what_must_be_held_is_limited(small: senorita.Collection) -> None:
         return lambda: small.aggregate(list(stages)).to_list()
 
     everything: dict[str, Any] = {"$match": {}}
+    more = small.create_index([("g", 1), ("n", 1)])  # does not have equal ones in key order
     for what, call in {
         "sorting": lambda: small.find({}, sort="n").to_list(),
-        "sorting, again": lambda: small.find({}, sort=-F.g).to_list(),  # 150 equal keys
+        "sorting, again": lambda: small.find({}, sort=-F.g, hint=more).to_list(),  # 150 are equal
         "distinct": lambda: small.distinct("pad"),
         "$sort": pipeline(everything, {"$unset": "x"}, {"$sort": {"n": 1}}),
         "$group": pipeline({"$group": {"_id": None, "all": {"$push": "$$ROOT"}}}),
@@ -211,8 +256,8 @@ def test_what_need_not_be_held_is_not_limited(small: senorita.Collection) -> Non
     assert ids(sort="g") == [*range(0, 300, 2), *range(1, 300, 2)]  # an index has this order
     assert ids(sort=-F.g, limit=3) == [1, 3, 5]  # the first of 150 equal keys, read backwards
     assert ids(sort=-F.g, skip=70, limit=2) == [141, 143]
-    with pytest.raises(ResourceLimitExceeded):
-        ids(sort=-F.g, skip=148, limit=4)  # needs all of the first 150
+    assert ids(sort=-F.g, skip=148, limit=4) == [297, 299, 0, 2]  # it does not hold the 150
+    assert ids(sort=-F.g) == [*range(1, 300, 2), *range(0, 300, 2)]
     assert small.distinct("g") == [0, 1]
     last = small.aggregate([{"$group": {"_id": "$g", "last": {"$last": "$pad"}}}]).to_list()
     assert {g["_id"]: int(g["last"]) for g in last} == {0: 298, 1: 299}  # replaced, not added
@@ -220,7 +265,7 @@ def test_what_need_not_be_held_is_not_limited(small: senorita.Collection) -> Non
 
 def test_big_records_are_read_a_few_at_a_time(tmp_path: Path) -> None:
     blob = b"x" * 2**20
-    with senorita.open(
+    with senorita.open_cluster(
         tmp_path / "c", create=True, cache_size="64MiB", encryption="none"
     ) as cluster:
         coll = cluster["db"]["c"]
@@ -244,16 +289,72 @@ def test_big_records_are_read_a_few_at_a_time(tmp_path: Path) -> None:
             assert [d["_id"] for d in coll.find(filter)] == list(range(12))
 
 
+@pytest.mark.parametrize("spec", [{"g": 1}, {"t": trusted({"$in": [1, 2]})}, {"pad": "x"}, {}])
+def test_big_records_do_not_fill_the_memory(tmp_path: Path, spec: dict[str, Any]) -> None:
+    """However they are found: 40 MiB of them, of which only a few are in memory."""
+    config = DISK_CONFIG.with_overrides(cache_size="64MiB")
+    with senorita.open_cluster(tmp_path / "c", create=True, config=config) as cluster:
+        coll = cluster["db"]["c"]
+        blob = b"x" * 2**20
+        for i in range(40):
+            coll.insert_one({"_id": i, "g": 1, "t": [1, 2, i], "pad": "x", "blob": blob})
+        coll.create_index("g")
+        coll.create_index("t")
+        tracemalloc.start()
+        try:
+            assert [d["_id"] for d in coll.find(spec, ["_id"])] == list(range(40))
+            assert coll.count(spec) == 40
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 3 * CHUNK_BYTES
+
+
+def test_threads_keep_no_memory_of_long_lists(tmp_path: Path) -> None:
+    """The room for what a read finds is shared (``buffers.rs``). When each thread had its
+    own, it kept 14 MiB after its first long list, for as long as it lived."""
+    program = """
+        import sys, threading
+        import senorita
+        from soak import memory
+
+        with senorita.open_cluster(sys.argv[1], create=True, encryption="none") as cluster:
+            coll = cluster["db"]["c"]
+            coll.insert_many([{"_id": i, "text": "x" * 900} for i in range(1000)])
+            coll.find().to_list()
+            done, end = threading.Semaphore(0), threading.Event()
+
+            def read():
+                coll.find().to_list()
+                done.release()
+                end.wait()
+
+            before = memory()
+            for _ in range(8):
+                threading.Thread(target=read).start()
+                done.acquire()
+            print((memory() - before) / 8 / 2**20)
+            end.set()
+    """
+    run = [sys.executable, "-c", textwrap.dedent(program), str(tmp_path / "c")]
+    done = subprocess.run(run, capture_output=True, text=True, cwd=Path(__file__).parent)
+    assert done.returncode == 0, done.stderr
+    assert float(done.stdout) < 5
+
+
 def test_chunks_join_up_to_the_whole_scan(cluster: senorita.Cluster) -> None:
     """On every kind of view: both engines, and a transaction's own writes on top."""
     rng = random.Random(5)
     coll = cluster["db"]["c"]
-    coll.insert_many([{"_id": i} for i in range(0, 400, 2)])
+    coll.insert_many([{"_id": i, "k": i * 7 % 10} for i in range(0, 400, 2)])
+    coll.create_index("k")
+    matcher = Matcher(compile_query({"k": trusted({"$in": [1, 4, 7]})}, senorita.Config())[1])
 
     def check(view: Snapshot) -> None:
-        tree = coll._tree(view)
-        assert tree is not None
-        whole = list(view.scan(tree))
+        layout = coll._layout(view)
+        assert layout is not None
+        tree, index = layout.tree, layout.specs[0].tree
+        records = dict(whole := list(view.scan(tree)))
         for reverse in (False, True):
             for _ in range(6):
                 lo, hi = (None, None) if rng.random() < 0.3 else sorted(rng.sample(whole, 2))
@@ -267,6 +368,27 @@ def test_chunks_join_up_to_the_whole_scan(cluster: senorita.Cluster) -> None:
                         break
                     at[1 if reverse else 0] = resume
                 assert rows == list(view.scan(tree, *bounds, reverse=reverse))
+            for source in (tree, index):
+                read = [
+                    (pk, records[pk]) if source == index else (key, pk)
+                    for key, pk in view.scan(source, reverse=reverse)
+                ]
+                want = [(pk, raw) for pk, raw in read if matcher.matches(raw)]
+                assert 0 < len(want) < len(read)
+                for docs in (False, True):
+                    rows, picks, sure, examined = selected(
+                        view,
+                        source,
+                        limit=rng.randint(1, 90),
+                        looks=rng.choice([16, 1024]),
+                        reverse=reverse,
+                        matcher=matcher,
+                        docs=docs,
+                        records=None if source == tree else tree,
+                    )
+                    assert (sure, examined) == (0 if docs else len(want), len(read))
+                    assert rows == (want if docs else [])
+                    assert picks == ([read.index(row) for row in want] if docs else [])
         assert view.count(tree) == len(whole)
 
     with cluster._snapshot() as view:
@@ -274,15 +396,15 @@ def test_chunks_join_up_to_the_whole_scan(cluster: senorita.Cluster) -> None:
     txn = cluster.transaction()
     mine = txn["db"]["c"]
     mine.delete_many((F._id > 100) & (F._id < 260))  # whole chunks of nothing
-    mine.insert_many([{"_id": i} for i in range(1, 400, 4)])
-    with getattr(txn, "_target", txn).read() as view:
+    mine.insert_many([{"_id": i, "k": i % 10} for i in range(1, 400, 4)])
+    with getattr(txn, "_target", txn)._read() as view:
         check(view)
     txn.rollback()
 
 
 def test_big_writes_stop_before_they_fill_the_memory(tmp_path: Path) -> None:
     config = DISK_CONFIG.with_overrides(cache_size="1MiB")
-    with senorita.open(tmp_path / "c", create=True, config=config) as cluster:
+    with senorita.open_cluster(tmp_path / "c", create=True, config=config) as cluster:
         coll = cluster["db"]["c"]
         for start in range(0, 600, 50):
             rows = [{"_id": i, "pad": "x" * 5_000} for i in range(start, start + 50)]
@@ -296,7 +418,8 @@ def test_big_writes_stop_before_they_fill_the_memory(tmp_path: Path) -> None:
             real(doc, insert)
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr("senorita.client.collection.compile_update", lambda *_: watch)
+            watched = Updater([watch], real.fields)
+            patch.setattr("senorita._client.collection.compile_update", lambda *_: watched)
             with pytest.raises(ResourceLimitExceeded, match="cache_size"):
                 coll.update_many({}, {"$set": {"y": 1}})
         assert 300 < seen < 500  # twice the cache: 2 MiB of the 3 MiB
@@ -325,7 +448,7 @@ async def test_async_batches_of_big_records_end_early() -> None:
 
 
 def test_lengths_are_configurable() -> None:
-    with senorita.open(max_in_values=3, max_regex_length=5) as cluster:
+    with senorita.open_cluster(max_in_values=3, max_regex_length=5) as cluster:
         coll = cluster["db"]["c"]
         for op in ("$in", "$nin", "$all"):
             coll.find({"a": trusted({op: [1, 2, 3]})})
@@ -339,6 +462,35 @@ def test_lengths_are_configurable() -> None:
             senorita.Config(**{name: 0})
     with pytest.raises(senorita.ConfigurationError, match="sync_interval"):
         senorita.Config(sync_interval=math.inf)
+
+
+def test_many_ways_to_a_value() -> None:
+    """In a list, a number in a path is a position and may be the name of a field, too.
+    With lists in lists, the number of ways would double at each level."""
+    doc: Any = {"0": 5}
+    for _ in range(49):
+        doc = {"0": [doc]}
+    for length in (20, 50, 60, 75, 99):
+        parts = ("0",) * length
+        assert len(resolve(doc, parts)) < 99
+        path = ".".join(parts)
+        assert not compile_filter({path: 6})(doc)
+        compile_sort(normalize_sort(path))(doc)
+    assert resolve(doc, ("0",) * 99) == [5]  # by the positions
+    assert 5 in resolve({"0": [{"0": [{"0": 5}]}]}, ("0",) * 3)  # by the names
+    with senorita.open_cluster() as cluster:
+        coll = cluster["db"]["items"]
+        coll.create_index(".".join("0" * 70), name="deep")
+        coll.insert_one(doc)
+        assert coll.count(F[".".join("0" * 99)] == 5) == 1
+
+
+def test_an_update_of_many_fields() -> None:
+    """Whether two paths are in conflict was asked of each pair of them."""
+    fields = {f"f{n}.a": n for n in range(50_000)}
+    began = time.perf_counter()
+    compile_update({"$set": fields})
+    assert time.perf_counter() - began < 20  # it took minutes
 
 
 def test_an_update_cannot_grow_an_array_without_end() -> None:
@@ -357,7 +509,7 @@ def test_an_update_cannot_grow_an_array_without_end() -> None:
 def test_only_small_plain_numbers_are_array_positions(part: str) -> None:
     doc = {"a": [5, 6, 7, 8]}
     assert not compile_filter({f"a.{part}": 8})(doc)
-    with pytest.raises(ValidationError, match="not a dict or list"):
+    with pytest.raises(ValidationError, match=r"is a list, and .* is no position in it"):
         compile_update({"$set": {f"a.{part}": 1}})(doc, False)
     compile_update({"$unset": {f"a.{part}": 1}})(doc, False)
     assert doc == {"a": [5, 6, 7, 8]}
@@ -397,7 +549,7 @@ def test_unwind_keeps_everything_else(numbers: senorita.Collection) -> None:
 
 
 def test_size_of_is_close_to_the_stored_size() -> None:
-    from senorita.codec import encode_record
+    from senorita._codec import encode_record
 
     doc = {"_id": 1, "s": "x" * 50, "l": [1, 2.5, None, "ab"], "d": {"k": b"123", "e": {}}}
     assert 0.6 < size_of(doc) / len(encode_record(doc)) < 1.6

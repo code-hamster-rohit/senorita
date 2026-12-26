@@ -22,6 +22,22 @@ fn new_tree() -> (MemVfs, VersionedTree) {
     (vfs, tree)
 }
 
+/// Everything that a scan comes to.
+fn rows(mut scan: Scan<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut rows = Vec::new();
+    while scan.advance().unwrap() != Step::End {
+        let (escaped, payload) = scan.entry().unwrap();
+        let value = match payload {
+            Payload::Bytes(bytes) => bytes.to_vec(),
+            Payload::Chain { len, first } => scan.read_chain(len, first).unwrap(),
+            Payload::Tombstone => panic!("a deleted key"),
+        };
+        rows.push((unescape(escaped).unwrap(), value));
+    }
+    assert_eq!(scan.advance().unwrap(), Step::End, "it stays at the end");
+    rows
+}
+
 /// splitmix64, so the random tests are reproducible.
 struct Rng(u64);
 
@@ -190,13 +206,11 @@ fn reads_at_every_timestamp_match_a_model() {
             }
         }
         tree.btree().check().unwrap();
-        let collect =
-            |scan: Scan<'_>| -> Vec<(Vec<u8>, Vec<u8>)> { scan.collect::<Result<_>>().unwrap() };
         for ts in 0..=commits {
             let want = as_of(&model, ts);
             let all: Vec<_> = want.clone().into_iter().collect();
-            assert_eq!(collect(tree.scan(None, None, false, ts).unwrap()), all);
-            let mut back = collect(tree.scan(None, None, true, ts).unwrap());
+            assert_eq!(rows(tree.scan(None, None, false, ts).unwrap()), all);
+            let mut back = rows(tree.scan(None, None, true, ts).unwrap());
             back.reverse();
             assert_eq!(back, all, "seed {seed} ts {ts}: reverse scan");
             assert_eq!(tree.count(ts).unwrap(), want.len() as u64);
@@ -219,7 +233,7 @@ fn reads_at_every_timestamp_match_a_model() {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 let reverse = rng.below(2) == 0;
-                let mut got = collect(
+                let mut got = rows(
                     tree.scan(lo.as_deref(), hi.as_deref(), reverse, ts)
                         .unwrap(),
                 );
@@ -231,14 +245,16 @@ fn reads_at_every_timestamp_match_a_model() {
         }
         for (key, versions) in &model {
             let (ts, value) = versions.last().unwrap();
-            let (newest, _) = tree.newest(key).unwrap().unwrap();
             let want = Version {
                 ts: *ts,
                 tombstone: value.is_none(),
             };
-            assert_eq!(newest, want);
+            assert_eq!(tree.newest(key).unwrap(), Some(want));
+            let newest = tree.newest_value(key).unwrap();
+            assert_eq!(newest, Some((*ts, value.clone())));
         }
         assert_eq!(tree.newest(b"never written").unwrap(), None);
+        assert_eq!(tree.newest_value(b"never written").unwrap(), None);
     }
 }
 
@@ -256,6 +272,35 @@ fn a_second_write_at_the_same_timestamp_replaces_the_first() {
 }
 
 #[test]
+fn many_puts_are_like_one_after_another() {
+    let mut rng = Rng(5);
+    let ([(_v, one), (_w, many)], mut most) = ([new_tree(), new_tree()], 0);
+    for ts in 1..=40 {
+        // In no order, some keys twice: the last value counts.
+        let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..rng.below(400))
+            .map(|_| {
+                let len = match rng.below(20) {
+                    0 => rng.below(5000),
+                    _ => rng.below(300),
+                };
+                let key = [rng.key(), rng.key()].concat();
+                (key, rng.bytes(len as usize))
+            })
+            .collect();
+        for (key, value) in &entries {
+            one.put(key, ts, value).unwrap();
+        }
+        let pairs = entries.iter().map(|(k, v)| (k.as_slice(), v.as_slice()));
+        assert_eq!(many.put_many(pairs, ts).unwrap(), entries.len());
+        most = most.max(entries.iter().map(|(k, v)| k.len() + v.len()).sum());
+        let all = |tree: &VersionedTree| tree.btree().iter().unwrap().collect::<Result<Vec<_>>>();
+        assert_eq!(all(&one).unwrap(), all(&many).unwrap());
+        many.btree().check().unwrap();
+    }
+    assert!(most > SOME_BYTES, "some come in more than one part");
+}
+
+#[test]
 fn groups_list_versions_newest_first_and_resume_by_key() {
     let (_vfs, tree) = new_tree();
     tree.put(b"a", 1, b"1").unwrap();
@@ -263,7 +308,7 @@ fn groups_list_versions_newest_first_and_resume_by_key() {
     tree.put(b"a\x00", 2, b"z").unwrap();
     tree.put(b"c", 2, b"2").unwrap();
     tree.put_tombstone(b"a", 3).unwrap();
-    let groups = |from: Bound<&[u8]>| -> Vec<(Vec<u8>, Vec<Version>)> {
+    let groups = |from: Option<&[u8]>| -> Vec<(Vec<u8>, Vec<Version>)> {
         tree.groups(from)
             .unwrap()
             .map(|group| {
@@ -277,7 +322,7 @@ fn groups_list_versions_newest_first_and_resume_by_key() {
         ts,
         tombstone: false,
     };
-    let all = groups(Bound::Unbounded);
+    let all = groups(None);
     assert_eq!(
         all,
         [
@@ -296,18 +341,277 @@ fn groups_list_versions_newest_first_and_resume_by_key() {
             (b"c".to_vec(), vec![value(2)]),
         ]
     );
-    let after_a = groups(Bound::Excluded(escape(b"a").as_slice()));
-    assert_eq!(after_a, all[1..]);
-    let from_b = groups(Bound::Included(escape(b"b").as_slice()));
-    assert_eq!(from_b, all[2..]);
+    assert_eq!(groups(Some(&escape(b"b"))), all[2..]);
 
     // Removing a version for good: here the tombstone, so "a" reappears.
-    let first = tree
-        .groups(Bound::Unbounded)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
+    let first = tree.groups(None).unwrap().next().unwrap().unwrap();
+    assert_eq!(first.versions[0].value, b"", "a tombstone holds nothing");
+    assert_eq!(first.versions[1].value, b"1");
     assert!(tree.remove(&first.versions[0].key).unwrap());
     assert_eq!(tree.get(b"a", 3).unwrap(), Some(b"1".to_vec()));
+}
+
+// --- the review of the versions (M7 design, step 8) ------------------------------
+
+/// Everything that a scan comes to, and how many versions it looked at.
+fn looked(tree: &VersionedTree, reverse: bool, ts: Ts) -> (Vec<Vec<u8>>, usize) {
+    let mut scan = tree.scan(None, None, reverse, ts).unwrap();
+    let mut keys = Vec::new();
+    while scan.advance().unwrap() != Step::End {
+        keys.push(unescape(scan.entry().unwrap().0).unwrap());
+    }
+    if reverse {
+        keys.reverse();
+    }
+    (keys, scan.looked)
+}
+
+/// A record that is written all the time, while a snapshot holds its old
+/// versions, made every scan and count walk over all of them.
+#[test]
+fn many_versions_of_a_key_cost_a_scan_few_looks() {
+    let (_vfs, tree) = new_tree();
+    let last = 6000;
+    tree.put(b"a", 1, b"first").unwrap();
+    tree.put(b"z", 1, b"last").unwrap();
+    for ts in 2..=last {
+        match ts % 1000 {
+            0 => tree.put_tombstone(b"hot", ts).unwrap(),
+            _ => tree.put(b"hot", ts, &ts.to_le_bytes()).unwrap(),
+        }
+    }
+    for ts in [0, 1, 2, 3, 999, 1000, 1001, 3500, 5999, 6000, 9000] {
+        let hot = ts > 1 && !ts.min(last).is_multiple_of(1000);
+        let want: Vec<Vec<u8>> = [(ts > 0).then_some("a"), hot.then_some("hot")]
+            .into_iter()
+            .chain([(ts > 0).then_some("z")])
+            .flatten()
+            .map(|key| key.as_bytes().to_vec())
+            .collect();
+        for reverse in [false, true] {
+            let (keys, looks) = looked(&tree, reverse, ts);
+            assert_eq!(keys, want, "at {ts}");
+            assert!(looks <= 2 * MANY + 5, "at {ts}, reverse {reverse}: {looks}");
+        }
+        assert_eq!(tree.count(ts).unwrap(), want.len() as u64);
+    }
+}
+
+#[test]
+fn a_scan_passes_over_any_number_of_versions() {
+    // Around the number where it stops walking, and at every moment.
+    let numbers = [1, 2, 3, 30].into_iter().chain(46..=52).chain(94..=100);
+    for n in numbers.map(|n| n as u64).chain([240]) {
+        let (_vfs, tree) = new_tree();
+        let mut model = Vec::new();
+        for key in [&b"k"[..], b"k\0", b"l"] {
+            for ts in 1..=n {
+                let value = (ts % 7 != 0).then(|| [key, &ts.to_le_bytes()].concat());
+                match &value {
+                    Some(value) => tree.put(key, ts, value).unwrap(),
+                    None => tree.put_tombstone(key, ts).unwrap(),
+                }
+                model.push((key.to_vec(), ts, value));
+            }
+        }
+        for ts in 0..=n + 1 {
+            let want: Vec<(Vec<u8>, Vec<u8>)> = model
+                .iter()
+                .filter(|(_, at, _)| *at == ts.min(n))
+                .filter_map(|(key, _, value)| Some((key.clone(), value.clone()?)))
+                .collect();
+            for reverse in [false, true] {
+                let mut got = rows(tree.scan(None, None, reverse, ts).unwrap());
+                if reverse {
+                    got.reverse();
+                }
+                assert_eq!(got, want, "{n} versions, at {ts}, reverse {reverse}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_scan_can_stop_anywhere_and_go_on() {
+    let mut rng = Rng(21);
+    let (_vfs, tree) = new_tree();
+    for ts in 1..=400 {
+        for _ in 0..4 {
+            // A few keys get most of the versions.
+            let key = if rng.below(3) == 0 {
+                vec![b'a'; 1 + ts as usize % 2]
+            } else {
+                rng.key()
+            };
+            match rng.below(4) {
+                0 => tree.put_tombstone(&key, ts).unwrap(),
+                _ => {
+                    let len = if rng.below(40) == 0 {
+                        3000
+                    } else {
+                        rng.below(30)
+                    };
+                    let value = rng.bytes(usize::try_from(len).unwrap());
+                    tree.put(&key, ts, &value).unwrap();
+                }
+            }
+        }
+    }
+    for ts in [0, 1, 57, 200, 399, 400] {
+        for reverse in [false, true] {
+            let all = rows(tree.scan(None, None, reverse, ts).unwrap());
+            for (pause, most) in (1..=60).map(|n| (n, usize::MAX)).chain([
+                (usize::MAX, 1),
+                (usize::MAX, 7),
+                (3, 2),
+                (100, 3),
+                (1000, usize::MAX),
+            ]) {
+                let mut got = Vec::new();
+                let (mut lo, mut hi) = (None::<Vec<u8>>, None::<Vec<u8>>);
+                for round in 0.. {
+                    assert!(round < 2000, "it goes on for ever");
+                    let mut scan = tree
+                        .scan(lo.as_deref(), hi.as_deref(), reverse, ts)
+                        .unwrap()
+                        .pausing(pause);
+                    let mut here = 0;
+                    let more = loop {
+                        match scan.advance().unwrap() {
+                            Step::End => break false,
+                            Step::Pause => break true,
+                            Step::Entry => {}
+                        }
+                        let (escaped, payload) = scan.entry().unwrap();
+                        let value = match payload {
+                            Payload::Bytes(bytes) => bytes.to_vec(),
+                            Payload::Chain { len, first } => scan.read_chain(len, first).unwrap(),
+                            Payload::Tombstone => panic!("a deleted key"),
+                        };
+                        got.push((unescape(escaped).unwrap(), value));
+                        here += 1;
+                        if here == most {
+                            break true;
+                        }
+                    };
+                    if !more {
+                        break;
+                    }
+                    let rest = scan.rest().unwrap();
+                    assert!(rest.is_some());
+                    let side = if reverse { &mut hi } else { &mut lo };
+                    *side = rest;
+                }
+                assert_eq!(got, all, "at {ts}, reverse {reverse}, {pause} and {most}");
+            }
+            // The same for a count, which has no direction.
+            for budget in (1..=60).filter(|_| !reverse) {
+                let bound = |n: usize| (n < all.len()).then(|| all[n].0.clone());
+                let inner = (budget / 3).min(all.len().saturating_sub(1));
+                for (first, end) in [(0, all.len()), (0, budget), (inner, budget)] {
+                    let (mut from, to) = (bound(first).filter(|_| first > 0), bound(end));
+                    let mut count = 0;
+                    loop {
+                        let (more, next) = tree
+                            .count_from(from.as_deref(), to.as_deref(), budget, ts)
+                            .unwrap();
+                        assert!(more <= budget as u64);
+                        count += more;
+                        from = next;
+                        if from.is_none() {
+                            break;
+                        }
+                    }
+                    let want = end.min(all.len()).saturating_sub(first);
+                    assert_eq!(count, want as u64, "{first} to {end} at {ts}");
+                }
+            }
+        }
+    }
+}
+
+/// Every key with up to five versions, and every oldest snapshot: whatever
+/// vacuum has deleted so far, no snapshot sees a difference.
+#[test]
+fn garbage_is_what_no_snapshot_can_read() {
+    let sees = |versions: &[Version], ts: Ts| {
+        let visible = versions.iter().find(|version| version.ts <= ts)?;
+        (!visible.tombstone).then_some(visible.ts)
+    };
+    for number in 0..=5u32 {
+        for tombstones in 0..1u32 << number {
+            let versions: Vec<Version> = (0..number)
+                .rev()
+                .map(|n| Version {
+                    ts: Ts::from(2 * n + 2),
+                    tombstone: tombstones >> n & 1 == 1,
+                })
+                .collect();
+            for oldest in 0..=2 * Ts::from(number) + 2 {
+                let mut rule = Garbage::default();
+                let fates: Vec<Fate> = versions
+                    .iter()
+                    .map(|&version| rule.fate(version, oldest))
+                    .collect();
+                let same = |left: &[Version], what: &str| {
+                    for ts in oldest..=2 * Ts::from(number) + 3 {
+                        assert_eq!(
+                            sees(left, ts),
+                            sees(&versions, ts),
+                            "{versions:?}, oldest {oldest}: {what} at {ts}"
+                        );
+                    }
+                };
+                // Any of those that may go in any order, before the last one.
+                let go: Vec<usize> = (0..versions.len())
+                    .filter(|&i| fates[i] == Fate::Go)
+                    .collect();
+                for some in 0..1u32 << go.len() {
+                    let mut left = versions.clone();
+                    for (n, &i) in go.iter().enumerate().rev() {
+                        if some >> n & 1 == 1 {
+                            left.remove(i);
+                        }
+                    }
+                    same(&left, "some are gone");
+                }
+                let left: Vec<Version> = versions
+                    .iter()
+                    .zip(&fates)
+                    .filter(|(_, fate)| **fate == Fate::Stay)
+                    .map(|(version, _)| *version)
+                    .collect();
+                same(&left, "all are gone");
+                // And nothing stays that could go.
+                assert!(left.iter().filter(|version| version.ts <= oldest).count() <= 1);
+                assert!(fates.iter().filter(|fate| **fate == Fate::GoLast).count() <= 1);
+                assert_eq!(garbage_from(&versions, oldest), left.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unknown_kind_of_version_is_damage() {
+    let damaged = |result: Result<()>| matches!(result, Err(Error::Corruption(_)));
+    // Inline values, a tombstone with something in it, and one in a chain.
+    for stored in [vec![], vec![2], vec![1, 0], vec![2; 50], vec![1; 5000]] {
+        let (_vfs, tree) = new_tree();
+        let key = version_key(&escape(b"k"), 5);
+        tree.btree().insert(&key, &stored).unwrap();
+        assert!(damaged(tree.get(b"k", 9).map(|_| ())), "{stored:?}");
+        assert!(damaged(tree.newest_value(b"k").map(|_| ())));
+        assert!(damaged(
+            tree.groups(None).unwrap().next().unwrap().map(|_| ())
+        ));
+        for reverse in [false, true] {
+            let mut scan = tree.scan(None, None, reverse, 9).unwrap();
+            assert!(damaged(scan.advance().and_then(|_| {
+                match scan.entry()? {
+                    (_, Payload::Chain { len, first }) => scan.read_chain(len, first).map(|_| ()),
+                    _ => Ok(()),
+                }
+            })));
+        }
+    }
 }

@@ -34,16 +34,18 @@ fn corrupt(id: PageId, what: &str) -> Error {
     Error::Corruption(format!("overflow page {id}: {what}"))
 }
 
-/// Visit every page of a chain: `(page id, body)`.
+/// Visit the pages of a chain, or only the first `most`: `(page id, data)`.
+/// Returns how many they were, and which one comes next: 0 at the end.
 fn walk(
     pager: &Pager,
     first: PageId,
+    most: usize,
     mut visit: impl FnMut(PageId, &[u8]) -> Result<()>,
-) -> Result<usize> {
+) -> Result<(usize, PageId)> {
     let mut id = first;
     let mut pages = 0usize;
     let limit = pager.page_count();
-    while id != 0 {
+    while id != 0 && pages < most {
         pages += 1;
         if pages as u64 > limit {
             return Err(corrupt(first, "the chain loops"));
@@ -60,46 +62,87 @@ fn walk(
         visit(id, &body[OVERFLOW_HEADER..OVERFLOW_HEADER + len])?;
         id = read_u64(body, 0);
     }
-    Ok(pages)
+    Ok((pages, id))
 }
 
-/// Read a whole value; `len` is the length recorded in the leaf.
-pub(crate) fn read_chain(pager: &Pager, first: PageId, len: u32) -> Result<Vec<u8>> {
-    let mut data = Vec::with_capacity(len as usize);
-    walk(pager, first, |_, chunk| {
+/// Read a value; `len` is the length recorded in the leaf. If a `mark` is
+/// given, the value must begin with that byte, and comes without it.
+pub(crate) fn read_chain(
+    pager: &Pager,
+    first: PageId,
+    len: u32,
+    mut mark: Option<u8>,
+) -> Result<Vec<u8>> {
+    let len = len as usize;
+    // The leaf may be damaged, and an allocation that fails ends the whole
+    // process: ask for no more than the file can hold, and be told if there
+    // is not that much (M7 design, step 6).
+    let most = pager
+        .page_count()
+        .saturating_mul((pager.body_size() - OVERFLOW_HEADER) as u64);
+    let mut data = Vec::new();
+    if len as u64 > most || data.try_reserve_exact(len).is_err() {
+        return Err(corrupt(
+            first,
+            &format!("the leaf says that its chain holds {len} bytes"),
+        ));
+    }
+    let mut held = 0;
+    walk(pager, first, usize::MAX, |_, mut chunk| {
+        if chunk.len() > len - held {
+            return Err(corrupt(
+                first,
+                &format!("the chain holds more than the {len} bytes that the leaf says"),
+            ));
+        }
+        held += chunk.len();
+        if let (Some(wanted), Some((&found, rest))) = (mark, chunk.split_first()) {
+            if found != wanted {
+                return Err(corrupt(first, &format!("a value that begins with {found}")));
+            }
+            (mark, chunk) = (None, rest);
+        }
         data.extend_from_slice(chunk);
         Ok(())
     })?;
-    if data.len() != len as usize {
-        return Err(corrupt(
-            first,
-            &format!("chain holds {} bytes, the leaf says {len}", data.len()),
-        ));
+    check_length(first, held, len)?;
+    if mark.is_some() {
+        return Err(corrupt(first, "an empty value"));
     }
     Ok(data)
 }
 
-/// Number of pages in a chain (for integrity checks).
-pub(crate) fn chain_pages(pager: &Pager, first: PageId) -> Result<usize> {
-    walk(pager, first, |_, _| Ok(()))
+fn check_length(first: PageId, held: usize, len: usize) -> Result<()> {
+    if held == len {
+        return Ok(());
+    }
+    Err(corrupt(
+        first,
+        &format!("the chain holds {held} bytes, the leaf says {len}"),
+    ))
 }
 
-/// Hand every page of a chain to `visit`. Returns how many there are.
-pub(crate) fn visit_chain(
+/// Check a whole chain: it must hold the `len` bytes that its leaf says.
+/// Hands every page of it to `visit`, and returns how many there are.
+pub(crate) fn check_chain(
     pager: &Pager,
     first: PageId,
-    visit: &mut dyn FnMut(PageId),
+    len: u32,
+    visit: &mut dyn FnMut(PageId) -> Result<()>,
 ) -> Result<usize> {
-    walk(pager, first, |id, _| {
-        visit(id);
-        Ok(())
-    })
+    let mut held = 0;
+    let (pages, _) = walk(pager, first, usize::MAX, |id, chunk| {
+        held += chunk.len();
+        visit(id)
+    })?;
+    check_length(first, held, len as usize)?;
+    Ok(pages)
 }
 
 /// Return every page of a chain to the free list.
 pub(crate) fn free_chain(pager: &Pager, first: PageId) -> Result<()> {
     let mut ids = Vec::new();
-    walk(pager, first, |id, _| {
+    walk(pager, first, usize::MAX, |id, _| {
         ids.push(id);
         Ok(())
     })?;
@@ -107,4 +150,43 @@ pub(crate) fn free_chain(pager: &Pager, first: PageId) -> Result<()> {
         pager.free(id)?;
     }
     Ok(())
+}
+
+/// Pages in the chain of a value of `len` bytes.
+pub(crate) fn pages_for(pager: &Pager, len: u32) -> usize {
+    (len as usize).div_ceil(pager.body_size() - OVERFLOW_HEADER)
+}
+
+/// Return the first `most` pages of a chain, which has more by its length, to
+/// the free list, and let what is left begin with the byte `mark`. Takes and
+/// returns the length of the value, and the first page. `None`: the chain ends
+/// before that, so its leaf is wrong, and nothing changed.
+pub(crate) fn free_front(
+    pager: &Pager,
+    (len, first): (u32, PageId),
+    most: usize,
+    mark: u8,
+) -> Result<Option<(u32, PageId)>> {
+    let (mut ids, mut gone) = (Vec::new(), 0);
+    let (_, rest) = walk(pager, first, most, |id, data| {
+        ids.push(id);
+        gone += data.len();
+        Ok(())
+    })?;
+    if rest == 0 {
+        return Ok(None);
+    }
+    {
+        let mut page = pager.write(rest)?;
+        if page.page_type() != PageType::Overflow {
+            return Err(corrupt(rest, "not an overflow page"));
+        }
+        page.body_mut()[OVERFLOW_HEADER] = mark;
+    }
+    for id in ids {
+        pager.free(id)?;
+    }
+    // More pages than these hold it, so something is left.
+    let gone = u32::try_from(gone).expect("less than the length");
+    Ok(Some((len - gone, rest)))
 }

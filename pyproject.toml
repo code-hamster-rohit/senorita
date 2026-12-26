@@ -6,13 +6,15 @@ build-backend = "maturin"
 
 [project]
 name = "senorita"
-version = "0.0.1"
+version = "1.0.0"
 description = "A modular, lightweight, secure NoSQL database library for Python."
 readme = "readme.md"
 requires-python = ">=3.15"
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD-PARTY-NOTICES.txt"]
 dependencies = []
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
@@ -23,12 +25,22 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+[project.urls]
+Source = "https://github.com/code-hamster-rohit/senorita"
+Changelog = "https://github.com/code-hamster-rohit/senorita/blob/main/CHANGELOG.md"
+Issues = "https://github.com/code-hamster-rohit/senorita/issues"
+Security = "https://github.com/code-hamster-rohit/senorita/security/policy"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=9.2.0",
     "hypothesis>=6.173.2",
     "ruff>=0.17.7",
     "mypy>=2.4.1",
+    # For examples/fastapi. Its test client needs httpx2.
+    "fastapi>=0.168",
+    "httpx2>=2.18",
+    "uvicorn>=0.58",
 ]
 
 [tool.maturin]
@@ -38,15 +50,22 @@ module-name = "senorita._core"
 features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "examples"]
 addopts = "-ra --strict-markers"
+# A warning is a mistake here: a forgotten await, an open file, an error in a
+# thread that nobody noticed, something deprecated.
+filterwarnings = ["error"]
 # A test that runs this long has hung: dump every thread's stack, so CI shows where.
 faulthandler_timeout = 300
 
 [tool.ruff]
 line-length = 100
 target-version = "py315"
-src = ["python", "tests"]
+src = ["python", "tests", "examples/fastapi"]
+
+[tool.ruff.format]
+# The code in the documents is laid out for who reads it there. Tests run it.
+exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PT"]
@@ -54,6 +73,7 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PT"]
 [tool.ruff.lint.per-file-ignores]
 # Compound asserts and try/except/pass read clearly in tests.
 "tests/**" = ["PT018", "SIM105"]
+"examples/**/test_*.py" = ["PT018"]
 
 [tool.mypy]
 strict = true

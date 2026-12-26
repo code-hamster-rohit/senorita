@@ -2,7 +2,7 @@
 
 **Status:** implemented. Written 2026-12-15 from the code at the end of M3 (0499c0f). "As built" notes record where an implemented step refined the design.
 
-Read this with readme sections 6.7, 8.12, 10.5 and 14.
+Read this with plan sections 6.7, 8.12, 10.5 and 14.
 
 ## 1. Goals and exit criteria
 
@@ -22,7 +22,7 @@ Read this with readme sections 6.7, 8.12, 10.5 and 14.
 
 - **Fuzzing moves to M7,** when every file format and parser is final. M4 keeps ordinary tests with damaged input, which run in seconds as part of the suite.
 - **Benchmarks move to after v1.0,** when the whole library is reviewed once more. The harness can measure encrypted clusters already.
-- **The external security review is no longer required.** The readme and `SECURITY.md` state instead that the library has had no independent review and is used at the reader's own discretion.
+- **The external security review is no longer required.** The plan and `SECURITY.md` state instead that the library has had no independent review and is used at the reader's own discretion.
 
 **Out of scope:** users, roles, the audit log and TLS (M8+); encrypted backups (M5, with backups themselves); field-level encryption; KMS plugins.
 
@@ -94,13 +94,13 @@ The first draft let one mark cover everything inside it. That would have reopene
 
 ### 4.4 The `F` builder
 
-`F` is a first version of the builder in readme section 5: `== != < <= > >=`, `in_`, `not_in`, `contains`, `exists`, `matches`, `elem_match`, combined with `& | ~`, plus `F.price` and `-F.price` as sort keys. Every operand is treated as a literal, so `F.password == user_input` is always an equality test.
+`F` is a first version of the builder in plan section 5: `== != < <= > >=`, `in_`, `not_in`, `contains`, `exists`, `matches`, `elem_match`, combined with `& | ~`, plus `F.price` and `-F.price` as sort keys. Every operand is treated as a literal, so `F.password == user_input` is always an equality test.
 
 `and`, `or`, `not`, `in` and chained comparisons (`1 < F.n < 5`) cannot be overloaded in Python and would silently drop a condition, so they raise `TypeError`.
 
 ### 4.5 Aggregation expressions
 
-`"$price"` is a legitimate field reference, so strict mode cannot tell it from hostile input. Untrusted strings in expressions need `literal()`, which step 1 makes work there. The readme says so in section 5.
+`"$price"` is a legitimate field reference, so strict mode cannot tell it from hostile input. Untrusted strings in expressions need `literal()`, which step 1 makes work there. The plan says so in section 5.
 
 ### 4.6 As built (step 1)
 
@@ -205,14 +205,14 @@ data key     random, 256-bit, numbered: encrypts pages and WAL records
 
 The middle layer is what lets a data key be rotated without asking for the recovery key.
 
-**One data key per cluster.** The readme describes one per database, but all databases share `data.sdb` and the WAL, so per-database keys would mean splitting the file first. What is lost for now is making a single database unreadable by deleting its key (tier "Later" in readme 6.7). Every page and record stores its key number, so the format leaves room for it.
+**One data key per cluster.** The plan describes one per database, but all databases share `data.sdb` and the WAL, so per-database keys would mean splitting the file first. What is lost for now is making a single database unreadable by deleting its key (tier "Later" in plan 6.7). Every page and record stores its key number, so the format leaves room for it.
 
 **Providers:**
 
 | Provider | Unlock key | Notes |
 |---|---|---|
 | `keyring` | DPAPI, user scope, no UI prompts | Only the same Windows account on the same machine can unlock it. A forced password reset by an administrator can break this for a local account: then the recovery key is needed. A service account may need its user profile loaded |
-| `passphrase` | Argon2id, with the salt and parameters in the key file | Accepts a `str`, a `bytearray` or a function that returns one. Parameters are tuned in step 4, never below the OWASP minimum in readme 8.12 |
+| `passphrase` | Argon2id, with the salt and parameters in the key file | Accepts a `str`, a `bytearray` or a function that returns one. Parameters are tuned in step 4, never below the OWASP minimum in plan 8.12 |
 | `env` | `SENORITA_MASTER_KEY`, 32 random bytes in base64 | `senorita.generate_key()` makes one. Anything else is refused, so a weak password cannot be used by mistake |
 
 **Recovery key:** `cluster.encryption.create_recovery_key()` returns it once, and calling it again replaces the old one. It holds 128 random bits plus a checksum, in groups of four characters. A library cannot print it safely by itself (it would land in server logs), so an encrypted cluster using `keyring` warns with `NoRecoveryKeyWarning` at every open until one exists.
@@ -224,7 +224,7 @@ The middle layer is what lets a data key be rotated without asking for the recov
 ### 6.2 Cipher and nonces
 
 - **AES-256-GCM** with a 192-bit nonce, following the published XAES-256-GCM construction, when the CPU has AES instructions. **XChaCha20-Poly1305** otherwise. Both can be chosen explicitly. The construction is checked against its published test vectors.
-- **Why not the readme's counter:** restoring an old copy of the folder also restores the counter. The next writes would then reuse nonces with the same key, which breaks AES-GCM. Random 192-bit nonces need no durable state and make a repeat practically impossible, whatever is copied or restored.
+- **Why not the plan's counter:** restoring an old copy of the folder also restores the counter. The next writes would then reuse nonces with the same key, which breaks AES-GCM. Random 192-bit nonces need no durable state and make a repeat practically impossible, whatever is copied or restored.
 - **Bound to position:** each ciphertext is authenticated together with the cluster id, its key number and the page id, or the LSN and record kind. A page or record moved elsewhere fails. The page's LSN sits inside the encrypted part, so it is authenticated too.
 
 **As built (step 4):** `crates/senorita-core/src/crypto/`.
@@ -281,7 +281,7 @@ cluster = senorita.open("./data", create=True, encryption=senorita.Encryption("k
 | Existing, plaintext | **Error**, never opened silently | Opened |
 
 - The bold case stops an attacker from swapping an encrypted cluster for a plaintext one. It holds only when the provider is set in code or the environment, because `senorita.toml` sits in the folder the attacker can edit.
-- The readme's default `key_provider = "keyring"` becomes unset. Otherwise a key would always be configured.
+- the plan's default `key_provider = "keyring"` becomes unset. Otherwise a key would always be configured.
 - A wrong key raises a new `EncryptionKeyError`, a `ConfigurationError`, never "corruption".
 - `KEYS` is written and synced before `data.sdb`. If creation crashes in between, the next `create=True` reuses the file if it unlocks and refuses otherwise. It never overwrites it.
 - **Folder permissions:** when Senorita creates the folder, only the current account, administrators and the system get access. Existing folders are left alone.
@@ -329,7 +329,7 @@ A crash leaves the old key marked as retiring, and the next open continues the w
 
 Each step ends with every check green, a commit and a push. The pull request opens after step 1.
 
-1. **Injection protection:** `strict_values`, `trusted()`, `F`, `literal()` in expressions, the injection suite. Update the existing tests, benchmarks and readme examples that use plain operator dicts.
+1. **Injection protection:** `strict_values`, `trusted()`, `F`, `literal()` in expressions, the injection suite. Update the existing tests, benchmarks and the plan's examples that use plain operator dicts.
 2. **Limits:** everything in 5.1.
 3. **Redaction:** the message rule, hidden `repr`s and the marker suite.
 4. **Crypto core (Rust):** ciphers with published test vectors, the key file, Argon2id, DPAPI and wiping. Measure page encryption speed for both ciphers.
@@ -348,6 +348,6 @@ Each step ends with every check green, a commit and a push. The pull request ope
 | Lost key means lost data | Recovery key, a repeated warning until one exists, and two copies of the key file |
 | Encryption slows the engine | Pages are encrypted only when they reach or leave the disk, so cached reads cost nothing extra. Commits encrypt their WAL record inside the latch; smaller records follow in M6 |
 | DPAPI behaves differently under a service account | Tested under the account that runs CI; the guide explains how to test the real one, and the recovery key covers a failure |
-| `unsafe` code for the Windows calls | One small module, the only exception to the workspace's `unsafe_code = "deny"` |
+| `unsafe` code for the Windows calls | One small module, the only exception to the workspace's `unsafe_code = "deny"`. (M7 added a second one, `objects.rs` in the extension: see the [M7 design](m7-v1.md), step 7b.) |
 | A 30-second query limit breaks long jobs | The limit is per operation, can be raised per call, and the error names the setting |
 | No independent review | Standard constructions only, published test vectors, and a plain statement in the documentation |

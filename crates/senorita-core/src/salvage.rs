@@ -24,7 +24,7 @@ use crate::pager::{
     FIRST_DATA_PAGE, HEADER_SIZE, Lsn, PageId, PageType, Pager, TRAILER_SIZE, delta,
 };
 use crate::store::{self, DATA_FILE, PageChange, WAL_DIR};
-use crate::vfs::{OpenMode, Vfs, VfsFile, VfsLock, read_file};
+use crate::vfs::{OpenMode, Vfs, VfsFile, VfsLock};
 use crate::wal;
 
 /// What [`Salvage::open`] found.
@@ -73,9 +73,9 @@ struct Pages {
     file: Option<Box<dyn VfsFile>>,
     size: usize,
     keys: Arc<KeyRing>,
-    /// From the log: the changes of each page since its newest whole image,
-    /// with the LSNs of their records.
-    logged: HashMap<PageId, Vec<(Lsn, PageChange)>>,
+    /// From the log: the newest whole image of each page, if there is one, and
+    /// the changes after it, with the LSNs of their records, ascending.
+    logged: HashMap<PageId, Vec<(Lsn, PageChange<'static>)>>,
     count: u64,
 }
 
@@ -91,51 +91,90 @@ impl Pages {
         })
     }
 
-    fn read(&self, id: PageId) -> Option<Vec<u8>> {
-        let on_disk = self.file.as_ref().and_then(|file| {
-            let mut buf = vec![0; self.size];
-            file.read_exact_at(&mut buf, id * self.size as u64).ok()?;
-            page::open(&mut buf, id, &self.keys).ok()?;
-            Some(buf)
+    /// Take a change of a page from the log.
+    fn add(&mut self, id: PageId, lsn: Lsn, change: PageChange<'_>) {
+        let changes = self.logged.entry(id).or_default();
+        // It is the newest, as a rule, and a page can have a million of them.
+        let mut at = changes.len();
+        if changes.last().is_some_and(|(last, _)| *last >= lsn) {
+            match changes.binary_search_by_key(&lsn, |(lsn, _)| *lsn) {
+                Ok(_) => return, // the same record again
+                Err(place) => at = place,
+            }
+        }
+        // What comes before the newest whole image changes nothing.
+        let is_whole = |change: &PageChange<'_>| matches!(change, PageChange::Whole(_));
+        if at == 0 && changes.first().is_some_and(|(_, first)| is_whole(first)) {
+            return;
+        }
+        if is_whole(&change) {
+            changes.drain(..std::mem::take(&mut at));
+        }
+        changes.insert(at, (lsn, change.into_owned()));
+    }
+
+    /// Let go of what the data file has as new. The log can hold far more than
+    /// what only it has: all that an archive has not got yet.
+    fn forget_saved(&mut self) {
+        if self.size == 0 {
+            return; // not known yet
+        }
+        let mut logged = std::mem::take(&mut self.logged);
+        logged.retain(|&id, changes| {
+            let newest = changes.last().map_or(0, |(lsn, _)| *lsn);
+            self.on_disk(id)
+                .is_none_or(|page| page::lsn(&page) < newest)
         });
+        self.logged = logged;
+    }
+
+    /// The data file's copy of a page, if it is valid.
+    fn on_disk(&self, id: PageId) -> Option<Vec<u8>> {
+        let mut buf = vec![0; self.size];
+        let at = id.checked_mul(self.size as u64)?;
+        self.file.as_ref()?.read_exact_at(&mut buf, at).ok()?;
+        page::open(&mut buf, id, &self.keys).ok()?;
+        Some(buf)
+    }
+
+    /// The newest version of a page: what the changes in the log make of its
+    /// whole image there, or of the data file's copy. If one of them is
+    /// missing, the two can end at different versions.
+    fn read(&self, id: PageId) -> Option<Vec<u8>> {
+        let on_disk = self.on_disk(id);
         let Some(changes) = self.logged.get(&id) else {
             return on_disk;
         };
-        // The newer copy: the log's, unless the data file's is as new.
-        let logged = self.rebuild(changes, on_disk.as_deref());
-        match (on_disk, logged) {
-            (Some(page), Some(logged)) if page::lsn(&page) >= page::lsn(&logged) => Some(page),
-            (page, logged) => logged.or(page),
-        }
-    }
-
-    /// The page as the log makes it, as replay would: its newest whole image,
-    /// then each change after it, as long as each finds the version that it
-    /// was made to. Without a whole image, the changes may start from the data
-    /// file's copy, if that is what the first was made to.
-    fn rebuild(&self, changes: &[(Lsn, PageChange)], on_disk: Option<&[u8]>) -> Option<Vec<u8>> {
-        let whole = changes
-            .iter()
-            .rposition(|(_, change)| matches!(change, PageChange::Whole(_)));
-        let mut page = match whole.map(|i| &changes[i]) {
+        let whole = match changes.first() {
             Some((lsn, PageChange::Whole(packed))) => {
-                let mut page = store::unpack_image(packed, self.size, *lsn).ok()?;
-                page::set_lsn(&mut page, *lsn);
-                page
+                let page = store::unpack_image(packed, self.size, *lsn).ok();
+                page.map(|mut page| {
+                    page::set_lsn(&mut page, *lsn);
+                    page
+                })
             }
-            _ => on_disk?.to_vec(),
+            _ => None,
         };
-        for (lsn, change) in &changes[whole.map_or(0, |i| i + 1)..] {
-            let PageChange::Delta { base_crc, runs } = change else {
-                break;
-            };
-            if delta::base_crc(&page) != *base_crc || delta::patch(&mut page, runs).is_none() {
-                break; // a change of the log is missing: keep what was made
-            }
-            page::set_lsn(&mut page, *lsn);
-        }
-        Some(page)
+        let both = [on_disk, whole].into_iter().flatten();
+        both.map(|page| go_on(page, changes))
+            .max_by_key(|page| page::lsn(page))
     }
+}
+
+/// `page` with the changes after its version, as replay would make them: as
+/// long as each finds the version that it was made to.
+fn go_on(mut page: Vec<u8>, changes: &[(Lsn, PageChange<'_>)]) -> Vec<u8> {
+    let newer = changes.partition_point(|(lsn, _)| *lsn <= page::lsn(&page));
+    for (lsn, change) in &changes[newer..] {
+        let PageChange::Delta { base_crc, runs } = change else {
+            break;
+        };
+        if delta::base_crc(&page) != *base_crc || delta::patch(&mut page, runs).is_none() {
+            break; // a change of the log is missing: keep what was made
+        }
+        page::set_lsn(&mut page, *lsn);
+    }
+    page
 }
 
 fn body(page: &[u8]) -> &[u8] {
@@ -168,6 +207,8 @@ struct Walk {
 pub struct Salvage {
     pages: Pages,
     leaves: BTreeMap<TreeId, Vec<Sorted>>,
+    /// Trees with a leaf that cannot be read, as far as those beside it say.
+    torn: HashSet<TreeId>,
     found: Found,
     walk: Option<Walk>,
     _lock: Box<dyn VfsLock>,
@@ -179,6 +220,56 @@ impl std::fmt::Debug for Salvage {
             .field("found", &self.found)
             .finish_non_exhaustive()
     }
+}
+
+/// Stands for what the disk does not give: no record is valid with it, and it
+/// does not look like a part that was never written.
+const UNREADABLE: u8 = 0xFF;
+
+/// A whole file, with [`UNREADABLE`] bytes for its bad sectors.
+fn read_around_damage(vfs: &dyn Vfs, path: &Path) -> Result<Vec<u8>> {
+    const PIECE: usize = 1 << 20;
+    const SECTOR: usize = 4096;
+    let file = vfs.open(path, OpenMode::Open)?;
+    let size = usize::try_from(file.size()?).unwrap_or(usize::MAX);
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_| {
+        Error::InvalidArgument(format!("{} is too large for memory", path.display()))
+    })?;
+    bytes.resize(size, 0);
+    let mut at = 0;
+    for piece in bytes.chunks_mut(PIECE) {
+        if file.read_exact_at(piece, at).is_err() {
+            for (sector, at) in piece.chunks_mut(SECTOR).zip((at..).step_by(SECTOR)) {
+                if file.read_exact_at(sector, at).is_err() {
+                    sector.fill(UNREADABLE);
+                }
+            }
+        }
+        at += PIECE as u64;
+    }
+    Ok(bytes)
+}
+
+/// The LSN that the record at `pos` of a segment says it has.
+fn lsn_at(segment: &[u8], pos: usize) -> Lsn {
+    segment
+        .get(pos + 8..pos + 16)
+        .map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+}
+
+/// The LSN at which a segment begins, if its header does not say so: every
+/// record says where it is, so the first one that can be read will do.
+fn first_by_records(segment: &[u8]) -> Option<Lsn> {
+    /// No log gets that far. Most of what is not a record says that it does,
+    /// so its checksum need not be tried.
+    const NO_LSN: Lsn = 1 << 48;
+    let last = segment.len().checked_sub(wal::RECORD_HEADER)?;
+    (wal::SEGMENT_HEADER..=last).find_map(|pos| {
+        let lsn = lsn_at(segment, pos);
+        let first = lsn.checked_sub((pos - wal::SEGMENT_HEADER) as u64)?;
+        (lsn < NO_LSN && wal::record_length(&segment[pos..], lsn).is_some()).then_some(first)
+    })
 }
 
 /// The page size at which most of some pages of the file are valid.
@@ -224,22 +315,25 @@ impl Salvage {
         let mut salvage = Self {
             pages: Pages {
                 file,
-                size: 0, // below
+                size: keys
+                    .as_ref()
+                    .map(crate::crypto::Keys::page_size)
+                    .or(meta.map(|(size, _)| size))
+                    .unwrap_or(0), // below
                 keys: ring,
                 logged: HashMap::new(),
                 count: 0,
             },
             leaves: BTreeMap::new(),
+            torn: HashSet::new(),
             found: Found::default(),
             walk: None,
             _lock: lock,
         };
         salvage.read_log(vfs, &dir.join(WAL_DIR))?;
         let pages = &salvage.pages;
-        let size = keys
-            .as_ref()
-            .map(crate::crypto::Keys::page_size)
-            .or(meta.map(|(size, _)| size))
+        let size = Some(pages.size)
+            .filter(|&size| size != 0)
             .or_else(|| pages.logged_page_size())
             .or_else(|| guess_page_size(pages.file.as_deref()?))
             .ok_or_else(|| {
@@ -267,6 +361,13 @@ impl Salvage {
         self.leaves.keys().copied().collect()
     }
 
+    /// Whether a leaf of `tree` is missing, and with it what was in it. The
+    /// leaves beside it say so: nothing tells of the only leaf of a tree.
+    #[must_use]
+    pub fn is_torn(&self, tree: TreeId) -> bool {
+        self.torn.contains(&tree)
+    }
+
     /// Take the newest image of every page from the log.
     fn read_log(&mut self, vfs: &dyn Vfs, dir: &Path) -> Result<()> {
         if !vfs.exists(dir)? {
@@ -280,8 +381,17 @@ impl Salvage {
         segments.sort_unstable();
         // Where the segment before ended, unless it ended in damage.
         let mut reached = None;
-        for (n, (_, name)) in segments.iter().enumerate() {
-            let Ok(bytes) = read_file(vfs, &dir.join(name)) else {
+        for (_, name) in segments {
+            let bytes = read_around_damage(vfs, &dir.join(name));
+            if matches!(&bytes, Ok(bytes) if bytes.iter().all(|&b| b == 0)) {
+                continue; // made ahead: nothing was ever in it
+            }
+            if std::mem::take(&mut self.found.log_tail) > 0 {
+                // A segment is begun only once the one before is complete and
+                // durable, so what could not be read at its end is damage.
+                self.found.log_gaps += 1;
+            }
+            let Ok(bytes) = bytes else {
                 self.found.log_gaps += 1;
                 reached = None;
                 continue;
@@ -290,41 +400,28 @@ impl Salvage {
             if reached.is_some_and(|end| read.first.is_some_and(|first| first != end)) {
                 self.found.log_gaps += 1; // a segment in between is missing
             }
-            reached = Some(read.end);
-            if read.unreadable == 0 {
-                continue;
-            }
-            if n + 1 == segments.len() {
-                self.found.log_tail = read.unreadable;
-            } else {
-                // A segment is begun only once the one before is complete and
-                // durable, so this is damage.
-                self.found.log_gaps += 1;
-                reached = None;
-            }
+            reached = (read.unreadable == 0).then_some(read.end);
+            self.found.log_tail = read.unreadable;
+            self.pages.forget_saved();
         }
         Ok(())
     }
 
     fn read_segment(&mut self, bytes: &[u8]) -> SegmentRead {
         let start = wal::SEGMENT_HEADER;
-        let lsn_at = |pos: usize| -> Lsn {
-            bytes
-                .get(pos + 8..pos + 16)
-                .map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
-        };
-        let header = bytes
+        let first = bytes
             .get(..start)
-            .and_then(|h| wal::parse_segment_header(h).ok().flatten());
-        // Every record says where it is, so the first one will do.
-        let first = header.map_or_else(|| lsn_at(start), |(_, first)| first);
+            .and_then(|h| wal::parse_segment_header(h).ok().flatten())
+            .map(|(_, first)| first)
+            .or_else(|| first_by_records(bytes));
+        let known = first.is_some();
+        let first = first.unwrap_or_default();
         let expect = |pos: usize| first.wrapping_add((pos - start) as u64);
         let length = |pos: usize| {
-            (lsn_at(pos) == expect(pos))
+            (known && lsn_at(bytes, pos) == expect(pos))
                 .then(|| wal::record_length(bytes.get(pos..)?, expect(pos)))
                 .flatten()
         };
-        let known = header.is_some() || length(start).is_some();
         let mut pos = start;
         let mut end = start;
         loop {
@@ -346,7 +443,8 @@ impl Salvage {
             self.found.log_gaps += 1;
             pos = next;
         }
-        let rest = bytes.get(end..).unwrap_or_default();
+        // Without any record, whatever is there could not be read.
+        let rest = bytes.get(if known { end } else { 0 }..).unwrap_or_default();
         SegmentRead {
             first: known.then_some(first),
             end: expect(end),
@@ -357,21 +455,7 @@ impl Salvage {
     fn take_images(&mut self, stored: &[u8]) -> Result<()> {
         let record = wal::open_stored(stored, &self.pages.keys)?;
         for (id, change) in store::page_changes(&record)? {
-            let changes = self.pages.logged.entry(id).or_default();
-            if changes.iter().any(|(lsn, _)| *lsn == record.lsn) {
-                continue; // the same record again
-            }
-            let whole = matches!(change, PageChange::Whole(_));
-            changes.push((record.lsn, change));
-            changes.sort_by_key(|(lsn, _)| *lsn);
-            if whole {
-                // What came before the newest whole image changes nothing.
-                let newest = changes
-                    .iter()
-                    .rposition(|(_, change)| matches!(change, PageChange::Whole(_)))
-                    .unwrap_or_default();
-                changes.drain(..newest);
-            }
+            self.pages.add(id, record.lsn, change);
         }
         Ok(())
     }
@@ -390,7 +474,11 @@ impl Salvage {
                 continue;
             };
             let kind = page::page_type(&page);
+            if !matches!(kind, Some(PageType::BTreeInternal | PageType::BTreeLeaf)) {
+                continue;
+            }
             let Ok(cells) = Cells::new(body(&page), id) else {
+                self.found.damaged_pages += 1;
                 continue;
             };
             if kind == Some(PageType::BTreeInternal) {
@@ -399,12 +487,13 @@ impl Salvage {
                     .collect();
                 below.push(cells.link());
                 children.insert(id, below);
-            } else if kind == Some(PageType::BTreeLeaf) {
+            } else {
                 if cells.len() == 0 {
                     readable.insert(id, page::owner(&page));
                     continue;
                 }
-                let Ok(first) = cells.leaf_key(0) else {
+                let mut keys = (0..cells.len()).filter_map(|i| cells.leaf_key(i).ok());
+                let Some(first) = keys.next() else {
                     self.found.damaged_pages += 1;
                     continue;
                 };
@@ -440,15 +529,17 @@ impl Salvage {
         if let Some(root) = directory {
             reach(root, DIRECTORY_OWNER, &mut owners);
         }
-        // A key's newer versions come before its older ones, so those of the
-        // first key of a leaf may be on the leaf before it. They are lost if
-        // that one is damaged, or now belongs to another tree.
-        let cut_off = |leaf: &Leaf, owner: u64| {
-            leaf.prev != 0
+        // A leaf beside one that names `owner` is damaged, or now belongs to
+        // another tree.
+        let missing = |near: PageId, owner: u64| {
+            near != 0
                 && readable
-                    .get(&leaf.prev)
-                    .is_none_or(|&before| before != 0 && owner != 0 && before != owner)
+                    .get(&near)
+                    .is_none_or(|&other| other != 0 && owner != 0 && other != owner)
         };
+        // A key's newer versions come before its older ones, so those of the
+        // first key of a leaf may be on the leaf before it.
+        let cut_off = |leaf: &Leaf, owner: u64| missing(leaf.prev, owner);
         let mut dropped = HashSet::new();
         let mut newest: BTreeMap<TreeId, (mvcc::Ts, bool)> = BTreeMap::new();
         let of_directory: Vec<PageId> = owners
@@ -503,6 +594,9 @@ impl Salvage {
                     let tree = owner - owner_of(0);
                     if !dropped.contains(&tree) {
                         let cut = cut_off(&leaf, readable[&id]);
+                        if cut || missing(leaf.next, readable[&id]) {
+                            self.torn.insert(tree);
+                        }
                         let of_tree = self.leaves.entry(tree).or_default();
                         of_tree.push((leaf.first, id, cut));
                     }
@@ -541,7 +635,8 @@ impl Salvage {
             return Vec::new();
         };
         (0..cells.len())
-            .filter_map(|i| cells.leaf_entry(i).ok())
+            .filter_map(|i| cells.leaf(i).ok())
+            .map(|(key, value)| (key.to_vec(), value.to_value()))
             .collect()
     }
 

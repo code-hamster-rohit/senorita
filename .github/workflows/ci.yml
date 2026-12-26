@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request takes the place of the run for the older one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Senorita supports Windows only, on the latest CPython and Rust (readme,
 # Supported platforms). A hung test fails its job within the timeout, and
 # pytest's faulthandler_timeout (pyproject.toml) prints every thread's stack.
@@ -25,6 +30,93 @@ jobs:
       - run: cargo clippy -p senorita-core --all-targets -- -D warnings
       - run: cargo test -p senorita-core
 
+  # The engine's arm64 code (the detection of AES, PMULL and the CRC
+  # instructions) is compiled, linted and run on an arm64 processor here.
+  rust-arm64:
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # An emulated x86-64 toolchain would never run the arm64 code.
+      - name: Check that Rust runs on arm64
+        shell: bash
+        run: |
+          rustc -vV | grep -x "host: aarch64-pc-windows-msvc"
+      - run: cargo clippy -p senorita-core --all-targets -- -D warnings
+      - run: cargo test -p senorita-core
+      # Prints how fast the checksum is with the CRC instructions and with the
+      # table (M7 design, step 5); it checks nothing.
+      - run: cargo test --release -p senorita-core --lib checksum::tests::speed -- --ignored --nocapture
+
+  # Known vulnerabilities, licenses and sources of the dependencies
+  # (deny.toml), and the advisories of the development tools.
+  audit:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny --locked check
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - name: The notices of the crates in the wheels
+        run: python .github/scripts/notices.py --check
+      - name: pip-audit of the build backend and the development tools
+        shell: bash
+        run: |
+          python -m pip install pip-audit
+          python - > tools.txt <<'EOF'
+          import tomllib
+          project = tomllib.load(open("pyproject.toml", "rb"))
+          print("\n".join(project["build-system"]["requires"]))
+          print("\n".join(project["project"]["optional-dependencies"]["dev"]))
+          EOF
+          python -m pip_audit --requirement tools.txt
+
+  # Every fuzz target is linted, built, and replays its corpus, so that a bug
+  # that fuzzing found stays fixed (fuzz/README.md).
+  fuzz:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_FUZZ_VERSION: 0.13.2
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      # The extension, which the record target imports to compare with.
+      - run: python -m pip install -e .
+      - run: cargo install cargo-fuzz --version $env:CARGO_FUZZ_VERSION --locked
+      - name: Lint the fuzz crate
+        working-directory: fuzz
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+      - name: Build every target and replay its corpus
+        shell: bash
+        run: |
+          cargo fuzz build -s none --fuzz-dir fuzz
+          for target in $(cargo fuzz list --fuzz-dir fuzz); do
+            echo "::group::$target"
+            cargo fuzz run -s none --fuzz-dir fuzz "$target" "fuzz/corpus/$target" -- -runs=0
+            echo "::endgroup::"
+          done
+
   lint:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -41,6 +133,7 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy
+      - run: mypy --config-file= --check-untyped-defs --disable-error-code=dict-item examples/fastapi/main.py
       # The bindings need a Python to build against, so they are linted here.
       - run: cargo clippy -p senorita-python --all-targets -- -D warnings
 
@@ -49,11 +142,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The latest CPython, and its free-threaded build: the extension
+        # Both processors that wheels are built for (x86-64 and arm64), and
+        # the latest CPython with its free-threaded build: the extension
         # declares free-threading support, so it must stay correct without the GIL.
+        runner: [windows-latest, windows-11-arm]
         python: ["3.15", "3.15t"]
-    runs-on: windows-latest
-    timeout-minutes: 30
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     env:
       HYPOTHESIS_PROFILE: ci
     steps:
@@ -63,5 +158,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
+          architecture: ${{ matrix.runner == 'windows-11-arm' && 'arm64' || 'x64' }}
       - run: python -m pip install -e ".[dev]"
       - run: python -m pytest
+      # The bindings' own tests, in the interpreter that they are built for.
+      - run: cargo test -p senorita-python

@@ -23,7 +23,7 @@ from senorita import (
     ReturnDocument,
     ValidationError,
 )
-from senorita.client import _maintenance, transaction
+from senorita._client import _maintenance, transaction
 
 from ._clusters import contents, create, wait_for
 
@@ -149,6 +149,55 @@ def test_expired_records_are_in_nobodys_way(coll: senorita.Collection) -> None:
     assert coll.database.cluster.check(deep=True)["ok"]
 
 
+def test_expired_records_that_change_places_in_a_batch(coll: senorita.Collection) -> None:
+    coll.create_index("token", unique=True)
+    coll.insert_many([{"_id": i, "token": f"t{i}", "seen": OLD} for i in range(3)])
+    with pytest.raises(DuplicateKeyError):  # the first one is no longer an expired one
+        coll.insert_many([{"_id": 0, "token": "t0"}, {"_id": 5, "token": "t0"}])
+    assert ids(coll.find()) == []
+    # The first one makes way for the second, and comes back with another value.
+    coll.insert_many([{"_id": 6, "token": "t1"}, {"_id": 1, "token": "t7"}])
+    assert {d["_id"]: d["token"] for d in coll.find()} == {6: "t1", 1: "t7"}
+    for token, key in (("t1", 6), ("t7", 1)):
+        assert ids(coll.find({"token": token})) == [key]
+    assert coll.database.cluster.check(deep=True)["ok"]
+
+
+@pytest.mark.parametrize("keys", [(1, 2), (2, 1)])
+def test_a_unique_index_on_records_that_have_expired(
+    coll: senorita.Collection, keys: tuple[int, int]
+) -> None:
+    """Nobody sees them, so they are no reason to refuse it."""
+    expired, seen = keys
+    coll.create_index("other")
+    coll.insert_many(
+        [
+            {"_id": expired, "token": ["a", "b"], "seen": OLD, "other": 1},
+            {"_id": seen, "token": ["b", "c"], "seen": NEW, "other": 2},
+            {"_id": 3, "token": "d", "seen": OLD},
+        ]
+    )
+    coll.create_index("token", unique=True)
+    assert coll.database.cluster.check(deep=True)["ok"]
+    assert ids(coll.find(t"'b' in token")) == [seen]
+    coll.insert_one({"_id": 4, "token": "a"})
+    assert ids(coll.find()) == sorted([seen, 4])
+
+
+def test_counting_with_expired_ones(coll: senorita.Collection) -> None:
+    coll.insert_many([{"_id": i, "seen": OLD if i % 3 else NEW} for i in range(3000)])
+    assert coll.count() == coll.count({}) == 1000
+    coll.create_index([("used", senorita.DESC)], expire_after="2h")
+    coll.insert_many([{"_id": -i, "seen": OLD, "used": OLD - HOUR} for i in range(1, 6)])
+    assert coll.count() == 1000  # five of them twice
+    coll.insert_one({"_id": -6, "seen": NEW, "used": OLD - HOUR})
+    assert coll.count() == 1000
+    other = coll.database["other"]
+    other.create_index("seen", expire_after="1h")
+    other.insert_many([{"_id": 1, "seen": [OLD, OLD - HOUR, NEW]}, {"_id": 2, "seen": NEW}])
+    assert other.count() == 1  # with three entries
+
+
 def test_transactions_see_the_time_of_their_start(
     coll: senorita.Collection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -213,6 +262,17 @@ def test_changing_it(coll: senorita.Collection) -> None:
         txn["web"]["sessions"].set_expire_after("a_1_b_1", 5)
 
 
+@pytest.mark.parametrize("seconds", [1e300, 5000 * 365 * 86_400.0])
+def test_a_time_longer_than_the_calendar(cluster: senorita.Cluster, seconds: float) -> None:
+    """Such a record is older than any date can say, so none is."""
+    coll = cluster["web"]["sessions"]
+    coll.create_index("seen", expire_after=seconds)
+    first = dt.datetime.min.replace(tzinfo=dt.UTC)
+    coll.insert_many([{"_id": 1, "seen": first}, {"_id": 2, "seen": OLD}])
+    assert coll.count() == 2 and ids(coll.find()) == [1, 2]
+    assert coll._delete_expired(10) == 0
+
+
 def test_an_index_on_old_records(cluster: senorita.Cluster) -> None:
     """Descending, and for records that were there before it."""
     cluster._maintenance.stop()
@@ -239,6 +299,38 @@ def test_deleting_in_batches(coll: senorita.Collection) -> None:
     assert coll.database["nothing"]._delete_expired(5) == 0
 
 
+def test_how_long_a_round_deletes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batch by batch, until its time is over. If there is more, the next round goes on
+    at once."""
+    now, batches = 1000.0, []
+    real = senorita.Collection._delete_expired
+
+    def delete(coll: senorita.Collection, most: int) -> int:
+        nonlocal now
+        now += _maintenance._SECONDS / 2.5
+        batches.append(real(coll, most))
+        return batches[-1]
+
+    with senorita.open_cluster() as cluster:
+        upkeep = cluster._maintenance
+        upkeep.stop()
+        sessions = cluster["web"]["sessions"]
+        sessions.create_index("seen", expire_after="1h")
+        sessions.insert_many([{"_id": i, "seen": OLD} for i in range(45)])
+        monkeypatch.setattr(_maintenance, "time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr(_maintenance, "_EXPIRY_BATCH", 10)
+        monkeypatch.setattr(senorita.Collection, "_delete_expired", delete)
+        upkeep._expire_records(cluster)
+        assert batches == [10, 10, 10]
+        upkeep._expire_records(cluster)
+        assert batches == [10, 10, 10, 10, 5]
+        upkeep._expire_records(cluster)  # it is too early
+        assert len(batches) == 5
+        now += _maintenance._EXPIRY_PAUSE
+        upkeep._expire_records(cluster)
+        assert batches[5:] == [0]
+
+
 @pytest.fixture
 def quick(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_maintenance, "INTERVAL", 0.05)
@@ -247,7 +339,7 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("engine", ["memory", "btree"])
 def test_the_background_deletes_them(tmp_path: Path, engine: str, quick: None) -> None:
-    with senorita.open() if engine == "memory" else create(tmp_path / "c") as cluster:
+    with senorita.open_cluster() if engine == "memory" else create(tmp_path / "c") as cluster:
         for name in ("a", "b"):
             coll = cluster["web"][name]
             coll.create_index("at", expire_after=1)
@@ -293,6 +385,7 @@ actions = st.lists(
     st.one_of(
         st.tuples(st.just("insert"), st.integers(0, 8), moments, st.integers(0, 4)),
         st.tuples(st.just("touch"), st.integers(0, 8), moments, st.integers(0, 4)),
+        st.tuples(st.just("count"), st.integers(0, 8), st.none(), st.just(0)),
         st.tuples(st.just("delete"), st.integers(0, 4), st.none(), st.just(0)),
         st.tuples(st.just("reap"), st.integers(1, 5), st.none(), st.just(0)),
     ),
@@ -301,7 +394,7 @@ actions = st.lists(
 
 
 def live(record: dict[str, Any]) -> bool:
-    at = record["at"]
+    at = record.get("at")
     dates = [v for v in (at if isinstance(at, list) else [at]) if isinstance(v, dt.datetime)]
     return not any(date <= NOW - HOUR for date in dates)
 
@@ -309,7 +402,7 @@ def live(record: dict[str, Any]) -> bool:
 @settings(max_examples=60, suppress_health_check=[HealthCheck.too_slow])
 @given(actions=actions)
 def test_like_a_collection_without_the_expired_ones(actions: list[Any]) -> None:
-    with senorita.open() as cluster:
+    with senorita.open_cluster() as cluster:
         cluster._maintenance.stop()
         coll = cluster["db"]["c"]
         coll.create_index("at", expire_after="1h")
@@ -317,7 +410,7 @@ def test_like_a_collection_without_the_expired_ones(actions: list[Any]) -> None:
         model: dict[int, dict[str, Any]] = {}  # only what can be seen
 
         def taken(u: int, by: int) -> bool:
-            return any(r["u"] == u and key != by for key, r in model.items())
+            return any(r.get("u") == u and key != by for key, r in model.items())
 
         for action, n, at, u in actions:
             if action == "insert":
@@ -337,11 +430,16 @@ def test_like_a_collection_without_the_expired_ones(actions: list[Any]) -> None:
                     continue
                 assert coll.update_one({"_id": n}, change).matched_count == (n in model)
                 if n in model:
-                    model[n] = {"_id": n, "at": at, "u": u}
+                    model[n] |= {"at": at, "u": u}
                     if not live(model[n]):
                         del model[n]
+            elif action == "count":  # nothing that an index knows, unless it is a new record
+                done = coll.update_one({"_id": n}, {"$inc": {"times": 1}}, upsert=True)
+                assert done.matched_count == (n in model)
+                model.setdefault(n, {"_id": n, "times": 0}).setdefault("times", 0)
+                model[n]["times"] += 1
             elif action == "delete":
-                gone = [key for key, r in model.items() if r["u"] == n]
+                gone = [key for key, r in model.items() if r.get("u") == n]
                 assert coll.delete_many({"u": n}).deleted_count == len(gone)
                 for key in gone:
                     del model[key]

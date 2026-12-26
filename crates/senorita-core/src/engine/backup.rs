@@ -19,9 +19,8 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::{Engine, TIME_SLOT, Ts, lock};
-use crate::crypto::KeySource;
-use crate::crypto::{KEY_BACKUP, KEY_FILE};
+use super::{Engine, Holder, TIME_SLOT, Ts, lock};
+use crate::crypto::{KEY_BACKUP, KEY_FILE, KeySource, Keys};
 use crate::error::{Error, Result};
 use crate::pager::{FIRST_DATA_PAGE, History, Lsn, PageId};
 use crate::store::{DATA_FILE, WAL_DIR};
@@ -32,10 +31,13 @@ use crate::wal::copy_log;
 pub const MANIFEST: &str = "BACKUP.json";
 /// Marks a backup that is not complete.
 pub const INCOMPLETE: &str = "BACKUP.incomplete";
-/// The pages of an incremental backup: [`PAGES_MAGIC`], the page size (u32),
-/// then for each page its id (u64) and its bytes as they are on the disk.
+/// The pages of an incremental backup: [`PAGES_MAGIC`], a version byte
+/// ([`PAGES_VERSION`]), two zero bytes and the page size (u32); then for each
+/// page its id (u64) and its bytes as they are on the disk: the two meta
+/// pages, then the data pages in ascending order.
 pub(crate) const PAGES_FILE: &str = "pages.sdb";
-pub(crate) const PAGES_MAGIC: &[u8; 12] = b"SNRTPAGES\x01\0\0";
+pub(crate) const PAGES_MAGIC: &[u8; 9] = b"SNRTPAGES";
+pub(crate) const PAGES_VERSION: u8 = 1;
 pub(crate) const PAGES_HEADER: usize = 16;
 
 /// Bytes written at a time.
@@ -171,10 +173,7 @@ impl Engine {
                 dir.display()
             )));
         }
-        let keys_before = lock(&self.keys)
-            .as_ref()
-            .map(crate::crypto::Keys::duplicate);
-        if key.is_some() && keys_before.is_none() {
+        if key.is_some() && lock(&self.keys).is_none() {
             return Err(Error::InvalidArgument(
                 "a backup is encrypted if the cluster is, and this one is not: use \
                  cluster.encryption.enable() first"
@@ -182,8 +181,6 @@ impl Engine {
             ));
         }
         write_file_atomic(vfs, &dir.join(INCOMPLETE), b"")?;
-        let wal_dir = dir.join(WAL_DIR);
-        vfs.create_dir_all(&wal_dir)?;
 
         // So that there is little log to copy. If the disk is full or worse,
         // the last checkpoint will do.
@@ -201,6 +198,7 @@ impl Engine {
         if since.is_some() {
             let size = u32::try_from(pager.page_size()).expect("page sizes are small");
             out.write(PAGES_MAGIC)?;
+            out.write(&[PAGES_VERSION, 0, 0])?;
             out.write(&size.to_le_bytes())?;
         }
         let mut put = |id: PageId, page: &[u8]| {
@@ -215,15 +213,18 @@ impl Engine {
         let mut pages = 0;
         let mut stored = Vec::new();
         for id in FIRST_DATA_PAGE..saved.page_count {
-            let changed = match reader.read(id, &mut stored) {
+            let changed = match reader.read_on(id, saved.page_count, &mut stored) {
                 Ok(lsn) => lsn,
-                Err(Error::Corruption(why)) => {
-                    self.report_damage(&why);
-                    return Err(Error::Corruption(format!(
-                        "{why}. The backup was given up: try cluster.repair(), or bring what is \
-                         left into a new cluster with senorita.salvage()"
-                    )));
-                }
+                Err(Error::Corruption(why)) => match pager.damaged(id, why) {
+                    Error::Corruption(why) => {
+                        self.report_damage(&why);
+                        return Err(Error::Corruption(format!(
+                            "{why}. The backup was given up: try cluster.repair(), or bring what \
+                             is left into a new cluster with senorita.salvage()"
+                        )));
+                    }
+                    lost => return Err(lost),
+                },
                 Err(e) => return Err(e),
             };
             if since.is_none_or(|since| changed >= since) {
@@ -235,7 +236,7 @@ impl Engine {
 
         // Every page was read by now, so it is older than this point.
         let (mut end, mut last_ts, mut last_time) = {
-            let _w = self.exclusive();
+            let _w = self.exclusive(Holder::Other);
             (
                 self.store.wal().next_lsn(),
                 self.last_ts(),
@@ -247,20 +248,19 @@ impl Engine {
             end = self.store.wal().durable_lsn();
             (last_ts, last_time) = (self.visible_ts(), 0);
         }
-        for path in copy_log(self.store.wal(), vfs, saved.checkpoint_lsn, end, &wal_dir)? {
+        let (from, wal_dir) = (saved.checkpoint_lsn, dir.join(WAL_DIR));
+        for path in copy_log(self.store.wal(), vfs, from, end, &wal_dir)? {
             let file = path.file_name().unwrap_or_default().to_string_lossy();
             files.push(describe(vfs, dir, format!("{WAL_DIR}/{file}"))?);
         }
+        // A data key may have been replaced since the first page was read, more
+        // than once even, or encryption was turned on. The older keys are still
+        // there: no change of keys ends before the copy does (`keys.rs`).
+        let keys = lock(&self.keys).as_ref().map(Keys::duplicate);
         drop(copying);
 
-        let encrypted = keys_before.is_some();
-        if let Some(before) = keys_before {
-            let mut keys = lock(&self.keys)
-                .as_ref()
-                .map(crate::crypto::Keys::duplicate)
-                .expect("an encrypted cluster stays encrypted");
-            // A data key may have been replaced since the first page was read.
-            keys.adopt(&before)?;
+        let encrypted = keys.is_some();
+        if let Some(mut keys) = keys {
             if let Some(key) = key {
                 keys.set_source(key)?;
             }

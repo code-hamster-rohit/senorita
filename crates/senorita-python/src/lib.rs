@@ -1,35 +1,57 @@
 //! `senorita._core`: the compiled extension module.
 //!
 //! Only thin bindings live here; the engine itself is in `senorita-core`.
-//! Rules (readme section 8.1): release the GIL during real work (and only
-//! then, see [`SMALL_READ`]), cross the boundary rarely, and never let a Rust
-//! panic reach Python.
+//! Rules (plan section 8.1): release the GIL during real work, and to wait
+//! for the disk or for a lock that another thread may hold through real work
+//! (and only then: see [`gil`]), hold no lock while Python code can run, cross
+//! the boundary rarely, and never let a Rust panic reach Python.
 
 use std::borrow::Cow;
-use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
+mod buffers;
 mod codec;
+mod entries;
+mod errors;
+mod gil;
+mod group;
+mod ids;
 mod keys;
 mod matcher;
+mod objects;
+mod pattern;
+mod shelf;
+mod sort;
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
+use pyo3::pybacked::PyBackedBytes;
+use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use senorita_core::Error;
 use senorita_core::crypto::{Cipher, Cost, KeySource, Secret, Zeroizing};
 use senorita_core::engine::{
-    ArchiveStart, Durability, Engine, EngineOptions, KeyOptions, KeyRange, Op, Reader, Trouble, hex,
+    ArchiveStart, Durability, Engine, EngineOptions, Holder, Key, KeyOptions, Limits, Op, Reader,
+    Span, Trouble, Want, hex,
 };
 use senorita_core::metrics::{Histogram, Summary};
 use senorita_core::pager::PagerOptions;
 use senorita_core::restore::{Plan, Until};
+use senorita_core::room::reserve;
 use senorita_core::salvage::Salvage;
 use senorita_core::store::StoreOptions;
 use senorita_core::vfs::{OsVfs, Vfs};
 use senorita_core::wal::WalOptions;
+
+use crate::buffers::Finds;
+use crate::errors::{senorita_error, to_py};
+use crate::gil::{LONGEST, SMALL_READ, SMALL_SEARCH, if_small, read, read_span, without_gil};
+use crate::group::Grouper;
+use crate::matcher::{Matcher, Scratch, Truth};
+use crate::shelf::Lent;
+use crate::sort::Sorter;
 
 /// mimalloc serves the allocations of the Rust code (M6 design, step 3): pages,
 /// keys, records and log records. Python's objects keep Python's allocator.
@@ -55,137 +77,21 @@ fn crc32c(py: Python<'_>, data: Cow<'_, [u8]>, crc: u32) -> u32 {
     }
 }
 
-/// Memory a compiled pattern may use.
-const REGEX_SIZE_LIMIT: usize = 1 << 20;
-
-/// A regular expression that always matches in linear time (no ReDoS).
-///
-/// Rust's `regex` syntax: no backreferences and no look-around, which is what
-/// makes linear time possible. Flags: `i` (ignore case), `m` (multi-line),
-/// `s` (dot matches newline), `x` (ignore whitespace and allow comments).
-#[pyclass(frozen, name = "Regex", module = "senorita._core")]
-struct PyRegex {
-    inner: regex::Regex,
-    pattern: String,
-    flags: String,
-}
-
-#[pymethods]
-impl PyRegex {
-    #[new]
-    #[pyo3(signature = (pattern, flags = "", max_length = 4096))]
-    fn new(pattern: &str, flags: &str, max_length: usize) -> PyResult<Self> {
-        if pattern.len() > max_length {
-            return Err(senorita_error(
-                "ResourceLimitExceeded",
-                format!("regex pattern longer than max_regex_length ({max_length} bytes)"),
-            ));
-        }
-        let mut builder = regex::RegexBuilder::new(pattern);
-        builder.size_limit(REGEX_SIZE_LIMIT);
-        for flag in flags.chars() {
-            match flag {
-                'i' => builder.case_insensitive(true),
-                'm' => builder.multi_line(true),
-                's' => builder.dot_matches_new_line(true),
-                'x' => builder.ignore_whitespace(true),
-                _ => {
-                    return Err(senorita_error(
-                        "ValidationError",
-                        "unknown regex option; use i, m, s or x".to_string(),
-                    ));
-                }
-            };
-        }
-        let inner = builder.build().map_err(|e| {
-            // The pattern may be a user's input, and errors get logged, so
-            // only say what is wrong with it. A syntax error quotes it first;
-            // its last line is the reason.
-            let reason = match &e {
-                regex::Error::CompiledTooBig(_) => "pattern too complex".to_string(),
-                other => other
-                    .to_string()
-                    .rsplit_once("\nerror: ")
-                    .map_or_else(|| "syntax error".to_string(), |(_, why)| why.to_string()),
-            };
-            senorita_error(
-                "ValidationError",
-                format!(
-                    "invalid or unsupported regex: {reason}. Senorita matches in linear time, \
-                     so backreferences and look-around are not supported"
-                ),
-            )
-        })?;
-        Ok(Self {
-            inner,
-            pattern: pattern.to_owned(),
-            flags: flags.to_owned(),
-        })
-    }
-
-    /// True if the pattern matches anywhere in `text`.
-    fn is_match(&self, text: &str) -> bool {
-        self.inner.is_match(text)
-    }
-
-    #[getter]
-    fn pattern(&self) -> &str {
-        &self.pattern
-    }
-
-    #[getter]
-    fn flags(&self) -> &str {
-        &self.flags
-    }
-
-    fn __repr__(&self) -> String {
-        "Regex(...)".to_string() // the pattern may be a user's input
-    }
-}
-
-/// Build a `senorita.errors.<class>(message)` exception.
-fn senorita_error(class: &str, message: String) -> PyErr {
-    Python::attach(|py| {
-        match py
-            .import("senorita.errors")
-            .and_then(|m| m.getattr(class))
-            .and_then(|cls| cls.call1((message,)))
-        {
-            Ok(exc) => PyErr::from_value(exc),
-            Err(e) => e,
-        }
-    })
-}
-
-/// Raise the matching `senorita.errors` exception (readme section 15).
-fn to_py(e: Error) -> PyErr {
-    let (class, message) = match &e {
-        Error::Corruption(_) => ("CorruptionError", e.to_string()),
-        Error::Format(_) => ("IncompatibleFormatError", e.to_string()),
-        Error::InvalidArgument(m) => ("ValidationError", m.clone()),
-        Error::PoolExhausted => (
-            "ResourceLimitExceeded",
-            "the transaction touches more pages than the cache holds; raise cache_size \
-             or split the batch"
-                .to_string(),
-        ),
-        Error::WriteConflict(m) => ("WriteConflict", m.clone()),
-        Error::Key(m) => ("EncryptionKeyError", m.clone()),
-        Error::SnapshotTooOld(_) => ("InvalidOperation", e.to_string()),
-        Error::Io(io) => match io.kind() {
-            ErrorKind::WouldBlock => ("ClusterLockedError", io.to_string()),
-            ErrorKind::StorageFull => ("DiskFullError", io.to_string()),
-            _ => ("StorageError", e.to_string()),
-        },
-    };
-    senorita_error(class, message)
-}
+pyo3::create_exception!(
+    senorita._core,
+    NotAtOnce,
+    pyo3::exceptions::PyException,
+    "A read for the thread of an event loop would have to wait, or would take long."
+);
 
 /// Raise `e`. The engine remembers damage, because the cluster goes read-only
 /// over it.
 fn raise(engine: &Engine, e: Error) -> PyErr {
-    if matches!(e, Error::Corruption(_)) {
-        engine.report_damage(&e.to_string());
+    match e {
+        // Only from a read that is `at_once`: the others wait for the page.
+        Error::NotInCache(_) => return NotAtOnce::new_err(()),
+        Error::Corruption(_) => engine.report_damage(&e.to_string()),
+        _ => {}
     }
     to_py(e)
 }
@@ -194,57 +100,122 @@ fn closed_error() -> PyErr {
     senorita_error("InvalidOperation", "storage engine is closed".to_string())
 }
 
-/// An operation as Python sends it: (kind, tree, key, value).
-type RawOp = (u8, u64, Option<Vec<u8>>, Option<Vec<u8>>);
+/// Who gets the records that a `select` finds, in place of Python.
+enum Taker<'a> {
+    Grouper(&'a Grouper, Lent<'a, group::State>),
+    Sorter(&'a Sorter, Lent<'a, sort::State>),
+}
+
+impl<'a> Taker<'a> {
+    fn of(taker: &'a Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(grouper) = taker.cast::<Grouper>() {
+            let grouper = grouper.get();
+            return Ok(Self::Grouper(grouper, grouper.lend()?));
+        }
+        let sorter = taker.cast::<Sorter>()?.get();
+        Ok(Self::Sorter(sorter, sorter.open()?))
+    }
+
+    /// Whether it needs the records in the order in which they come.
+    fn in_order(&self) -> bool {
+        matches!(self, Self::Grouper(..))
+    }
+
+    /// Gives it a record that matches. `false`: this one is for Python.
+    fn take(&mut self, key: Key<'_>, record: &[u8], checked: bool) -> bool {
+        match self {
+            Self::Grouper(grouper, state) => grouper.give(state, record, checked),
+            Self::Sorter(sorter, state) => sorter.take(state, key, record, checked),
+        }
+    }
+}
+
+/// The operations of a batch, as Python sends them: each is (kind, tree, key, value).
+fn read_ops(ops: &Bound<'_, PyList>) -> PyResult<Vec<Op>> {
+    let bytes = |value: &Bound<'_, PyAny>| -> PyResult<Vec<u8>> {
+        Ok(value.cast::<PyBytes>()?.as_bytes().to_vec())
+    };
+    let mut read = Vec::new();
+    let mut ops = ops.iter();
+    reserve(&mut read, ops.len());
+    while let Some(op) = ops.next() {
+        let (kind, tree, key, value): (u8, u64, Bound<'_, PyAny>, Bound<'_, PyAny>) =
+            op.extract()?;
+        read.push(match (kind, key.is_none(), value.is_none()) {
+            (0, false, false) => Op::Put {
+                tree,
+                key: bytes(&key)?,
+                value: bytes(&value)?,
+            },
+            (1, false, true) => Op::Delete {
+                tree,
+                key: bytes(&key)?,
+            },
+            (2, true, true) => Op::DropTree { tree },
+            (3, false, true) => Op::Check {
+                tree,
+                key: bytes(&key)?,
+            },
+            (4, true, true) => Op::CreateTree { tree },
+            (5, false, false) => {
+                let (keys, values) = (key.cast::<PyList>()?, value.cast::<PyList>()?);
+                if keys.len() != values.len() {
+                    return Err(PyValueError::new_err("each key needs one value"));
+                }
+                reserve(&mut read, keys.len() + ops.len());
+                for (key, value) in keys.iter().zip(values.iter()) {
+                    let (key, value) = (bytes(&key)?, bytes(&value)?);
+                    read.push(Op::Put { tree, key, value });
+                }
+                continue;
+            }
+            (6, false, true) => {
+                let keys = key.cast::<PyList>()?;
+                reserve(&mut read, keys.len() + ops.len());
+                for key in keys.iter() {
+                    let key = bytes(&key)?;
+                    read.push(Op::Check { tree, key });
+                }
+                continue;
+            }
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "malformed operation of kind {kind}"
+                )));
+            }
+        });
+    }
+    Ok(read)
+}
 
 /// The durable `btree` storage engine.
 #[pyclass(frozen, name = "BTreeEngine", module = "senorita._core")]
 struct PyEngine {
-    inner: RwLock<Option<Arc<Engine>>>,
+    inner: Arc<RwLock<Option<Arc<Engine>>>>,
+    /// Its reads do not wait (see `at_once()`).
+    at_once: bool,
 }
 
 impl PyEngine {
+    /// The engine, or `None` once it is closed.
+    fn open(&self) -> Option<Arc<Engine>> {
+        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        inner.clone()
+    }
+
+    /// The engine, or the error that it is closed. That is made without the
+    /// lock: it runs Python code, which can let another thread run, and that one
+    /// may want to close the engine, too.
     fn engine(&self) -> PyResult<Arc<Engine>> {
-        self.inner
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .ok_or_else(closed_error)
+        self.open().ok_or_else(closed_error)
     }
-}
-
-/// Reads of at most this many entries keep the GIL.
-///
-/// Such a read takes microseconds. Releasing the GIL for it costs more than
-/// the read (point reads run twice as fast without), and doing so over and
-/// over can starve other threads: each release wakes a thread waiting for the
-/// GIL, which restarts that thread's switch-interval timer, and if the
-/// releasing thread takes the GIL back before the woken one runs, the waiter
-/// never asks for a switch. (That stalled M3 step 3's CI on Linux for over an
-/// hour.) Holding the GIL leaves the switching to the interpreter, as for any
-/// Python code. Bigger reads, and every read that would wait for a commit,
-/// vacuum or checkpoint, still release it.
-const SMALL_READ: usize = 256;
-
-/// Run `read`: with the GIL held if `small` and the structure latch is free
-/// right now, otherwise with the GIL released.
-fn read<T: Send>(
-    py: Python<'_>,
-    engine: &Engine,
-    small: bool,
-    read: impl Fn(&Reader<'_>) -> senorita_core::Result<T> + Sync,
-) -> senorita_core::Result<T> {
-    if small && let Some(reader) = engine.try_reader() {
-        return read(&reader);
-    }
-    py.detach(|| read(&engine.reader()))
 }
 
 fn parse_durability(name: &str) -> PyResult<Durability> {
     match name {
         "group" => Ok(Durability::Group),
         "relaxed" => Ok(Durability::Relaxed),
-        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+        other => Err(PyValueError::new_err(format!(
             "unknown durability {other:?}; use \"group\" or \"relaxed\""
         ))),
     }
@@ -264,7 +235,7 @@ fn key_source(provider: &str, secret: Option<&[u8]>) -> PyResult<KeySource> {
             secret.and_then(|s| s.try_into().ok()).ok_or_else(missing)?,
         )),
         other => {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "unknown key provider {other:?}"
             )));
         }
@@ -276,19 +247,19 @@ fn parse_cipher(name: &str) -> PyResult<Cipher> {
         "auto" => Ok(Cipher::best()),
         "aes-256-gcm" => Ok(Cipher::Aes256Gcm),
         "xchacha20-poly1305" => Ok(Cipher::XChaCha20Poly1305),
-        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unknown cipher {other:?}"
-        ))),
+        other => Err(PyValueError::new_err(format!("unknown cipher {other:?}"))),
     }
 }
 
 /// (provider, secret, recovery key, cipher).
-type RawKey = (String, Option<Vec<u8>>, Option<String>, String);
+type RawKey = (String, Option<PyBackedBytes>, Option<String>, String);
+
+/// What a step of [`BTreeEngine::scrub`] found.
+type Scrub = (u64, Vec<u64>, Vec<u64>, Option<u64>);
 
 fn key_options((provider, secret, recovery, cipher): RawKey) -> PyResult<KeyOptions> {
-    let secret = secret.map(Zeroizing::new);
     Ok(KeyOptions {
-        source: key_source(&provider, secret.as_ref().map(|s| s.as_slice()))?,
+        source: key_source(&provider, secret.as_deref())?,
         recovery: recovery.map(Zeroizing::new),
         cipher: parse_cipher(&cipher)?,
     })
@@ -316,13 +287,32 @@ fn small_limit(limit: Option<usize>) -> bool {
     limit.is_some_and(|n| n <= SMALL_READ)
 }
 
-fn bytes_list<'py>(py: Python<'py>, rows: Vec<(Vec<u8>, Vec<u8>)>) -> PyResult<Bound<'py, PyList>> {
+fn bytes_list<'py, 'a>(
+    py: Python<'py>,
+    rows: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+) -> PyResult<Bound<'py, PyList>> {
     let items = rows
-        .into_iter()
-        .map(|(k, v)| PyTuple::new(py, [PyBytes::new(py, &k), PyBytes::new(py, &v)]))
+        .map(|(k, v)| PyTuple::new(py, [PyBytes::new(py, k), PyBytes::new(py, v)]))
         .collect::<PyResult<Vec<_>>>()?;
     PyList::new(py, items)
 }
+
+/// What `BTreeEngine.documents` returns.
+type Documents<'py> = (
+    Bound<'py, PyList>,
+    Option<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)>,
+    u64,
+    Option<Bound<'py, PyBytes>>,
+);
+
+/// What `BTreeEngine.select` returns.
+type Selected<'py> = (
+    Bound<'py, PyList>,
+    Option<Bound<'py, PyList>>,
+    usize,
+    i64,
+    Option<Bound<'py, PyBytes>>,
+);
 
 #[pymethods]
 impl PyEngine {
@@ -351,7 +341,7 @@ impl PyEngine {
             .ok()
             .filter(|d| !d.is_zero())
             .ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(format!(
+                PyValueError::new_err(format!(
                     "sync_interval must be a positive number of seconds, got {sync_interval}"
                 ))
             })?;
@@ -379,16 +369,24 @@ impl PyEngine {
             })
             .map_err(to_py)?;
         Ok(Self {
-            inner: RwLock::new(Some(Arc::new(engine))),
+            inner: Arc::new(RwLock::new(Some(Arc::new(engine)))),
+            at_once: false,
         })
     }
 
     #[getter]
     fn closed(&self) -> bool {
-        self.inner
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_none()
+        self.open().is_none()
+    }
+
+    /// The same engine for the thread of an event loop: a read raises `NotAtOnce`
+    /// where it would have to wait for a commit or for the disk, or if it is not
+    /// small, or finds much.
+    fn at_once(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            at_once: true,
+        }
     }
 
     // Reads take `ts`: read as of that timestamp (from `snapshot()`), or as
@@ -403,8 +401,14 @@ impl PyEngine {
         ts: Option<u64>,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let engine = self.engine()?;
-        let value =
-            read(py, &engine, true, |r| r.get(tree, key, ts)).map_err(|e| raise(&engine, e))?;
+        let value = read(py, &engine, self.at_once, true, |r| {
+            let value = r.get(tree, key, ts)?;
+            match value.as_ref().map(Vec::len) {
+                Some(size) if self.at_once => if_small(size, value),
+                _ => Ok(value),
+            }
+        })
+        .map_err(|e| raise(&engine, e))?;
         Ok(value.map(|v| PyBytes::new(py, &v)))
     }
 
@@ -422,16 +426,17 @@ impl PyEngine {
         ts: Option<u64>,
     ) -> PyResult<Bound<'py, PyList>> {
         let engine = self.engine()?;
-        let rows = read(py, &engine, small_limit(limit), |r| {
+        let rows = read(py, &engine, self.at_once, small_limit(limit), |r| {
             r.scan(tree, lo, hi, reverse, limit, ts)
         })
         .map_err(|e| raise(&engine, e))?;
-        bytes_list(py, rows)
+        bytes_list(py, rows.iter())
     }
 
-    /// Like `scan`, stopping once the entries read hold `max_bytes` (at most
-    /// one entry more than that). Returns (entries, whether it stopped early).
-    #[pyo3(signature = (tree, lo, hi, reverse, limit, max_bytes, ts = None))]
+    /// The first entries with lo <= key < hi, up to `limit` of them: fewer if
+    /// they hold `max_bytes` (the last one can be larger), or take too long to
+    /// find. Returns (entries, where the rest begins, or None at the end).
+    #[pyo3(signature = (tree, lo, hi, reverse, limit, max_bytes, ts))]
     #[allow(clippy::too_many_arguments)]
     fn chunk<'py>(
         &self,
@@ -442,18 +447,216 @@ impl PyEngine {
         reverse: bool,
         limit: usize,
         max_bytes: usize,
-        ts: Option<u64>,
-    ) -> PyResult<(Bound<'py, PyList>, bool)> {
+        ts: u64,
+    ) -> PyResult<(Bound<'py, PyList>, Option<Bound<'py, PyBytes>>)> {
         let engine = self.engine()?;
-        let (rows, more) = read(py, &engine, limit <= SMALL_READ, |r| {
-            r.chunk(tree, lo, hi, reverse, limit, max_bytes, ts)
-        })
-        .map_err(|e| raise(&engine, e))?;
-        Ok((bytes_list(py, rows)?, more))
+        let span = Span {
+            tree,
+            lo,
+            hi,
+            reverse,
+            records: None,
+            ts: Some(ts),
+        };
+        let limits = Limits {
+            rows: limit,
+            bytes: max_bytes,
+            // It can meet many versions that nobody sees any more.
+            versions: limit.max(SMALL_READ).saturating_mul(16),
+            time: LONGEST,
+        };
+        let mut found = Finds::new();
+        let small = limit <= SMALL_READ;
+        let want = |_: Key<'_>, _: &[u8]| Want::Copy;
+        let at_once = self.at_once;
+        let rest = read_span(py, &engine, at_once, small, &span, limits, &mut found, want)
+            .map_err(|e| raise(&engine, e))?;
+        let rest = rest.map(|key| PyBytes::new(py, &key));
+        Ok((bytes_list(py, found.rows.iter())?, rest))
     }
 
-    /// Several point reads at one timestamp; missing keys give None. With
-    /// `max_bytes`, stops once the values hold that much, after at least one
+    /// A `chunk` without the entries that `matcher` rules out, which are not
+    /// even copied. With `records`, `tree` is an index, and what counts are not
+    /// its entries but the records that they lead to, in that tree. Looks at
+    /// about `looks` versions.
+    ///
+    /// Returns (entries, picks, sure, examined, where the rest begins or None).
+    /// `examined` entries were looked at. `picks` says for each one returned
+    /// which of them it is: `i` if it matches, `~i` if the Python predicate has
+    /// to decide; it is None without a matcher, when that decides them all.
+    /// Without `docs`, those that match are only counted (`sure`).
+    ///
+    /// `into` gets those that match (without a matcher: all of them), and they are
+    /// only counted, too. Those that it cannot take, or that the Python predicate has
+    /// to decide, are for Python; if it is a `Grouper`, all others after the first one
+    /// of them, too, because their order can make a difference.
+    #[pyo3(signature = (
+        tree, lo, hi, reverse, limit, max_bytes, looks, matcher, docs, records, ts, into = None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn select<'py>(
+        &self,
+        py: Python<'py>,
+        tree: u64,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        reverse: bool,
+        limit: usize,
+        max_bytes: usize,
+        looks: usize,
+        matcher: Option<&Bound<'py, Matcher>>,
+        docs: bool,
+        records: Option<u64>,
+        ts: u64,
+        into: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Selected<'py>> {
+        let engine = self.engine()?;
+        let span = Span {
+            tree,
+            lo,
+            hi,
+            reverse,
+            records,
+            ts: Some(ts),
+        };
+        let limits = Limits {
+            rows: limit,
+            bytes: max_bytes,
+            versions: looks,
+            time: LONGEST,
+        };
+        let matcher = matcher.map(Bound::get);
+        let mut into = into.map(Taker::of).transpose()?;
+        let picking = matcher.is_some() || into.is_some();
+        let mut scratch = Scratch::default();
+        let (mut found, mut picks, mut examined) = (Finds::new(), Vec::new(), 0i64);
+        let want = |key: Key<'_>, value: &[u8]| {
+            let this = examined;
+            examined += 1;
+            let verdict = match matcher {
+                Some(matcher) => matcher.verdict(value, &mut scratch),
+                None if picking => Truth::Yes,
+                None => return Want::Copy,
+            };
+            match verdict {
+                Truth::No => return Want::No,
+                Truth::Yes => {
+                    if let Some(taker) = &mut into {
+                        if taker.take(key, value, matcher.is_some()) {
+                            return Want::Count;
+                        }
+                    } else if !docs {
+                        return Want::Count;
+                    }
+                    picks.push(this);
+                }
+                Truth::Unknown => {
+                    into = into.take().filter(|taker| !taker.in_order());
+                    picks.push(!this);
+                }
+            }
+            Want::Copy
+        };
+        let small = looks <= SMALL_SEARCH;
+        let at_once = self.at_once;
+        let rest = read_span(py, &engine, at_once, small, &span, limits, &mut found, want)
+            .map_err(|e| raise(&engine, e))?;
+        Ok((
+            bytes_list(py, found.rows.iter())?,
+            picking.then(|| PyList::new(py, picks)).transpose()?,
+            found.wanted - found.rows.len(),
+            examined,
+            rest.map(|key| PyBytes::new(py, &key)),
+        ))
+    }
+
+    /// A `select` whose records come decoded, for somebody who wants them all: what
+    /// `decoder` makes of each one that matches, the key and the bytes of the last one,
+    /// how many entries were examined, and where the rest begins.
+    ///
+    /// `None` if the Python predicate has to decide on one of them, or if one is
+    /// damaged: then `select` goes through that part, and Python takes one after the
+    /// other.
+    #[allow(clippy::too_many_arguments)]
+    fn documents<'py>(
+        &self,
+        py: Python<'py>,
+        tree: u64,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        reverse: bool,
+        limit: usize,
+        max_bytes: usize,
+        looks: usize,
+        matcher: Option<&Bound<'py, Matcher>>,
+        records: Option<u64>,
+        ts: u64,
+        decoder: &Bound<'py, codec::Decoder>,
+    ) -> PyResult<Option<Documents<'py>>> {
+        let engine = self.engine()?;
+        let span = Span {
+            tree,
+            lo,
+            hi,
+            reverse,
+            records,
+            ts: Some(ts),
+        };
+        let limits = Limits {
+            rows: limit,
+            bytes: max_bytes,
+            versions: looks,
+            time: LONGEST,
+        };
+        let matcher = matcher.map(Bound::get);
+        let mut scratch = Scratch::default();
+        let (mut found, mut examined, mut sure) = (Finds::new(), 0u64, true);
+        let want = |_: Key<'_>, value: &[u8]| {
+            examined += 1;
+            match matcher.map_or(Truth::Yes, |m| m.verdict(value, &mut scratch)) {
+                Truth::Yes if sure => Want::Copy,
+                Truth::Unknown => {
+                    sure = false;
+                    Want::No
+                }
+                _ => Want::No,
+            }
+        };
+        let small = looks <= SMALL_SEARCH;
+        let rest = read_span(
+            py,
+            &engine,
+            self.at_once,
+            small,
+            &span,
+            limits,
+            &mut found,
+            want,
+        )
+        .map_err(|e| raise(&engine, e))?;
+        if !sure {
+            return Ok(None);
+        }
+        let decoder = decoder.get();
+        let mut records = Vec::with_capacity(found.rows.len());
+        let mut last = None;
+        for (key, value) in found.rows.iter() {
+            let Some(record) = decoder.usual(py, value) else {
+                return Ok(None);
+            };
+            records.push(record);
+            last = Some((key, value));
+        }
+        Ok(Some((
+            PyList::new(py, records)?,
+            last.map(|(key, value)| (PyBytes::new(py, key), PyBytes::new(py, value))),
+            examined,
+            rest.map(|key| PyBytes::new(py, &key)),
+        )))
+    }
+
+    /// Several point reads at one timestamp; missing keys give None. Stops
+    /// once the values hold `max_bytes`, or takes too long, after at least one
     /// key: the list is then shorter than `keys`.
     #[pyo3(signature = (tree, keys, ts = None, max_bytes = None))]
     fn get_many<'py>(
@@ -465,52 +668,25 @@ impl PyEngine {
         max_bytes: Option<usize>,
     ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
         let engine = self.engine()?;
-        let small = keys.len() <= SMALL_READ;
         let max_bytes = max_bytes.unwrap_or(usize::MAX);
-        let values = read(py, &engine, small, |r| {
-            r.get_many(tree, &keys, max_bytes, ts)
-        })
-        .map_err(|e| raise(&engine, e))?;
+        let values = gil::get_many(py, &engine, self.at_once, tree, &keys, max_bytes, ts)
+            .map_err(|e| raise(&engine, e))?;
         Ok(values
             .into_iter()
             .map(|v| v.map(|v| PyBytes::new(py, &v)))
             .collect())
     }
 
-    /// Index ranges plus the records they point to (at most `limit`), at one
-    /// timestamp. Returns ([(primary key, record)], index entries examined).
-    #[pyo3(signature = (index, primary, ranges, reverse, dedupe, limit = None, ts = None))]
-    #[allow(clippy::too_many_arguments)]
-    fn index_fetch<'py>(
-        &self,
-        py: Python<'py>,
-        index: u64,
-        primary: u64,
-        ranges: Vec<KeyRange>,
-        reverse: bool,
-        dedupe: bool,
-        limit: Option<usize>,
-        ts: Option<u64>,
-    ) -> PyResult<(Bound<'py, PyList>, u64)> {
-        let engine = self.engine()?;
-        let (rows, examined) = read(py, &engine, small_limit(limit), |r| {
-            r.index_fetch(index, primary, &ranges, reverse, dedupe, limit, ts)
-        })
-        .map_err(|e| raise(&engine, e))?;
-        Ok((bytes_list(py, rows)?, examined))
-    }
-
     #[pyo3(signature = (tree, ts = None))]
     fn count(&self, py: Python<'_>, tree: u64, ts: Option<u64>) -> PyResult<u64> {
         let engine = self.engine()?;
-        py.detach(|| engine.count(tree, ts))
-            .map_err(|e| raise(&engine, e))
+        without_gil(py, self.at_once, || engine.count(tree, ts)).map_err(|e| raise(&engine, e))
     }
 
-    /// Part of `count`: the keys from `start` on, until about `budget`
-    /// versions were examined. Returns (count, key to go on from, or None at
-    /// the end). Commits get their turn between two calls.
-    #[pyo3(signature = (tree, start, budget, ts = None))]
+    /// Part of `count`: the keys from `start` on, and before `end`, until about
+    /// `budget` versions were examined. Returns (count, key to go on from, or
+    /// None at the end). Commits get their turn between two calls.
+    #[pyo3(signature = (tree, start, budget, ts = None, end = None))]
     fn count_from<'py>(
         &self,
         py: Python<'py>,
@@ -518,14 +694,16 @@ impl PyEngine {
         start: Option<&[u8]>,
         budget: usize,
         ts: Option<u64>,
+        end: Option<&[u8]>,
     ) -> PyResult<(u64, Option<Bound<'py, PyBytes>>)> {
         let engine = self.engine()?;
-        let (count, next) = py
-            .detach(|| {
-                let reader = engine.next_reader();
-                reader.count_from(tree, start, budget, ts)
-            })
-            .map_err(|e| raise(&engine, e))?;
+        let count = |r: &Reader<'_>| r.count_from(tree, start, end, budget, ts);
+        let (count, next) = if budget <= SMALL_SEARCH {
+            read(py, &engine, self.at_once, true, count)
+        } else {
+            without_gil(py, self.at_once, || count(&engine.next_reader()))
+        }
+        .map_err(|e| raise(&engine, e))?;
         Ok((count, next.map(|key| PyBytes::new(py, &key))))
     }
 
@@ -538,39 +716,30 @@ impl PyEngine {
 
     /// Release a snapshot; False if it was not registered. Works after close.
     fn release(&self, snapshot_id: u64) -> bool {
-        self.engine()
-            .is_ok_and(|engine| engine.release(snapshot_id))
+        self.open()
+            .is_some_and(|engine| engine.release(snapshot_id))
     }
 
     /// Commit a batch atomically; returns its commit timestamp. Each op is
     /// (0, tree, key, value) for put, (1, tree, key, None) for delete,
-    /// (2, tree, None, None) for drop or (3, tree, key, None) for a check
-    /// (validated, never written). With `read_ts` (the batch's snapshot),
-    /// raises WriteConflict if a later commit wrote one of its keys; None
-    /// skips that check. `durability` ("group": return once durable, or
+    /// (2, tree, None, None) for drop, (3, tree, key, None) for a check
+    /// (validated, never written), (4, tree, None, None) to create an empty
+    /// tree if there is none, (5, tree, keys, values) for many puts, as two
+    /// lists, or (6, tree, keys, None) for many checks. With `read_ts` (the
+    /// batch's snapshot), raises WriteConflict if a later commit wrote one of
+    /// its keys; None skips that check. `durability` ("group": return once durable, or
     /// "relaxed": once written) overrides the engine's mode for this commit.
     #[pyo3(signature = (ops, read_ts = None, durability = None))]
     fn commit(
         &self,
         py: Python<'_>,
-        ops: Vec<RawOp>,
+        ops: &Bound<'_, PyList>,
         read_ts: Option<u64>,
         durability: Option<&str>,
     ) -> PyResult<u64> {
         let engine = self.engine()?;
         let durability = durability.map(parse_durability).transpose()?;
-        let ops = ops
-            .into_iter()
-            .map(|(kind, tree, key, value)| match (kind, key, value) {
-                (0, Some(key), Some(value)) => Ok(Op::Put { tree, key, value }),
-                (1, Some(key), None) => Ok(Op::Delete { tree, key }),
-                (2, None, None) => Ok(Op::DropTree { tree }),
-                (3, Some(key), None) => Ok(Op::Check { tree, key }),
-                _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "malformed operation of kind {kind}"
-                ))),
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let ops = read_ops(ops)?;
         py.detach(|| match durability {
             Some(durability) => engine.commit_with(&ops, read_ts, durability),
             None => engine.commit(&ops, read_ts),
@@ -590,6 +759,7 @@ impl PyEngine {
         out.set_item("examined", report.examined)?;
         out.set_item("removed", report.removed)?;
         out.set_item("trees_freed", report.trees_freed)?;
+        out.set_item("abandoned", report.abandoned)?;
         out.set_item("finished", report.finished)?;
         Ok(out)
     }
@@ -602,7 +772,8 @@ impl PyEngine {
 
     /// How the cluster is encrypted, or None if it is not.
     fn encryption<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let Some(info) = self.engine()?.encryption() else {
+        let engine = self.engine()?;
+        let Some(info) = py.detach(|| engine.encryption()) else {
             return Ok(None);
         };
         let out = PyDict::new(py);
@@ -632,27 +803,27 @@ impl PyEngine {
     }
 
     /// A new recovery key, as text.
-    fn create_recovery_key(&self, py: Python<'_>) -> PyResult<String> {
+    fn create_recovery_key<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
         let engine = self.engine()?;
         let key = py
             .detach(|| engine.create_recovery_key())
             .map_err(|e| raise(&engine, e))?;
-        Ok(key.to_string())
+        Ok(PyString::new(py, &key))
     }
 
     /// Replace the master key; returns a new recovery key if there was one.
     #[pyo3(signature = (provider, secret))]
-    fn rotate_master_key(
+    fn rotate_master_key<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         provider: &str,
         secret: Option<&[u8]>,
-    ) -> PyResult<Option<String>> {
+    ) -> PyResult<Option<Bound<'py, PyString>>> {
         let (engine, source) = (self.engine()?, key_source(provider, secret)?);
-        let key = py.detach(|| engine.rotate_master_key(&source));
-        Ok(key
-            .map_err(|e| raise(&engine, e))?
-            .map(|key| key.to_string()))
+        let key = py
+            .detach(|| engine.rotate_master_key(&source))
+            .map_err(|e| raise(&engine, e))?;
+        Ok(key.map(|key| PyString::new(py, &key)))
     }
 
     /// Write with a new data key from now on; `reencrypt_step` does the rest.
@@ -682,13 +853,14 @@ impl PyEngine {
     }
 
     /// Write up to `budget` more pages with the active data key. Returns
-    /// (pages looked at, all pages, whether nothing needs an older key now).
-    fn reencrypt_step(&self, py: Python<'_>, budget: usize) -> PyResult<(u64, u64, bool)> {
+    /// (pages looked at, all pages, whether nothing needs an older key now,
+    /// whether all that is left is old log that a backup or the archive needs).
+    fn reencrypt_step(&self, py: Python<'_>, budget: usize) -> PyResult<(u64, u64, bool, bool)> {
         let engine = self.engine()?;
         let step = py
             .detach(|| engine.reencrypt_step(budget))
             .map_err(|e| raise(&engine, e))?;
-        Ok((step.done, step.total, step.finished))
+        Ok((step.done, step.total, step.finished, step.waiting))
     }
 
     // --- looking after the cluster ---------------------------------------------------
@@ -722,6 +894,14 @@ impl PyEngine {
             .map_err(|e| raise(&engine, e))
     }
 
+    /// Checkpoint if the log has grown past `checkpoint_wal_size` since the
+    /// last one, and none is running. Returns whether it did.
+    fn checkpoint_if_due(&self, py: Python<'_>) -> PyResult<bool> {
+        let engine = self.engine()?;
+        py.detach(|| engine.checkpoint_if_due())
+            .map_err(|e| raise(&engine, e))
+    }
+
     fn checkpoints<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let state = self.engine()?.checkpoints();
         let out = PyDict::new(py);
@@ -752,14 +932,16 @@ impl PyEngine {
     }
 
     /// Bytes of log that the archive does not have yet, or None without one.
-    fn archive_behind(&self) -> PyResult<Option<u64>> {
-        Ok(self.engine()?.archive_behind())
+    fn archive_behind(&self, py: Python<'_>) -> PyResult<Option<u64>> {
+        let engine = self.engine()?;
+        Ok(py.detach(|| engine.archive_behind()))
     }
 
     /// Where the log that the archive does not have yet begins (everything
     /// before is archived, the rest is kept until it is), or None without one.
-    fn archive_upto(&self) -> PyResult<Option<u64>> {
-        Ok(self.engine()?.archive_upto())
+    fn archive_upto(&self, py: Python<'_>) -> PyResult<Option<u64>> {
+        let engine = self.engine()?;
+        Ok(py.detach(|| engine.archive_upto()))
     }
 
     fn start_compaction(&self, py: Python<'_>) -> PyResult<()> {
@@ -768,8 +950,9 @@ impl PyEngine {
         Ok(())
     }
 
-    fn is_compacting(&self) -> PyResult<bool> {
-        Ok(self.engine()?.is_compacting())
+    fn is_compacting(&self, py: Python<'_>) -> PyResult<bool> {
+        let engine = self.engine()?;
+        Ok(py.detach(|| engine.is_compacting()))
     }
 
     /// Move about `budget` pages. Returns (finished, pages moved so far,
@@ -814,19 +997,22 @@ impl PyEngine {
         Ok((space.used, space.free, space.lost))
     }
 
-    fn scrub_from(&self, page: u64) -> PyResult<()> {
+    /// Verify the free list alone, if a damaged tree keeps `check_space` from it.
+    fn check_free_list(&self, py: Python<'_>) -> PyResult<()> {
         let engine = self.engine()?;
-        engine.scrub_from(page).map_err(to_py)
+        py.detach(|| engine.check_free_list())
+            .map_err(|e| raise(&engine, e))
     }
 
-    /// Check up to `pages` pages on the disk. Returns (pages checked, pages
-    /// healed, pages damaged, whether the end was reached).
-    fn scrub_step(&self, py: Python<'_>, pages: u64) -> PyResult<(u64, Vec<u64>, Vec<u64>, bool)> {
+    /// Check up to `pages` pages on the disk, beginning with page `at`. Returns
+    /// (pages checked, pages healed, pages damaged, where to go on). At the end of
+    /// the file, there is nothing to go on with: `None`.
+    fn scrub(&self, py: Python<'_>, at: u64, pages: u64) -> PyResult<Scrub> {
         let engine = self.engine()?;
         let step = py
-            .detach(|| engine.scrub_step(pages))
+            .detach(|| engine.scrub(at, pages))
             .map_err(|e| raise(&engine, e))?;
-        Ok((step.checked, step.healed, step.damaged, step.finished))
+        Ok((step.checked, step.healed, step.damaged, step.next))
     }
 
     /// Copy the cluster into the empty folder `dir`. `since`: only pages
@@ -838,7 +1024,7 @@ impl PyEngine {
         py: Python<'py>,
         dir: PathBuf,
         since: Option<u64>,
-        key: Option<(String, Option<Vec<u8>>)>,
+        key: Option<(String, Option<PyBackedBytes>)>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let engine = self.engine()?;
         let key = key
@@ -883,7 +1069,9 @@ impl PyEngine {
 
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let engine = self.engine()?;
-        let s = engine.stats();
+        // It waits for the structure latch: without the GIL, so that a commit
+        // or vacuum holding the latch stops no other Python thread.
+        let s = py.detach(|| engine.stats());
         let out = PyDict::new(py);
         out.set_item("page_size", s.page_size)?;
         out.set_item("page_count", s.page_count)?;
@@ -904,6 +1092,15 @@ impl PyEngine {
         out.set_item("commits", s.commits)?;
         out.set_item("wal_syncs", s.wal_syncs)?;
         out.set_item("sync_times", summary_dict(py, &s.sync_times)?)?;
+        let held = PyDict::new(py);
+        let waited = PyDict::new(py);
+        for (i, holder) in Holder::ALL.iter().enumerate() {
+            held.set_item(holder.name(), summary_dict(py, &s.latch.held[i])?)?;
+            waited.set_item(holder.name(), summary_dict(py, &s.latch.waited[i])?)?;
+        }
+        waited.set_item("read", summary_dict(py, &s.latch.read_waited)?)?;
+        out.set_item("latch_held", held)?;
+        out.set_item("latch_waited", waited)?;
         out.set_item("wal_written", s.wal_written)?;
         out.set_item("last_commit_time", s.last_commit_time)?;
         out.set_item("dirty_pages", s.dirty_pages)?;
@@ -912,8 +1109,9 @@ impl PyEngine {
     }
 
     /// Pages of the data file.
-    fn page_count(&self) -> PyResult<u64> {
-        Ok(self.engine()?.page_count())
+    fn page_count(&self, py: Python<'_>) -> PyResult<u64> {
+        let engine = self.engine()?;
+        Ok(py.detach(|| engine.page_count()))
     }
 
     /// Make everything durable, checkpoint and release the cluster lock.
@@ -957,11 +1155,14 @@ fn restore(
     encryption: Option<RawKey>,
     cache_pages: usize,
 ) -> PyResult<(u64, u64, bool)> {
-    let until = match until {
-        None => None,
-        Some((kind, value)) if kind == "time" => Some(Until::Time(value)),
-        Some((_, value)) => Some(Until::Ts(value)),
-    };
+    let until = until.map(|(kind, value)| match kind.as_str() {
+        "time" => Ok(Until::Time(value)),
+        "ts" => Ok(Until::Ts(value)),
+        other => Err(PyValueError::new_err(format!(
+            "unknown point {other:?}; use \"time\" or \"ts\""
+        ))),
+    });
+    let until = until.transpose()?;
     let key = encryption.map(key_options).transpose()?;
     let mut options = EngineOptions::default();
     options.store.pager.cache_pages = cache_pages;
@@ -993,9 +1194,18 @@ struct PySalvage {
 }
 
 impl PySalvage {
-    fn with<T>(&self, f: impl FnOnce(&mut Salvage) -> T) -> PyResult<T> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.as_mut().map(f).ok_or_else(closed_error)
+    fn lock(&self) -> MutexGuard<'_, Option<Salvage>> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run `f` without the GIL: another thread may be reading.
+    fn with<T: Send>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut Salvage) -> T + Send,
+    ) -> PyResult<T> {
+        let done = py.detach(|| self.lock().as_mut().map(f));
+        done.ok_or_else(closed_error)
     }
 }
 
@@ -1022,7 +1232,7 @@ impl PySalvage {
     /// trees, commits in the log, damaged or missing places in it, and bytes
     /// at its end that cannot be read.
     fn found<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let found = self.with(|s| s.found())?;
+        let found = self.with(py, |s| s.found())?;
         let out = PyDict::new(py);
         out.set_item("pages", found.pages)?;
         out.set_item("damaged_pages", found.damaged_pages)?;
@@ -1034,13 +1244,18 @@ impl PySalvage {
     }
 
     /// The trees that have entries left.
-    fn trees(&self) -> PyResult<Vec<u64>> {
-        self.with(|s| s.trees())
+    fn trees(&self, py: Python<'_>) -> PyResult<Vec<u64>> {
+        self.with(py, |s| s.trees())
+    }
+
+    /// Whether a leaf of the tree is missing, as far as those beside it say.
+    fn is_torn(&self, py: Python<'_>, tree: u64) -> PyResult<bool> {
+        self.with(py, |s| s.is_torn(tree))
     }
 
     /// Start to read a tree: call `rows` until it is done.
-    fn start(&self, tree: u64) -> PyResult<()> {
-        self.with(|s| s.start(tree))
+    fn start(&self, py: Python<'_>, tree: u64) -> PyResult<()> {
+        self.with(py, |s| s.start(tree))
     }
 
     /// The next entries: ([(key, value)], keys whose value is lost, whether
@@ -1052,11 +1267,17 @@ impl PySalvage {
         limit: usize,
         max_bytes: usize,
     ) -> PyResult<SalvagedRows<'py>> {
-        let rescued = py.detach(|| self.with(|s| s.rows(limit, max_bytes)))?;
+        let rescued = self.with(py, |s| s.rows(limit, max_bytes))?;
         let unsure = rescued.unsure.iter().map(|k| PyBytes::new(py, k));
         let unsure = unsure.collect();
         Ok((
-            bytes_list(py, rescued.rows)?,
+            bytes_list(
+                py,
+                rescued
+                    .rows
+                    .iter()
+                    .map(|(k, v)| (k.as_slice(), v.as_slice())),
+            )?,
             rescued.lost,
             rescued.done,
             unsure,
@@ -1064,11 +1285,8 @@ impl PySalvage {
     }
 
     /// Let go of the cluster's lock.
-    fn close(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| self.lock().take());
     }
 }
 
@@ -1102,14 +1320,23 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", senorita_core::VERSION)?;
     m.add_function(wrap_pyfunction!(crc32c, m)?)?;
     m.add_function(wrap_pyfunction!(codec::encode_record, m)?)?;
-    m.add_function(wrap_pyfunction!(codec::decode_record, m)?)?;
-    m.add_class::<codec::Fields>()?;
+    m.add_function(wrap_pyfunction!(codec::new_records, m)?)?;
+    m.add_class::<codec::Decoder>()?;
     m.add_function(wrap_pyfunction!(keys::encode_key, m)?)?;
+    m.add_function(wrap_pyfunction!(ids::new_id, m)?)?;
+    m.add_function(wrap_pyfunction!(ids::uuid7, m)?)?;
+    m.add_class::<group::Grouper>()?;
+    m.add_class::<entries::IndexKeys>()?;
     m.add_class::<matcher::Matcher>()?;
+    m.add_function(wrap_pyfunction!(objects::use_classes, m)?)?;
+    m.add_function(wrap_pyfunction!(objects::as_record, m)?)?;
+    m.add_class::<objects::FieldsAsAttributes>()?;
     m.add_function(wrap_pyfunction!(restore, m)?)?;
     m.add_class::<PyEngine>()?;
+    m.add("NotAtOnce", m.py().get_type::<NotAtOnce>())?;
     m.add_class::<PyHistogram>()?;
-    m.add_class::<PyRegex>()?;
+    m.add_class::<pattern::PyRegex>()?;
+    m.add_class::<Sorter>()?;
     m.add_class::<PySalvage>()?;
     Ok(())
 }

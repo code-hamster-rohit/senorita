@@ -15,10 +15,11 @@ use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use super::{Engine, lock};
+use super::vacuum::SLICE_PAGES;
+use super::{Engine, Holder, lock};
 use crate::crypto::{Cipher, KeySource, Keys, Unlock};
 use crate::error::{Error, Result};
-use crate::pager::{FIRST_DATA_PAGE, PageId};
+use crate::pager::{FIRST_DATA_PAGE, Lsn, PageId};
 use crate::vfs::Vfs;
 
 /// How to open an encrypted cluster, or to encrypt one.
@@ -50,6 +51,9 @@ pub struct Reencryption {
     pub done: PageId,
     pub total: u64,
     pub finished: bool,
+    /// Everything was written again, and only the log from before is still
+    /// there. Somebody needs it: a backup that is being made, or the archive.
+    pub waiting: bool,
 }
 
 /// Where re-encrypting goes on.
@@ -57,8 +61,12 @@ pub struct Reencryption {
 pub(super) enum Phase {
     /// Write the pages from this one on again, if an older key protects them.
     Rewrite(PageId),
-    /// Everything was written again: look at each page on the disk once more
-    /// before the old keys go.
+    /// Everything was written again. What the disk still has from before goes,
+    /// once nobody needs it: log up to this position, and the end of a file
+    /// that a compaction cut. Whoever is copying the cluster needs both, so the
+    /// old keys stay for as long as the copy may have something under them.
+    Release(Lsn),
+    /// Look at each page on the disk once more before the old keys go.
     Verify(PageId),
 }
 
@@ -222,6 +230,7 @@ impl Engine {
             done: done.min(total),
             total,
             finished: false,
+            waiting: false,
         };
         if !lock(&self.keys).as_ref().is_some_and(Keys::is_rotating) {
             return Ok(Reencryption {
@@ -234,24 +243,41 @@ impl Engine {
                 let limit = budget.clamp(1, (self.options.store.pager.cache_pages / 2).max(1));
                 let (old, next) = self.find_old(from, total, limit)?;
                 if !old.is_empty() {
-                    let _w = self.exclusive();
-                    let txn = self.store.begin()?;
-                    for &id in &old {
-                        drop(txn.pager().write(id)?); // marks it as changed
-                    }
-                    txn.append()?; // durable before its pages are: see `vacuum`
-                    self.checkpoint_if_due_locked();
+                    self.change_pages(&old)?;
+                    self.checkpoint_backstop(); // without the latch
                 }
                 if next < total {
                     *at = Phase::Rewrite(next);
                 } else {
-                    // Writes what is still in the cache, starts a new log, and
-                    // writes one of the two meta pages: hence twice.
+                    // Each of these holds the latch from start to end, starts
+                    // a new log, and writes one of the two meta pages: hence
+                    // twice. Before them, an ordinary checkpoint writes what
+                    // is still in the cache, so that they are quick.
                     self.checkpoint()?;
-                    self.checkpoint()?;
-                    *at = Phase::Verify(0);
+                    self.checkpoint_latched()?;
+                    let log = self.checkpoint_latched()?;
+                    self.old_log_can_go()?;
+                    *at = Phase::Release(log);
                 }
                 Ok(progress(next))
+            }
+            Phase::Release(log) => {
+                let (pager, wal) = (self.store.pager(), self.store.wal());
+                wal.remove_segments_ending_before(log)?;
+                self.old_log_can_go()?;
+                if pager.has_excess() && !self.store.is_copied() {
+                    let _turn = lock(&self.checkpointing);
+                    let _w = self.exclusive(Holder::Encryption);
+                    self.store.trim()?;
+                }
+                let waiting = wal.first_lsn() < log || pager.has_excess();
+                if !waiting {
+                    *at = Phase::Verify(0);
+                }
+                Ok(Reencryption {
+                    waiting,
+                    ..progress(total)
+                })
             }
             Phase::Verify(from) => {
                 let (old, next) = self.find_old(from, total, 1)?;
@@ -275,6 +301,45 @@ impl Engine {
                 })
             }
         }
+    }
+
+    /// An error if log from before the last checkpoint could not be deleted:
+    /// who gets at the files could still read it.
+    fn old_log_can_go(&self) -> Result<()> {
+        match self.store.wal().undeleted() {
+            None => Ok(()),
+            Some(why) => Err(Error::Io(std::io::Error::other(format!(
+                "the log from before the change of keys is still there: {why}"
+            )))),
+        }
+    }
+
+    /// Change these pages, so that they are written again. In slices, as
+    /// vacuum: each is one hold of the latch and one log record.
+    pub(super) fn change_pages(&self, ids: &[PageId]) -> Result<()> {
+        // They were found without the latch: a compaction may have cut the
+        // file since.
+        let pager = self.store.pager();
+        for ids in ids.chunks(SLICE_PAGES) {
+            // From the disk before the latch is held alone.
+            for &id in ids {
+                let _r = self.next_reader();
+                if id < pager.page_count() {
+                    drop(pager.read(id)?);
+                }
+            }
+            let record = {
+                let _w = self.exclusive(Holder::Encryption);
+                let txn = self.store.begin()?;
+                let end = pager.page_count();
+                for &id in ids.iter().filter(|&&id| id < end) {
+                    drop(pager.write(id)?); // marks it as changed
+                }
+                txn.place()? // durable before its pages are: see `vacuum`
+            };
+            record.write()?;
+        }
+        Ok(())
     }
 
     /// The pages from `from` on that are not stored with the active key, up to

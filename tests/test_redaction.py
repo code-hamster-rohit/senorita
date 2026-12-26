@@ -1,4 +1,4 @@
-"""Error messages never show stored or queried values (readme 8.12; M4 design 5.2).
+"""Error messages never show stored or queried values (plan 8.12; M4 design 5.2).
 
 Applications log exceptions, so a value in a message ends up in a log file.
 Names may be shown: databases, collections, indexes, fields, operators, types.
@@ -19,10 +19,10 @@ import pytest
 
 import senorita
 from senorita import F, ejson, literal, trusted
-from senorita.codec import encode_record
-from senorita.keys import encode_key
-from senorita.query import compile_filter, compile_update
-from senorita.query.expr import compile_expr
+from senorita._codec import encode_record
+from senorita._keys import encode_key
+from senorita._query import compile_filter, compile_update
+from senorita._query.expr import compile_expr
 
 MARKER = "planted" + "-value"  # in two parts, so no line of this file shows it in a traceback
 BAD_PATTERN = f"({MARKER}"
@@ -145,7 +145,7 @@ def test_expressions(number: int) -> None:
 
 @pytest.mark.parametrize("number", range(len(RECORDS)))
 def test_records(number: int) -> None:
-    with senorita.open() as cluster:
+    with senorita.open_cluster() as cluster:
         check(lambda: cluster["db"]["c"].insert_one(RECORDS[number]))
 
 
@@ -189,10 +189,8 @@ def test_collections(coll: senorita.Collection, tmp_path: Path) -> None:
         lambda: coll.aggregate([{"$limit": MARKER}]),
         lambda: coll.aggregate([{"$sort": MARKER}]),
         lambda: coll.aggregate([{"$group": {"_id": 1, "n": MARKER}}]),
-        lambda: (
-            coll.aggregate([{"$group": {"_id": 1, "n": {"$sum": HUGE}}}] * 1).to_list()
-            and coll.aggregate([{"$addFields": {"x": {"$abs": "$email"}}}]).to_list()
-        ),
+        lambda: coll.aggregate([{"$addFields": {"x": {"$multiply": [HUGE, HUGE]}}}]).to_list(),
+        lambda: coll.aggregate([{"$addFields": {"x": {"$abs": "$email"}}}]).to_list(),
         lambda: coll.import_ndjson(path),
         lambda: coll.import_ndjson(path, batch_size=MARKER),  # type: ignore[arg-type]
     ]
@@ -202,6 +200,57 @@ def test_collections(coll: senorita.Collection, tmp_path: Path) -> None:
     assert isinstance(error, senorita.DuplicateKeyError) and error.key == MARKER  # for the program
     error, _ = logged(lambda: coll.insert_one({"email": MARKER}))
     assert isinstance(error, senorita.DuplicateKeyError) and error.key == {"email": MARKER}
+
+
+def test_the_short_words() -> None:
+    products = senorita.open_cluster()["main"].products
+    products.database.create_collection("products", key="name")
+    lamp = products.add(name=MARKER, text=MARKER, tags=[MARKER], size={"a": MARKER})
+    every = products.all()
+    calls: list[Callable[[], Any]] = [
+        lambda: products.add(MARKER),
+        lambda: products.add([MARKER]),
+        lambda: products.add({"text": MARKER}),
+        lambda: products.add([{"name": 1}], text=MARKER),
+        lambda: products.add(name=[MARKER]),
+        lambda: products.get({MARKER: MARKER}),
+        lambda: products.get(MARKER, text=MARKER),
+        lambda: products.get(text={1, MARKER}),
+        lambda: products.where(MARKER),
+        lambda: products.where({"name": MARKER}),
+        lambda: products.where(text=trusted({"$gt": MARKER})),
+        lambda: products.where(t"text > {MARKER} and len({MARKER}) == 1"),
+        lambda: products.sort([MARKER]),
+        lambda: products.limit(MARKER),  # type: ignore[arg-type]
+        lambda: products.skip(MARKER),  # type: ignore[arg-type]
+        lambda: products.show(MARKER),  # type: ignore[arg-type]
+        lambda: products.only([MARKER]),  # type: ignore[arg-type]
+        lambda: products.sum("text"),
+        lambda: products.average("tags"),
+        lambda: products.group("text").sum("tags"),
+        lambda: products.group("size").count(),
+        lambda: products.update(text=MARKER),
+        lambda: products.delete(MARKER),
+        lambda: every.update(MARKER),  # type: ignore[arg-type]
+        lambda: every.update({"text": MARKER}),  # type: ignore[arg-type]
+        lambda: every.update(name=MARKER[1:]),
+        lambda: every.update(t"text -= {MARKER}"),
+        lambda: every.update(t"text += 1"),
+        lambda: every.update(t"size.append({MARKER})"),
+    ]
+    for call in calls:
+        check(call)
+    changes: list[Callable[[], Any]] = [
+        lambda: setattr(lamp, "text", MARKER),
+        lambda: lamp.update(text=MARKER),
+        lambda: lamp.tags.append(MARKER),
+        lambda: lamp.size.pop(MARKER),
+        lambda: lamp.other,
+        lambda: MARKER in products,
+    ]
+    for call in changes:
+        assert MARKER not in logged(call)[1]
+    assert MARKER not in repr(products.where(name=MARKER))
 
 
 @pytest.mark.parametrize(
@@ -234,7 +283,7 @@ def test_names_are_escaped_and_cut_short() -> None:
         lambda: compile_filter({"a": {"$ne\n[fake log line]": 1}}),
         lambda: encode_record({"$" + "y" * 5_000 + "\n": 1}),
         lambda: F["$" + "z" * 5_000],
-        lambda: senorita.open()["db"]["\n" * 500],
+        lambda: senorita.open_cluster()["db"]["\n" * 500],
     ):
         error, _ = logged(call)
         assert isinstance(error, senorita.ValidationError)
@@ -259,7 +308,7 @@ def test_no_message_is_built_from_a_raw_value() -> None:
     package = Path(senorita.__file__).parent
     found = []
     for path in sorted(package.rglob("*.py")):
-        if path.name == "config.py":
+        if path.name == "_config.py":
             continue  # settings, not data
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Call) and "Error" in ast.unparse(node.func):

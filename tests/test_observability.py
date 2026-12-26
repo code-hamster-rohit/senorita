@@ -20,11 +20,11 @@ import pytest
 
 import senorita
 from senorita import F, Finding, InvalidOperation, JsonFormatter, request_id, trusted
-from senorita.client import _catalog, doctor
-from senorita.client._metrics import OPERATIONS
-from senorita.logs import shape
+from senorita._client import _catalog, doctor
+from senorita._client._metrics import OPERATIONS, Timer
+from senorita._logs import shape
 
-from ._clusters import contents_of, create
+from ._clusters import contents_of, create, wait_for
 from .conftest import DISK_CONFIG
 from .test_redaction import MARKER
 
@@ -85,12 +85,21 @@ def test_conflicts_are_not_errors(cluster: senorita.Cluster) -> None:
     assert metrics["operations"]["commit"]["errors"] == 0
 
 
+def test_what_somebody_stopped_is_no_error(cluster: senorita.Cluster) -> None:
+    coll = cluster["db"]["c"]
+    for reason in (KeyboardInterrupt, SystemExit, asyncio.CancelledError, OSError):
+        with pytest.raises(reason), Timer(coll, "find"):
+            raise reason
+    find = cluster.metrics()["operations"]["find"]
+    assert (find["count"], find["errors"]) == (4, 1)
+
+
 def test_only_the_time_of_the_operation_counts(cluster: senorita.Cluster) -> None:
     coll = cluster["db"]["c"]
     coll.insert_many([{"_id": i} for i in range(5)])
     for _ in coll.find():
-        time.sleep(0.05)  # the reader's business
-    assert cluster.metrics()["operations"]["find"]["max"] < 0.2
+        time.sleep(0.1)  # the reader's business
+    assert cluster.metrics()["operations"]["find"]["max"] < 0.4
 
 
 def test_numbers_about_the_storage(tmp_path: Path) -> None:
@@ -109,6 +118,14 @@ def test_numbers_about_the_storage(tmp_path: Path) -> None:
         assert metrics["storage"]["file_bytes"] == (tmp_path / "c" / "data.sdb").stat().st_size
         assert metrics["storage"]["disk_free_bytes"] > 0 and metrics["cache"]["hits"] > 0
         assert "archive" not in metrics
+        # Who held the engine's latch, and for how long (M7 design, step 1).
+        latch = metrics["latch"]
+        holders = {"commit", "checkpoint", "vacuum", "compaction", "encryption", "other"}
+        assert set(latch["held"]) == holders and set(latch["waited"]) == holders | {"read"}
+        assert latch["held"]["commit"]["count"] >= 1 and latch["held"]["checkpoint"]["count"] == 1
+        assert latch["held"]["commit"]["count"] == latch["waited"]["commit"]["count"]
+        for times in [*latch["held"].values(), *latch["waited"].values()]:
+            assert 0 <= times["p50"] <= times["p99"] <= times["max"] <= times["sum"] + 1e-9
     with pytest.raises(InvalidOperation, match="closed"):
         cluster.metrics()
 
@@ -138,6 +155,8 @@ def test_the_format_of_prometheus(cluster: senorita.Cluster) -> None:
     assert 'senorita_operation_seconds_count{operation="insert"} 1' in text.splitlines()
     assert types["senorita_commits_total"] == "counter"
     assert ("senorita_log_sync_seconds" in types) is ("storage" in cluster.metrics())
+    for name in ("senorita_latch_held_seconds", "senorita_latch_wait_seconds"):
+        assert (name in types) is ("storage" in cluster.metrics())
 
 
 # --- the log ----------------------------------------------------------------------------------
@@ -197,6 +216,27 @@ def test_slow_operations(
     assert facts["pipeline"] == [{"$match": {"city": "str"}}, {"$group": {"_id": "str"}}]
     assert facts["operation"] == "aggregate" and facts["index"] == "city_1"
     assert cluster.metrics()["slow"] >= 4
+
+
+def test_slow_writes_to_one_record(
+    everything_is_slow: senorita.Cluster, caplog: pytest.LogCaptureFixture
+) -> None:
+    coll = everything_is_slow["db"]["c"]
+    coll.create_index("at", expire_after="1h")
+    now = dt.datetime.now(dt.UTC)
+    coll.insert_many([{"_id": 1, "at": now}, {"_id": 2, "at": now - dt.timedelta(hours=2)}])
+    for write in (
+        lambda which: coll.update_one(which, {"$set": {"n": 1}}).matched_count,
+        lambda which: coll.delete_one(which).deleted_count,
+    ):
+        # A record that is there, one that has expired, and none.
+        for key, there, found in ((1, 1, 1), (2, 1, 0), (3, 0, 0)):
+            caplog.clear()
+            assert write({"_id": key}) == found
+            facts = facts_of(caplog)[-1]
+            assert (facts["plan"], facts["index"]) == ("IDHACK", "_id_")
+            assert facts["keys_examined"] == 1
+            assert (facts["records_examined"], facts["returned"]) == (there, found)
 
 
 @pytest.mark.parametrize("redact", [True, False])
@@ -307,7 +347,7 @@ def test_silent_by_default(capfd: pytest.CaptureFixture[str], tmp_path: Path) ->
     """A library does not write to the console of its application."""
     code = (
         "import senorita\n"
-        f"c = senorita.open({str(tmp_path / 'c')!r}, create=True, encryption='none',"
+        f"c = senorita.open_cluster({str(tmp_path / 'c')!r}, create=True, encryption='none',"
         " slow_query_threshold=1e-9)\n"
         "c['db']['c'].insert_one({'_id': 1})\n"
         "c.close()\n"
@@ -360,7 +400,7 @@ def test_what_could_be_better(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         assert order == sorted(order, key=["problem", "warning", "advice", "ok"].index)
         # An old backup.
         long_ago = dt.datetime.now(dt.UTC) - dt.timedelta(days=30)
-        cluster._auto.write(
+        cluster._auto._write(
             lambda view, batch: _catalog.put_backup(view, batch, "x", long_ago, "h", 5)
         )
         assert "30 days old" in found(cluster)["backups"].message
@@ -398,7 +438,7 @@ def test_what_could_be_better(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         assert first.topic in ("health", "folder") and first.level == "problem"
         assert cluster.health()["cause"] == "disk full"
         assert "read-only (disk full)" in found(cluster)["health"].message
-    with senorita.open() as memory:
+    with senorita.open_cluster() as memory:
         assert [f.topic for f in memory.doctor()] == ["storage"]
 
 
@@ -411,6 +451,51 @@ def test_places_that_are_no_good(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         assert not doctor._on_network(tmp_path)
         monkeypatch.setattr(doctor, "_on_network", lambda path: True)
         assert "a network drive" in found(cluster)["folder"].message
+
+
+def test_an_archive_that_cannot_start(tmp_path: Path) -> None:
+    """The log stays until it is archived, so it grows and grows: that must show."""
+    (tmp_path / "archive").write_text("a file is in the way", encoding="utf-8")
+    with create(tmp_path / "c", wal_archive=str(tmp_path / "archive")) as cluster:
+        wait_for(lambda: cluster.health()["archive_error"])
+        behind = [cluster.metrics()["archive"]["behind_bytes"]]
+        for n in range(3):
+            cluster["db"]["c"].insert_one({"_id": n, "text": "x" * 5000})
+            cluster._engine.checkpoint()  # type: ignore[attr-defined]
+            behind.append(cluster.metrics()["archive"]["behind_bytes"])
+        assert behind == sorted(set(behind))
+        assert f"senorita_archive_behind_bytes {behind[-1]}" in cluster.metrics_text()
+        (tmp_path / "archive").unlink()
+        wait_for(lambda: cluster.metrics()["archive"]["behind_bytes"] == 0, 90)
+
+
+def test_files_that_vanish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A checkpoint deletes log while ``doctor()`` counts."""
+    archive = tmp_path / "archive"
+    with create(tmp_path / "c", wal_archive=str(archive)) as cluster:
+        cluster["db"]["c"].insert_one({"_id": 1})
+        cluster.backup(tmp_path / "b")
+        (before,) = [f for f in cluster.doctor() if f.topic == "disk space"]
+        walk = Path.walk
+
+        def with_ghosts(self: Path) -> Any:
+            for at, folders, names in walk(self):
+                yield at, folders, [*names, "00000099.wal"]
+
+        monkeypatch.setattr(Path, "walk", with_ghosts)
+        (after,) = [f for f in cluster.doctor() if f.topic == "disk space"]
+        assert (
+            after.message.partition("the cluster has")[2]
+            == (before.message.partition("the cluster has")[2])
+        )
+
+        def fail(*_: Any) -> bool:
+            raise OSError("the network path was not found")
+
+        monkeypatch.setattr("senorita._client.doctor.archive_reaches", fail)
+        assert "[problem] log archive: it cannot be read: the network path was not found" in [
+            str(finding) for finding in cluster.doctor()
+        ]
 
 
 def test_an_archive_with_a_gap(tmp_path: Path) -> None:

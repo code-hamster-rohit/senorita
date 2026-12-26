@@ -13,8 +13,8 @@ import pytest
 
 import senorita
 from senorita import ASC, DESC, F, literal, trusted
-from senorita.query import Condition, compile_filter, normalize_sort
-from senorita.query.builder import Field
+from senorita._query import Condition, compile_filter, normalize_sort
+from senorita._query.builder import Field
 
 DOCS: list[dict[str, Any]] = [
     {"_id": 1, "name": "ann", "price": 30, "tags": ["a", "b"], "addr": {"city": "Pune"}},
@@ -237,6 +237,18 @@ def test_reprs_show_the_shape_but_not_the_values() -> None:
         ([F.city, "name", ("price", -1)], [(("city",), 1), (("name",), 1), (("price",), -1)]),
         ([(F.addr.city, DESC)], [(("addr", "city"), DESC)]),
         ((F.price, DESC), [(("price",), DESC)]),
+        ("price", [(("price",), ASC)]),
+        ("-price", [(("price",), DESC)]),
+        (["city", "-addr.zip"], [(("city",), ASC), (("addr", "zip"), DESC)]),
+        (("-city", "price"), [(("city",), DESC), (("price",), ASC)]),
+        (["-price", F.city, ("name", DESC)], [(("price",), -1), (("city",), 1), (("name",), -1)]),
+        # A name that begins with a minus sign.
+        (("-price", DESC), [(("-price",), DESC)]),
+        ([("-price", ASC)], [(("-price",), ASC)]),
+        ({"-price": DESC}, [(("-price",), DESC)]),
+        (F["-price"], [(("-price",), ASC)]),
+        ([-F["-price"], (F["-n"], ASC)], [(("-price",), DESC), (("-n",), ASC)]),
+        ("--price", [(("-price",), DESC)]),
     ],
 )
 def test_sort_keys(spec: Any, expected: Any) -> None:
@@ -245,10 +257,22 @@ def test_sort_keys(spec: Any, expected: Any) -> None:
 
 def test_sort_key_errors() -> None:
     assert normalize_sort(F.price, DESC) == [(("price",), DESC)]
-    with pytest.raises(senorita.ValidationError, match="direction"):
-        normalize_sort(-F.price, ASC)
-    with pytest.raises(senorita.ValidationError, match="direction"):
-        normalize_sort([(F.price, 5)])
+    assert normalize_sort("-price", DESC) == [(("-price",), DESC)]
+    for spec in (-F.price, ["price"], {"price": 1}, ("price", 1)):
+        with pytest.raises(senorita.ValidationError, match="direction is only allowed"):
+            normalize_sort(spec, ASC)
+    for spec in ([(F.price, 5)], ("price", 0), (F.price, True), {"price": "-1"}, ("-price", 2)):
+        with pytest.raises(senorita.ValidationError, match="must be 1 or -1"):
+            normalize_sort(spec)
+    for spec in (["price", 5.5], [None], ["price", None], [("a", 1, 2)]):
+        with pytest.raises(senorita.ValidationError, match="invalid sort item"):
+            normalize_sort(spec)
+    for spec in ("-", "", ["price", "-"]):
+        with pytest.raises(senorita.ValidationError, match="non-empty"):
+            normalize_sort(spec)
+    for spec in (5, None, [], {}, ()):
+        with pytest.raises(senorita.ValidationError, match="sort specification"):
+            normalize_sort(spec)
 
 
 # --- through collections, on every engine and API -------------------------------------

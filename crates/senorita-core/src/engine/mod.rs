@@ -1,5 +1,5 @@
 //! The `btree` storage engine: numbered trees of multi-version keys on a
-//! durable store (readme 8.2 and 8.6; design in `docs/design/m3-transactions.md`).
+//! durable store (plan 8.2 and 8.6; design in `docs/design/m3-transactions.md`).
 //!
 //! * A **directory tree** (root slot 0) maps each tree number to the root page
 //!   of its B+tree. Trees appear on their first write. The directory is
@@ -33,7 +33,6 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
@@ -46,21 +45,27 @@ use crate::crypto::{KEY_FILE, KeyRing, Keys};
 use crate::error::{Error, Result};
 use crate::metrics::Summary;
 use crate::mvcc::{self, SUFFIX_LEN, VersionedTree};
-use crate::pager::{History, Lsn, PageId, Pager, PoolStats, SPACE_SLOT};
+use crate::pager::{CacheOnly, History, Lsn, PageId, Pager, PoolStats, SPACE_SLOT};
 use crate::store::{DATA_FILE, NEW_DATA_FILE, Recovery, Store, StoreOptions, WAL_DIR};
 use crate::vfs::{Vfs, VfsLock};
 use crate::wal::Archive;
 
 pub use crate::mvcc::Ts;
+pub use crate::pager::SpaceUse;
 pub use backup::{BackupFile, BackupReport, hex};
-pub use compact::{Compacted, Space};
+pub use compact::Compacted;
 pub use keys::{EncryptionInfo, KeyOptions, Reencryption};
+pub use latch::{HOLDERS, Holder, LatchStats};
+pub use reader::{Found, HOLD, Key, Limits, Reader, Rows, Span, Want};
 pub use scrub::Scrubbed;
 pub use vacuum::VacuumReport;
 
 pub(crate) mod backup;
 #[cfg(test)]
 mod care_tests;
+mod check;
+#[cfg(test)]
+mod check_tests;
 mod compact;
 /// The same tests again, on encrypted files.
 #[cfg(test)]
@@ -70,19 +75,19 @@ mod flusher;
 pub(crate) mod keys;
 #[cfg(test)]
 mod keys_tests;
+mod latch;
+mod reader;
 mod scrub;
 #[cfg(test)]
 mod tests;
 mod vacuum;
+mod walk;
 
 use flusher::Flusher;
+use latch::{Exclusive, LatchTimes};
 
 pub type TreeId = u64;
 pub type SnapshotId = u64;
-/// A key range `[lo, hi)`; `None` means unbounded.
-pub type KeyRange = (Option<Vec<u8>>, Option<Vec<u8>>);
-/// Key/value pairs read from a tree.
-pub type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 pub const LOCK_FILE: &str = "LOCK";
 /// Optional configuration file a cluster directory may hold (Python reads it).
 pub const CONFIG_FILE: &str = "senorita.toml";
@@ -114,7 +119,9 @@ pub fn system_clock() -> u64 {
 #[derive(Clone, Copy, Debug)]
 pub struct EngineOptions {
     pub store: StoreOptions,
-    /// Checkpoint automatically once the WAL holds this many bytes.
+    /// Checkpoint once the WAL holds this many bytes: whoever looks after the
+    /// engine calls [`Engine::checkpoint_if_due`]. Commits and vacuum do it
+    /// themselves at twice the size, in case nobody does.
     pub checkpoint_wal_size: u64,
     /// When [`Engine::commit`] returns.
     pub durability: Durability,
@@ -165,6 +172,13 @@ pub enum Op {
     DropTree {
         tree: TreeId,
     },
+    /// An empty tree, if there is none of that number: so that concurrent
+    /// first writes into it conflict only on their keys. Like the other ops,
+    /// it conflicts with a commit after `read_ts` that created or dropped the
+    /// tree.
+    CreateTree {
+        tree: TreeId,
+    },
     /// Not a write: a key the batch's writes depend on. With a `read_ts`, the
     /// commit fails if the key was written after it, exactly as if the batch
     /// wrote the key, but nothing is written.
@@ -181,6 +195,7 @@ impl Op {
             Self::Put { tree, .. }
             | Self::Delete { tree, .. }
             | Self::DropTree { tree }
+            | Self::CreateTree { tree }
             | Self::Check { tree, .. } => *tree,
         }
     }
@@ -229,6 +244,8 @@ pub struct EngineStats {
     pub wal_syncs: u64,
     /// How long those took.
     pub sync_times: Summary,
+    /// How long the structure latch was held alone and waited for, by whom.
+    pub latch: LatchStats,
     /// Bytes written to the log since the engine opened.
     pub wal_written: u64,
     /// When the last commit happened (see [`TIME_SLOT`]).
@@ -244,7 +261,8 @@ pub struct Checkpoints {
     pub done: u64,
     pub failed: u64,
     /// The error of the last one, if it failed. A failed checkpoint loses
-    /// nothing: the log keeps what it did not get to write.
+    /// nothing: the log keeps what it did not get to write. Also why the log
+    /// from before it is still there, if it could not be deleted.
     pub failure: Option<String>,
     /// When the last one succeeded, or when the engine opened.
     pub last: Instant,
@@ -259,8 +277,8 @@ pub struct Checkpoints {
 pub enum Trouble {
     /// Something stored is damaged. Writing could make it worse.
     Damage(String),
-    /// A sync failed, so nothing can be made durable until the cluster is
-    /// opened again.
+    /// A sync failed, or the disk does not have what was written to it, so
+    /// nothing can be made durable until the cluster is opened again.
     FailedSync(String),
 }
 
@@ -323,6 +341,20 @@ struct DirEntry {
 /// How long one of several reads in a row lets waiting commits go first.
 const PATIENCE: Duration = Duration::from_millis(2);
 
+/// The turn to checkpoint, behind [`Engine::checkpointing`]. What runs a
+/// checkpoint asks for it, so none can start while another one runs. A
+/// checkpoint writes copies of pages after it let the latch go; they would
+/// replace newer versions that a second one wrote meanwhile, and whose log it
+/// deleted.
+#[derive(Debug)]
+struct Turn;
+
+/// The most pages one slice of a checkpoint copies, holding the latch shared
+/// (M7 design, step 1): commits wait for a slice at most.
+const CHECKPOINT_SLICE_PAGES: usize = 32;
+/// A slice stops before its next page once it has worked this long.
+const CHECKPOINT_SLICE_TIME: Duration = Duration::from_micros(500);
+
 const NO_TREE: DirEntry = DirEntry { ts: 0, root: None };
 
 pub struct Engine {
@@ -334,6 +366,10 @@ pub struct Engine {
     latch: RwLock<()>,
     /// Threads waiting to hold the latch alone ([`Engine::exclusive`]).
     waiting: AtomicUsize,
+    /// Readers waiting for the latch ([`Engine::reader`]).
+    readers_waiting: AtomicUsize,
+    /// How long the latch is held and waited for ([`EngineStats::latch`]).
+    latch_times: LatchTimes,
     /// Newest directory version per tree, filled on first use.
     directory_cache: Mutex<HashMap<TreeId, DirEntry>>,
     last_ts: AtomicU64,
@@ -357,9 +393,14 @@ pub struct Engine {
     /// Where re-encrypting after a change of the data key goes on.
     reencrypt_at: Mutex<keys::Phase>,
     compaction: Mutex<Option<compact::Compaction>>,
+    /// Held while the space is accounted for ([`Engine::check_space`]).
+    census: Mutex<()>,
     scrubber: Mutex<Option<scrub::Scrubber>>,
     archive: Mutex<Option<Archive>>,
     checkpoints: Mutex<Checkpoints>,
+    /// Held through every checkpoint, so that one runs at a time. Never waited
+    /// for while the latch is held: a checkpoint takes the latch inside it.
+    checkpointing: Mutex<Turn>,
     damage: Mutex<Option<String>>,
     _lock: Box<dyn VfsLock>,
 }
@@ -392,6 +433,15 @@ fn write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `m` if nobody holds it right now.
+fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 fn root_value(root: PageId) -> [u8; 8] {
@@ -465,16 +515,56 @@ fn create_store(
         txn.commit()?;
     }
     store.checkpoint()?;
-    give_name(vfs.as_ref(), dir, &store)?;
+    give_name(vfs.as_ref(), dir)?;
     Ok(store)
 }
 
+/// The checkpoint with which a cluster opens: it brings what the log had to
+/// the data file. A full disk is no reason not to open: everything is in the
+/// log, so the cluster works without. Returns why it failed then.
+fn first_checkpoint(store: &Store) -> Result<Option<String>> {
+    match store.checkpoint() {
+        Ok(()) => Ok(old_log(store)),
+        // After a failed sync, only the next recovery knows what is on the disk.
+        Err(Error::Io(e))
+            if store.wal().failure().is_none() && store.pager().failure().is_none() =>
+        {
+            Ok(Some(e.to_string()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// After a checkpoint: why the log before it is still there.
+fn old_log(store: &Store) -> Option<String> {
+    let why = store.wal().undeleted()?;
+    Some(format!(
+        "the checkpoint is done, but the log before it is still there: {why}. The next one tries \
+         again"
+    ))
+}
+
 /// The new data file is complete: give it its name, durably.
-pub(crate) fn give_name(vfs: &dyn Vfs, dir: &Path, store: &Store) -> Result<()> {
+pub(crate) fn give_name(vfs: &dyn Vfs, dir: &Path) -> Result<()> {
     vfs.rename(&dir.join(NEW_DATA_FILE), &dir.join(DATA_FILE))?;
-    vfs.sync_dir(dir)?;
-    // Windows makes a rename durable with the next sync on the volume.
-    store.pager().sync_file()
+    Ok(vfs.sync_dir(dir)?)
+}
+
+/// The writes of a batch in the order that costs least: by tree, and in each tree by
+/// key. What happens to one key stays in its order. In a batch that creates or drops a
+/// tree everything does: what comes before that is not what comes after it.
+fn in_order(ops: &[Op]) -> Vec<&Op> {
+    fn place(op: &Op) -> Option<(TreeId, &[u8])> {
+        match op {
+            Op::Put { tree, key, .. } | Op::Delete { tree, key } => Some((*tree, key)),
+            Op::DropTree { .. } | Op::CreateTree { .. } | Op::Check { .. } => None,
+        }
+    }
+    let mut order: Vec<&Op> = ops.iter().filter(|op| op.writes()).collect();
+    if order.iter().all(|op| place(op).is_some()) {
+        order.sort_by(|a, b| place(a).cmp(&place(b)));
+    }
+    order
 }
 
 fn conflict(what: &str, ts: Ts, read_ts: Ts) -> Error {
@@ -531,13 +621,20 @@ impl Engine {
             options.store.pager.page_size = keys.page_size();
         }
         let ring = KeyRing::new(keys.as_ref());
-        let (store, recovery) = if exists {
-            Store::open(Arc::clone(&vfs), dir, options.store, Arc::clone(&ring))?
+        let (store, recovery, failure) = if exists {
+            let (store, recovery) = Store::recover(
+                Arc::clone(&vfs),
+                dir,
+                DATA_FILE,
+                options.store,
+                Arc::clone(&ring),
+                &mut |_, _| false,
+            )?;
+            let failure = first_checkpoint(&store)?;
+            (store, recovery, failure)
         } else {
-            (
-                create_store(&vfs, dir, options.store, &ring)?,
-                Recovery::default(),
-            )
+            let store = create_store(&vfs, dir, options.store, &ring)?;
+            (store, Recovery::default(), None)
         };
         let pager = store.pager();
         let max_stored_key =
@@ -554,6 +651,8 @@ impl Engine {
             store,
             latch: RwLock::new(()),
             waiting: AtomicUsize::new(0),
+            readers_waiting: AtomicUsize::new(0),
+            latch_times: LatchTimes::default(),
             directory_cache: Mutex::new(HashMap::new()),
             last_ts: AtomicU64::new(last),
             visible_ts: AtomicU64::new(last),
@@ -570,16 +669,18 @@ impl Engine {
             ring,
             reencrypt_at: Mutex::new(keys::Phase::START),
             compaction: Mutex::new(compaction),
+            census: Mutex::new(()),
             scrubber: Mutex::new(None),
             archive: Mutex::new(None),
             checkpoints: Mutex::new(Checkpoints {
                 done: 0,
                 failed: 0,
-                failure: None,
+                failure,
                 last: Instant::now(),
                 took: Duration::ZERO,
                 retry_at: 0,
             }),
+            checkpointing: Mutex::new(Turn),
             damage: Mutex::new(None),
             _lock: lock,
         })
@@ -673,16 +774,11 @@ impl Engine {
         if let Some(&entry) = lock(&self.directory_cache).get(&tree) {
             return Ok(entry);
         }
-        let directory = self.directory()?;
-        let entry = match directory.newest(&dir_key(tree))? {
+        let entry = match self.directory()?.newest_value(&dir_key(tree))? {
             None => NO_TREE,
-            Some((version, _)) if version.tombstone => DirEntry {
-                ts: version.ts,
-                root: None,
-            },
-            Some((version, value)) => DirEntry {
-                ts: version.ts,
-                root: Some(parse_root(&directory.payload(value)?, tree)?),
+            Some((ts, value)) => DirEntry {
+                ts,
+                root: value.map(|root| parse_root(&root, tree)).transpose()?,
             },
         };
         lock(&self.directory_cache).insert(tree, entry);
@@ -710,12 +806,14 @@ impl Engine {
     // older timestamps need. The reads themselves are [`Reader`] methods; the
     // `Engine` ones below wait for the structure latch, then read.
 
-    /// Hold the structure latch alone, once every reader is done.
-    fn exclusive(&self) -> RwLockWriteGuard<'_, ()> {
+    /// Hold the structure latch alone, once every reader is done. The wait
+    /// and the hold count for `holder` ([`EngineStats::latch`]).
+    fn exclusive(&self, holder: Holder) -> Exclusive<'_> {
+        let asked = Instant::now();
         self.waiting.fetch_add(1, Ordering::AcqRel);
         let latch = write(&self.latch);
         self.waiting.fetch_sub(1, Ordering::AcqRel);
-        latch
+        Exclusive::taken(&self.latch_times, holder, asked, latch)
     }
 
     /// A [`Reader`] for one of several reads in a row, such as the slices of
@@ -729,33 +827,59 @@ impl Engine {
         self.reader()
     }
 
-    /// Wait until no thread waits for the latch, for `patience` at most: under
-    /// a steady stream of commits there is always one.
+    /// Wait until no thread waits to hold the latch alone, for `patience` at
+    /// most: under a steady stream of commits there is always one.
     fn let_writers_in(&self, patience: Duration) {
-        if self.waiting.load(Ordering::Acquire) == 0 {
+        self.let_in(patience, || self.waiting.load(Ordering::Acquire));
+    }
+
+    /// Wait until no thread waits for the latch at all, readers included, for
+    /// `patience` at most. For a writer that holds the latch again and again,
+    /// like vacuum's slices, so that everybody else gets in in between.
+    fn let_waiters_in(&self, patience: Duration) {
+        self.let_in(patience, || {
+            self.waiting.load(Ordering::Acquire) + self.readers_waiting.load(Ordering::Acquire)
+        });
+    }
+
+    fn let_in(&self, patience: Duration, waiting: impl Fn() -> usize) {
+        if waiting() == 0 {
             return;
         }
         let start = Instant::now();
-        while self.waiting.load(Ordering::Acquire) > 0 && start.elapsed() < patience {
+        while waiting() > 0 && start.elapsed() < patience {
             std::thread::yield_now(); // the latch is free: one takes it within microseconds
         }
     }
 
     /// A [`Reader`], once no commit, vacuum or checkpoint holds the
-    /// structure latch.
+    /// structure latch. A wait for it is counted ([`LatchStats::read_waited`]).
     pub fn reader(&self) -> Reader<'_> {
+        let latch = try_read(&self.latch).unwrap_or_else(|| {
+            let start = Instant::now();
+            self.readers_waiting.fetch_add(1, Ordering::AcqRel);
+            let latch = read(&self.latch);
+            self.readers_waiting.fetch_sub(1, Ordering::AcqRel);
+            self.latch_times.read_waited(start);
+            latch
+        });
         Reader {
             engine: self,
-            _latch: read(&self.latch),
+            _latch: latch,
+            _cached: None,
         }
     }
 
     /// A [`Reader`] if the structure latch is free right now; `None`, without
     /// waiting, while a commit, vacuum or checkpoint holds it or waits for it.
-    pub fn try_reader(&self) -> Option<Reader<'_>> {
+    ///
+    /// Without `disk`, it does not wait for the disk either: where it needs a
+    /// page that is not in the cache, it stops with [`Error::NotInCache`].
+    pub fn try_reader(&self, disk: bool) -> Option<Reader<'_>> {
         Some(Reader {
             engine: self,
             _latch: try_read(&self.latch)?,
+            _cached: (!disk).then(CacheOnly::new),
         })
     }
 
@@ -773,34 +897,9 @@ impl Engine {
         reverse: bool,
         limit: Option<usize>,
         ts: Option<Ts>,
-    ) -> Result<Rows> {
-        self.reader().scan(tree, lo, hi, reverse, limit, ts)
-    }
-
-    /// [`Reader::get_many`] as soon as the latch is free, without a size limit.
-    pub fn get_many(
-        &self,
-        tree: TreeId,
-        keys: &[Vec<u8>],
-        ts: Option<Ts>,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
-        self.reader().get_many(tree, keys, usize::MAX, ts)
-    }
-
-    /// [`Reader::index_fetch`] as soon as the latch is free.
-    #[allow(clippy::too_many_arguments)]
-    pub fn index_fetch(
-        &self,
-        index: TreeId,
-        primary: TreeId,
-        ranges: &[KeyRange],
-        reverse: bool,
-        dedupe: bool,
-        limit: Option<usize>,
-        ts: Option<Ts>,
-    ) -> Result<(Rows, u64)> {
-        self.reader()
-            .index_fetch(index, primary, ranges, reverse, dedupe, limit, ts)
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let rows = self.reader().scan(tree, lo, hi, reverse, limit, ts)?;
+        Ok(rows.to_vec())
     }
 
     /// [`Reader::count`] as soon as the latch is free.
@@ -848,7 +947,7 @@ impl Engine {
         read_ts: Option<Ts>,
         durability: Durability,
     ) -> Result<Ts> {
-        let latch = self.exclusive();
+        let latch = self.exclusive(Holder::Commit);
         if let Some(read_ts) = read_ts {
             self.check_ts(read_ts)?;
         }
@@ -857,6 +956,7 @@ impl Engine {
         }
         self.check_keys(ops)?;
         if let Some(read_ts) = read_ts
+            && read_ts < self.last_ts() // or nobody has committed since then
             && let Some((what, winner)) = self.validate(ops, read_ts)?
         {
             // The winner may still be syncing. Report the conflict once it is
@@ -867,8 +967,10 @@ impl Engine {
             if winner > self.visible_ts() {
                 match durability {
                     Durability::Group => self.publish(pending.0, pending.1)?,
-                    // Relaxed: visible without waiting for a sync.
+                    // Relaxed: visible without waiting for a sync, once its
+                    // record and those before it are written.
                     Durability::Relaxed => {
+                        self.store.wal().wait_written(pending.1)?;
                         self.visible_ts.fetch_max(pending.0, Ordering::AcqRel);
                     }
                 }
@@ -882,7 +984,8 @@ impl Engine {
         // Clocks are set back sometimes. The log's time never goes back.
         let time = (self.options.clock)().max(txn.pager().root(TIME_SLOT));
         txn.pager().set_root(TIME_SLOT, time);
-        let end = txn.append()?;
+        let record = txn.place()?;
+        let end = record.end();
         {
             let mut cache = lock(&self.directory_cache);
             for (tree, root) in created {
@@ -897,19 +1000,21 @@ impl Engine {
         }
         self.last_ts.store(commit_ts, Ordering::Release);
         self.commits.fetch_add(1, Ordering::Relaxed);
+        drop(latch);
+        // Written without the latch (M7 design, step 1b): a write can wait
+        // behind a slow sync of the log, and nobody else should.
+        record.write()?;
         match durability {
-            Durability::Group => {
-                drop(latch);
-                self.publish(commit_ts, end)?;
-            }
+            Durability::Group => self.publish(commit_ts, end)?,
             Durability::Relaxed => {
-                // Visible at once; the flusher makes it durable soon.
+                // Visible once it and every record before it are written; the
+                // flusher makes it durable soon.
+                self.store.wal().wait_written(end)?;
                 self.visible_ts.fetch_max(commit_ts, Ordering::AcqRel);
                 self.flusher.wanted();
-                drop(latch);
             }
         }
-        self.checkpoint_if_due();
+        self.checkpoint_backstop();
         Ok(commit_ts)
     }
 
@@ -974,7 +1079,7 @@ impl Engine {
                 continue;
             }
             if let Some(versions) = versions
-                && let Some((newest, _)) = versions.newest(key)?
+                && let Some(newest) = versions.newest(key)?
                 && newest.ts > read_ts
             {
                 let what = format!("a key this batch writes in tree {tree} was written");
@@ -1005,9 +1110,13 @@ impl Engine {
             Some(change) => Ok(change.root),
             None => self.newest_dir(tree).map(|entry| entry.root),
         };
-        for op in ops {
+        let ops = in_order(ops);
+        let mut rest = ops.as_slice();
+        while let Some((op, others)) = rest.split_first() {
+            let same_tree = rest;
+            rest = others;
             match op {
-                Op::Put { tree, key, value } => {
+                Op::Put { tree, .. } => {
                     let root = match current(*tree, &changes)? {
                         Some(root) => root,
                         None => {
@@ -1028,15 +1137,23 @@ impl Engine {
                             created.root()
                         }
                     };
-                    self.tree_to_write(*tree, root)?
-                        .put(key, commit_ts, value)?;
+                    let puts = same_tree.iter().map_while(|op| match op {
+                        Op::Put {
+                            tree: this,
+                            key,
+                            value,
+                        } if this == tree => Some((key.as_slice(), value.as_slice())),
+                        _ => None,
+                    });
+                    let done = self.tree_to_write(*tree, root)?.put_many(puts, commit_ts)?;
+                    rest = &same_tree[done..];
                 }
                 Op::Delete { tree, key } => {
                     if let Some(root) = current(*tree, &changes)? {
                         let versions = self.tree_to_write(*tree, root)?;
                         if versions
                             .newest(key)?
-                            .is_some_and(|(newest, _)| !newest.tombstone)
+                            .is_some_and(|newest| !newest.tombstone)
                         {
                             versions.put_tombstone(key, commit_ts)?;
                         }
@@ -1060,6 +1177,20 @@ impl Engine {
                         );
                     }
                 }
+                Op::CreateTree { tree } => {
+                    if current(*tree, &changes)?.is_none() {
+                        let created =
+                            VersionedTree::create_owned(Arc::clone(pager), owner_of(*tree))?;
+                        directory.put(&dir_key(*tree), commit_ts, &root_value(created.root()))?;
+                        changes.insert(
+                            *tree,
+                            Change {
+                                root: Some(created.root()),
+                                created: true,
+                            },
+                        );
+                    }
+                }
                 Op::Check { .. } => {} // validated, never written
             }
         }
@@ -1069,42 +1200,62 @@ impl Engine {
             .collect())
     }
 
-    /// Whether the WAL has grown past `checkpoint_wal_size` since the last
-    /// checkpoint. (Read without the latch, a checkpoint may run in between:
-    /// hence the saturating subtraction.)
-    fn checkpoint_due(&self) -> bool {
+    /// Whether the WAL has grown past `times` × `checkpoint_wal_size` since
+    /// the last checkpoint. (Read without the latch, a checkpoint may run in
+    /// between: hence the saturating subtraction.)
+    fn checkpoint_due(&self, times: u64) -> bool {
         let end = self.store.wal().next_lsn();
         let since = end.saturating_sub(self.store.pager().checkpoint_lsn());
-        since >= self.options.checkpoint_wal_size && end >= lock(&self.checkpoints).retry_at
+        since >= self.options.checkpoint_wal_size.saturating_mul(times)
+            && end >= lock(&self.checkpoints).retry_at
     }
 
-    /// Checkpoint if it is due. Takes the latch, so call it without.
+    /// Checkpoint if the WAL has grown past `checkpoint_wal_size` since the
+    /// last one, and no checkpoint is running. Returns whether it did. For
+    /// the maintenance job: commits checkpoint only at twice that size
+    /// ([`Engine::checkpoint_backstop`]), so that no request waits for one.
+    pub fn checkpoint_if_due(&self) -> Result<bool> {
+        if !self.checkpoint_due(1) {
+            return Ok(false);
+        }
+        let Some(mut turn) = try_lock(&self.checkpointing) else {
+            return Ok(false); // one is running
+        };
+        self.checkpoint_unlatched(&mut turn).map(|()| true)
+    }
+
+    /// After a commit or a slice of vacuum: checkpoint if nobody did, and the
+    /// WAL has grown to twice `checkpoint_wal_size`. Takes the latch, so call
+    /// it without.
     ///
-    /// Who calls this has just committed. That the checkpoint fails does not
-    /// change that, so it only shows in [`Engine::checkpoints`].
-    fn checkpoint_if_due(&self) {
-        if self.checkpoint_due() {
-            let _w = self.exclusive();
-            self.checkpoint_if_due_locked();
+    /// Who calls this has committed already. That the checkpoint fails does
+    /// not change that, so it only shows in [`Engine::checkpoints`].
+    fn checkpoint_backstop(&self) {
+        if self.checkpoint_due(2)
+            && let Some(mut turn) = try_lock(&self.checkpointing)
+        {
+            let _ = self.checkpoint_unlatched(&mut turn);
         }
     }
 
-    /// Checkpoint if it is due, for a caller that holds the latch.
-    fn checkpoint_if_due_locked(&self) {
-        if self.checkpoint_due() {
-            let _ = self.run_checkpoint();
-        }
-    }
-
-    /// Checkpoint, for a caller that holds the latch.
-    fn run_checkpoint(&self) -> Result<()> {
+    /// Checkpoint, for a caller that holds the latch: the whole checkpoint
+    /// happens under it. For those that must have every page written, or start
+    /// a new log; every other checkpoint is [`Engine::checkpoint_unlatched`].
+    /// The caller took its turn before the latch.
+    fn run_checkpoint(&self, _turn: &mut Turn) -> Result<()> {
         let start = Instant::now();
         let result = self.store.checkpoint();
+        self.count_checkpoint(start, &result);
+        result
+    }
+
+    /// The checkpoint is done, or failed: remember how it went.
+    fn count_checkpoint(&self, start: Instant, result: &Result<()>) {
         let mut state = lock(&self.checkpoints);
-        match &result {
+        match result {
             Ok(()) => {
                 state.done += 1;
-                state.failure = None;
+                state.failure = old_log(&self.store);
                 state.retry_at = 0;
                 state.last = Instant::now();
                 state.took = start.elapsed();
@@ -1117,12 +1268,76 @@ impl Engine {
                 state.retry_at = self.store.wal().next_lsn() + pause;
             }
         }
+    }
+
+    /// A checkpoint that holds the latch alone only to begin (M7 design, step
+    /// 1). It copies its pages in slices under the shared latch, so reads go
+    /// on and commits wait for a slice at most, and writes and syncs without
+    /// the latch.
+    fn checkpoint_unlatched(&self, _turn: &mut Turn) -> Result<()> {
+        let start = Instant::now();
+        let result = self.checkpoint_steps();
+        self.count_checkpoint(start, &result);
         result
     }
 
+    fn checkpoint_steps(&self) -> Result<()> {
+        let begun = {
+            let _w = self.exclusive(Holder::Checkpoint);
+            self.store.begin_checkpoint()?
+        };
+        // Then no page write waits for a sync of the log, except that of a new
+        // page that changes from now on.
+        self.store.wal().sync(begun.redo_lsn())?;
+        let pager = self.store.pager();
+        let mut next = 0;
+        while next < begun.pages() {
+            // Copied under the shared latch, written after it (step 1b): a
+            // slow write holds up no commit, and no reader of the page.
+            let mut copies = Vec::with_capacity(CHECKPOINT_SLICE_PAGES);
+            {
+                let _reader = self.next_reader();
+                let slice = Instant::now();
+                let end = (next + CHECKPOINT_SLICE_PAGES).min(begun.pages());
+                while next < end && slice.elapsed() < CHECKPOINT_SLICE_TIME {
+                    copies.extend(pager.checkpoint_copy(&begun, next));
+                    next += 1;
+                }
+            }
+            let mut failed = None;
+            for copy in copies {
+                // Every copy is given back, even after a failure.
+                if let Err(e) = pager.checkpoint_write(copy) {
+                    failed.get_or_insert(e);
+                }
+            }
+            if let Some(e) = failed {
+                return Err(e);
+            }
+        }
+        self.store.finish_checkpoint(&begun)?;
+        if pager.has_excess() {
+            let _w = self.exclusive(Holder::Checkpoint);
+            self.store.trim()?;
+        }
+        Ok(())
+    }
+
+    /// A checkpoint: what recovery needs moves from the log to the data
+    /// file, and the log before it goes. Reads and commits go on meanwhile
+    /// ([`Engine::checkpoint_unlatched`]).
     pub fn checkpoint(&self) -> Result<()> {
-        let _w = self.exclusive();
-        self.run_checkpoint()
+        let mut turn = lock(&self.checkpointing);
+        self.checkpoint_unlatched(&mut turn)
+    }
+
+    /// A checkpoint under the latch, start to end, which also starts a new
+    /// log segment: re-encryption needs that. Returns where that one begins.
+    fn checkpoint_latched(&self) -> Result<Lsn> {
+        let mut turn = lock(&self.checkpointing);
+        let _w = self.exclusive(Holder::Checkpoint);
+        self.run_checkpoint(&mut turn)?;
+        Ok(self.store.wal().next_lsn())
     }
 
     /// Checkpoint if the last one is at least `age` ago and something was
@@ -1203,12 +1418,18 @@ impl Engine {
     }
 
     /// Bytes of the log that the archive does not have yet; `None` without one.
+    /// Before it has started, that is all of the log, which is kept for it
+    /// ([`StoreOptions::keep_log`]).
     #[must_use]
     pub fn archive_behind(&self) -> Option<u64> {
-        let end = self.store.wal().next_lsn();
-        lock(&self.archive)
-            .as_ref()
-            .map(|archive| end.saturating_sub(archive.upto()))
+        let wal = self.store.wal();
+        let end = wal.next_lsn();
+        let from = match lock(&self.archive).as_ref() {
+            Some(archive) => archive.upto(),
+            None if self.store.keeps_log() => wal.first_lsn(),
+            None => return None,
+        };
+        Some(end.saturating_sub(from))
     }
 
     /// Where the log that the archive does not have yet begins: everything
@@ -1221,97 +1442,13 @@ impl Engine {
 
     // --- integrity and statistics ----------------------------------------------------
 
-    /// Verify every tree, including every version of every key and dropped
-    /// trees that vacuum has not freed yet. Returns the trees that exist at
-    /// the newest visible timestamp, with their number of keys.
-    pub fn check(&self) -> Result<Vec<(TreeId, u64)>> {
-        let _r = read(&self.latch);
-        let last = self.last_ts();
-        let visible = self.visible_ts();
-        let directory = self.directory()?;
-        directory.btree().check()?;
-        let mut roots = HashSet::new();
-        let mut out = Vec::new();
-        for group in directory.groups(Bound::Unbounded)? {
-            let group = group?;
-            let tree = tree_number(&group.escaped)?;
-            // The version visible at `visible`: the first one at or before it.
-            let mut visible_root: Option<Option<PageId>> = None;
-            for stored in group.versions {
-                let ts = stored.version.ts;
-                check_version_ts(ts, last, || format!("the directory entry of tree {tree}"))?;
-                let root = if stored.version.tombstone {
-                    None
-                } else {
-                    let root = parse_root(&directory.payload(stored.value)?, tree)?;
-                    if !roots.insert(root) {
-                        return Err(Error::Corruption(format!(
-                            "two directory entries share root page {root}"
-                        )));
-                    }
-                    self.check_tree(root, last)?;
-                    Some(root)
-                };
-                if visible_root.is_none() && ts <= visible {
-                    visible_root = Some(root);
-                }
-            }
-            if let Some(Some(root)) = visible_root {
-                out.push((tree, self.tree(root)?.count(visible)?));
-            }
-        }
-        Ok(out)
-    }
-
-    /// The trees that exist as of `ts`.
-    pub fn trees(&self, ts: Option<Ts>) -> Result<Vec<TreeId>> {
-        let _r = read(&self.latch);
-        let ts = self.read_ts(ts)?;
-        let directory = self.directory()?;
-        directory.btree().check()?;
-        directory
-            .scan(None, None, false, ts)?
-            .map(|row| {
-                let key = row?
-                    .0
-                    .try_into()
-                    .map_err(|_| Error::Corruption("directory key is not a tree number".into()))?;
-                Ok(TreeId::from_be_bytes(key))
-            })
-            .collect()
-    }
-
-    /// Verify one tree as of `ts`, with every version of every key in it.
-    pub fn check_one(&self, tree: TreeId, ts: Option<Ts>) -> Result<()> {
-        let _r = read(&self.latch);
-        match self.root_at(tree, self.read_ts(ts)?)? {
-            Some(root) => self.check_tree(root, self.last_ts()),
-            None => Ok(()),
-        }
-    }
-
     /// Do without the free list from now on, because it is damaged: the pages
     /// on it are lost until a compaction finds them.
     pub fn give_up_free_list(&self) -> Result<()> {
-        let _w = self.exclusive();
+        let _w = self.exclusive(Holder::Other);
         let txn = self.store.begin()?;
         txn.pager().unlist_free_pages();
         txn.append()?;
-        Ok(())
-    }
-
-    fn check_tree(&self, root: PageId, last: Ts) -> Result<()> {
-        let tree = self.tree(root)?;
-        tree.btree().check()?;
-        for group in tree.groups(Bound::Unbounded)? {
-            let group = group?;
-            mvcc::unescape(&group.escaped)?;
-            for stored in &group.versions {
-                check_version_ts(stored.version.ts, last, || {
-                    format!("a version in the tree rooted at page {root}")
-                })?;
-            }
-        }
         Ok(())
     }
 
@@ -1347,6 +1484,7 @@ impl Engine {
             commits: self.commits.load(Ordering::Relaxed),
             wal_syncs: self.store.wal().sync_count(),
             sync_times: self.store.wal().sync_times().summary(),
+            latch: self.latch_times.summary(),
             wal_written: self.store.wal().appended_bytes(),
             last_commit_time: pager.root(TIME_SLOT),
             dirty_pages: pager.dirty_pages(),
@@ -1375,202 +1513,4 @@ impl Engine {
     pub fn close(self) -> Result<Option<Error>> {
         self.finish()
     }
-}
-
-/// Reads under one shared hold of the structure latch: no commit, vacuum or
-/// checkpoint changes pages while it lives. Get one from [`Engine::reader`]
-/// or [`Engine::try_reader`], and drop it soon: commits wait for it.
-pub struct Reader<'a> {
-    engine: &'a Engine,
-    _latch: RwLockReadGuard<'a, ()>,
-}
-
-impl Reader<'_> {
-    /// The value of `key` in `tree`.
-    pub fn get(&self, tree: TreeId, key: &[u8], ts: Option<Ts>) -> Result<Option<Vec<u8>>> {
-        let engine = self.engine;
-        let ts = engine.read_ts(ts)?;
-        match engine.root_at(tree, ts)? {
-            Some(root) => engine.tree(root)?.get(key, ts),
-            None => Ok(None),
-        }
-    }
-
-    /// Entries with `lo <= key < hi` (each bound optional), at most `limit`
-    /// of them.
-    pub fn scan(
-        &self,
-        tree: TreeId,
-        lo: Option<&[u8]>,
-        hi: Option<&[u8]>,
-        reverse: bool,
-        limit: Option<usize>,
-        ts: Option<Ts>,
-    ) -> Result<Rows> {
-        let limit = limit.unwrap_or(usize::MAX);
-        Ok(self.chunk(tree, lo, hi, reverse, limit, usize::MAX, ts)?.0)
-    }
-
-    /// [`Reader::scan`], stopping once the entries read hold `max_bytes`:
-    /// however big the values are, a chunk holds at most one entry more than
-    /// that. Also returns whether it stopped early, so that entries may be
-    /// left after the last one returned.
-    #[allow(clippy::too_many_arguments)]
-    pub fn chunk(
-        &self,
-        tree: TreeId,
-        lo: Option<&[u8]>,
-        hi: Option<&[u8]>,
-        reverse: bool,
-        limit: usize,
-        max_bytes: usize,
-        ts: Option<Ts>,
-    ) -> Result<(Rows, bool)> {
-        let engine = self.engine;
-        let ts = engine.read_ts(ts)?;
-        let mut rows = Vec::new();
-        if limit == 0 {
-            return Ok((rows, true));
-        }
-        let Some(root) = engine.root_at(tree, ts)? else {
-            return Ok((rows, false));
-        };
-        let tree = engine.tree(root)?;
-        let mut bytes = 0;
-        for row in tree.scan(lo, hi, reverse, ts)? {
-            let row = row?;
-            bytes += row.0.len() + row.1.len();
-            rows.push(row);
-            if rows.len() >= limit || bytes >= max_bytes {
-                return Ok((rows, true));
-            }
-        }
-        Ok((rows, false))
-    }
-
-    /// Several point reads at one timestamp, in the order of `keys`. Stops
-    /// once the values read hold `max_bytes`, after at least one key: the
-    /// result then covers only the first keys.
-    pub fn get_many(
-        &self,
-        tree: TreeId,
-        keys: &[Vec<u8>],
-        max_bytes: usize,
-        ts: Option<Ts>,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
-        let engine = self.engine;
-        let ts = engine.read_ts(ts)?;
-        let Some(root) = engine.root_at(tree, ts)? else {
-            return Ok(vec![None; keys.len()]);
-        };
-        let tree = engine.tree(root)?;
-        let mut values = Vec::new();
-        let mut bytes = 0;
-        for key in keys {
-            let value = tree.get(key, ts)?;
-            bytes += value.as_ref().map_or(0, Vec::len);
-            values.push(value);
-            if bytes >= max_bytes {
-                break;
-            }
-        }
-        Ok(values)
-    }
-
-    /// Read index entries in `ranges` and fetch the record each one points
-    /// to, all at one timestamp. Index values are primary keys.
-    ///
-    /// Ranges are `[lo, hi)` and visited in order (reversed when `reverse`).
-    /// With `dedupe`, a record reached by several entries (a multikey index)
-    /// is returned once. At most `limit` records are returned. Returns the
-    /// records and the number of index entries examined.
-    #[allow(clippy::too_many_arguments)]
-    pub fn index_fetch(
-        &self,
-        index: TreeId,
-        primary: TreeId,
-        ranges: &[KeyRange],
-        reverse: bool,
-        dedupe: bool,
-        limit: Option<usize>,
-        ts: Option<Ts>,
-    ) -> Result<(Rows, u64)> {
-        let engine = self.engine;
-        let limit = limit.unwrap_or(usize::MAX);
-        let ts = engine.read_ts(ts)?;
-        let (Some(index_root), Some(primary_root)) =
-            (engine.root_at(index, ts)?, engine.root_at(primary, ts)?)
-        else {
-            return Ok((Vec::new(), 0));
-        };
-        let index = engine.tree(index_root)?;
-        let primary = engine.tree(primary_root)?;
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        let mut examined = 0u64;
-        let ordered: Box<dyn Iterator<Item = &KeyRange>> = if reverse {
-            Box::new(ranges.iter().rev())
-        } else {
-            Box::new(ranges.iter())
-        };
-        'ranges: for (lo, hi) in ordered {
-            for entry in index.scan(lo.as_deref(), hi.as_deref(), reverse, ts)? {
-                let (_, pk) = entry?;
-                examined += 1;
-                if dedupe && !seen.insert(pk.clone()) {
-                    continue;
-                }
-                if let Some(raw) = primary.get(&pk, ts)? {
-                    out.push((pk, raw));
-                    if out.len() >= limit {
-                        break 'ranges;
-                    }
-                }
-            }
-        }
-        Ok((out, examined))
-    }
-
-    /// Number of keys in `tree`. Walks every version, reading no values.
-    pub fn count(&self, tree: TreeId, ts: Option<Ts>) -> Result<u64> {
-        let engine = self.engine;
-        let ts = engine.read_ts(ts)?;
-        match engine.root_at(tree, ts)? {
-            Some(root) => engine.tree(root)?.count(ts),
-            None => Ok(0),
-        }
-    }
-
-    /// Part of [`Reader::count`]: the keys from `from` on, until about
-    /// `budget` versions were examined. Also returns the key to go on from,
-    /// or `None` at the end.
-    ///
-    /// Counting a big tree takes long, and commits wait while a reader lives:
-    /// count it in slices, each with a reader from [`Engine::next_reader`], at
-    /// one registered `ts`.
-    pub fn count_from(
-        &self,
-        tree: TreeId,
-        from: Option<&[u8]>,
-        budget: usize,
-        ts: Option<Ts>,
-    ) -> Result<(u64, Option<Vec<u8>>)> {
-        let engine = self.engine;
-        let ts = engine.read_ts(ts)?;
-        match engine.root_at(tree, ts)? {
-            Some(root) => engine.tree(root)?.count_from(from, budget, ts),
-            None => Ok((0, None)),
-        }
-    }
-}
-
-/// A version must carry a commit timestamp that was actually handed out.
-fn check_version_ts(ts: Ts, last: Ts, what: impl FnOnce() -> String) -> Result<()> {
-    if ts == 0 || ts > last {
-        return Err(Error::Corruption(format!(
-            "{} has commit timestamp {ts}, but the last commit is {last}",
-            what()
-        )));
-    }
-    Ok(())
 }

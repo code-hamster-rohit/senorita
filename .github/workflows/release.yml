@@ -1,0 +1,400 @@
+name: Release
+
+# Builds, tests, signs and publishes a release of Senorita (M7 design, step 5;
+# docs/releases.md says what a release holds and how to check its files).
+#
+# - A tag vX.Y.Z: everything, then the GitHub release of that tag.
+# - Run by hand: everything except the release: a dry run, attestations included.
+# - A pull request that changes how wheels are built: the wheels and the sdist,
+#   built and tested, but not signed or attested.
+#
+# Nothing is cached (a cache is not a security boundary; a release is built
+# from nothing), every action is pinned to a commit, and the token can only
+# read, except in the jobs that need more.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/scripts/**"
+      - "benchmarks/bench.py"
+      - "benchmarks/pgo.py"
+      - "pyproject.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/*/Cargo.toml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # A wheel per processor and Python, each built and trained on its own
+  # (benchmarks/pgo.py). Their tags are listed in .github/scripts/check_release.py.
+  wheels:
+    name: wheel (${{ matrix.arch }}, ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86-64, runner: windows-latest, setup: x64, triple: x86_64-pc-windows-msvc, python: "3.15" }
+          - { arch: x86-64, runner: windows-latest, setup: x64, triple: x86_64-pc-windows-msvc, python: "3.15t" }
+          - { arch: arm64, runner: windows-11-arm, setup: arm64, triple: aarch64-pc-windows-msvc, python: "3.15" }
+          - { arch: arm64, runner: windows-11-arm, setup: arm64, triple: aarch64-pc-windows-msvc, python: "3.15t" }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: llvm-tools
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: ${{ matrix.setup }}
+      # An emulated toolchain would build, and train, for the other processor.
+      - name: Check that Rust runs on the runner's processor
+        shell: bash
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          python -c "import platform, sys; print(sys.version, platform.machine())"
+          if [ "$host" != "${{ matrix.triple }}" ]; then
+            echo "::error::Rust's host is $host, not ${{ matrix.triple }}"
+            exit 1
+          fi
+      - name: Build the wheel with PGO
+        run: python benchmarks/pgo.py --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.arch }}-${{ matrix.python }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      HYPOTHESIS_PROFILE: ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - name: Build the source distribution
+        run: |
+          python -m pip install build
+          python -m build --sdist --outdir dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+      # A file that the sdist lacks shows here. This build needs no speed: no
+      # LTO, and the code compiled in parallel.
+      - name: Build a wheel from the sdist and test it
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          python -m pip wheel dist/*.tar.gz --no-deps --wheel-dir from-sdist
+          python .github/scripts/test_wheel.py from-sdist/*.whl
+
+  # A CycloneDX SBOM per processor: the Rust crates compiled into the
+  # extension. Senorita has no Python dependencies.
+  sbom:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-cyclonedx@0.5.10
+      - name: Write the SBOMs
+        shell: bash
+        run: |
+          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          mkdir sbom
+          for pair in x86-64:x86_64-pc-windows-msvc arm64:aarch64-pc-windows-msvc; do
+            arch=${pair%%:*} triple=${pair#*:}
+            cargo cyclonedx --manifest-path crates/senorita-python/Cargo.toml --format json \
+              --spec-version 1.5 --target "$triple" --override-filename "sbom-$arch"
+            made=(crates/senorita-python/sbom-"$arch"*.json)
+            if [ ${#made[@]} -ne 1 ] || [ ! -f "${made[0]}" ]; then
+              echo "::error::cargo cyclonedx wrote ${made[*]}, not one SBOM"
+              exit 1
+            fi
+            mv "${made[0]}" "sbom/senorita-$version-$arch.cdx.json"
+          done
+      # What actions/attest needs to take a file for a CycloneDX SBOM, and the
+      # crates that must be in it.
+      - name: Check the SBOMs
+        shell: python
+        run: |
+          import json, pathlib
+          for path in sorted(pathlib.Path("sbom").iterdir()):
+              bom = json.loads(path.read_text(encoding="utf-8"))
+              for field in ("bomFormat", "serialNumber", "specVersion"):
+                  assert bom.get(field), f"{path.name} has no {field}"
+              assert bom["bomFormat"] == "CycloneDX", path.name
+              names = {component["name"] for component in bom.get("components", [])}
+              missing = {"pyo3", "senorita-core", "aes-gcm"} - names
+              assert not missing, f"{path.name} lacks {sorted(missing)}"
+              print(f"{path.name}: CycloneDX {bom['specVersion']}, {len(names)} components")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom/*.json
+          if-no-files-found: error
+
+  # Authenticode, once a certificate exists (docs/releases.md, "Signing with
+  # Authenticode"): the repository variable ARTIFACT_SIGNING_ACCOUNT turns it on.
+  # The signing action runs on x86-64 runners only; an Authenticode signature
+  # does not depend on the DLL's processor, so this job signs all four.
+  sign:
+    needs: wheels
+    if: ${{ vars.ARTIFACT_SIGNING_ACCOUNT != '' && github.event_name != 'pull_request' }}
+    # Azure trusts the login of jobs in this environment (its federated
+    # credential names it), whatever the tag.
+    environment: release
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # to log in to Azure through OpenID Connect
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          path: unsigned
+      - name: Unpack the wheels
+        shell: bash
+        run: |
+          python -m pip install wheel==0.48.0
+          for dir in unsigned/wheel-*; do
+            python -m wheel unpack "$dir"/*.whl --dest "unpacked/${dir#unsigned/}"
+          done
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\unpacked
+          files-folder-filter: pyd
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Senorita
+          description-url: https://github.com/${{ github.repository }}
+          # Only the Azure CLI's login above, through OpenID Connect.
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+      - name: Check the signatures
+        shell: pwsh
+        run: |
+          $dlls = @(Get-ChildItem unpacked -Recurse -Filter *.pyd)
+          if ($dlls.Count -ne 4) { throw "found $($dlls.Count) extension DLLs, not 4" }
+          foreach ($dll in $dlls) {
+            $signature = Get-AuthenticodeSignature $dll.FullName
+            if ($signature.Status -ne 'Valid') {
+              throw "$($dll.FullName): $($signature.Status), $($signature.StatusMessage)"
+            }
+            if ($null -eq $signature.TimeStamperCertificate) { throw "$($dll.FullName): no timestamp" }
+            "{0}: {1}" -f $dll.Name, $signature.SignerCertificate.Subject
+          }
+      # Packing again writes the wheel's RECORD with the hashes of the signed DLLs.
+      - name: Pack the wheels again
+        shell: bash
+        run: |
+          for dir in unpacked/wheel-*; do
+            python -m wheel pack "$dir"/senorita-* --dest-dir "signed/${dir#unpacked/}"
+          done
+          ls -R signed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed
+          path: signed
+          if-no-files-found: error
+
+  # Every wheel, on its own processor and Python, in a new environment: the
+  # signed wheels if they were signed, else the built ones.
+  test:
+    name: test (${{ matrix.arch }}, ${{ matrix.python }})
+    needs: [wheels, sign]
+    if: ${{ !cancelled() && needs.wheels.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86-64, runner: windows-latest, setup: x64, python: "3.15" }
+          - { arch: x86-64, runner: windows-latest, setup: x64, python: "3.15t" }
+          - { arch: arm64, runner: windows-11-arm, setup: arm64, python: "3.15" }
+          - { arch: arm64, runner: windows-11-arm, setup: arm64, python: "3.15t" }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      HYPOTHESIS_PROFILE: ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: ${{ matrix.setup }}
+      - if: needs.sign.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: wheels
+      - if: needs.sign.result == 'skipped'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          path: wheels
+      - name: Test the wheel
+        shell: bash
+        run: python .github/scripts/test_wheel.py wheels/wheel-${{ matrix.arch }}-${{ matrix.python }}/*.whl
+
+  release:
+    needs: [sign, test, sdist, sbom]
+    if: >-
+      ${{ !cancelled() && github.event_name != 'pull_request'
+      && (needs.sign.result == 'success' || needs.sign.result == 'skipped')
+      && needs.test.result == 'success' && needs.sdist.result == 'success'
+      && needs.sbom.result == 'success' }}
+    # Protection rules set on this environment (who may approve, which tags)
+    # apply before anything is attested or published.
+    environment: release
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # to publish the release
+      id-token: write # for the short-lived Sigstore certificate of the attestations
+      attestations: write # to store the attestations
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+      SIGNER: ${{ github.repository }}/.github/workflows/release.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - if: needs.sign.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: wheels
+      - if: needs.sign.result == 'skipped'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          path: wheels
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdist
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
+          path: dist
+      - name: Check the files, the version, the tag and the changelog
+        id: check
+        shell: bash
+        run: |
+          find wheels -name '*.whl' -exec mv {} dist/ \;
+          if [ "$PUBLISH" = true ]; then
+            python .github/scripts/check_release.py dist --sums SHA256SUMS.txt \
+              --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes notes.md
+          else
+            python .github/scripts/check_release.py dist --sums SHA256SUMS.txt
+          fi
+          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: provenance
+        with:
+          subject-path: |
+            dist/*
+            SHA256SUMS.txt
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: sbom-x86-64
+        with:
+          subject-path: dist/*_amd64.whl
+          sbom-path: dist/senorita-${{ steps.check.outputs.version }}-x86-64.cdx.json
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: sbom-arm64
+        with:
+          subject-path: dist/*_arm64.whl
+          sbom-path: dist/senorita-${{ steps.check.outputs.version }}-arm64.cdx.json
+      # The checks that docs/releases.md tells users to make, on every file.
+      - name: Verify every file's attestations
+        shell: bash
+        run: |
+          verify() {
+            gh attestation verify "$@" --repo "$GITHUB_REPOSITORY" --signer-workflow "$SIGNER" \
+              --source-ref "$GITHUB_REF" --deny-self-hosted-runners
+          }
+          for file in dist/* SHA256SUMS.txt; do
+            verify "$file"
+          done
+          for file in dist/*.whl; do
+            verify "$file" --predicate-type https://cyclonedx.org/bom
+          done
+      - name: Publish the release
+        if: env.PUBLISH == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          PROVENANCE: ${{ steps.provenance.outputs.bundle-path }}
+          SBOM_X86_64: ${{ steps.sbom-x86-64.outputs.bundle-path }}
+          SBOM_ARM64: ${{ steps.sbom-arm64.outputs.bundle-path }}
+        run: |
+          mkdir bundles
+          cp "$PROVENANCE" "bundles/senorita-$VERSION.provenance.sigstore.json"
+          cp "$SBOM_X86_64" "bundles/senorita-$VERSION-x86-64.sbom.sigstore.json"
+          cp "$SBOM_ARM64" "bundles/senorita-$VERSION-arm64.sbom.sigstore.json"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Senorita $VERSION" --notes-file notes.md dist/* SHA256SUMS.txt bundles/*

@@ -13,9 +13,10 @@ timestamp with the engine, and every read through it sees the database as of
 that timestamp. Every commit is one durable, atomic WAL transaction.
 
 Queries stream: the planner reads a snapshot in growing chunks, and stops
-as soon as it has what it needs. ``get_many`` batches point reads. Both stop
-at a size, so big records do not fill the memory, and a count runs in slices,
-because commits wait while the engine reads.
+as soon as it has what it needs. ``select`` looks for the records of a query
+where they lie, and copies only those; ``get_many`` batches point reads. All
+stop at a size, so big records do not fill the memory, and long reads run in
+parts, because commits wait while the engine reads.
 """
 
 from __future__ import annotations
@@ -24,19 +25,40 @@ import os
 import socket
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from threading import get_ident
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, Self
 
 from .. import _core
-from ..config import Config
+from .._config import Config
 from ..errors import InvalidOperation, TransactionExpired
-from .base import CHUNK_BYTES, COUNT_SLICE, Delete, DropTree, Entry, Put, TreeId, WriteBatch
+from .base import (
+    AT_ONCE,
+    AT_ONCE_ENTRIES,
+    CHUNK_BYTES,
+    COUNT_SLICE,
+    DOCUMENTS_BYTES,
+    CheckMany,
+    CreateTree,
+    Delete,
+    Documents,
+    DropTree,
+    Entry,
+    NotAtOnce,
+    Put,
+    PutMany,
+    Selected,
+    TreeId,
+    WriteBatch,
+)
 
 if TYPE_CHECKING:
-    from ..client.encryption import Encryption
+    from .._client.encryption import Encryption
+    from .._core import Decoder, Matcher
 
 __all__ = ["BTreeEngine"]
 
-_PUT, _DELETE, _DROP, _CHECK = 0, 1, 2, 3
+_PUT, _DELETE, _DROP, _CHECK, _CREATE, _PUT_MANY, _CHECK_MANY = range(7)
 
 
 class _Snapshot:
@@ -81,22 +103,64 @@ class _Snapshot:
         reverse: bool = False,
         limit: int,
     ) -> tuple[list[Entry], bytes | None]:
-        rows, more = self._live().chunk(tree, lo, hi, reverse, limit, CHUNK_BYTES, self.ts)
-        if not more:
-            return rows, None
-        last = rows[-1][0]
-        return rows, last if reverse else last + b"\x00"  # the smallest key after it
+        return self._live().chunk(tree, lo, hi, reverse, limit, CHUNK_BYTES, self.ts)
 
-    def count(self, tree: TreeId, check: Callable[[], None] | None = None) -> int:
+    def select(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+        looks: int,
+        matcher: Matcher | None = None,
+        docs: bool = True,
+        records: TreeId | None = None,
+        into: _core.Grouper | _core.Sorter | None = None,
+    ) -> Selected:
+        select = self._live().select
+        ts = self.ts
+        return select(
+            tree, lo, hi, reverse, limit, CHUNK_BYTES, looks, matcher, docs, records, ts, into
+        )
+
+    def documents(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+        looks: int,
+        matcher: Matcher | None = None,
+        records: TreeId | None = None,
+        decoder: Decoder,
+    ) -> Documents | None:
+        documents = self._live().documents
+        most, ts = DOCUMENTS_BYTES, self.ts
+        return documents(tree, lo, hi, reverse, limit, most, looks, matcher, records, ts, decoder)
+
+    def count(
+        self,
+        tree: TreeId,
+        check: Callable[[], None] | None = None,
+        *,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        most: int | None = None,
+    ) -> int:
         total = 0
-        start: bytes | None = None
-        while True:
-            count, start = self._live().count_from(tree, start, COUNT_SLICE, self.ts)
+        while most is None or total < most:
+            looks = COUNT_SLICE if most is None else min(COUNT_SLICE, most - total)
+            count, lo = self._live().count_from(tree, lo, looks, self.ts, hi)
             total += count
-            if start is None:
-                return total
+            if lo is None:
+                break
             if check is not None:
                 check()
+        return total
 
     def get_many(self, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
         return self._live().get_many(tree, keys, self.ts, CHUNK_BYTES)
@@ -126,6 +190,47 @@ class _Snapshot:
         self.release()
 
 
+class _ForLoop(_Snapshot):
+    """One that the thread of an event loop asked for (see ``StorageEngine.snapshot``)."""
+
+    __slots__ = ("_quick", "_thread", "_until")
+
+    def __init__(self, core: _core.BTreeEngine, quick: _core.BTreeEngine) -> None:
+        super().__init__(core)
+        self._quick = quick
+        self._thread = get_ident()
+        self._until = perf_counter() + AT_ONCE
+
+    @property
+    def at_once(self) -> bool:
+        return get_ident() == self._thread
+
+    def _live(self) -> _core.BTreeEngine:
+        core = super()._live()
+        if get_ident() != self._thread:
+            return core
+        if perf_counter() > self._until:
+            raise NotAtOnce
+        return self._quick
+
+    def count(
+        self,
+        tree: TreeId,
+        check: Callable[[], None] | None = None,
+        *,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        most: int | None = None,
+    ) -> int:
+        if not self.at_once:
+            return super().count(tree, check, lo=lo, hi=hi, most=most)
+        looks = AT_ONCE_ENTRIES if most is None else min(AT_ONCE_ENTRIES, most)
+        count, rest = self._live().count_from(tree, lo, looks, self.ts, hi)
+        if rest is not None and count != most:
+            raise NotAtOnce
+        return count
+
+
 class BTreeEngine:
     name = "btree"
 
@@ -137,7 +242,8 @@ class BTreeEngine:
         config: Config,
         encryption: Encryption | None = None,
     ) -> None:
-        self.path = Path(path)
+        # Files are opened later, too, and the working directory may be another then.
+        self.path = Path(path).absolute()
         # A commit keeps every page it writes in the cache, and the pages hold
         # at least what the batch writes. Twice, because an index entry that
         # moves between two records of one batch is written twice.
@@ -156,6 +262,7 @@ class BTreeEngine:
             # The end of the log before a crash must reach the archive.
             keep_log=config.wal_archive is not None,
         )
+        self._quick = self._core.at_once()
 
     @property
     def core(self) -> _core.BTreeEngine:
@@ -166,22 +273,28 @@ class BTreeEngine:
     def closed(self) -> bool:
         return self._core.closed
 
-    def snapshot(self) -> _Snapshot:
+    def snapshot(self, at_once: bool = False) -> _Snapshot:
         if self._core.closed:
             raise InvalidOperation("storage engine is closed")
-        return _Snapshot(self._core)
+        return _ForLoop(self._core, self._quick) if at_once else _Snapshot(self._core)
 
     def commit(self, batch: WriteBatch, read_ts: int | None, *, sync: bool | None = None) -> int:
         """Commit ``batch``; ``sync`` as in the storage protocol (``None``:
         the cluster's ``durability``)."""
-        ops: list[tuple[int, int, bytes | None, bytes | None]] = []
-        for op in batch:
+        ops: list[_core.Op] = []
+        for op in batch.ops:
             if isinstance(op, Put):
                 ops.append((_PUT, op.tree, op.key, op.value))
+            elif isinstance(op, PutMany):
+                ops.append((_PUT_MANY, op.tree, op.keys, op.values))
             elif isinstance(op, Delete):
                 ops.append((_DELETE, op.tree, op.key, None))
             elif isinstance(op, DropTree):
                 ops.append((_DROP, op.tree, None, None))
+            elif isinstance(op, CreateTree):
+                ops.append((_CREATE, op.tree, None, None))
+            elif isinstance(op, CheckMany):
+                ops.append((_CHECK_MANY, op.tree, op.keys, None))
             else:
                 ops.append((_CHECK, op.tree, op.key, None))
         durability = None if sync is None else "group" if sync else "relaxed"

@@ -1,10 +1,10 @@
 """In-memory storage engine: for tests, caches and the semantic reference.
 
 Each tree is a persistent sorted map (``_pmap``): a write copies only the
-nodes on one root-to-leaf path and shares the rest, so a snapshot is a copy
-of the small table of tree roots, and writes stay O(log n) however many
-snapshots are alive. Snapshot readers never see later writes and never need a
-lock while they iterate.
+nodes on one root-to-leaf path and shares the rest, so writes stay O(log n)
+however many snapshots are alive. A commit makes a new table of the trees, and
+puts it in the place of the old one at the end: a snapshot only holds the table
+of its moment. So its readers never see later writes, and need no lock.
 
 Commits follow the btree engine exactly (M3 design, section 6): timestamps
 count commits; with ``read_ts``, a commit fails with ``WriteConflict`` if a
@@ -19,15 +19,40 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from itertools import islice
-from typing import Self
+from threading import get_ident
+from time import perf_counter
+from typing import TYPE_CHECKING, Self
 
 from ..errors import InvalidOperation, TransactionExpired, ValidationError, WriteConflict
 from ._pmap import SortedMap
-from .base import Check, Delete, DropTree, Entry, Put, TreeId, WriteBatch
+from .base import (
+    AT_ONCE,
+    AT_ONCE_BYTES,
+    AT_ONCE_ENTRIES,
+    COUNT_SLICE,
+    Check,
+    CreateTree,
+    Delete,
+    Documents,
+    DropTree,
+    Entry,
+    NotAtOnce,
+    Put,
+    Selected,
+    TreeId,
+    WriteBatch,
+    documents_from_select,
+    select_from_chunk,
+)
+
+if TYPE_CHECKING:
+    from .._core import Decoder, Grouper, Matcher, Sorter
 
 __all__ = ["MemoryEngine"]
+
+type Trees = dict[TreeId, SortedMap[bytes]]
 
 #: Prune forgotten deletions once this many are pending (see ``_prune``).
 _PRUNE_AT = 1024
@@ -41,7 +66,7 @@ class _Snapshot:
     def __init__(
         self,
         engine: MemoryEngine,
-        trees: dict[TreeId, SortedMap[bytes]],
+        trees: Trees,
         ts: int,
         snapshot_id: int,
     ) -> None:
@@ -99,9 +124,80 @@ class _Snapshot:
         last = rows[-1][0]
         return rows, last if reverse else last + b"\x00"  # the smallest key after it
 
-    def count(self, tree: TreeId, check: Callable[[], None] | None = None) -> int:
+    def select(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+        looks: int,
+        matcher: Matcher | None = None,
+        docs: bool = True,
+        records: TreeId | None = None,
+        into: Grouper | Sorter | None = None,
+    ) -> Selected:
+        return select_from_chunk(
+            self,
+            tree,
+            lo,
+            hi,
+            reverse=reverse,
+            limit=limit,
+            looks=looks,
+            matcher=matcher,
+            docs=docs,
+            records=records,
+        )
+
+    def documents(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+        looks: int,
+        matcher: Matcher | None = None,
+        records: TreeId | None = None,
+        decoder: Decoder,
+    ) -> Documents | None:
+        return documents_from_select(
+            self,
+            tree,
+            lo,
+            hi,
+            reverse=reverse,
+            limit=limit,
+            looks=looks,
+            matcher=matcher,
+            records=records,
+            decoder=decoder,
+        )
+
+    def count(
+        self,
+        tree: TreeId,
+        check: Callable[[], None] | None = None,
+        *,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        most: int | None = None,
+    ) -> int:
         t = self._tree(tree)
-        return 0 if t is None else len(t)  # no walk, so nothing to check
+        if t is None:
+            return 0
+        if lo is None and hi is None:  # no walk, so nothing to check
+            return len(t) if most is None else min(len(t), most)
+        total = 0
+        entries = islice(t.scan(lo, hi), most)
+        while some := sum(1 for _ in islice(entries, COUNT_SLICE)):
+            total += some
+            if check is not None:
+                check()
+        return total
 
     @property
     def released(self) -> bool:
@@ -128,13 +224,82 @@ class _Snapshot:
         self.release()
 
 
+class _ForLoop(_Snapshot):
+    """One that the thread of an event loop asked for (see ``StorageEngine.snapshot``)."""
+
+    __slots__ = ("_thread", "_until")
+
+    def __init__(self, engine: MemoryEngine, trees: Trees, ts: int, snapshot_id: int) -> None:
+        super().__init__(engine, trees, ts, snapshot_id)
+        self._thread = get_ident()
+        self._until = perf_counter() + AT_ONCE
+
+    @property
+    def at_once(self) -> bool:
+        return get_ident() == self._thread
+
+    def _tree(self, tree: TreeId) -> SortedMap[bytes] | None:
+        if self.at_once and perf_counter() > self._until:
+            raise NotAtOnce
+        return super()._tree(tree)
+
+    def _if_small[T](self, found: T, values: Iterable[bytes | None]) -> T:
+        if self.at_once and sum(map(len, filter(None, values))) >= AT_ONCE_BYTES:
+            raise NotAtOnce
+        return found
+
+    def get(self, tree: TreeId, key: bytes) -> bytes | None:
+        value = super().get(tree, key)
+        return self._if_small(value, (value,))
+
+    def get_many(self, tree: TreeId, keys: list[bytes]) -> list[bytes | None]:
+        if self.at_once and len(keys) > AT_ONCE_ENTRIES:
+            raise NotAtOnce
+        values = super().get_many(tree, keys)
+        return self._if_small(values, values)
+
+    def chunk(
+        self,
+        tree: TreeId,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        *,
+        reverse: bool = False,
+        limit: int,
+    ) -> tuple[list[Entry], bytes | None]:
+        if self.at_once:
+            limit = min(limit, AT_ONCE_ENTRIES)
+        found = super().chunk(tree, lo, hi, reverse=reverse, limit=limit)
+        return self._if_small(found, (value for _, value in found[0]))
+
+    def count(
+        self,
+        tree: TreeId,
+        check: Callable[[], None] | None = None,
+        *,
+        lo: bytes | None = None,
+        hi: bytes | None = None,
+        most: int | None = None,
+    ) -> int:
+        if self.at_once and (lo is not None or hi is not None):
+            most = min(AT_ONCE_ENTRIES + 1, AT_ONCE_ENTRIES + 1 if most is None else most)
+            count = super().count(tree, check, lo=lo, hi=hi, most=most)
+            if count > AT_ONCE_ENTRIES:
+                raise NotAtOnce
+            return count
+        return super().count(tree, check, lo=lo, hi=hi, most=most)
+
+
 class MemoryEngine:
+    """The trees in memory, as sorted maps. They are gone once it is closed."""
+
     name = "memory"
 
     def __init__(self) -> None:
         self.max_batch_bytes: int | None = None
         self._lock = threading.Lock()
-        self._trees: dict[TreeId, SortedMap[bytes]] = {}
+        # Never changed: a commit puts another one here.
+        self._trees: Trees = {}
         self._ts = 0
         self._closed = False
         # For conflict checks: when each key of each tree was last written
@@ -167,13 +332,18 @@ class MemoryEngine:
 
     # --- snapshots ----------------------------------------------------------------------
 
-    def snapshot(self) -> _Snapshot:
-        with self._lock:
+    def snapshot(self, at_once: bool = False) -> _Snapshot:
+        if not self._lock.acquire(blocking=not at_once):
+            raise NotAtOnce  # a commit holds it
+        try:
             self._check_open()
             self._tidy_registry()
             self._next_id += 1
             self._snapshots[self._next_id] = self._ts
-            return _Snapshot(self, dict(self._trees), self._ts, self._next_id)
+            made = _ForLoop if at_once else _Snapshot
+            return made(self, self._trees, self._ts, self._next_id)
+        finally:
+            self._lock.release()
 
     def _forget(self, snapshot_id: int) -> None:
         self._released.append(snapshot_id)
@@ -203,15 +373,23 @@ class MemoryEngine:
                 self._validate(batch, read_ts)
             ts = self._ts + 1
             owner = object()  # this commit may edit the nodes it creates in place
-            for op in batch:
-                if isinstance(op, Put):
-                    self._put(op, ts, owner)
-                elif isinstance(op, Delete):
-                    self._delete(op, ts, owner)
-                elif isinstance(op, DropTree):
-                    self._drop(op, ts)
-                # A Check is validated above and never written.
-            self._ts = ts
+            trees = self._trees.copy()
+            try:
+                for op in batch:
+                    if isinstance(op, Put):
+                        self._put(trees, op, ts, owner)
+                    elif isinstance(op, Delete):
+                        self._delete(trees, op, ts, owner)
+                    elif isinstance(op, DropTree):
+                        self._drop(trees, op, ts)
+                    elif isinstance(op, CreateTree):
+                        self._create(trees, op, ts)
+                    # A Check is validated above and never written.
+                self._trees = trees
+            finally:
+                # Ctrl+C can come at any point. Then nothing of the batch is there,
+                # and what was noted about its keys is that of an empty commit.
+                self._ts = ts
             if len(self._dead) >= self._prune_at:
                 self._prune()
                 # A long-lived snapshot can keep entries alive: wait for the
@@ -240,7 +418,7 @@ class MemoryEngine:
                     f"tree {op.tree} was created or dropped by a commit at timestamp {tree_ts}, "
                     f"after this batch's snapshot at {read_ts}; retry on a new snapshot"
                 )
-            if isinstance(op, DropTree):
+            if isinstance(op, (DropTree, CreateTree)):
                 continue
             key_ts = self._key_ts.get(op.tree, {}).get(op.key, 0)
             if key_ts > read_ts:
@@ -250,31 +428,36 @@ class MemoryEngine:
                     "new snapshot"
                 )
 
-    def _put(self, op: Put, ts: int, owner: object) -> None:
-        tree = self._trees.get(op.tree)
+    def _put(self, trees: Trees, op: Put, ts: int, owner: object) -> None:
+        tree = trees.get(op.tree)
         if tree is None:
             tree = SortedMap[bytes]()
             self._tree_ts[op.tree] = ts
-            self._key_ts[op.tree] = {}
-        self._trees[op.tree] = tree.set(op.key, op.value, owner)
-        self._key_ts[op.tree][op.key] = ts
+        trees[op.tree] = tree.set(op.key, op.value, owner)
+        self._key_ts.setdefault(op.tree, {})[op.key] = ts
 
-    def _delete(self, op: Delete, ts: int, owner: object) -> None:
-        tree = self._trees.get(op.tree)
+    def _delete(self, trees: Trees, op: Delete, ts: int, owner: object) -> None:
+        tree = trees.get(op.tree)
         if tree is None:
             return  # no such tree: nothing written
         tree, removed = tree.delete(op.key, owner)
         if not removed:
             return  # no such key: nothing written
-        self._trees[op.tree] = tree
-        self._key_ts[op.tree][op.key] = ts
+        trees[op.tree] = tree
+        self._key_ts.setdefault(op.tree, {})[op.key] = ts
         self._dead.append((ts, op.tree, op.key))
 
-    def _drop(self, op: DropTree, ts: int) -> None:
-        if self._trees.pop(op.tree, None) is None:
+    def _create(self, trees: Trees, op: CreateTree, ts: int) -> None:
+        if op.tree in trees:
+            return  # it exists: nothing written
+        trees[op.tree] = SortedMap[bytes]()
+        self._tree_ts[op.tree] = ts
+
+    def _drop(self, trees: Trees, op: DropTree, ts: int) -> None:
+        if trees.pop(op.tree, None) is None:
             return  # no such tree: nothing written
         self._tree_ts[op.tree] = ts
-        del self._key_ts[op.tree]
+        self._key_ts.pop(op.tree, None)
         self._dead.append((ts, op.tree, None))
 
     # --- vacuum -------------------------------------------------------------------------
@@ -302,8 +485,12 @@ class MemoryEngine:
                 if tree not in self._trees and self._tree_ts.get(tree) == ts:
                     del self._tree_ts[tree]
                 continue
-            keys = self._key_ts.get(tree)  # present exactly while the tree exists
-            if keys is not None and keys.get(key) == ts and self._trees[tree].get(key) is None:
+            keys, entries = self._key_ts.get(tree), self._trees.get(tree)
+            if (
+                keys is not None
+                and keys.get(key) == ts
+                and (entries is None or entries.get(key) is None)
+            ):
                 del keys[key]
 
     # --- lifecycle ----------------------------------------------------------------------

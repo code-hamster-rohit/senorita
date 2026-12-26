@@ -1,4 +1,4 @@
-"""Operator injection: outside input must never become an operator (readme 8.12).
+"""Operator injection: outside input must never become an operator (plan 8.12).
 
 The attack: an application puts a client's JSON value into a filter or an
 update, and the client sends ``{"$ne": ""}`` where a string was expected. Here
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import io
+import json
 from collections.abc import Callable, Iterator, Mapping
 from decimal import Decimal
 from pathlib import Path
@@ -21,10 +22,10 @@ from hypothesis import strategies as st
 
 import senorita
 from senorita import F, ValidationError, literal, trusted
-from senorita.codec import encode_record
-from senorita.keys import encode_key
-from senorita.query import compile_filter, compile_update
-from senorita.query.expr import compile_expr
+from senorita._codec import encode_record
+from senorita._keys import encode_key
+from senorita._query import compile_filter, compile_update
+from senorita._query.expr import compile_expr
 
 CODE = "example-code"  # what the attacker does not know
 MODES = {strict: senorita.Config(strict_values=strict) for strict in (True, False)}
@@ -78,6 +79,7 @@ BY_FILTER: dict[str, Call] = {
     "update_many": lambda c, f: c.update_many(f, {"$set": {"hit": 1}}).matched_count,
     "replace_one": lambda c, f: c.replace_one(f, {"hit": 1}).matched_count,
     "find_one_and_update": lambda c, f: c.find_one_and_update(f, {"$set": {"hit": 1}}),
+    "find_one_and_replace": lambda c, f: c.find_one_and_replace(f, {"hit": 1}),
     "find_one_and_delete": lambda c, f: c.find_one_and_delete(f),
     "delete_one": lambda c, f: c.delete_one(f).deleted_count,
     "delete_many": lambda c, f: c.delete_many(f).deleted_count,
@@ -170,7 +172,7 @@ def test_every_method_that_takes_a_filter_or_an_update_is_covered(cls: type) -> 
 def test_the_attacks_work_when_strict_values_is_off(attack: dict[str, Any]) -> None:
     """The control: without strict mode each attack matches the unknown code, so
     the tests below would notice if strict mode let one through."""
-    with senorita.open(strict_values=False) as cluster:
+    with senorita.open_cluster(strict_values=False) as cluster:
         users = fill(cluster["shop"]["users"])
         for position, build in POSITIONS.items():
             if position != "$nor":  # there a match hides the record
@@ -311,7 +313,7 @@ def test_updates_refuse_operators_in_a_plain_dict(
 def test_a_literal_in_an_update_is_only_ever_an_element(strict: bool) -> None:
     """Before M4 ``literal()`` was unwrapped too early here: ``{"$ne": ""}`` in
     ``$pull`` emptied the array, and ``$each`` in ``$push`` was obeyed."""
-    with senorita.open(strict_values=strict) as cluster:
+    with senorita.open_cluster(strict_values=strict) as cluster:
         users = fill(cluster["shop"]["users"])
         before = users.find_one({"_id": 1})
         for attack in [*ATTACKS, *MALFORMED, EACH]:
@@ -393,6 +395,69 @@ def test_each_record_gets_its_own_literal(users: senorita.Collection) -> None:
 def test_filter_marks_do_not_belong_in_expressions(users: senorita.Collection, value: Any) -> None:
     with pytest.raises(ValidationError, match="are for filters"):
         users.aggregate([{"$addFields": {"x": value}}])
+
+
+# --- half of a surrogate pair ----------------------------------------------------------
+
+
+def test_text_that_is_no_unicode(tmp_path: Path) -> None:
+    """JSON can bring halves of surrogate pairs. No record can hold them, and no
+    door may let them through to where they raise an error of another kind."""
+    bad = json.loads(r'"a\ud800"')
+    db = senorita.open(":memory:")
+    db.create_collection("items", key="name")
+    items = db.items
+    items.add([{"name": "x", "price": 1, "tags": ["a"], "note": "abc"}])
+    calls: list[Callable[[], Any]] = [
+        lambda: items.find({bad: 1}).to_list(),
+        lambda: items.find({"note": bad}).to_list(),
+        lambda: items.find({f"d.{bad}": 1}).to_list(),
+        lambda: items.find(F[bad] == 1).to_list(),
+        lambda: items.find({"note": trusted({"$regex": bad})}).to_list(),
+        lambda: items.find({"note": trusted({"$regex": "a", "$options": bad})}).to_list(),
+        lambda: items.find(F.note.matches(bad)).to_list(),
+        lambda: items.find(F.note.contains(bad)).to_list(),
+        lambda: items.find({}, [bad]).to_list(),
+        lambda: items.find({}, {bad: 1}).to_list(),
+        lambda: items.find({}, {bad: 0}).to_list(),
+        lambda: items.find({}, [f"d.{bad}"]).to_list(),
+        lambda: items.find_one({}, [bad]),
+        lambda: items.find_one({"name": "x"}, [bad]),
+        lambda: items.find({}, sort=bad).to_list(),
+        lambda: items.distinct(bad),
+        lambda: items.create_index(bad),
+        lambda: items.update_one({}, {"$set": {bad: 1}}),
+        lambda: items.update_one({}, {"$set": {"note": bad}}),
+        lambda: items.update_one({}, {"$unset": {bad: 1}}),
+        lambda: items.insert_one({"name": "y", bad: 1}),
+        lambda: items.insert_one({"name": bad}),
+        lambda: items.get(bad),
+        lambda: items.get(note=bad),
+        lambda: items.get(**{bad: 1}),
+        lambda: list(items.where(**{bad: 1})),
+        lambda: list(items.where(t"note == {bad}")),
+        lambda: list(items.where(t"note.startswith({bad})")),
+        lambda: list(items.where(t"note.matches({bad})")),
+        lambda: list(items.where(t"note == '\ud800'")),
+        lambda: list(items.where(t"{bad} in tags")),
+        lambda: list(items.sort(bad)),
+        lambda: list(items.only(bad)),
+        lambda: items.sum(bad),
+        lambda: items.group(bad).count(),
+        lambda: items.group("note").sum(bad),
+        lambda: items.where(name="x").update(note=bad),
+        lambda: items.where(name="x").update(**{bad: 1}),
+        lambda: items.where(name="x").update(t"tags.append({bad})"),
+        lambda: items.add({"name": "y", bad: 1}),
+        lambda: items.add({"name": "y", "note": bad}),
+        lambda: db.create_collection("other", key=bad),
+        lambda: db.collection(bad),
+    ]
+    for number, call in enumerate(calls):
+        with pytest.raises(ValidationError) as caught:
+            call()
+        assert str(caught.value).encode(), number  # it can be printed
+    assert list(items) == [{"name": "x", "price": 1, "tags": ["a"], "note": "abc"}]
 
 
 # --- any JSON at all ------------------------------------------------------------------
@@ -492,7 +557,7 @@ def test_strict_values_setting(tmp_path: Path) -> None:
 
 def test_marked_code_works_in_both_modes() -> None:
     for strict in (True, False):
-        with senorita.open(strict_values=strict) as cluster:
+        with senorita.open_cluster(strict_values=strict) as cluster:
             coll = cluster["db"]["c"]
             coll.insert_many([{"_id": i, "n": Decimal(i), "l": [{"k": i}]} for i in range(6)])
             assert coll.count({"n": trusted({"$gt": 3})}) == 2

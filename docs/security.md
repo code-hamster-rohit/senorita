@@ -22,9 +22,9 @@ A dict from outside is never read as query operators, so `{"$ne": ""}` in place 
 - **Field names, sort keys, whole filters and whole updates:** never take them from a client.
 - **Types:** check them, for example with Pydantic. `None` matches records that do not have the field.
 
-Section 5 of the [readme](../readme.md#filters-f-dicts-and-outside-input) has examples.
+The [queries guide](queries.md#operators-in-a-dict) has examples, and the [FastAPI guide](fastapi.md#step-4-lists-and-searches) shows it in an application.
 
-**Limits** stop one request from taking the server for itself: 30 seconds per operation, 100 MiB per sort, and more in the `[limits]` section of the [configuration](../readme.md#14-configuration-reference). Lower `query_timeout` for an application with many users, and pass `timeout=` to the few queries that need longer.
+**Limits** stop one request from taking the server for itself: 30 seconds per operation, 100 MiB per sort, and more in the [`[limits]`](api.md#limits-limits) of the configuration. Lower `query_timeout` for an application with many users, and pass `timeout=` to the few queries that need longer.
 
 ## Encryption at rest
 
@@ -33,7 +33,7 @@ Section 5 of the [readme](../readme.md#filters-f-dicts-and-outside-input) has ex
 ```python
 import senorita
 
-cluster = senorita.open("./data", create=True, encryption=senorita.Encryption("keyring"))
+cluster = senorita.open_cluster("./data", create=True, encryption=senorita.Encryption("keyring"))
 print(cluster.encryption.create_recovery_key())  # once: write it down, keep it elsewhere
 ```
 
@@ -45,7 +45,9 @@ Pass the same `encryption=` every time you open the cluster. Everything the engi
 | `Encryption("env")` | The environment variable `SENORITA_MASTER_KEY`, made with `senorita.generate_key()` | Servers that get their secrets from a secret store | Whoever can read the variable can read the data |
 | `Encryption("passphrase", passphrase=...)` | A text. It can also be a function that returns it, so your program need not keep it | A program that asks its user | A short passphrase can be guessed by someone who has the files. Each open takes about 0.13 s, to slow such guessing down |
 
-Set the provider in code or in the environment (`SENORITA_SECURITY__KEY_PROVIDER`), not only in `senorita.toml`. That file is in the folder itself, so whoever can exchange your data can edit it too. With a provider set in code, Senorita refuses a cluster that is not encrypted.
+With `from senorita import db`, write `key_provider = "keyring"` or `"env"` under `[security]` in `senorita.toml`, and the database is encrypted when it is made. `db.cluster.encryption` is what these examples call `cluster.encryption`.
+
+If somebody else could exchange your files, set the provider in the environment (`SENORITA_SECURITY__KEY_PROVIDER`) or in the code instead. Whoever can write into the folder of the database, or of the program, can edit `senorita.toml`, too. With a provider set, Senorita refuses a cluster that is not encrypted.
 
 ### The recovery key
 
@@ -53,7 +55,7 @@ Set the provider in code or in the environment (`SENORITA_SECURITY__KEY_PROVIDER
 
 ```python
 encryption = senorita.Encryption("keyring", recovery_key="...")
-cluster = senorita.open("./data", encryption=encryption)
+cluster = senorita.open_cluster("./data", encryption=encryption)
 ```
 
 From then on, the provider given with it opens the cluster, and the recovery key keeps working. **Without the recovery key and the provider, the data is gone.** Keep the key away from the server. Creating a new one replaces it.
@@ -61,7 +63,7 @@ From then on, the provider given with it opens the cluster, and the recovery key
 ### Encrypting an existing cluster
 
 ```python
-cluster = senorita.open("./data")
+cluster = senorita.open_cluster("./data")
 cluster.encryption.enable(senorita.Encryption("keyring"))
 ```
 
@@ -79,7 +81,7 @@ All of these work while the cluster is in use.
 
 The last row keeps them out of everything you write from then on. The copy they have stays readable to them.
 
-`rotate_data_key()` and `enable()` write everything again, about twice the size of the data, and need free space for the log meanwhile (up to `checkpoint_wal_size`, 1 GiB). The others take no noticeable time.
+`rotate_data_key()` and `enable()` write everything again, about twice the size of the data, and need free space for the log meanwhile (up to `checkpoint_wal_size`, 1 GiB). When they return, nothing on the disk needs the old key any more, or is readable without a key. So if a backup is being made, which needs the log from before, they wait until it is complete. The others take no noticeable time.
 
 ### What stays readable without a key
 
@@ -87,13 +89,17 @@ File sizes, the number of pages, the size of each log record, `senorita.toml`, a
 
 ### What it costs
 
-Reads from the cache cost nothing extra. Encrypting or decrypting a page of 16 KiB takes about 10 µs with AES-256-GCM on a laptop whose processor has instructions for it, and 16 µs with XChaCha20-Poly1305, which the others use. The effect on whole workloads has not been measured yet.
+Reads from the cache cost nothing extra. Encrypting or decrypting a page of 16 KiB takes about 10 µs with AES-256-GCM on a laptop whose processor has instructions for it, and 16 µs with XChaCha20-Poly1305, which the others use. In the [benchmarks](benchmarks.md#what-encryption-costs), 1,000 records inserted in one call take 12% longer with it, and single writes 2 to 3%. To read a record whose page is not in the cache takes about 11 µs more.
 
 ## Copies and other machines
 
-Until Senorita has its own backups (milestone M5), close the cluster before you copy it, and copy the whole folder. `KEYS` and `KEYS.bak` belong to the data: without both, an encrypted cluster cannot be opened. On another machine, a `keyring` cluster needs the recovery key.
+**A backup of an encrypted cluster is encrypted,** with the same keys, and so is its log archive. What opens the cluster at that moment opens the backup, so a passphrase or a variable that was changed later does not. Keep what opens your oldest backup, or make the backup with `encryption=` for a key of its own. The [operations guide](operations.md#3-backups) says how to make backups and restore them.
 
-Try it once before you need it: copy the folder to another machine and open it there.
+**On another machine,** a `keyring` cluster and its backups open only with the recovery key.
+
+**To copy the folder itself,** close the cluster first, and copy all of it. `KEYS` and `KEYS.bak` belong to the data: without them, nobody can open it.
+
+Try it once before you need it: restore a backup on another machine, with the recovery key.
 
 ## The folder and the account
 
@@ -111,5 +117,5 @@ Error messages name collections, fields, operators and types, never a stored or 
 2. The recovery key exists, is stored elsewhere, and has been tried on a copy.
 3. The service runs with an account of its own, not as an administrator.
 4. The folder's permissions admit that account only.
-5. The disk also holds backups' worth of free space, and copies go to another machine.
+5. Backups are made on a schedule, copies of them go to another machine, and one has been restored there.
 6. `query_timeout` fits your slowest normal request.

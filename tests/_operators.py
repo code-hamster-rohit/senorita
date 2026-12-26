@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from senorita.query import trusted
+from senorita._query import trusted
 
 _LOGICAL = ("$and", "$or", "$nor")
 
@@ -51,7 +51,7 @@ def _condition(cond: Any) -> Any:
 
 
 def _operand(op: str, arg: Any) -> Any:
-    if op == "$not":
+    if op in ("$not", "$length"):
         return _condition(arg)
     return _pull(arg) if op == "$elemMatch" else arg
 

@@ -4,6 +4,7 @@ sections 3 and 7)."""
 from __future__ import annotations
 
 import collections
+import datetime as dt
 import itertools
 import logging
 import shutil
@@ -15,8 +16,8 @@ from typing import Any
 import pytest
 
 from senorita import DiskFullError, InvalidOperation, ReadOnlyError, StorageError
-from senorita.client import _maintenance
-from senorita.client._health import Health
+from senorita._client import _maintenance
+from senorita._client._health import Health
 
 from ._clusters import contents, contents_of, create, wait_for
 
@@ -39,16 +40,20 @@ def test_a_full_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     disk = Disk(monkeypatch, 10_000 * MIB)
+    monkeypatch.setattr(_maintenance, "_EXPIRY_PAUSE", 0.1)
     with create(tmp_path / "c") as cluster:
         coll = cluster["db"]["c"]
         coll.insert_many([{"_id": i} for i in range(50)])
+        cluster["db"]["short"].create_index("at", expire_after=1)
         assert cluster.health() == {
             "status": "ok",
             "read_only": False,
             "maintenance_error": None,
             "checkpoint_failure": None,
             "archive_error": None,
+            "backup_error": None,
         }
+        cluster["db"]["short"].insert_one({"at": dt.datetime.now(dt.UTC)})
         disk.free = 100 * MIB
         wait_for(lambda: cluster._health.read_only)
         health = cluster.health()
@@ -63,8 +68,10 @@ def test_a_full_disk(
         assert cluster.metrics()["health"]["read_only"]
         # A little more is not enough: it would go back and forth.
         disk.free = 260 * MIB
-        time.sleep(1.2)
+        time.sleep(2.2)
         assert cluster.health()["read_only"]
+        # Meanwhile, the upkeep that writes waits. That is no failure.
+        assert cluster.metrics()["health"]["maintenance_failures"] == 0
         disk.free = 400 * MIB
         wait_for(lambda: not cluster._health.read_only)
         coll.insert_one({"_id": 50})
@@ -150,6 +157,8 @@ def test_the_rules_of_the_read_only_state(tmp_path: Path, monkeypatch: pytest.Mo
     core.found = ("damage", "page 7 is bad")
     with pytest.raises(ReadOnlyError, match=r"damage\): page 7 is bad.*repair"):
         health.check()
+    health._enter("disk full", "it was found a moment before")
+    assert health.cause == "damage"
     disk.free = 10**12
     health.look()
     assert health.cause == "damage"
@@ -168,7 +177,10 @@ def test_the_rules_of_the_read_only_state(tmp_path: Path, monkeypatch: pytest.Mo
         health.check()
     health.resume("a test")
     health.check()
-    # Nothing helps against a failed sync.
+    # Nothing helps against a failed sync, which is worse than damage.
+    core.found = ("damage", "page 8 is bad")
+    health.look()
+    assert health.cause == "damage"
     core.found = ("failed sync", "the disk is gone")
     health.failed(StorageError("x"))
     with pytest.raises(ReadOnlyError, match="Close the cluster and open it again"):
@@ -221,6 +233,7 @@ def test_one_failing_job_does_not_stop_the_others(
         health = cluster.health()
         assert health["status"] == "degraded"
         assert health["maintenance_error"] == "vacuum: RuntimeError: a bug"
+        assert "[problem] maintenance: vacuum: RuntimeError: a bug" in map(str, cluster.doctor())
         cluster["db"]["c"].insert_one({"_id": 2})  # it can be used
         core = cluster._core
         assert core is not None
@@ -233,6 +246,37 @@ def test_one_failing_job_does_not_stop_the_others(
         wait_for(lambda: cluster.health()["status"] == "ok")
         assert "vacuum works again" in caplog.text
         assert cluster.metrics()["health"]["maintenance_failures"] >= 5
+
+
+def test_a_full_disk_of_the_archive_is_no_reason(tmp_path: Path) -> None:
+    """It can be another one."""
+    with create(tmp_path / "c", wal_archive=str(tmp_path / "archive")) as cluster:
+        upkeep = cluster._maintenance
+        upkeep.stop()
+        for name, read_only in (("archive", False), ("vacuum", True)):
+            (job,) = [job for job in upkeep._jobs if job.name == name]
+            upkeep._failed(job, DiskFullError("no space left"), cluster)
+            assert cluster._health.read_only is read_only
+
+
+def test_writes_while_a_vacuum_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """They leave something for the next one."""
+    with create(tmp_path / "c") as cluster:
+        cluster["db"]["c"].insert_one({"_id": 1})
+        upkeep = cluster._maintenance
+        upkeep.stop()
+        steps = []
+
+        def vacuum_step(budget: int) -> bool:
+            if not steps:
+                cluster["db"]["c"].insert_one({"_id": 2})
+            steps.append(budget)
+            return True
+
+        monkeypatch.setattr(cluster._engine, "vacuum_step", vacuum_step)
+        for _ in range(4):
+            upkeep._vacuum(cluster)
+        assert len(steps) == 2
 
 
 def test_checkpoints_by_time(tmp_path: Path) -> None:
@@ -272,6 +316,7 @@ def test_a_failed_checkpoint_shows(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         monkeypatch.setattr(cluster, "_core", Core())
         health = cluster.health()
         assert (health["status"], health["checkpoint_failure"]) == ("degraded", "a test")
+        assert "[problem] checkpoints: a test" in map(str, cluster.doctor())
 
 
 def test_closing_in_the_middle_of_a_round(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

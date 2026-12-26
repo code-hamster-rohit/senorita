@@ -24,7 +24,7 @@ import senorita
 
 path, first, threads = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 durability, mode = sys.argv[4:]
-cluster = senorita.open(
+cluster = senorita.open_cluster(
     path,
     create=True,
     durability=durability,

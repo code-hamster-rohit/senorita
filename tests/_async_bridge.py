@@ -15,7 +15,8 @@ them too, see conftest):
 * **Storage engine calls on the loop's thread.** Every read or write a
   storage engine makes on a thread that is running an event loop is
   recorded, however quick it was. Releasing a snapshot is allowed: closing a
-  cursor and rolling back do it inline, and it only updates a registry.
+  cursor and rolling back do it inline, and it only updates a registry. So are
+  the reads of a snapshot that never waits (``at_once``).
 * **Slow callbacks.** Every callback of the loop is timed. One that keeps the
   loop's thread computing for :data:`SLOW_CALLBACK` seconds, or holds the
   loop for :data:`STALL_LIMIT` seconds in all, fails the test (see
@@ -34,16 +35,21 @@ import os
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
 from types import TracebackType
 from typing import Any, TypeVar
 
-from senorita.client.aio import (
+import pytest
+
+from senorita._client._functions import identity, running
+from senorita._client.aio import (
     AsyncAggregationCursor,
     AsyncCluster,
     AsyncCollection,
     AsyncCursor,
     AsyncDatabase,
+    AsyncGroups,
+    AsyncSelection,
     AsyncTransaction,
 )
 from senorita.storage import btree, memory
@@ -61,17 +67,19 @@ STALL_LIMIT = 1.0
 LOOP_ENGINE_CALLS: list[str] = []
 
 _ENGINE_METHODS = ("snapshot", "commit", "vacuum", "vacuum_step", "checkpoint", "check", "stats")
-_SNAPSHOT_METHODS = ("get", "scan", "chunk", "count", "get_many")
+_SNAPSHOT_METHODS = ("get", "scan", "chunk", "select", "documents", "count", "get_many")
 
 
 def _guard(cls: type, name: str) -> None:
     real = getattr(cls, name)
 
     @functools.wraps(real)
-    def guarded(*args: Any, **kwargs: Any) -> Any:
+    def guarded(self: Any, *args: Any, **kwargs: Any) -> Any:
         if asyncio._get_running_loop() is not None:
-            LOOP_ENGINE_CALLS.append(f"{cls.__module__}.{cls.__qualname__}.{name}")
-        return real(*args, **kwargs)
+            at_once = args == (True,) if name == "snapshot" else getattr(self, "at_once", False)
+            if not at_once:
+                LOOP_ENGINE_CALLS.append(f"{cls.__module__}.{cls.__qualname__}.{name}")
+        return real(self, *args, **kwargs)
 
     setattr(cls, name, guarded)
 
@@ -198,6 +206,24 @@ def assert_loop_never_blocked(slow: SlowCallbacks) -> None:
     assert not slow.reports, f"callbacks blocked the event loop: {slow.reports}"
 
 
+async def start_gradually[T](coros: Iterable[Coroutine[Any, Any, T]]) -> list[asyncio.Task[T]]:
+    """A task for each of ``coros``, at most 10 per step of the event loop. In
+    debug mode, creating a task records where it was created, about 1 ms each: a
+    test step starting 200 at once would exceed the slow-callback limit by
+    itself, through no fault of the API under test."""
+    tasks: list[asyncio.Task[T]] = []
+    for coro in coros:
+        tasks.append(asyncio.create_task(coro))
+        if len(tasks) % 10 == 0:
+            await asyncio.sleep(0)
+    return tasks
+
+
+async def gather_gradually[T](coros: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
+    """``asyncio.gather(*coros)``, started gradually."""
+    return await asyncio.gather(*await start_gradually(coros))
+
+
 def run_in_debug_loop[R](coro: Coroutine[Any, Any, R]) -> R:
     """Run ``coro`` in a fresh event loop in debug mode, with both checks."""
     LOOP_ENGINE_CALLS.clear()
@@ -225,6 +251,8 @@ class Bridge:
         self.slow = SlowCallbacks(self.loop)
         LOOP_ENGINE_CALLS.clear()
         self.died: BaseException | None = None
+        #: In a thread: whether it works for a task of the loop (see ``in_thread()``).
+        self._here = threading.local()
         self._thread = threading.Thread(target=self._serve, name="bridge", daemon=True)
         self._thread.start()
 
@@ -235,8 +263,25 @@ class Bridge:
             self.died = exc
 
     def run(self, awaitable: Awaitable[T]) -> T:
+        function = running.get()
+        if function is not None and not (
+            getattr(self._here, "helps", False) or function.owner == identity()
+        ):
+            # A thread that the function has started. On free-threaded Python, it got
+            # the variable from there, but it takes no part (see ``Running.owner``).
+            function = None
+
         async def wrapper() -> T:
-            return await awaitable
+            if function is None:
+                running.set(None)
+                return await awaitable
+            # A decorated function runs, in a thread (see ``asynchronous()``), and
+            # waits for this. So this is a part of it, although not in its task.
+            owner, function.owner = function.owner, identity()
+            try:
+                return await awaitable
+            finally:
+                function.owner = owner
 
         future = asyncio.run_coroutine_threadsafe(wrapper(), self.loop)
         while not future.done():
@@ -245,6 +290,37 @@ class Bridge:
                 # Fail, instead of waiting for an answer that will never come.
                 raise AssertionError(f"the event loop died: {self.died!r}")
         return future.result()
+
+    async def in_thread(self, function: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+        """``function()`` in a thread, which works for the task that waits for it here."""
+
+        def work() -> T:
+            self._here.helps = True
+            try:
+                return function(*args, **kwargs)
+            finally:
+                self._here.helps = False
+
+        return await asyncio.to_thread(work)
+
+    def asynchronous(self, function: Callable[..., T]) -> Callable[..., Awaitable[T]]:
+        """An async function that does what ``function`` does. This one drives the
+        async API through the bridge, so it needs a thread while the loop goes on."""
+
+        @functools.wraps(function)
+        async def call(*args: Any, **kwargs: Any) -> T:
+            return await self.in_thread(function, *args, **kwargs)
+
+        return call
+
+    def synchronous(self, function: Callable[..., Awaitable[T]]) -> Callable[..., T]:
+        """A function that waits for an async one."""
+
+        @functools.wraps(function)
+        def call(*args: Any, **kwargs: Any) -> T:
+            return self.run(function(*args, **kwargs))
+
+        return call
 
     def close(self) -> None:
         self.loop.call_soon_threadsafe(self.loop.stop)
@@ -313,7 +389,7 @@ class SyncCluster(_Bridged):
             # The test's function is synchronous and drives the transaction
             # through this bridge, so it runs in a thread of its own while the
             # loop stays free.
-            return await asyncio.to_thread(fn, SyncTransaction(self, txn), *a, **k)
+            return await self._bridge.in_thread(fn, SyncTransaction(self, txn), *a, **k)
 
         result: T = self._bridge.run(
             self._async.run_transaction(attempt, *args, max_retries=max_retries, **kwargs)
@@ -379,13 +455,23 @@ class SyncDatabase(_Bridged):
     def __getitem__(self, name: str) -> SyncCollection:
         return self.collection(name)
 
-    def create_collection(self, name: str, *, exist_ok: bool = False) -> SyncCollection:
-        return SyncCollection(
-            self, self._bridge.run(self._async.create_collection(name, exist_ok=exist_ok))
-        )
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_") or hasattr(type(self._target), name):
+            return super().__getattr__(name)
+        return SyncCollection(self, getattr(self._async, name))
+
+    def create_collection(self, name: str, **options: Any) -> SyncCollection:
+        made = self._bridge.run(self._async.create_collection(name, **options))
+        return SyncCollection(self, made)
 
     def rename(self, new_name: str) -> SyncDatabase:
         return SyncDatabase(self._cluster, self._bridge.run(self._async.rename(new_name)))
+
+    def transaction(self, function: Any = ..., /) -> Any:
+        if not inspect.isfunction(function) or not _plain(function):
+            return self._async.transaction(function)  # a mistake
+        work = self._bridge.asynchronous(function)
+        return self._bridge.synchronous(self._async.transaction(work))
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, SyncDatabase) and other._async == self._async
@@ -394,7 +480,74 @@ class SyncDatabase(_Bridged):
         return hash(self._async)
 
 
-class SyncCollection(_Bridged):
+class _SyncRecords(_Bridged):
+    """The short words of collections and selections."""
+
+    def where(self, /, *conditions: Any, **values: Any) -> SyncSelection:
+        return SyncSelection(self._bridge, self._async.where(*conditions, **values))
+
+    def all(self) -> SyncSelection:
+        return SyncSelection(self._bridge, self._async.all())
+
+    def sort(self, *fields: Any) -> SyncSelection:
+        return SyncSelection(self._bridge, self._async.sort(*fields))
+
+    def limit(self, count: int) -> SyncSelection:
+        return SyncSelection(self._bridge, self._async.limit(count))
+
+    def skip(self, count: int) -> SyncSelection:
+        return SyncSelection(self._bridge, self._async.skip(count))
+
+    def only(self, *fields: Any) -> SyncSelection:
+        return SyncSelection(self._bridge, self._async.only(*fields))
+
+    def group(self, *fields: Any) -> SyncGroups:
+        return SyncGroups(self._bridge, self._async.group(*fields))
+
+    def __iter__(self) -> Iterator[Any]:
+        records = aiter(self._async)
+        while True:
+            try:
+                yield self._bridge.run(anext(records))
+            except StopAsyncIteration:
+                return
+
+    def __bool__(self) -> bool:
+        with pytest.raises(TypeError, match="await"):
+            bool(self._async)
+        return self._bridge.run(self._async.first()) is not None
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._target
+
+
+class SyncSelection(_SyncRecords):
+    def __init__(self, bridge: Bridge, selection: AsyncSelection) -> None:
+        self._bridge = bridge
+        self._async = selection
+        self._target = selection._sync
+
+
+class SyncGroups(_Bridged):
+    def __init__(self, bridge: Bridge, groups: AsyncGroups) -> None:
+        self._bridge = bridge
+        self._async = groups
+        self._target = groups._sync
+
+
+def _plain(function: Callable[..., Any]) -> bool:
+    return not (
+        inspect.iscoroutinefunction(function)
+        or inspect.isgeneratorfunction(function)
+        or inspect.isasyncgenfunction(function)
+    )
+
+
+def _unbridged(value: Any) -> Any:
+    return value._async if isinstance(value, _SyncRecords) else value
+
+
+class SyncCollection(_SyncRecords):
     def __init__(self, database: SyncDatabase, collection: AsyncCollection) -> None:
         self._database = database
         self._bridge = database._bridge
@@ -410,6 +563,24 @@ class SyncCollection(_Bridged):
 
     def aggregate(self, *args: Any, **kwargs: Any) -> SyncCursor:
         return SyncCursor(self._bridge, self._async.aggregate(*args, **kwargs))
+
+    def update(self, *args: Any, **kwargs: Any) -> Any:
+        if len(args) != 1 or not inspect.isfunction(args[0]) or not _plain(args[0]):
+            return self._async.update(*args, **kwargs)
+        work = self._bridge.asynchronous(args[0])
+        call = self._bridge.synchronous(self._async.update(work))
+
+        @functools.wraps(call)
+        def update(*args: Any, **kwargs: Any) -> Any:
+            return call(*map(_unbridged, args), **kwargs)
+
+        return update
+
+    def rule(self, function: Any = ..., /) -> Any:
+        return self._async.rule(function)
+
+    def delete(self, *args: Any, **kwargs: Any) -> Any:
+        return self._async.delete(*args, **kwargs)
 
     def rename(self, new_name: str) -> SyncCollection:
         return SyncCollection(self._database, self._bridge.run(self._async.rename(new_name)))
@@ -448,6 +619,9 @@ class SyncCursor(_Bridged):
     def after(self, *args: Any, **kwargs: Any) -> SyncCursor:
         return self._modify("after", *args, **kwargs)
 
+    def batch_size(self, *args: Any, **kwargs: Any) -> SyncCursor:
+        return self._modify("batch_size", *args, **kwargs)
+
     @property
     def last_token(self) -> str | None:
         token: str | None = self._async.last_token
@@ -474,5 +648,7 @@ _bridge_coroutines(SyncCluster, AsyncCluster, skip={"run_transaction"})
 _bridge_coroutines(SyncTransaction, AsyncTransaction, skip=set())
 _bridge_coroutines(SyncDatabase, AsyncDatabase, skip=set())
 _bridge_coroutines(SyncCollection, AsyncCollection, skip=set())
+_bridge_coroutines(SyncSelection, AsyncSelection, skip=set())
+_bridge_coroutines(SyncGroups, AsyncGroups, skip=set())
 _bridge_coroutines(SyncCursor, AsyncCursor, skip=set())
 _bridge_coroutines(SyncCursor, AsyncAggregationCursor, skip=set())

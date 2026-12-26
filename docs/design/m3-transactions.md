@@ -1,10 +1,10 @@
 # M3 design: MVCC, transactions, group commit and async
 
-**Status:** implemented: all seven steps (Rust MVCC, storage interface v2, transactions, streaming and snapshot lifetimes, group commit, relaxed durability, the async API). Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, readme sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
+**Status:** implemented: all seven steps (Rust MVCC, storage interface v2, transactions, streaming and snapshot lifetimes, group commit, relaxed durability, the async API). Written at the end of M2 (2026-12-12), so the work can start cleanly in a new session. Read this document, plan sections 8.6–8.8 and the M2 code it refers to before coding. The "As built" notes record where an implemented step refined the design.
 
 ## 1. Goals and exit criteria
 
-From readme section 13 (M3):
+From plan section 13 (M3):
 
 - **Snapshot isolation.** A reader sees the database exactly as it was at one moment. Readers never block writers, writers never block readers, and nobody ever sees a half-applied write.
 - **Multi-record transactions** with optimistic concurrency control (first committer wins). This means `cluster.transaction()`, `run_transaction(fn)` with automatic retry, and single-record operations that never surface `WriteConflict`.
@@ -168,14 +168,14 @@ checkpoint if the WAL passed checkpoint_wal_size (takes the latch again)
 - **Stats:** `BTreeEngine.stats()` reports `commits` and `wal_syncs`.
 - **Tests (Rust):** the test VFS can now hold and count syncs, and it serializes I/O per handle as Windows does, so the group commit test fails (it did, when tried) if syncs ever share the append handle again. Eight concurrent commits share at most two syncs. A commit stuck in its sync is invisible to reads and new snapshots, a conflicting commit fails only once the stuck one is visible, and a disjoint commit is appended meanwhile. A failed sync fails every pending commit, and none becomes visible. Vacuum steps make no sync. Checkpoints run every 3 ms while four threads commit, on the real file system; back to back, they starved the committers, because Windows' SRW locks don't queue waiting writers fairly. Crashes during concurrent commits keep exactly a prefix of the commits. Eviction passes over unsynced pages.
 - **Tests (Python):** the process-kill test gains a variant with four writer threads in the killed process. 200 rounds lost no acknowledged write.
-- **Benchmarks** ([docs/benchmarks.md](../benchmarks.md)): durable single-record inserts from 1, 2, 4, 8 and 16 threads run at 2,044, 3,471, 4,430, 5,038 and 5,368 per second. SQLite falls from 3,204 to 546, since it lets one writer in at a time and each commit waits for its own `fsync`. At 16 writers that is 9.8× SQLite, which meets the readme's v1.0 target for this workload.
-- **Not in this step:** fuzzy checkpoints, and the readme's durability modes. `relaxed` (publish without waiting for the sync) is the next step.
+- **Benchmarks** ([docs/benchmarks.md](../benchmarks.md)): durable single-record inserts from 1, 2, 4, 8 and 16 threads run at 2,044, 3,471, 4,430, 5,038 and 5,368 per second. SQLite falls from 3,204 to 546, since it lets one writer in at a time and each commit waits for its own `fsync`. At 16 writers that is 9.8× SQLite, which meets the plan's v1.0 target for this workload.
+- **Not in this step:** fuzzy checkpoints, and the plan's durability modes. `relaxed` (publish without waiting for the sync) is the next step.
 
 ### 5.7 Relaxed durability (step 6)
 
 Group commit makes durable writes from many threads fast, but a single thread still waits for one `fsync` per commit (about 2,000 commits/s on the benchmark machine). Some workloads would rather trade a little durability for speed: caches, logs, metrics, session stores. MongoDB's default on a single server is such a trade: it acknowledges a write before syncing its journal, then syncs every 100 ms.
 
-- **Two modes,** chosen per cluster: `[durability] mode = "group"` (the default) or `"relaxed"`. The readme's third mode, `strict` (one `fsync` per commit, never shared), is dropped: with group commit every commit is already durable before it returns, so `strict` would only add cost.
+- **Two modes,** chosen per cluster: `[durability] mode = "group"` (the default) or `"relaxed"`. the plan's third mode, `strict` (one `fsync` per commit, never shared), is dropped: with group commit every commit is already durable before it returns, so `strict` would only add cost.
 - **What `relaxed` promises.** A commit returns, and is visible, as soon as its WAL record is written to the operating system, without waiting for a sync. A background thread syncs the log at least every `[durability] sync_interval` (default `100ms`). A crash of the process loses nothing, because the record is already in Windows' file cache. A power loss or an OS crash can lose about the last `sync_interval` of acknowledged commits; recovery still yields a consistent prefix of the commits. Readers may see a commit that a power loss then erases.
 - **Engine:** `commit_with(ops, read_ts, Durability)`, where `commit()` means `Group`. A relaxed commit publishes its timestamp right after appending, without the sync. If it conflicts with a commit that isn't visible yet, it makes that commit visible without waiting for a sync. A commit that does wait for its sync still never returns before it is durable, even when relaxed commits made it visible earlier. `close()` and checkpoints sync the whole log, as before.
 - **The flusher** is one thread per engine, started when the engine opens, so a failure to start it surfaces there. It wakes every `sync_interval` and syncs only if relaxed commits were appended since its last sync; it stops when the engine is dropped. A failed sync marks the WAL failed, as any failed sync does: the next commit reports it.
@@ -244,8 +244,8 @@ cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jitt
 - **`Transaction` holds a snapshot plus a write set:** per tree, a sorted mapping from key to value, or `None` for deleted.
 - **`TxnView`** implements `Snapshot` over both, merging `get` and `scan`. It sets `streaming = True` and offers no `index_fetch`, so the planner uses its generic lazy path.
 - **Collections and databases are bound to a context:** either the cluster (an implicit transaction per operation) or an explicit `Transaction`. The write paths in `client/collection.py` (`_insert`, `_modify`, `_delete`, index maintenance, catalog changes) all read via `ctx.view()` and stage via `ctx.stage(batch)`, replacing `_writer_view()`, `_apply()` and `_write_lock`.
-- **Implicit single-operation transactions** retry `WriteConflict` internally (bounded, for example 10 attempts with backoff). The README promises single-record operations never surface conflicts; after the bound, raise `WriteConflict` rather than spin forever.
-- **Transactions are confined to one thread or task:** using one from two at once raises `InvalidOperation` (readme section 8.7).
+- **Implicit single-operation transactions** retry `WriteConflict` internally (bounded, for example 10 attempts with backoff). The plan promises single-record operations never surface conflicts; after the bound, raise `WriteConflict` rather than spin forever.
+- **Transactions are confined to one thread or task:** using one from two at once raises `InvalidOperation` (plan section 8.7).
 - **Limits:**
   - `max_txn_duration` (default 60 s): an expired transaction raises `TransactionExpired` and releases its snapshot;
   - `max_write_set` (default 64 MiB): exceeding it raises `TransactionTooLarge`. The pager cache bound from M1 still applies at commit time.
@@ -261,7 +261,7 @@ cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jitt
 - **Confinement**: a transaction records the thread inside an operation; a second thread entering at the same time gets `InvalidOperation`. Sequential use from different threads is allowed, which is what the async API's thread pool needs.
 - **`max_write_set`** counts every staged write, rewrites of a key included: a bound on memory, not the exact set size.
 - **`max_txn_duration`** moves to step 4, with snapshot lifetimes.
-- **Small reads keep the GIL** (fixed during step 4). The bindings released the GIL for every read, even a point read of a few microseconds. Each release wakes a thread waiting for the GIL, restarting its switch-interval timer, and the releasing thread took the GIL back before the woken one ran, so a thread looping over small reads could keep the GIL indefinitely. That hung step 3's CI on Linux in `test_concurrent_transfers_keep_every_snapshot_consistent`. Now reads of at most 256 entries run with the GIL held when the structure latch is free (`Engine::try_reader`); bigger reads, and reads that would wait, still release it. Small reads also got about twice as fast.
+- **Small reads keep the GIL** (fixed during step 4). The bindings released the GIL for every read, even a point read of a few microseconds. Each release wakes a thread waiting for the GIL, restarting its switch-interval timer, and the releasing thread took the GIL back before the woken one ran, so a thread looping over small reads could keep the GIL indefinitely. That hung step 3's CI in `test_concurrent_transfers_keep_every_snapshot_consistent`. Now reads of at most 256 entries run with the GIL held when the structure latch is free (`Engine::try_reader`); bigger reads, and reads that would wait, still release it. Small reads also got about twice as fast.
 
 ### 7.3 Cursors and snapshot lifetime
 
@@ -325,7 +325,7 @@ cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jitt
 - **Threads start at open.** A `ThreadPoolExecutor` starts a thread when work arrives and none is idle, and the caller waits until the new thread runs. An async cursor submits its next fetch the moment the last one ends, often before that thread counts as idle again, so the pool grew from the event loop's thread. On a busy machine that wait took 148 ms in a local run and over 100 ms in CI's free-threaded run; all four slow callbacks the check reported were that submit. The pool now starts all its threads while the cluster opens, from its first thread, and a test checks that operations start none.
 - **Debug mode has its own cost.** In debug mode asyncio records where every task and callback was created: about 0.7 ms per task on the benchmark machine, against 2 µs without debug mode. A test step that started 200 tasks at once passed the 100 ms limit by itself, so tests start at most 10 tasks per step of the loop.
 - **Smaller changes:** reprs mirror the sync ones (`<AsyncDatabase 'shop' in a transaction>`). The parity test leaves out `read`, `write` and `in_transaction`, the transaction's protocol for the library's own use.
-- **Speed** ([docs/benchmarks.md](../benchmarks.md)): the thread hop costs about 0.17 ms per operation at the median; a point read takes 111 µs through the sync API and 278 µs through the async one. One event loop tops out near 5,900 inserts/s on the memory engine, against about 11,000 from threads, because the loop's own work for each operation is serial. Group commit still works: durable inserts rise from 1,416/s for one caller to 3,775/s with 64 tasks, and 16 tasks do 3,200/s, 5.9× SQLite with 16 threads. The faster path of readme section 8.8 (Rust futures, no thread hop) moves into M6.
+- **Speed** ([docs/benchmarks.md](../benchmarks.md)): the thread hop costs about 0.17 ms per operation at the median; a point read takes 111 µs through the sync API and 278 µs through the async one. One event loop tops out near 5,900 inserts/s on the memory engine, against about 11,000 from threads, because the loop's own work for each operation is serial. Group commit still works: durable inserts rise from 1,416/s for one caller to 3,775/s with 64 tasks, and 16 tasks do 3,200/s, 5.9× SQLite with 16 threads. The faster path of plan section 8.8 (Rust futures, no thread hop) moves into M6.
 - **Tests:** the Python suite grew from 748 to 1,188 tests, most of it the shared suite running through the async API; two of them are the async variants of the interrupted-build test, skipped. The free-threaded CI run found one more race, described above.
 
 ## 8. Testing plan
@@ -339,7 +339,7 @@ cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jitt
 
 **Python (both engines):**
 - The whole existing suite must pass unchanged, except where it relies on writer_view.
-- **Anomaly tests:** no lost updates under concurrent `$inc` (implicit transactions); read-your-writes; no dirty reads; no non-repeatable reads within a transaction. Write skew is shown possible, with a test that documents the README's warning.
+- **Anomaly tests:** no lost updates under concurrent `$inc` (implicit transactions); read-your-writes; no dirty reads; no non-repeatable reads within a transaction. Write skew is shown possible, with a test that documents the plan's warning.
 - **A Hypothesis stateful model** of interleaved transactions (begin, read, write, commit, rollback) against a reference implementation of snapshot isolation.
 - Stress: many threads mixing transactions and single-record writes, ending with index exactness (the M2 invariant) and `cluster.check()`.
 - Async: the shared suite under asyncio debug mode with a slow-callback threshold; cancellation at every await point.
@@ -347,7 +347,7 @@ cluster.run_transaction(fn, *args, max_retries=5)  # retries WriteConflict, jitt
 
 ## 9. Step plan
 
-Each step ends green (tests, lint, clippy, Python 3.15 on Windows), with a check-in before the next. Linux and macOS were dropped during step 4 (readme, Supported platforms).
+Each step ends green (tests, lint, clippy, Python 3.15 on Windows), with a check-in before the next.
 
 1. **Rust MVCC:** versioned keys, snapshot registry, reads at `ts`, `commit(ops, read_ts)` with validation, `last_ts` in root slot 1, format version 2, vacuum. The engine stays single-writer and `fsync`s inside the lock for now.
 2. **Storage interface v2 and the memory engine,** with both engines passing a shared engine-level test suite. Python callers move off `writer_view` and `apply`.

@@ -1,0 +1,4 @@
+# What cargo-fuzz writes besides the corpora: the inputs of findings, and
+# coverage reports. (target/ is in the checkout's .gitignore.)
+artifacts/
+coverage/

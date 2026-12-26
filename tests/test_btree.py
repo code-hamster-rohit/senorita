@@ -6,19 +6,21 @@ import os
 import random
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 import senorita
 from senorita import F, _core
+from senorita._client import cluster as cluster_module
 
 from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
 
 
 def open_disk(path: Path, *, create: bool = False, encrypted: bool = False) -> senorita.Cluster:
     config = ENCRYPTED_CONFIG if encrypted else DISK_CONFIG
-    return senorita.open(path, create=create, config=config)
+    return senorita.open_cluster(path, create=create, config=config)
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
@@ -56,13 +58,17 @@ def test_big_records_and_many_collections(tmp_path: Path) -> None:
 
 def test_create_and_open_rules(tmp_path: Path) -> None:
     with pytest.raises(senorita.ConfigurationError, match="create=True"):
-        senorita.open(tmp_path / "missing")
+        senorita.open_cluster(tmp_path / "missing")
     busy = tmp_path / "busy"
     busy.mkdir()
     (busy / "notes.txt").write_text("mine", encoding="utf-8")
     with pytest.raises(senorita.ConfigurationError, match="not an empty directory"):
-        senorita.open(busy, create=True)
+        senorita.open_cluster(busy, create=True)
     assert sorted(p.name for p in busy.iterdir()) == ["notes.txt"]  # untouched
+    odd = tmp_path / "odd"
+    (odd / "wal").mkdir(parents=True)
+    with pytest.raises(senorita.ConfigurationError, match="not an empty directory"):
+        senorita.open_cluster(odd, create=True)
 
     path = tmp_path / "c"
     open_disk(path, create=True).close()
@@ -70,11 +76,64 @@ def test_create_and_open_rules(tmp_path: Path) -> None:
         assert cluster.list_databases() == []
 
 
-def test_second_open_is_locked_out(tmp_path: Path) -> None:
+def test_a_cluster_whose_data_file_is_missing(tmp_path: Path) -> None:
+    """The log can hold all there is: no new cluster takes its place."""
     path = tmp_path / "c"
-    with open_disk(path, create=True), pytest.raises(senorita.ClusterLockedError, match="pid"):
+    with open_disk(path, create=True) as cluster:
+        cluster["db"]["c"].insert_many([{"_id": n} for n in range(100)])
+    (path / "data.sdb").unlink()
+    log = {file.name: file.read_bytes() for file in (path / "wal").iterdir()}
+    for create in (False, True):
+        with pytest.raises(senorita.CorruptionError, match=r"data file .* is missing.*salvage"):
+            open_disk(path, create=create)
+        with pytest.raises(senorita.CorruptionError, match=r"data file .* is missing.*salvage"):
+            senorita.open(path, create=create, encryption="none")
+    assert {file.name: file.read_bytes() for file in (path / "wal").iterdir()} == log
+    report = senorita.salvage(path, tmp_path / "new")
+    assert report.records == {"db.c": 100}
+    # With this file, it is what a crash left of a cluster that was never complete.
+    (path / "data.sdb.new").write_bytes(b"")
+    with open_disk(path, create=True) as cluster:
+        assert cluster.list_databases() == []
+
+
+def test_second_open_is_locked_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cluster_module, "_PATIENCE", 60)  # for other programs, not for this one
+    path = tmp_path / "c"
+    again = pytest.raises(senorita.ClusterLockedError, match=r"this program has .* open already")
+    began = time.monotonic()
+    with open_disk(path, create=True), again:
         open_disk(path)
     open_disk(path).close()  # released on close
+    assert time.monotonic() - began < 30
+
+
+def test_a_program_that_is_just_ending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server that starts again waits for the one before to let go of the folder."""
+    path = tmp_path / "c"
+    code = (
+        "import sys, time, senorita\n"
+        "cluster = senorita.open_cluster(sys.argv[1], create=True, encryption='none')\n"
+        "print('open', flush=True)\n"
+        "sys.stdin.readline()\n"
+        "time.sleep(0.3)\n"
+        "cluster.close()\n"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", code, str(path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as other:
+        assert other.stdout is not None and other.stdin is not None
+        assert other.stdout.readline() == "open\n"
+        monkeypatch.setattr(cluster_module, "_PATIENCE", 0.1)
+        with pytest.raises(senorita.ClusterLockedError, match=r"another program has .* \(pid "):
+            open_disk(path)
+        monkeypatch.setattr(cluster_module, "_PATIENCE", 60)
+        other.stdin.write("\n")
+        other.stdin.flush()
+        open_disk(path).close()
 
 
 def test_config_file_in_the_cluster_directory(tmp_path: Path) -> None:
@@ -83,7 +142,7 @@ def test_config_file_in_the_cluster_directory(tmp_path: Path) -> None:
     (path / "senorita.toml").write_text(
         '[storage]\npage_size = "8KiB"\n[limits]\nmax_nesting_depth = 7\n', encoding="utf-8"
     )
-    with senorita.open(path, create=True, encryption="none") as cluster:
+    with senorita.open_cluster(path, create=True, encryption="none") as cluster:
         assert cluster.config.max_nesting_depth == 7
         assert cluster._engine.stats()["page_size"] == 8192  # type: ignore[attr-defined]
 
@@ -106,7 +165,7 @@ def test_closed_cluster(tmp_path: Path) -> None:
 
 def test_transaction_too_large_for_the_cache(tmp_path: Path) -> None:
     config = DISK_CONFIG.with_overrides(cache_size="256KiB")  # 64 pages
-    with senorita.open(tmp_path / "c", create=True, config=config) as cluster:
+    with senorita.open_cluster(tmp_path / "c", create=True, config=config) as cluster:
         coll = cluster["a"]["b"]
         with pytest.raises(senorita.ResourceLimitExceeded, match="cache"):
             coll.insert_many([{"blob": b"x" * 3000} for _ in range(500)])
@@ -142,11 +201,40 @@ def test_core_engine_directly(tmp_path: Path) -> None:
     assert engine.scan(7, b"b", None, True) == [(b"b", b"2")]
     assert engine.get(7, b"a") == b"1"
     assert engine.count(7) == 2
-    with pytest.raises(ValueError, match="malformed"):
-        engine.commit([(9, 7, None, None)])
     engine.close()
     with pytest.raises(senorita.InvalidOperation):
         engine.get(7, b"a")
+
+
+def test_core_engine_refuses_what_it_does_not_know(tmp_path: Path) -> None:
+    engine = raw_engine(tmp_path / "raw")
+    for operation in [
+        (9, 7, None, None),
+        (0, 7, b"a", None),
+        (1, 7, None, None),
+        (2, 7, b"", None),
+        (3, 7, b"a", b""),
+        (4, 7, b"", None),
+        (5, 7, [b"a"], None),
+        (6, 7, [b"a"], [b""]),
+        (6, 7, None, None),
+        (7, 7, None, None),
+    ]:
+        with pytest.raises(ValueError, match="malformed operation"):
+            engine.commit([operation])
+    with pytest.raises(ValueError, match="one value"):
+        engine.commit([(5, 7, [b"a", b"b"], [b""])])
+    assert engine.count(7) == 0
+    with pytest.raises(ValueError, match='unknown durability "quick"'):
+        engine.commit([], durability="quick")
+    with pytest.raises(ValueError, match='unknown key provider "paper"'):
+        engine.enable_encryption("paper", None, "auto")
+    with pytest.raises(ValueError, match='unknown cipher "rot13"'):
+        engine.enable_encryption("env", bytes(32), "rot13")
+    engine.close()
+    with pytest.raises(ValueError, match='unknown point "day"'):
+        _core.restore([str(tmp_path / "raw")], str(tmp_path / "new"), end=0, until=("day", 1))
+    assert not (tmp_path / "new").exists()
 
 
 def test_core_engine_snapshots_conflicts_and_vacuum(tmp_path: Path) -> None:
@@ -172,7 +260,7 @@ def test_core_engine_snapshots_conflicts_and_vacuum(tmp_path: Path) -> None:
     assert not engine.release(snap)
     report = engine.vacuum()
     # The old "a", and both versions of the deleted "b".
-    assert (report["removed"], report["finished"]) == (3, True)
+    assert (report["removed"], report["abandoned"], report["finished"]) == (3, 0, True)
     with pytest.raises(senorita.InvalidOperation, match="too old"):
         engine.get(7, b"a", ts)
     with pytest.raises(senorita.ValidationError, match="future"):
@@ -227,7 +315,7 @@ def test_killed_processes_never_lose_acknowledged_writes(tmp_path: Path, mode: s
             if not line:
                 break
             acked = int(line)
-        proc.kill()  # SIGKILL / TerminateProcess: no cleanup runs
+        proc.kill()  # TerminateProcess: no cleanup runs
         rest, err = proc.communicate(timeout=30)
         for line in rest.split():
             acked = int(line)  # printed before the kill: also acknowledged
@@ -299,7 +387,7 @@ def test_killed_processes_with_concurrent_writers_never_lose_acknowledged_writes
 def test_relaxed_durability(tmp_path: Path) -> None:
     path = tmp_path / "c"
     config = DISK_CONFIG.with_overrides(durability="relaxed", sync_interval="20ms")
-    with senorita.open(path, create=True, config=config) as cluster:
+    with senorita.open_cluster(path, create=True, config=config) as cluster:
         coll = cluster["db"]["c"]
         before = cluster._engine.stats()  # type: ignore[attr-defined]
         for i in range(50):

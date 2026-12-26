@@ -4,13 +4,14 @@ criterion 4).
     python tests/soak.py --minutes 10
     python tests/soak.py --minutes 1440 --dir D:/soak
 
-A worker process uses one encrypted cluster from several threads, as an
-application would: writes, transactions, records that expire, and meanwhile
-backups, compactions, key changes, and collections that come and go. It tells
-this process what was acknowledged. This process kills it at random moments, or
-lets it end, and then compares:
+A worker process uses one encrypted cluster from several threads and from the
+tasks of an event loop, as an application would: writes, transactions, also as
+decorated functions, records that expire, and readers that are given up. And
+meanwhile backups, compactions, key changes, and collections that come and go.
+It tells this process what was acknowledged. This process kills it at random
+moments, or lets it end, and then compares:
 
-* Every acknowledged write is there. Of each thread, at most the one write that
+* Every acknowledged write is there. Of each writer, at most the one write that
   was under way may have happened, too.
 * Transfers between accounts never change the sum.
 * Every page, tree and index is intact.
@@ -23,6 +24,7 @@ It stops at the first thing that is wrong, and leaves the files as they are.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import ctypes
 import datetime as dt
 import os
@@ -35,35 +37,48 @@ import threading
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import senorita
+from senorita._client import cluster as _cluster
 
 MIB = 2**20
-WRITERS = 4
+THREADS = 4
+TASKS = 4
+WRITERS = THREADS + TASKS
 KEYS = 400  # per writer
 ACCOUNTS = 60
 BALANCE = 1000
 ENCRYPTION = senorita.Encryption("env")
 
 
+def settings(folder: Path) -> dict[str, Any]:
+    return {
+        "path": folder / "cluster",
+        "create": True,
+        "encryption": ENCRYPTION,
+        "page_size": 4096,
+        "cache_size": "8MiB",
+        "wal_segment_size": "1MiB",
+        "checkpoint_wal_size": "8MiB",
+        "checkpoint_interval": "5s",
+        "scrub_interval": "60s",
+        "min_free_space": "64MiB",
+        "wal_archive": str(folder / "archive"),
+    }
+
+
 def open_at(folder: Path) -> senorita.Cluster:
-    return senorita.open(
-        folder / "cluster",
-        create=True,
-        encryption=ENCRYPTION,
-        page_size=4096,
-        cache_size="8MiB",
-        wal_segment_size="1MiB",
-        checkpoint_wal_size="8MiB",
-        checkpoint_interval="5s",
-        scrub_interval="60s",
-        min_free_space="64MiB",
-        wal_archive=str(folder / "archive"),
-    )
+    # On a busy computer, it can take a while until a worker that was killed is gone.
+    _cluster._PATIENCE = 30
+    return senorita.open_cluster(**settings(folder))
+
+
+async def open_both_ways(folder: Path) -> senorita.AsyncCluster:
+    return await senorita.open_async(**settings(folder))
 
 
 # --- the worker ---------------------------------------------------------------------------------
@@ -95,7 +110,8 @@ class Worker:
         self.folder = folder
         self.seed = seed
         self.end = time.monotonic() + seconds
-        self.cluster = open_at(folder)
+        self.awaited = asyncio.run(open_both_ways(folder))
+        self.cluster = self.awaited.sync
         self.db = self.cluster["soak"]
         self._out = threading.Lock()
 
@@ -106,7 +122,8 @@ class Worker:
 
     def run(self) -> None:
         jobs: list[Callable[[], None]] = [
-            *(lambda n=n: self.write(n) for n in range(WRITERS)),  # type: ignore[misc]
+            *(lambda n=n: self.write(n) for n in range(THREADS)),  # type: ignore[misc]
+            lambda: asyncio.run(self.tasks()),
             self.administer,
             self.read,
         ]
@@ -128,33 +145,99 @@ class Worker:
             traceback.print_exc()
             os._exit(1)  # the parent must not wait for a worker that does half its work
 
-    def write(self, me: int) -> None:
-        rng = random.Random(self.seed * 100 + me)
-        records, sessions = self.db["records"], self.db["sessions"]
-        last = records.find_one({"w": me}, sort=("n", -1))
+    def steps(
+        self, me: int, rng: random.Random
+    ) -> Iterator[tuple[str, int, dict[str, Any] | None]]:
+        """What a writer does, until the time is over: the key, the number of the write,
+        and the record. ``None``: it is deleted."""
+        last = self.db["records"].find_one({"w": me}, sort=("n", -1))
         n = max(0 if last is None else last["n"], self.seed * 1_000_000)
         while time.monotonic() < self.end:
             n += 1
             key = f"{me}-{rng.randrange(KEYS)}"
-            kind = rng.random()
-            if kind < 0.75:
-                record = {
-                    "_id": key,
-                    "w": me,
-                    "n": n,
-                    "u": f"unique {key}",
-                    "tags": [f"t{rng.randrange(9)}" for _ in range(rng.randrange(4))],
-                    "text": "x" * rng.choice([10, 200, 900, 6000]),
-                }
-                records.replace_one({"_id": key}, record, upsert=True)
-                self.say("PUT", me, key, n)
-            else:
+            if rng.random() < 0.25:
+                yield key, n, None
+                continue
+            record = {
+                "_id": key,
+                "w": me,
+                "n": n,
+                "u": f"unique {key}",
+                "tags": [f"t{rng.randrange(9)}" for _ in range(rng.randrange(4))],
+                "text": "x" * rng.choice([10, 200, 900, 6000]),
+            }
+            yield key, n, record
+
+    def write(self, me: int) -> None:
+        rng = random.Random(self.seed * 100 + me)
+        records, sessions = self.db["records"], self.db["sessions"]
+        db = self.db
+
+        @db.accounts.update
+        def give(account: Any, amount: int) -> None:
+            account.balance += amount
+
+        @db.transaction
+        def transfer(a: int, b: int, amount: int) -> None:
+            give(a, -amount)
+            give(b, amount)
+
+        for key, n, record in self.steps(me, rng):
+            if record is None:
                 records.delete_one({"_id": key})
-                self.say("DEL", me, key, n)
-            if rng.random() < 0.4:
+            else:
+                records.replace_one({"_id": key}, record, upsert=True)
+            self.say("PUT" if record else "DEL", me, key, n)
+            if rng.random() < 0.2:
                 self.cluster.run_transaction(self.transfer, rng, max_retries=1000)
+            if rng.random() < 0.2:
+                transfer(*rng.sample(range(ACCOUNTS), 2), rng.randrange(1, 20))
             if rng.random() < 0.3:
                 sessions.insert_one({"at": dt.datetime.now(dt.UTC), "x": "y" * 300})
+
+    async def tasks(self) -> None:
+        """The same in the tasks of one event loop."""
+        async with asyncio.TaskGroup() as group:
+            for me in range(THREADS, WRITERS):
+                group.create_task(self.write_as_a_task(me))
+            group.create_task(self.give_up())
+
+    async def write_as_a_task(self, me: int) -> None:
+        rng = random.Random(self.seed * 100 + me)
+        db = self.awaited["soak"]
+
+        @db.accounts.update
+        def give(account: Any, amount: int) -> None:
+            account.balance += amount
+
+        @db.transaction
+        async def transfer(a: int, b: int, amount: int) -> None:
+            await give(a, -amount)
+            await give(b, amount)
+
+        for key, n, record in self.steps(me, rng):
+            if record is None:
+                await db["records"].delete_one({"_id": key})
+            else:
+                await db["records"].replace_one({"_id": key}, record, upsert=True)
+            self.say("PUT" if record else "DEL", me, key, n)
+            if rng.random() < 0.4:
+                await transfer(*rng.sample(range(ACCOUNTS), 2), rng.randrange(1, 20))
+
+    async def give_up(self) -> None:
+        """Readers that nobody waits for any more, as when a browser goes away."""
+        rng = random.Random(self.seed + 2)
+        while time.monotonic() < self.end:
+            seen = []
+            try:
+                async with asyncio.timeout(rng.random() * 0.1):
+                    async for record in self.awaited["soak"]["records"].find():
+                        seen.append(record["_id"])
+            except TimeoutError:
+                pass
+            if len(set(seen)) != len(seen):
+                raise AssertionError("a record was found twice")
+            await asyncio.sleep(0.05)
 
     def transfer(self, txn: senorita.Transaction, rng: random.Random) -> None:
         accounts = txn["soak"]["accounts"]
@@ -332,7 +415,7 @@ class Soak:
                 archive=None if moment is None else archive,
                 until=moment,
             )
-            with senorita.open(target, encryption=ENCRYPTION, page_size=4096) as cluster:
+            with senorita.open_cluster(target, encryption=ENCRYPTION, page_size=4096) as cluster:
                 self.accounts(cluster["soak"])
             shutil.rmtree(target)
             self.done["restores"] += 1

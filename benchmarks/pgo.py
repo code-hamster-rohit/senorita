@@ -22,8 +22,8 @@ build on reads, inserts, scans and counts (M6 design, step 3). The editable
 development build (``pip install -e .``) is not affected.
 
 The flags go in ``CARGO_TARGET_<triple>_RUSTFLAGS``, which adds them to those
-of ``.cargo/config.toml``. A ``RUSTFLAGS`` variable would replace those, so it
-is left out of these builds. Both builds name their target: a build without
+of a ``.cargo/config.toml``, if somebody has one. A ``RUSTFLAGS`` variable would
+replace them all, so it is left out of these builds. Both builds name their target: a build without
 one hashes the crates differently, the functions get other names, and the
 profile would find little to apply to.
 """
@@ -40,8 +40,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-#: Enough of every workload to count its paths, in well under a minute.
-TRAINING = ["--size", "5000", "--durable-ops", "200", "--queries", "1000"]
+#: Enough of every workload to count its paths, in about a minute, on Senorita alone.
+TRAINING = ["--size", "5000", "--durable-ops", "200", "--queries", "1000", "--seconds", "0.5"]
+TRAINING += ["--only", "senorita*"]
 
 
 def run(cmd: list[str], *, cwd: Path = ROOT, env: dict[str, str] | None = None) -> None:
@@ -72,7 +73,13 @@ def build_env(triple: str, flag: str, target_dir: Path) -> dict[str, str]:
 def instrumented(work: Path, triple: str, profiles: Path) -> Path:
     """Build the extension with instrumentation; return its DLL."""
     target = work / "target-generate"
-    env = build_env(triple, f"-Cprofile-generate={profiles.as_posix()}", target)
+    flags = f"-Cprofile-generate={profiles.as_posix()}"
+    if triple.startswith("aarch64-"):
+        # Microsoft's linker puts zeros in front of the functions' names here, and
+        # llvm-profdata cannot read such a profile (llvm/llvm-project#243922). The
+        # one that comes with Rust does not. The wheel is linked as usual.
+        flags += " -Clinker=rust-lld"
+    env = build_env(triple, flags, target)
     run(
         [
             "cargo",
@@ -125,15 +132,6 @@ def wheel(work: Path, triple: str, merged: Path, out: Path) -> Path:
     return Path(shutil.copy2(made, out / made.name))
 
 
-def test(work: Path, built: Path) -> None:
-    """Run the test suite against ``built``, installed in a new environment."""
-    venv = work / "venv"
-    run([sys.executable, "-m", "venv", str(venv)])
-    python = venv / "Scripts" / "python.exe"
-    run([str(python), "-m", "pip", "install", "--quiet", str(built), "pytest", "hypothesis"])
-    run([str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider"])
-
-
 def main(argv: list[str] | None = None) -> Path:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--out", type=Path, default=ROOT / "dist", help="where the wheel goes")
@@ -159,7 +157,8 @@ def main(argv: list[str] | None = None) -> Path:
         built = wheel(work, triple, merged, out)
         print(f"built {built}", flush=True)
         if args.test:
-            test(work, built)
+            # In a new environment, as the release workflow does it.
+            run([sys.executable, str(ROOT / ".github" / "scripts" / "test_wheel.py"), str(built)])
             print(f"the tests passed against {built.name}", flush=True)
     return built
 

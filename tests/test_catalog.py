@@ -136,7 +136,7 @@ def test_stats(cluster: senorita.Cluster) -> None:
 
 
 def test_closed_cluster_refuses_work() -> None:
-    cluster = senorita.open(config=senorita.Config())
+    cluster = senorita.open_cluster(config=senorita.Config())
     coll = cluster["shop"]["p"]
     coll.insert_one({})
     cursor = coll.find()

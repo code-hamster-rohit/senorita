@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import re
 import time
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 
 import senorita
 from senorita import DESC, F, _core, trusted
+from senorita._codec import encode_record
 
 from ._operators import mark
 
@@ -88,16 +90,16 @@ def test_regex_errors(
 
 def test_unsupported_python_flags() -> None:
     with pytest.raises(senorita.ValidationError, match="unsupported re flags"):
-        senorita.open()["a"]["b"].find({"n": re.compile("a", re.ASCII)})
+        senorita.open_cluster()["a"]["b"].find({"n": re.compile("a", re.ASCII)})
 
 
 def test_regex_cannot_freeze_a_query(names: senorita.Collection) -> None:
     # Catastrophic backtracking for a backtracking engine (exponential in n):
     # Python's re would take far longer than the age of the universe here.
     names.insert_one({"_id": 99, "n": "a" * 50_000 + "!"})
-    start = time.perf_counter()
+    start = time.process_time()
     assert ids(names.find(F.n.matches("^(a+)+$"))) == []
-    assert time.perf_counter() - start < 2
+    assert time.process_time() - start < 2
 
 
 def test_regex_type_is_usable_directly() -> None:
@@ -183,7 +185,11 @@ def test_token_errors(items: senorita.Collection) -> None:
     token = cursor.last_token
     with pytest.raises(senorita.ValidationError, match="different sort"):
         items.find({}, sort="s", after=token).to_list()
-    for bad in ["", "not-a-token", "!!!", token[:-3]]:  # type: ignore[index]
+    assert token is not None
+    # Somebody who knows the format made this one: its signature is missing.
+    unsigned = encode_record({"v": 1, "k": [], "p": b""})
+    crafted = base64.urlsafe_b64encode(unsigned).rstrip(b"=").decode()
+    for bad in ["", "not-a-token", "!!!", token[:-3], token + "+", "/" + token, crafted]:
         with pytest.raises(senorita.ValidationError, match="token"):
             items.find({}, sort="g", after=bad).to_list()
     with pytest.raises(senorita.ValidationError, match="str"):

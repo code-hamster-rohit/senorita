@@ -11,6 +11,7 @@ import asyncio
 import base64
 import ctypes
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -31,9 +32,12 @@ from senorita import (
     F,
     InvalidOperation,
     NoRecoveryKeyWarning,
+    StorageError,
     UnencryptedClusterWarning,
 )
+from senorita._client.encryption import PAUSE, ClusterEncryption
 
+from ._clusters import wait_for
 from .conftest import DISK_CONFIG
 from .test_redaction import MARKER, check, logged
 
@@ -53,7 +57,9 @@ def warnings_are_errors() -> Any:
 
 
 def open_at(path: Path, encryption: Encryption | str | None = None, **more: Any) -> Any:
-    return senorita.open(path, config=more.pop("config", CONFIG), encryption=encryption, **more)
+    return senorita.open_cluster(
+        path, config=more.pop("config", CONFIG), encryption=encryption, **more
+    )
 
 
 def new(path: Path, encryption: Encryption | str | None = None, **more: Any) -> Any:
@@ -188,15 +194,15 @@ def test_the_settings_can_come_from_the_file_or_the_environment(
     path = tmp_path / "c"
     path.mkdir()
     (path / "senorita.toml").write_text('[security]\nkey_provider = "env"\n', encoding="utf-8")
-    with senorita.open(path, create=True) as cluster:
+    with senorita.open_cluster(path, create=True) as cluster:
         assert cluster.encryption.enabled
     (path / "senorita.toml").unlink()
     with pytest.raises(EncryptionKeyError):
-        senorita.open(path)
+        senorita.open_cluster(path)
     monkeypatch.setenv("SENORITA_SECURITY__KEY_PROVIDER", "env")
-    with senorita.open(path) as cluster:
+    with senorita.open_cluster(path) as cluster:
         assert cluster.encryption.enabled
-    with senorita.open() as cluster:  # nothing to encrypt in memory
+    with senorita.open_cluster() as cluster:  # nothing to encrypt in memory
         assert not cluster.encryption.enabled
 
 
@@ -261,7 +267,7 @@ def test_passphrases(tmp_path: Path) -> None:
         fill(cluster)
     same: list[Any] = [
         ask,
-        unicodedata.normalize("NFD", phrase),  # as a Mac or some keyboards write it
+        unicodedata.normalize("NFD", phrase),  # as some keyboards write it
         phrase.encode("utf-8"),
         bytearray(phrase.encode("utf-8")),
     ]
@@ -345,6 +351,9 @@ def test_secrets_are_not_shown(tmp_path: Path) -> None:
     ):
         check(call)
     with open_at(path, ENV) as cluster:
+        keys: Any = cluster.encryption
+        for change in (keys.enable, keys.change_provider, keys.rotate_master_key):
+            check(lambda change=change: change(MARKER))
         cluster.encryption.change_provider(Encryption("passphrase", passphrase=MARKER + "!"))
         key = cluster.encryption.create_recovery_key()
     check(lambda: open_at(path, Encryption("passphrase", passphrase=MARKER)))
@@ -401,6 +410,8 @@ def test_changing_the_provider(tmp_path: Path) -> None:
         cluster.encryption.change_provider(Encryption("passphrase", passphrase=phrase))
         status = cluster.encryption.status()
         assert (status["key_provider"], status["recovery_key"]) == ("passphrase", True)
+        key = cluster.encryption.rotate_master_key()  # and it stays with the new one
+        assert cluster.encryption.status()["key_provider"] == "passphrase"
         verify(cluster)
     with pytest.raises(EncryptionKeyError, match="set up with: passphrase"):
         open_at(path, ENV)
@@ -472,13 +483,6 @@ def test_changing_the_data_key_while_the_cluster_is_used(tmp_path: Path) -> None
     assert files_with(path, MARKER) == []
 
 
-def wait_until(done: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + 60
-    while not done():
-        assert time.monotonic() < deadline, "it never happened"
-        time.sleep(0.02)
-
-
 @pytest.mark.parametrize("enabling", [False, True])
 def test_an_interrupted_change_goes_on_in_the_background(tmp_path: Path, enabling: bool) -> None:
     path = tmp_path / "c"
@@ -489,16 +493,44 @@ def test_an_interrupted_change_goes_on_in_the_background(tmp_path: Path, enablin
             cluster.encryption._start_enabling(ENV)
         else:
             cluster.encryption._start_rotation()
-        assert not cluster.encryption._step()  # 64 pages
+        assert cluster.encryption._step() == PAUSE  # 64 pages, and there are more
         assert cluster.encryption.status()["rotating"]
     if enabling:
         with pytest.raises(EncryptionKeyError):  # it needs the key from the first moment on
             open_at(path)
     with open_at(path, ENV) as cluster:
-        wait_until(lambda: not cluster.encryption.status()["rotating"])
+        wait_for(lambda: not cluster.encryption.status()["rotating"])
         assert cluster.stats()["maintenance_error"] is None
         verify(cluster, 3_000)
     assert files_with(path, MARKER) == []
+
+
+def test_a_change_of_keys_waits_until_the_archive_has_the_old_log(tmp_path: Path) -> None:
+    path, archive = tmp_path / "c", tmp_path / "archive"
+    config = PLAIN.with_overrides(wal_archive=str(archive))
+    with new(path, "none", config=config) as cluster:
+        fill(cluster)
+        cluster.encryption.enable(ENV)
+        # At once: neither a checkpoint nor closing the cluster has to come first.
+        assert files_with(path, MARKER) == []
+        assert files_with(archive, MARKER) != []  # what was copied before stays readable
+        verify(cluster)
+
+        # An archive that does not work would keep it waiting for ever.
+        shutil.move(archive, tmp_path / "away")
+        archive.write_text("a file in its place", encoding="utf-8")
+        cluster["db"]["more"].insert_one({"_id": 1})
+        wait_for(lambda: cluster.health()["archive_error"] is not None)
+        with pytest.raises(StorageError, match="the archive does not have it yet"):
+            cluster.encryption.rotate_data_key()
+        assert cluster.encryption.status()["rotating"]
+        cluster.encryption._go_on(0.1)  # in the background, waiting is no failure
+        assert cluster.health()["maintenance_error"] is None
+        verify(cluster)
+        archive.unlink()
+        shutil.move(tmp_path / "away", archive)
+        wait_for(lambda: not cluster.encryption.status()["rotating"])
+        assert cluster.health()["maintenance_error"] is None
 
 
 def test_encrypting_an_existing_cluster(tmp_path: Path) -> None:
@@ -546,8 +578,8 @@ def test_nothing_readable_reaches_the_disk(tmp_path: Path) -> None:
 
 def test_clusters_in_memory() -> None:
     with pytest.raises(ConfigurationError, match="in memory"):
-        senorita.open(config=Config(), encryption=ENV)
-    with senorita.open(config=Config()) as cluster:
+        senorita.open_cluster(config=Config(), encryption=ENV)
+    with senorita.open_cluster(config=Config()) as cluster:
         assert not cluster.encryption.enabled
         for call in (cluster.encryption.status, lambda: cluster.encryption.enable(ENV)):
             with pytest.raises(InvalidOperation, match="in memory"):
@@ -582,10 +614,21 @@ async def test_the_async_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert files_with(path, MARKER) == []
 
 
+def _endless(step: Callable[..., float | None]) -> Callable[..., float | None]:
+    """As ``step``, but whoever waits for the end takes an hour for a pause."""
+
+    def slow(self: ClusterEncryption, *, awaited: bool = True) -> float | None:
+        pause = step(self, awaited=awaited)
+        return 3_600 if awaited else pause
+
+    return slow
+
+
 async def test_a_cancelled_change_goes_on_in_the_background(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("senorita.client.aio.PAUSE", 3_600)  # so it never ends by itself
+    # So it never ends by itself: a step in the background gets a pause, too.
+    monkeypatch.setattr(ClusterEncryption, "_step", _endless(ClusterEncryption._step))
     opening = senorita.open_async(tmp_path / "c", create=True, config=CONFIG, encryption=ENV)
     async with opening as cluster:
         for start in range(0, 5_000, 1_000):

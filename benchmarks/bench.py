@@ -1,4 +1,4 @@
-"""Senorita benchmark harness (readme section 9.3).
+"""Senorita benchmark harness (plan section 9.3).
 
 Runs the same workloads on:
 
@@ -18,9 +18,19 @@ Runs the same workloads on:
                       survive a process crash but not a power loss, the
                       same trade as Senorita's relaxed mode
 
+``--others`` adds MongoDB, LMDB and TinyDB, as far as they are installed
+(see ``others.py``).
+
 The "concurrent inserts" workloads run single-record durable inserts from
 several threads at once: Senorita's threads share one cluster (group commit
 lets their commits share syncs), SQLite's each have their own connection.
+
+The "mixed:" workloads are those of YCSB: eight threads read and update single
+records for a while, a few records much more often than the others (zipfian).
+
+The "features:" workloads are Senorita's alone: what else a program does with it,
+and the words of the simple syntax. Together with the others they also are what
+the profile-guided build is trained with (``pgo.py``).
 
 The "async:" workloads repeat some of them through Senorita's asyncio API
 (``senorita.open_async``), on a fresh cluster loaded the same way: each
@@ -37,6 +47,8 @@ Usage::
     python benchmarks/bench.py                 # default size
     python benchmarks/bench.py --size 50000 --json results.json
     python benchmarks/bench.py --quick         # tiny run (smoke test)
+    python benchmarks/bench.py --others --mongod C:/mongodb/bin/mongod.exe
+    python benchmarks/bench.py --only senorita-btree --only sqlite
 
 Every result reports throughput and p50/p99 latency per operation. Run on an
 idle machine, on a local (not cloud-synced) disk; results vary with hardware,
@@ -48,6 +60,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import functools
+import io
+import itertools
 import json
 import os
 import platform
@@ -58,11 +72,14 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Protocol
+
+import others
 
 import senorita
 from senorita import F
@@ -72,6 +89,16 @@ CITIES = ["Pune", "Goa", "Delhi", "Mumbai", "Chennai", "Kolkata", "Jaipur", "Agr
 CONCURRENT_THREADS = (2, 4, 8, 16)
 #: Task counts of the async concurrent insert workloads (one event loop).
 CONCURRENT_TASKS = (4, 16, 64)
+#: Threads of the mixed workloads.
+MIXED_THREADS = 8
+#: The share of reads, and what else a thread does: an update in one call, or a
+#: transaction that reads the record and stores another.
+MIXES = {
+    "mixed: 50% reads, 50% updates (YCSB A)": (0.5, "increment"),
+    "mixed: 95% reads, 5% updates (YCSB B)": (0.95, "increment"),
+    "mixed: only reads (YCSB C)": (1.0, "increment"),
+    "mixed: 50% read-modify-write (YCSB F)": (0.5, "change"),
+}
 
 
 def make_record(i: int, rng: random.Random) -> dict[str, Any]:
@@ -89,11 +116,13 @@ def make_record(i: int, rng: random.Random) -> dict[str, Any]:
 # --- systems under test -----------------------------------------------------------------
 
 
-class Writer(Protocol):
-    """Inserts from one thread."""
+class Worker(Protocol):
+    """What one of several threads does."""
 
     def insert_one(self, record: dict[str, Any]) -> None: ...
-    def close(self) -> None: ...
+    def get(self, rid: int) -> Any: ...
+    def increment(self, rid: int) -> None: ...
+    def change(self, rid: int) -> None: ...
 
 
 class System(Protocol):
@@ -101,15 +130,23 @@ class System(Protocol):
 
     def bulk_insert(self, records: list[dict[str, Any]]) -> None: ...
     def insert_one(self, record: dict[str, Any]) -> None: ...
-    def writer(self) -> Writer: ...
+    def worker(self) -> Worker | None:
+        """For one more thread, or ``None`` if only one can use it."""
+
     def create_indexes(self) -> None: ...
     def get(self, rid: int) -> Any: ...
     def increment(self, rid: int) -> None: ...
+    def delete(self, rid: int) -> None: ...
     def by_city(self, city: str) -> int: ...
     def age_range(self, low: int) -> int: ...
     def scan_filter(self, threshold: float) -> int: ...
+    def top_scores(self) -> int: ...
     def group_by_city(self) -> int: ...
     def close(self) -> None: ...
+
+
+#: What a thread does, given its worker.
+Calls = Callable[[Worker], Iterable[Callable[[], Any]]]
 
 
 class SenoritaSystem:
@@ -124,8 +161,8 @@ class SenoritaSystem:
     def insert_one(self, record: dict[str, Any]) -> None:
         self.coll.insert_one(record)
 
-    def writer(self) -> Writer:
-        return _SharedWriter(self.coll)
+    def worker(self) -> Worker:
+        return self  # its threads share the cluster
 
     def create_indexes(self) -> None:
         self.coll.create_index("city")
@@ -137,6 +174,18 @@ class SenoritaSystem:
     def increment(self, rid: int) -> None:
         self.coll.update_one({"_id": rid}, {"$inc": {"age": 1}})
 
+    def change(self, rid: int) -> None:
+        def work(txn: senorita.Transaction) -> None:
+            people = txn["bench"]["people"]
+            record = people.find_one({"_id": rid})
+            assert record is not None
+            people.replace_one({"_id": rid}, {**record, "age": record["age"] + 1})
+
+        self.cluster.run_transaction(work, max_retries=1000)
+
+    def delete(self, rid: int) -> None:
+        self.coll.delete_one({"_id": rid})
+
     def by_city(self, city: str) -> int:
         return len(self.coll.find({"city": city}).to_list())
 
@@ -145,6 +194,9 @@ class SenoritaSystem:
 
     def scan_filter(self, threshold: float) -> int:
         return len(self.coll.find(F.score > threshold).to_list())
+
+    def top_scores(self) -> int:
+        return len(self.coll.find(sort=[("score", -1)], limit=20).to_list())
 
     def group_by_city(self) -> int:
         out = self.coll.aggregate(
@@ -156,65 +208,19 @@ class SenoritaSystem:
         self.cluster.close()
 
 
-class _SharedWriter:
-    """A thread's inserts into a shared, thread-safe collection."""
-
-    def __init__(self, coll: senorita.Collection) -> None:
-        self.insert_one = coll.insert_one
-
-    def close(self) -> None:
-        pass
-
-
-class _SqliteWriter:
-    """A thread's own connection: SQLite connections are not shared."""
+class _SqliteConnection:
+    """Each thread has its own: SQLite connections are not shared."""
 
     def __init__(self, path: Path, synchronous: str) -> None:
-        # Used by one thread only, though created on another.
+        # Used by one thread only, though perhaps created on another.
         self.db = sqlite3.connect(path, isolation_level=None, timeout=60, check_same_thread=False)
-        self.db.execute(f"PRAGMA synchronous={synchronous}")
-
-    def insert_one(self, record: dict[str, Any]) -> None:
-        self.db.execute("BEGIN IMMEDIATE")
-        self.db.execute(
-            "INSERT INTO people (id, body) VALUES (?, ?)", (record["_id"], json.dumps(record))
-        )
-        self.db.execute("COMMIT")
-
-    def close(self) -> None:
-        self.db.close()
-
-
-class SqliteSystem:
-    def __init__(self, path: Path, synchronous: str = "FULL") -> None:
-        self.name = "sqlite" if synchronous == "FULL" else f"sqlite-{synchronous.lower()}"
-        self.path = path
-        self.synchronous = synchronous
-        self.db = sqlite3.connect(path, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         # FULL syncs every commit; NORMAL, in WAL mode, only at checkpoints.
         self.db.execute(f"PRAGMA synchronous={synchronous}")
-        self.db.execute("CREATE TABLE people (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
-
-    def bulk_insert(self, records: list[dict[str, Any]]) -> None:
-        with self._txn():
-            self.db.executemany(
-                "INSERT INTO people (id, body) VALUES (?, ?)",
-                [(r["_id"], json.dumps(r)) for r in records],
-            )
-
-    def insert_one(self, record: dict[str, Any]) -> None:
-        with self._txn():
-            self.db.execute(
-                "INSERT INTO people (id, body) VALUES (?, ?)", (record["_id"], json.dumps(record))
-            )
-
-    def writer(self) -> Writer:
-        return _SqliteWriter(self.path, self.synchronous)
 
     @contextmanager
     def _txn(self) -> Iterator[None]:
-        self.db.execute("BEGIN")
+        self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
         except BaseException:
@@ -222,9 +228,11 @@ class SqliteSystem:
             raise
         self.db.execute("COMMIT")
 
-    def create_indexes(self) -> None:
-        self.db.execute("CREATE INDEX people_city ON people (json_extract(body, '$.city'))")
-        self.db.execute("CREATE INDEX people_age ON people (json_extract(body, '$.age'))")
+    def insert_one(self, record: dict[str, Any]) -> None:
+        with self._txn():
+            self.db.execute(
+                "INSERT INTO people (id, body) VALUES (?, ?)", (record["_id"], json.dumps(record))
+            )
 
     def get(self, rid: int) -> Any:
         row = self.db.execute("SELECT body FROM people WHERE id = ?", (rid,)).fetchone()
@@ -237,6 +245,42 @@ class SqliteSystem:
                 "WHERE id = ?",
                 (rid,),
             )
+
+    def change(self, rid: int) -> None:
+        with self._txn():
+            record = self.get(rid)
+            body = json.dumps({**record, "age": record["age"] + 1})
+            self.db.execute("UPDATE people SET body = ? WHERE id = ?", (body, rid))
+
+    def delete(self, rid: int) -> None:
+        with self._txn():
+            self.db.execute("DELETE FROM people WHERE id = ?", (rid,))
+
+    def close(self) -> None:
+        self.db.close()
+
+
+class SqliteSystem(_SqliteConnection):
+    def __init__(self, path: Path, synchronous: str = "FULL") -> None:
+        super().__init__(path, synchronous)
+        self.name = "sqlite" if synchronous == "FULL" else f"sqlite-{synchronous.lower()}"
+        self.path = path
+        self.synchronous = synchronous
+        self.db.execute("CREATE TABLE people (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+
+    def bulk_insert(self, records: list[dict[str, Any]]) -> None:
+        with self._txn():
+            self.db.executemany(
+                "INSERT INTO people (id, body) VALUES (?, ?)",
+                [(r["_id"], json.dumps(r)) for r in records],
+            )
+
+    def worker(self) -> Worker:
+        return _SqliteConnection(self.path, self.synchronous)
+
+    def create_indexes(self) -> None:
+        self.db.execute("CREATE INDEX people_city ON people (json_extract(body, '$.city'))")
+        self.db.execute("CREATE INDEX people_age ON people (json_extract(body, '$.age'))")
 
     def by_city(self, city: str) -> int:
         rows = self.db.execute(
@@ -258,15 +302,18 @@ class SqliteSystem:
         ).fetchall()
         return len([json.loads(r[0]) for r in rows])
 
+    def top_scores(self) -> int:
+        rows = self.db.execute(
+            "SELECT body FROM people ORDER BY json_extract(body, '$.score') DESC, id LIMIT 20"
+        ).fetchall()
+        return len([json.loads(r[0]) for r in rows])
+
     def group_by_city(self) -> int:
         rows = self.db.execute(
             "SELECT json_extract(body, '$.city'), count(*), avg(json_extract(body, '$.score')) "
             "FROM people GROUP BY 1"
         ).fetchall()
         return len(rows)
-
-    def close(self) -> None:
-        self.db.close()
 
 
 # --- measurement --------------------------------------------------------------------------
@@ -291,8 +338,12 @@ class Report:
     results: list[Result] = field(default_factory=list)
 
 
+#: Seconds after which a workload makes no more calls. Only TinyDB needs as long.
+PATIENCE = 20.0
+
+
 def measure(
-    system: str, workload: str, calls: list[Callable[[], Any]], per_op: int = 1, run: int = 0
+    system: str, workload: str, calls: Iterable[Callable[[], Any]], per_op: int = 1
 ) -> Result:
     """Time each call; ``per_op`` records per call (for throughput of batches)."""
     latencies: list[float] = []
@@ -301,28 +352,33 @@ def measure(
         t0 = time.perf_counter_ns()
         call()
         latencies.append((time.perf_counter_ns() - t0) / 1000)
+        if time.perf_counter() - start > PATIENCE:
+            break
     seconds = time.perf_counter() - start
-    return _result(system, workload, latencies, seconds, len(calls) * per_op, run)
+    return _result(system, workload, latencies, seconds, len(latencies) * per_op)
 
 
-def measure_concurrent(sut: System, workload: str, shares: list[list[dict[str, Any]]]) -> Result:
-    """Insert each share of records from its own thread, all threads at once."""
-    writers = [sut.writer() for _ in shares]
-    latencies: list[list[float]] = [[] for _ in shares]
+def measure_threads(sut: System, workload: str, calls: list[Calls]) -> Result | None:
+    """The calls of each thread, all threads at once."""
+    workers = [sut.worker() for _ in calls]
+    if None in workers:
+        return None
+    latencies: list[list[float]] = [[] for _ in calls]
     errors: list[BaseException] = []
-    start_line = threading.Barrier(len(shares) + 1)
+    start_line = threading.Barrier(len(calls) + 1)
 
     def work(n: int) -> None:
+        mine, took = workers[n], latencies[n]
         start_line.wait()
         try:
-            for record in shares[n]:
+            for call in calls[n](mine):
                 t0 = time.perf_counter_ns()
-                writers[n].insert_one(record)
-                latencies[n].append((time.perf_counter_ns() - t0) / 1000)
+                call()
+                took.append((time.perf_counter_ns() - t0) / 1000)
         except BaseException as exc:
             errors.append(exc)
 
-    threads = [threading.Thread(target=work, args=(n,)) for n in range(len(shares))]
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(len(calls))]
     for thread in threads:
         thread.start()
     start_line.wait()
@@ -330,23 +386,51 @@ def measure_concurrent(sut: System, workload: str, shares: list[list[dict[str, A
     for thread in threads:
         thread.join()
     seconds = time.perf_counter() - start
-    for writer in writers:
-        writer.close()
+    for worker in workers:
+        if worker is not sut:
+            worker.close()  # type: ignore[union-attr]
     if errors:
         raise errors[0]
     every = [x for share in latencies for x in share]
     return _result(sut.name, workload, every, seconds, len(every))
 
 
-def _result(
-    system: str, workload: str, latencies: list[float], seconds: float, ops: int, run: int = 0
-) -> Result:
+def inserts(records: list[dict[str, Any]]) -> Calls:
+    return lambda worker: (functools.partial(worker.insert_one, record) for record in records)
+
+
+def mix(name: str, size: int, seconds: float, seed: int) -> list[Calls]:
+    """For each thread, the calls of one of the ``MIXES``, for so many seconds."""
+    reads, other = MIXES[name]
+    rng = random.Random(seed)
+    ids = rng.sample(range(size), size)  # so that the popular ones are anywhere
+    popular = list(itertools.accumulate(1 / rank**0.99 for rank in range(1, size + 1)))
+
+    def of_a_thread(seed: int) -> Calls:
+        rng = random.Random(seed)
+        chosen = rng.choices(ids, cum_weights=popular, k=10_000)
+        kinds = [rng.random() < reads for _ in range(9_973)]  # another pair each time around
+
+        def calls(worker: Worker) -> Iterator[Callable[[], Any]]:
+            end = time.perf_counter() + seconds
+            change = getattr(worker, other)
+            for rid, read in zip(itertools.cycle(chosen), itertools.cycle(kinds), strict=False):
+                if time.perf_counter() > end:
+                    return
+                yield functools.partial(worker.get if read else change, rid)
+
+        return calls
+
+    return [of_a_thread(rng.randrange(2**32)) for _ in range(MIXED_THREADS)]
+
+
+def _result(system: str, workload: str, latencies: list[float], seconds: float, ops: int) -> Result:
     latencies = sorted(latencies)
     p99 = latencies[min(len(latencies) - 1, int(len(latencies) * 0.99))]
     return Result(
         system=system,
         workload=workload,
-        run=run,
+        run=0,
         ops=ops,
         seconds=round(seconds, 4),
         ops_per_sec=round(ops / seconds, 1) if seconds else float("inf"),
@@ -356,7 +440,7 @@ def _result(
 
 
 def run_workloads(
-    sut: System, size: int, durable_ops: int, queries: int, seed: int
+    sut: System, size: int, durable_ops: int, queries: int, seconds: float, seed: int
 ) -> list[Result]:
     rng = random.Random(seed)
     records = [make_record(i, rng) for i in range(size)]
@@ -370,9 +454,10 @@ def run_workloads(
         )
     ]
     extra = [make_record(size + i, rng) for i in range(durable_ops)]
-    results.append(
-        measure(sut.name, "single insert (durable)", [lambda r=r: sut.insert_one(r) for r in extra])
+    single = measure(
+        sut.name, "single insert (durable)", [lambda r=r: sut.insert_one(r) for r in extra]
     )
+    results.append(single)
     next_id = size + durable_ops
     for threads in CONCURRENT_THREADS:
         per_thread = max(1, durable_ops // threads)
@@ -382,14 +467,26 @@ def run_workloads(
         ]
         next_id += threads * per_thread
         workload = f"concurrent inserts (durable), {threads} threads"
-        results.append(measure_concurrent(sut, workload, shares))
-    sut.create_indexes()
+        if (result := measure_threads(sut, workload, [inserts(share) for share in shares])) is None:
+            break
+        results.append(result)
+    made = measure(sut.name, "two indexes for these records", [sut.create_indexes], next_id)
+    if sut.name != "tinydb":  # it has none
+        results.append(made)
     ids = [rng.randrange(size) for _ in range(queries)]
     results.append(measure(sut.name, "point read by _id", [lambda i=i: sut.get(i) for i in ids]))
     upd = [rng.randrange(size) for _ in range(durable_ops)]
     results.append(
         measure(sut.name, "update by _id (durable)", [lambda i=i: sut.increment(i) for i in upd])
     )
+    # Those of the single inserts: the first ones must stay for what follows.
+    gone = range(size, size + single.ops)
+    results.append(
+        measure(sut.name, "delete by _id (durable)", [lambda i=i: sut.delete(i) for i in gone])
+    )
+    for name in MIXES:
+        if (result := measure_threads(sut, name, mix(name, size, seconds, seed))) is not None:
+            results.append(result)
     few = max(10, queries // 20)
     cities = [rng.choice(CITIES) for _ in range(few)]
     results.append(
@@ -410,11 +507,96 @@ def run_workloads(
         measure(sut.name, "full scan + filter", [lambda t=t: sut.scan_filter(t) for t in scans])
     )
     results.append(
+        measure(sut.name, "sorted without an index, limit 20", [sut.top_scores] * max(3, few // 4))
+    )
+    results.append(
         measure(
             sut.name, "group by (aggregate)", [sut.group_by_city for _ in range(max(3, few // 4))]
         )
     )
     return results
+
+
+# --- what else Senorita does --------------------------------------------------------------
+
+
+def run_features(sut: SenoritaSystem, size: int, durable_ops: int, queries: int) -> list[Result]:
+    """On the records that the other workloads have left."""
+    rng = random.Random(size)
+    db = sut.cluster["bench"]
+    people = db["people"]
+    few, some = max(3, queries // 100), max(10, queries // 4)
+    ids = [rng.randrange(size) for _ in range(queries)]
+    ages = [rng.randint(18, 90) for _ in range(some)]
+    cities = [rng.choice(CITIES) for _ in range(some)]
+    changes = [rng.randrange(size) for _ in range(durable_ops)]
+    total = people.count()
+
+    @people.update
+    def birthday(person: Any) -> None:
+        person.age += 1
+
+    def transaction(first: int) -> None:
+        def work(txn: senorita.Transaction) -> None:
+            for rid in range(first, first + 100):
+                txn["bench"]["people"].update_one({"_id": rid % size}, {"$inc": {"score": 1}})
+
+        sut.cluster.run_transaction(work)
+
+    def out_and_in() -> None:
+        file = io.StringIO()
+        people.export_ndjson(file)
+        file.seek(0)
+        db["copies"].import_ndjson(file)
+        db.drop_collection("copies")
+
+    work: dict[str, tuple[int, list[Callable[[], Any]]]] = {
+        "two fields of every record": (
+            total,
+            [lambda: people.find({}, {"name": 1, "age": 1}).to_list()] * few,
+        ),
+        "distinct values": (total, [lambda: people.distinct("city")] * few),
+        "sorted without an index, all of them": (
+            total,
+            [lambda: people.find(sort="score").to_list()] * few,
+        ),
+        "a regular expression": (
+            total,
+            [lambda: people.count({"name": senorita.trusted({"$regex": "9$"})})] * few,
+        ),
+        "count through an index": (
+            1,
+            [lambda c=c: people.count({"city": c}) for c in cities],
+        ),
+        "transaction of 100 updates": (100, [lambda i=i: transaction(i) for i in ids[:few]]),
+        "update of many records": (
+            total // len(CITIES),
+            [lambda c=c: people.update_many({"city": c}, {"$inc": {"score": 1}}) for c in CITIES],
+        ),
+        "export and import of JSON": (total, [out_and_in] * 2),
+        "get(key)": (1, [lambda i=i: people.get(i) for i in ids]),
+        "get(condition)": (1, [lambda i=i: people.get(t"_id == {i}") for i in ids]),
+        "a loop over 50 records": (
+            1,
+            [
+                lambda a=a: [p.name for p in people.where(t"age >= {a}").sort("age").limit(50)]
+                for a in ages
+            ],
+        ),
+        "where(...).update(...)": (
+            1,
+            [lambda i=i: people.where(_id=i).update(t"age += 1") for i in changes],
+        ),
+        "a decorated function": (1, [lambda i=i: birthday(i) for i in changes]),
+        "deletion of many records": (
+            total // len(CITIES),
+            [lambda c=c: people.delete_many({"city": c}) for c in CITIES],
+        ),
+    }
+    return [
+        measure(sut.name, f"features: {name}", calls, per_op)
+        for name, (per_op, calls) in work.items()
+    ]
 
 
 # --- the asyncio API ----------------------------------------------------------------------
@@ -532,7 +714,7 @@ def run_uncached_workloads(
     (and, if it is encrypted, a change of its data key)."""
     rng = random.Random(seed)
     ids = [rng.randrange(size) for _ in range(queries)]
-    with senorita.open(path, cache_size="1MiB", encryption=encryption) as cluster:
+    with senorita.open_cluster(path, cache_size="1MiB", encryption=encryption) as cluster:
         coll = cluster["bench"]["people"]
         reads = [lambda i=i: coll.find_one({"_id": i}) for i in ids]
         counts = [coll.count for _ in range(max(3, queries // 100))]
@@ -541,11 +723,48 @@ def run_uncached_workloads(
             measure(name, "uncached: count every record", counts),
         ]
     if encryption != "none":
-        with senorita.open(path, encryption=encryption) as cluster:
+        with senorita.open_cluster(path, encryption=encryption) as cluster:
             pages = cluster._engine.stats()["page_count"]  # type: ignore[attr-defined]
             rotate = cluster.encryption.rotate_data_key
             results.append(measure(name, "change the data key (pages)", [rotate], pages))
     return results
+
+
+Factories = dict[str, Callable[[str], System]]
+
+
+def other_systems(args: argparse.Namespace, base: Path) -> tuple[Factories, dict[str, str]]:
+    """Those that ``--others`` asks for, as far as they are there; and their versions."""
+    systems: Factories = {}
+    versions: dict[str, str] = {}
+    if not args.others:
+        return systems, versions
+    if (lmdb := others.installed("lmdb")) is not None:
+        systems["lmdb"] = lambda name: others.LmdbSystem(base / name)
+        versions["lmdb"] = ".".join(map(str, lmdb.version()))
+    if (tinydb := others.installed("tinydb")) is not None:
+        systems["tinydb"] = lambda name: others.TinySystem(base / f"{name}.json")
+        versions["tinydb"] = tinydb.__version__
+    if (pymongo := others.installed("pymongo")) is not None and args.mongod is not None:
+        versions["pymongo"] = pymongo.version
+
+        def mongodb(name: str, *, journal: bool) -> System:
+            # Only for its turn: a server writes to the disk also if nobody asks it.
+            server = others.MongoServer(args.mongod, base / name)
+            versions["mongodb"] = server.version
+            return others.MongoSystem(name, server, journal=journal)
+
+        systems["mongodb"] = functools.partial(mongodb, journal=True)
+        systems["mongodb-relaxed"] = functools.partial(mongodb, journal=False)
+    return systems, versions
+
+
+def without_home(directory: Path) -> str:
+    """A folder as the results can name it, which others read: not who ran this."""
+    try:
+        return str(Path("~", directory.resolve().relative_to(Path.home().resolve())))
+    except ValueError:
+        return str(directory)
 
 
 def environment(directory: Path) -> dict[str, Any]:
@@ -557,7 +776,7 @@ def environment(directory: Path) -> dict[str, Any]:
         "python": sys.version.split()[0],
         "senorita": senorita.__version__,
         "sqlite": sqlite3.sqlite_version,
-        "data_directory": str(directory),
+        "data_directory": without_home(directory),
         "date": time.strftime("%Y-%m-%d"),
     }
 
@@ -567,14 +786,21 @@ def main(argv: list[str] | None = None) -> Report:
     parser.add_argument("--size", type=int, default=20_000, help="records loaded")
     parser.add_argument("--durable-ops", type=int, default=500, help="single durable writes")
     parser.add_argument("--queries", type=int, default=2_000, help="point reads")
+    parser.add_argument("--seconds", type=float, default=2.0, help="of each mixed workload")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--repeat", type=int, default=1, help="runs, each on fresh data")
+    parser.add_argument("--rest", type=float, default=0, help="idle seconds before each system")
     parser.add_argument("--quick", action="store_true", help="tiny sizes (smoke test)")
     parser.add_argument("--json", type=Path, help="write raw results here")
     parser.add_argument("--dir", type=Path, help="where to put data (default: a temp dir)")
+    parser.add_argument("--others", action="store_true", help="LMDB, TinyDB and MongoDB, too")
+    parser.add_argument("--mongod", type=Path, help="the server program of MongoDB")
+    parser.add_argument(
+        "--only", action="append", metavar="SYSTEM", help="may be repeated, or a pattern (sqlite*)"
+    )
     args = parser.parse_args(argv)
     if args.quick:
-        args.size, args.durable_ops, args.queries = 2_000, 20, 100
+        args.size, args.durable_ops, args.queries, args.seconds = 2_000, 20, 100, 0.2
 
     report = Report(
         environment=environment(args.dir or Path(tempfile.gettempdir())),
@@ -582,55 +808,78 @@ def main(argv: list[str] | None = None) -> Report:
             "size": args.size,
             "durable_ops": args.durable_ops,
             "queries": args.queries,
+            "mixed": f"{MIXED_THREADS} threads, {args.seconds} s each, zipfian (0.99)",
             "seed": args.seed,
             "repeat": args.repeat,
+            "rest": args.rest,
             "senorita_durability": "group: durable on return, syncs shared; relaxed: 100 ms",
             "sqlite_durability": "journal_mode=WAL, synchronous=FULL (sqlite) or NORMAL",
+            "mongodb_durability": "one mongod, w=1, j=True (mongodb) or j=False (relaxed)",
+            "lmdb_durability": "sync on every commit",
+            "tinydb_durability": "none",
             "async": "senorita.open_async, one event loop, default max_concurrent_ops",
             "encryption": "AES-256-GCM if the CPU has instructions for it",
         },
     )
     os.environ.setdefault("SENORITA_MASTER_KEY", senorita.generate_key())
     key = senorita.Encryption("env")
+
+    def wanted(name: str) -> bool:
+        return not args.only or any(fnmatch(name, only) for only in args.only)
+
     for run in range(args.repeat):
         with tempfile.TemporaryDirectory(dir=args.dir) as tmp:
             base = Path(tmp)
-            systems: list[Callable[[], System]] = [
-                lambda base=base: SenoritaSystem(
-                    "senorita-btree",
-                    senorita.open(base / "senorita", create=True, encryption="none"),
+            strangers, versions = other_systems(args, base)
+            systems: dict[str, Callable[[str], System]] = {
+                "senorita-btree": lambda name, base=base: SenoritaSystem(
+                    name, senorita.open_cluster(base / name, create=True, encryption="none")
                 ),
-                lambda base=base: SenoritaSystem(
-                    "senorita-btree-encrypted",
-                    senorita.open(base / "encrypted", create=True, encryption=key),
+                "senorita-btree-encrypted": lambda name, base=base: SenoritaSystem(
+                    name, senorita.open_cluster(base / name, create=True, encryption=key)
                 ),
-                lambda base=base: SenoritaSystem(
-                    "senorita-btree-relaxed",
-                    senorita.open(
-                        base / "relaxed", create=True, durability="relaxed", encryption="none"
+                "senorita-btree-relaxed": lambda name, base=base: SenoritaSystem(
+                    name,
+                    senorita.open_cluster(
+                        base / name, create=True, durability="relaxed", encryption="none"
                     ),
                 ),
-                lambda: SenoritaSystem("senorita-memory", senorita.open()),
-                lambda base=base: SqliteSystem(base / "sqlite.db"),
-                lambda base=base: SqliteSystem(base / "sqlite-normal.db", "NORMAL"),
-            ]
-            for factory in systems:
-                sut = factory()
+                "senorita-memory": lambda name: SenoritaSystem(name, senorita.open_cluster()),
+                "sqlite": lambda name, base=base: SqliteSystem(base / f"{name}.db"),
+                "sqlite-normal": lambda name, base=base: SqliteSystem(
+                    base / f"{name}.db", "NORMAL"
+                ),
+                **strangers,
+            }
+            # Another one is the first in each run: what a place in the order does to a
+            # system, it does to all.
+            names = [name for name in systems if wanted(name)]
+            first = run % max(len(names), 1)
+            for name in names[first:] + names[:first]:
+                time.sleep(args.rest)
+                sut = systems[name](name)
                 try:
-                    for result in run_workloads(
-                        sut, args.size, args.durable_ops, args.queries, args.seed
-                    ):
-                        result.run = run
-                        report.results.append(result)
+                    results = run_workloads(
+                        sut, args.size, args.durable_ops, args.queries, args.seconds, args.seed
+                    )
+                    if name == "senorita-memory":
+                        results += run_features(sut, args.size, args.durable_ops, args.queries)
                 finally:
                     sut.close()
-            for name, folder, encryption in (
-                ("senorita-btree", "senorita", "none"),
-                ("senorita-btree-encrypted", "encrypted", key),
-            ):
-                for result in run_uncached_workloads(
-                    name, base / folder, encryption, args.size, args.queries, args.seed
-                ):
+                if name in ("senorita-btree", "senorita-btree-encrypted"):
+                    results += run_uncached_workloads(
+                        name,
+                        base / name,
+                        key if name.endswith("encrypted") else "none",
+                        args.size,
+                        args.queries,
+                        args.seed,
+                    )
+                if name == "senorita-btree":
+                    with senorita.open_cluster(base / name, encryption="none") as cluster:
+                        again = SenoritaSystem(name, cluster)
+                        results += run_features(again, args.size, args.durable_ops, args.queries)
+                for result in results:
                     result.run = run
                     report.results.append(result)
             open_async = functools.partial(senorita.open_async, create=True, encryption="none")
@@ -643,6 +892,8 @@ def main(argv: list[str] | None = None) -> Report:
                 ("senorita-memory", senorita.open_async),
             ]
             for name, opening in asyncs:
+                if not wanted(name):
+                    continue
                 for result in asyncio.run(
                     run_async_workloads(
                         name, opening, args.size, args.durable_ops, args.queries, args.seed
@@ -650,6 +901,7 @@ def main(argv: list[str] | None = None) -> Report:
                 ):
                     result.run = run
                     report.results.append(result)
+            report.environment.update(versions)
 
     print(format_table(report))
     if args.json:

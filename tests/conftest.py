@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -17,6 +18,12 @@ settings.register_profile("default", deadline=None)
 settings.register_profile(
     "ci", deadline=None, max_examples=500, suppress_health_check=[HealthCheck.too_slow]
 )
+#: The long fuzzing run of tests/test_fuzz.py (M7 design, step 6). Hypothesis keeps
+#: every example it tried in memory, so for more of them, run it again with other
+#: seeds (``--hypothesis-seed``): 100,000 at once take gigabytes.
+settings.register_profile(
+    "fuzz", deadline=None, max_examples=10_000, suppress_health_check=[HealthCheck.too_slow]
+)
 settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
 
 #: Small on-disk settings, so tests create clusters quickly.
@@ -32,6 +39,28 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers", "sync_only: run only through the sync API, not the async variants"
     )
+
+
+class _Errors(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.ERROR)
+        self.found: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.found.append(self.format(record))
+
+
+@pytest.fixture(autouse=True)
+def no_error_is_lost() -> Iterator[None]:
+    """If nobody asks a task or a callback for its error, asyncio only logs it, once
+    the task is collected. So that fails a test: this one, or one soon after it."""
+    log, errors = logging.getLogger("asyncio"), _Errors()
+    log.addHandler(errors)
+    try:
+        yield
+    finally:
+        log.removeHandler(errors)
+    assert not errors.found, "\n".join(errors.found)
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -59,10 +88,10 @@ def cluster(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[senorita
             yield bridged  # type: ignore[misc]
         return
     if engine == "memory":
-        c = senorita.open(config=senorita.Config())
+        c = senorita.open_cluster(config=senorita.Config())
     else:
         config = ENCRYPTED_CONFIG if engine == "encrypted" else DISK_CONFIG
-        c = senorita.open(tmp_path / "cluster", create=True, config=config)
+        c = senorita.open_cluster(tmp_path / "cluster", create=True, config=config)
     with c:
         yield c
 

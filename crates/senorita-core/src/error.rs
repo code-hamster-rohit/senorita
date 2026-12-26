@@ -1,5 +1,5 @@
 //! Engine errors. The Python bindings map each kind to the matching
-//! `senorita` exception (readme section 15).
+//! `senorita` exception (readme, "Errors").
 
 use std::fmt;
 use std::io;
@@ -27,6 +27,11 @@ pub enum Error {
     /// A read or commit used a timestamp that vacuum may already have
     /// cleaned up: its snapshot was released, or never registered.
     SnapshotTooOld(String),
+    /// A page is not in the cache, and this reader does not wait for the disk
+    /// ([`Engine::try_reader`](crate::engine::Engine::try_reader)). That is no
+    /// failure: another reader can go on. Where the rest begins, if it got
+    /// anywhere, says [`Reader::read`](crate::engine::Reader::read).
+    NotInCache(Option<Vec<u8>>),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -45,6 +50,7 @@ impl fmt::Display for Error {
             Self::WriteConflict(msg) => write!(f, "write conflict: {msg}"),
             Self::Key(msg) => f.write_str(msg),
             Self::SnapshotTooOld(msg) => write!(f, "snapshot too old: {msg}"),
+            Self::NotInCache(_) => f.write_str("a page is not in the cache"),
         }
     }
 }
