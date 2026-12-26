@@ -49,7 +49,20 @@ python fuzz/run.py --again store node   # after a fix: build, and these start ov
 python fuzz/run.py --collect            # at the end: new inputs into fuzz/corpus
 ```
 
-It builds the targets, replays the corpora, and runs the targets in turns, four at a time, until each has had 8 hours of processor time and then an hour of it without new coverage (`--hours`, `--quiet`, `--jobs`). It keeps everything in `%LOCALAPPDATA%\senorita-fuzz`, outside the checkout: the corpora as they grow, the logs, and the inputs of the findings in `artifacts\<target>\`. The targets run as copies, so work in the checkout does not disturb them.
+It builds the targets, replays the corpora, and runs the targets in turns, four at a time, until each has had 8 hours of processor time, or 16 if it goes through much code, and then an hour of it without new coverage (`--hours`, `--quiet`, `--jobs`). It keeps everything in `%LOCALAPPDATA%\senorita-fuzz`, outside the checkout: the corpora as they grow, the logs, and the inputs of the findings in `artifacts\<target>\`. The targets run as copies, so work in the checkout does not disturb them. It counts slow inputs (`slow-unit-...`) apart from the findings: they took two seconds or more, and when the computer is busy, that can happen to any input. Replay one alone before you look for a cause.
+
+### On GitHub
+
+The workflow `fuzz.yml` does the same on GitHub's runners, with a job for each target: four processes share its corpus, for at most five hours. Start it by hand (*Actions*, *Fuzzing*, *Run workflow*), or give a pull request the label `fuzz`. A job that finds something ends at once and fails. The others go on.
+
+Every job leaves an artifact, `results-<target>`, with its logs, the inputs of its findings (`artifacts/`), and the new inputs for the corpus. Copy the last ones into the checkout, and the next run begins with them:
+
+```bash
+gh run download <run> --pattern 'results-*' --dir results
+cp -r results/*/fuzz .
+```
+
+The repository is public, and so are the logs and the artifacts, findings included.
 
 ### One target
 

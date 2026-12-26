@@ -6,14 +6,21 @@ Usage, in the development environment, from the checkout::
     python fuzz/run.py --status            # how far it is, from another terminal
     python fuzz/run.py --again store node  # after a fix: build, and these start over
     python fuzz/run.py --collect           # at the end: into fuzz/corpus
+    python fuzz/run.py --only store --jobs 4 --minutes 300 --stop   # as on GitHub
 
-Every target runs until it has had ``--hours`` of processor time (8) and has
-found no new coverage in the last ``--quiet`` minutes of it (60). ``--jobs`` of
+Every target runs until it has had ``--hours`` of processor time (8, and twice
+as many for the large ones) and has found no new coverage in the last
+``--quiet`` minutes of it (60). ``--jobs`` of
 them run at once (4), in turns: a quarter of an hour first, so that what is
 easy to find shows early, then an hour at a time. A finding (a panic, a hang,
 memory without end) ends a turn and leaves its input; the target's next turn
 goes on from the corpus it has. A target whose turns keep ending within a
 minute stops, because it cannot get past its findings before they are fixed.
+
+``--only`` chooses targets. If there are fewer of them than jobs, several
+processes work on each one and share what they find. ``--minutes`` ends the run
+after so long by the clock, and ``--stop`` at the first finding. The exit code
+is 1 if there was one, or if a corpus fails.
 
 Ctrl+C stops the run, and so may a restart of the machine: the same command
 goes on where it was. While it runs, it keeps Windows from sleeping.
@@ -45,6 +52,7 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from ctypes import wintypes
 from dataclasses import asdict, dataclass, field
+from math import inf
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -59,6 +67,10 @@ TURN = 60 * 60
 #: short ones in a row stop the target.
 SHORT = 60
 MAX_SHORT = 20
+
+#: The targets that go through the most code. After eight hours, new inputs still
+#: reached places in it that no other had: they get twice the time.
+LARGE = frozenset({"store", "backup", "archive", "salvage", "matcher", "keys", "group", "entries"})
 
 #: How long an input may be, where the longest seed (libFuzzer's default) is
 #: shorter than what the harness reads (``fuzz/src``).
@@ -77,8 +89,8 @@ OPTIONS = [
     "-report_slow_units=2",
     "-rss_limit_mb=1024",
     "-print_final_stats=1",
-    "-reload=0",
 ]
+SLOW = "slow-unit-"
 
 STATUS = re.compile(rb"#(\d+)\t\S+ +cov: (\d+) ")
 WRITTEN = re.compile(rb"Test unit written to (.+)")
@@ -101,8 +113,14 @@ class Progress:
     runs: int = 0
     #: Turns in a row that a failure ended early.
     short: int = 0
-    #: The inputs of its findings, and what each one did.
+    #: The inputs of its findings, and what each one did. The slow ones count apart.
     findings: list[list[str]] = field(default_factory=list)
+
+    def slow(self) -> int:
+        return sum(what.startswith(SLOW) for what, _ in self.findings)
+
+    def errors(self) -> int:
+        return len(self.findings) - self.slow()
 
 
 class Turn:
@@ -113,8 +131,8 @@ class Turn:
         self.log = log
         self.coverage = 0
         self.runs = 0
-        #: The processor time at which the coverage last grew.
-        self.grown = 0.0
+        #: The processor time and the runs that the target's progress has already.
+        self.noted = (0.0, 0)
         self.message = ""
         self.written: list[str] = []
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -123,16 +141,14 @@ class Turn:
     def _read(self) -> None:
         assert self.process.stdout is not None
         panicked = False
-        with self.log.open("ab") as log:
+        # Each line at once, and whole: several processes may write to one log.
+        with self.log.open("ab", buffering=0) as log:
             for line in self.process.stdout:
                 log.write(time.strftime("%m-%d %H:%M:%S ").encode() + line)
                 if status := STATUS.match(line):
                     self.runs = int(status[1])
-                    if int(status[2]) > self.coverage:
-                        self.coverage = int(status[2])
-                        self.grown = self.cpu()
+                    self.coverage = max(self.coverage, int(status[2]))
                     continue
-                log.flush()
                 text = line.decode(errors="replace").strip()
                 if panicked:
                     self.message += " " + text
@@ -164,12 +180,21 @@ class Turn:
 
 
 class Run:
-    def __init__(self, data: Path, hours: float, quiet: float) -> None:
+    def __init__(self, data: Path, names: list[str], hours: float, quiet: float) -> None:
         self.data = data
-        self.enough = hours * 3600
-        self.quiet = quiet * 60
+        #: The targets of this run, and how far all of them are.
+        self.names = names
         self.progress = {name: Progress() for name in targets()}
+        self.hours = hours
+        self.quiet = quiet * 60
+        #: How many processes work on each target, and by which time they end.
+        self.processes = 1
+        self.until = inf
+        self.stop_at_findings = False
         self.waiting: deque[str] = deque()
+        #: Those that are finished, or whose corpus fails.
+        self.ended: set[str] = set()
+        self.broken: set[str] = set()
         self.stopping = threading.Event()
         self.lock = threading.Lock()
         #: What the main thread prints: a terminal that is held up, by text
@@ -255,7 +280,7 @@ class Run:
 
     def seed(self) -> None:
         """Give each target the committed inputs that it does not have."""
-        for name in self.progress:
+        for name in self.names:
             for path in (FUZZ / "corpus" / name).iterdir():
                 to = self.data / "corpus" / name / path.name
                 if not to.exists():
@@ -273,6 +298,8 @@ class Run:
             f"-artifact_prefix={self.data / 'artifacts' / name}{os.sep}",
             *([f"-max_len={MAX_LEN[name]}"] if name in MAX_LEN else []),
             *OPTIONS,
+            # Whether it reads what other processes add to its corpus.
+            f"-reload={int(self.processes > 1)}",
             *options,
             str(self.data / "corpus" / name),
         ]
@@ -299,13 +326,14 @@ class Run:
             if code == 0:
                 self.say(f"{name}: its corpus runs, coverage {turn.coverage}")
             else:
+                self.broken.add(name)
                 self.say(f"{name}: ITS CORPUS FAILS (exit code {code}): {turn.message}")
 
         self.each(jobs, replay)
 
     def each(self, jobs: int, do: Callable[[str], None]) -> None:
         """Call `do` with every target, for `jobs` of them at once."""
-        names = deque(self.progress)
+        names = deque(self.names)
 
         def work() -> None:
             while not self.stopping.is_set():
@@ -322,14 +350,20 @@ class Run:
 
     # -- the run
 
-    def finished(self, progress: Progress) -> bool:
-        return progress.cpu >= self.enough and progress.cpu - progress.grown >= self.quiet
+    def enough(self, name: str) -> float:
+        """The processor time that a target gets at least, in seconds."""
+        return self.hours * 3600 * (2 if name in LARGE else 1)
+
+    def finished(self, name: str) -> bool:
+        progress = self.progress[name]
+        return progress.cpu >= self.enough(name) and progress.cpu - progress.grown >= self.quiet
+
+    def over(self) -> bool:
+        return self.stopping.is_set() or time.monotonic() >= self.until
 
     def turn(self, name: str) -> None:
         progress = self.progress[name]
-        before = progress.cpu
-        runs = progress.runs
-        length = FIRST_TURN if before < FIRST_TURN else TURN
+        length = FIRST_TURN if progress.cpu < FIRST_TURN else TURN
         turn = self.start(name)
         stopped = False
         while True:
@@ -339,59 +373,72 @@ class Run:
                 pass
             else:
                 break
-            self.note(progress, turn, before, runs)
-            if self.stopping.is_set() or progress.cpu - before >= length or self.finished(progress):
+            self.note(progress, turn)
+            if self.over() or turn.cpu() >= length or self.finished(name):
                 turn.stop()
                 stopped = True
                 break
             if time.monotonic() - self.saved > 10:
                 self.save()
         turn.reader.join()
-        self.note(progress, turn, before, runs)
-        for path in turn.written:
-            what = Path(path).name
-            message = turn.message if not what.startswith("slow-unit-") else "a slow input"
-            if what not in (known[0] for known in progress.findings):
-                progress.findings.append([what, message])
+        self.note(progress, turn)
+        for what in (Path(path).name for path in turn.written):
+            message = "a slow input" if what.startswith(SLOW) else turn.message
+            with self.lock:
+                new = what not in (known[0] for known in progress.findings)
+                if new:
+                    progress.findings.append([what, message])
+            if new:
                 self.say(f"{name}: FOUND {what}: {message}")
         if not stopped and not turn.written:
             code = turn.process.returncode
             self.say(f"{name}: ended by itself, exit code {code:#x}: {turn.message}")
-        early = not stopped and progress.cpu - before < SHORT
-        progress.short = progress.short + 1 if early else 0
-        self.save()
-
-    def note(self, progress: Progress, turn: Turn, before: float, runs: int) -> None:
+        early = not stopped and turn.cpu() < SHORT
         with self.lock:
-            progress.cpu = before + turn.cpu()
-            progress.runs = runs + turn.runs
+            progress.short = progress.short + 1 if early else 0
+        self.save()
+        if self.stop_at_findings and progress.errors():
+            self.stopping.set()
+
+    def note(self, progress: Progress, turn: Turn) -> None:
+        """Add what a process has done since the last time."""
+        with self.lock:
+            cpu, runs = turn.cpu(), turn.runs
+            progress.cpu += cpu - turn.noted[0]
+            progress.runs += runs - turn.noted[1]
+            turn.noted = (cpu, runs)
             if turn.coverage > progress.coverage:
-                progress.coverage = turn.coverage
-                progress.grown = before + turn.grown
+                progress.coverage, progress.grown = turn.coverage, progress.cpu
 
     def work(self) -> None:
-        while not self.stopping.is_set():
+        while not self.over():
             try:
                 name = self.waiting.popleft()
             except IndexError:
                 # Each target left has a worker already.
                 return
             self.turn(name)
-            progress = self.progress[name]
-            if self.finished(progress):
-                self.say(f"{name}: done, {summary(progress)}")
-            elif progress.short >= MAX_SHORT:
-                self.say(f"{name}: STOPPED, its findings end every turn: fix them first")
-            elif not self.stopping.is_set():
+            if not self.left(name):
+                with self.lock:
+                    first = name not in self.ended
+                    self.ended.add(name)
+                if first and self.finished(name):
+                    self.say(f"{name}: done, {self.summary(name)}")
+                elif first:
+                    self.say(f"{name}: STOPPED, its findings end every turn: fix them first")
+            elif not self.over():
                 self.waiting.append(name)
 
-    def fuzz(self, jobs: int) -> None:
-        self.waiting.extend(
-            name
-            for name, progress in self.progress.items()
-            if not self.finished(progress) and progress.short < MAX_SHORT
-        )
-        self.say(f"fuzzing {len(self.waiting)} targets, {jobs} at a time; Ctrl+C stops")
+    def left(self, name: str) -> bool:
+        return not self.finished(name) and self.progress[name].short < MAX_SHORT
+
+    def fuzz(self, jobs: int, minutes: float) -> None:
+        names = [name for name in self.names if self.left(name)]
+        self.processes = max(1, jobs // max(1, len(names)))
+        self.waiting.extend(names * self.processes)
+        self.until = time.monotonic() + minutes * 60
+        several = f", {self.processes} processes for each" if self.processes > 1 else ""
+        self.say(f"fuzzing {len(names)} targets, {jobs} at a time{several}; Ctrl+C stops")
         workers = [threading.Thread(target=self.work) for _ in range(jobs)]
         for worker in workers:
             worker.start()
@@ -417,25 +464,31 @@ class Run:
                 self.stopping.set()
 
     def table(self) -> str:
-        total = sum(min(p.cpu, self.enough) for p in self.progress.values())
+        done = sum(min(self.progress[name].cpu, self.enough(name)) for name in self.names)
+        total = sum(map(self.enough, self.names))
         lines = [
-            f"{time.strftime('%m-%d %H:%M')}  {total / 3600:.1f} of "
-            f"{self.enough * len(self.progress) / 3600:.0f} CPU-hours"
+            f"{time.strftime('%m-%d %H:%M')}  {done / 3600:.1f} of {total / 3600:.0f} CPU-hours"
         ]
-        for name, progress in self.progress.items():
-            state = "done" if self.finished(progress) else ""
-            if progress.short >= MAX_SHORT:
+        for name in self.names:
+            state = "done" if self.finished(name) else ""
+            if self.progress[name].short >= MAX_SHORT:
                 state = "STOPPED"
-            lines.append(f"  {name:<13}{summary(progress)}  {state}".rstrip())
+            lines.append(f"  {name:<13}{self.summary(name)}  {state}".rstrip())
         return "\n".join(lines)
 
+    def summary(self, name: str) -> str:
+        progress = self.progress[name]
+        return (
+            f"{progress.cpu / 3600:5.2f} of {self.enough(name) / 3600:2.0f} h, "
+            f"{progress.runs / 1e6:7.1f} M runs, coverage {progress.coverage:4} (last grew "
+            f"{(progress.cpu - progress.grown) / 60:3.0f} min ago), "
+            f"findings {progress.errors()}, slow inputs {progress.slow()}"
+        )
 
-def summary(progress: Progress) -> str:
-    return (
-        f"{progress.cpu / 3600:5.2f} h, {progress.runs / 1e6:8.1f} M runs, "
-        f"coverage {progress.coverage:5} (last grew {(progress.cpu - progress.grown) / 60:4.0f} "
-        f"min ago), findings {len(progress.findings)}"
-    )
+    def failed(self) -> bool:
+        """Whether there is something to fix."""
+        ran = [self.progress[name] for name in self.names]
+        return bool(self.broken) or any(p.errors() or p.short >= MAX_SHORT for p in ran)
 
 
 def targets() -> list[str]:
@@ -471,7 +524,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument("--hours", type=float, default=8, help="processor time of each target")
     parser.add_argument("--quiet", type=float, default=60, help="minutes without new coverage")
-    parser.add_argument("--jobs", type=int, default=4, help="targets at once")
+    parser.add_argument("--jobs", type=int, default=4, help="processes at once")
+    parser.add_argument("--minutes", type=float, default=inf, help="end after so long")
+    parser.add_argument("--stop", action="store_true", help="end at the first finding")
+    parser.add_argument("--only", nargs="+", choices=names, default=names, metavar="TARGET")
     parser.add_argument(
         "--data", type=Path, default=Path(os.environ["LOCALAPPDATA"]) / "senorita-fuzz"
     )
@@ -481,8 +537,9 @@ def main() -> None:
     parser.add_argument("--collect", action="store_true")
     args = parser.parse_args()
     data = args.data.resolve()
-    run = Run(data, args.hours, args.quiet)
+    run = Run(data, args.only, args.hours, args.quiet)
     run.load()
+    run.stop_at_findings = args.stop
     if args.status:
         print(run.table())
         return
@@ -503,8 +560,10 @@ def main() -> None:
         run.seed()
         run.replay(args.jobs)
         if not run.stopping.is_set():
-            run.fuzz(args.jobs)
+            run.fuzz(args.jobs, args.minutes)
         print(run.table())
+        if run.failed():
+            sys.exit("there is something to fix: see FOUND, FAILS and STOPPED above")
 
 
 if __name__ == "__main__":
