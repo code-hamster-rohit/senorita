@@ -8,6 +8,7 @@ together, going back to a moment, and everything that can be wrong.
 
 from __future__ import annotations
 
+import ctypes
 import datetime as dt
 import json
 import logging
@@ -16,8 +17,10 @@ import re
 import shutil
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -40,6 +43,7 @@ from senorita import (
     restore,
     verify_backup,
 )
+from senorita import _files as files
 from senorita._client import backup as backup_module
 
 from ._clusters import (
@@ -1030,6 +1034,60 @@ def test_one_that_cannot_be_deleted(tmp_path: Path, caplog: pytest.LogCaptureFix
         restore(folder / "b0002", tmp_path / "r")
     assert prune_backups(folder) == [folder / "b0002"]
     assert names(folder) == ["b0004"]
+
+
+@contextmanager
+def held(path: Path, seconds: float | None = None) -> Iterator[None]:
+    """Somebody has ``path`` open, for so long or all the time, and nobody else can
+    open, rename or delete it: what a virus scanner does, and Windows itself during a
+    rename."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    read, existing = 0x80000000, 3
+    handle = kernel.CreateFileW(str(path), read, 0, None, existing, 0, None)
+    assert handle not in (None, ctypes.c_void_p(-1).value), ctypes.WinError(ctypes.get_last_error())
+    done = threading.Event()
+    release = threading.Thread(
+        target=lambda: (done.wait(seconds), kernel.CloseHandle(ctypes.c_void_p(handle)))
+    )
+    release.start()
+    try:
+        yield
+    finally:
+        if seconds is None:
+            done.set()
+        release.join()
+
+
+def test_a_file_that_is_held_for_a_moment(tmp_path: Path) -> None:
+    """``list_backups()`` failed on GitHub because the maintenance thread was just
+    putting the manifest of a new backup in its place."""
+    folder = tmp_path / "backups"
+    fake(folder, 0, NOON, None)
+    manifest = folder / "b0000" / "BACKUP.json"
+    with held(manifest, 0.05):
+        with pytest.raises(PermissionError):
+            manifest.read_bytes()
+        assert [backup.id for backup in list_backups(folder)] == ["h-0"]
+    with create(tmp_path / "c") as cluster:
+        cluster["shop"]["a"].insert_one({"_id": 1})
+        exported = tmp_path / "a.ndjson"
+        cluster["shop"]["a"].export_ndjson(exported)
+        with held(exported, 0.05):
+            assert cluster["shop"]["a"].export_ndjson(exported) == 1
+    with held(manifest, 0.05):
+        backup_module._delete_backup(folder / "b0000")
+    assert names(folder) == []
+
+
+def test_one_that_is_held_for_long(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    waited: list[float] = []
+    monkeypatch.setattr(files, "time", SimpleNamespace(sleep=waited.append))
+    folder = tmp_path / "backups"
+    fake(folder, 0, NOON, None)
+    with held(folder / "b0000" / "BACKUP.json"), pytest.raises(PermissionError):
+        list_backups(folder)
+    assert 0.6 < sum(waited) < 0.7
 
 
 def test_the_log_that_an_archive_still_gets(tmp_path: Path) -> None:

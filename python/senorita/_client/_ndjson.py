@@ -23,6 +23,7 @@ from typing import IO, TYPE_CHECKING, Any
 
 from .. import ejson
 from .._codec import decode_record
+from .._files import patiently
 from ..errors import SenoritaError, ValidationError
 
 if TYPE_CHECKING:
@@ -59,7 +60,7 @@ def _writer(target: Target) -> Iterator[IO[str]]:
                 yield out
                 out.flush()
                 os.fsync(out.fileno())  # or a power loss could leave the name without the text
-            os.replace(partial, path)
+            patiently(lambda: os.replace(partial, path))
         except BaseException:
             partial.unlink(missing_ok=True)  # never leave a half-written file behind
             raise

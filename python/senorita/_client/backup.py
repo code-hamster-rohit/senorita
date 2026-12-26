@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 from .. import _core
 from .. import _logs as logs
 from .._config import Config, parse_duration
+from .._files import patiently
 from ..errors import (
     ConfigurationError,
     CorruptionError,
@@ -147,7 +148,8 @@ def _time(micros: int) -> _dt.datetime | None:
 def _read(path: Path) -> BackupInfo:
     """The backup in the folder ``path``."""
     try:
-        data = json.loads((path / MANIFEST).read_text(encoding="utf-8"))
+        # Another thread may be putting it in its place right now.
+        data = json.loads(patiently(lambda: (path / MANIFEST).read_text(encoding="utf-8")))
         version = data["format"]
         if type(version) is not int:
             raise ValueError("the format is not a number")
@@ -429,8 +431,8 @@ def _write_manifest(path: Path, manifest: dict[str, Any]) -> None:
         json.dump(manifest, file, indent=2)
         file.flush()
         os.fsync(file.fileno())
-    os.replace(partial, path / MANIFEST)
-    (path / INCOMPLETE).unlink(missing_ok=True)
+    patiently(lambda: os.replace(partial, path / MANIFEST))
+    patiently(lambda: (path / INCOMPLETE).unlink(missing_ok=True))
 
 
 # --- verifying ------------------------------------------------------------------------------------
@@ -754,7 +756,7 @@ def _delete_backup(folder: Path) -> None:
     not look whole, and the rest of it must be known for what it is."""
     marker = folder / INCOMPLETE
     with contextlib.suppress(FileNotFoundError):
-        os.replace(folder / MANIFEST, marker)
+        patiently(lambda: os.replace(folder / MANIFEST, marker))
     for entry in folder.iterdir():
         if entry.is_dir():
             shutil.rmtree(entry)
@@ -804,7 +806,7 @@ _SEGMENT_HEADER = 32
 def _segment(path: Path) -> tuple[int, int] | None:
     """Where the log in a segment of an archive starts and ends."""
     try:
-        with path.open("rb") as file:
+        with patiently(lambda: path.open("rb")) as file:
             head = file.read(_SEGMENT_HEADER)
             size = os.fstat(file.fileno()).st_size
     except FileNotFoundError:  # somebody has just deleted it, with the old backups
