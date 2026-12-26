@@ -49,7 +49,7 @@ python fuzz/run.py --again store node   # after a fix: build, and these start ov
 python fuzz/run.py --collect            # at the end: new inputs into fuzz/corpus
 ```
 
-It builds the targets, replays the corpora, and runs the targets in turns, four at a time, until each has had 8 hours of processor time, or 16 if it goes through much code, and then an hour of it without new coverage (`--hours`, `--quiet`, `--jobs`). It keeps everything in `%LOCALAPPDATA%\senorita-fuzz`, outside the checkout: the corpora as they grow, the logs, and the inputs of the findings in `artifacts\<target>\`. The targets run as copies, so work in the checkout does not disturb them. It counts slow inputs (`slow-unit-...`) apart from the findings: they took two seconds or more, and when the computer is busy, that can happen to any input. Replay one alone before you look for a cause.
+It builds the targets, replays the corpora, and runs the targets in turns, four at a time, until each has had 8 hours of processor time, or 16 if it goes through much code, and then an hour of it without new coverage (`--hours`, `--quiet`, `--jobs`). Every second turn also takes a new value in a comparison for progress (`-use_value_profile`), which finds the way to places that need many right bytes at once. It keeps everything in `%LOCALAPPDATA%\senorita-fuzz`, outside the checkout: the corpora as they grow, the logs, and the inputs of the findings in `artifacts\<target>\`. The targets run as copies, so work in the checkout does not disturb them. It counts slow inputs (`slow-unit-...`) apart from the findings: they took two seconds or more, and when the computer is busy, that can happen to any input. Replay one alone before you look for a cause.
 
 ### On GitHub
 

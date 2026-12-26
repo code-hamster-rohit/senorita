@@ -1370,7 +1370,7 @@ On 2026-12-14 the order after M3 changed to put the embedded library first: secu
 | **M7: v1.0** | Complete docs, including a FastAPI integration guide; API and file-format freeze with an upgrade path; semantic versioning and a long-term-support policy; signed Windows wheels; a long fuzzing run over every parser of untrusted bytes, once the formats are final; then a full review and new benchmarks, the cost of encryption included | Every "industry-ready" box in section 1 is checked; fuzzing clean for the agreed time |
 | **M8+: Later** | Server mode (wire protocol, TLS 1.3, sessions, IP access list, rate limits, a connection-pooling client, `/metrics`, `/health` and `/ready`), users (Argon2id) and roles (RBAC), the audit log, and the `senorita` CLI and shell; then the LSM engine, `serializable` isolation, ODM extras, full-text search, vector search, change streams, replication and Raft failover, record-level security, client-side field encryption, and drivers for other languages | Each feature ships with its own design record (ADR) and test plan; server mode also needs protocol fuzzing, a load test that reaches the targets and a completed hardening checklist |
 
-**State:** M0 to M6 are done, and M7 is being finished ([its design](m7-v1.md) has the state of each step).
+**State:** M0 to M7 are done, and 1.0.0 is what came out of them ([the design of M7](m7-v1.md) has the state of each step).
 
 **In 1.x,** as somebody needs them: what section 6 marks as "After 1.0". Compression, `bulk_write`, sparse and partial indexes, covered queries, schema validation and typed models, a read-only open, CSV, quotas, OpenTelemetry, and plugins through entry points.
 

@@ -48,7 +48,7 @@ import sys
 import threading
 import time
 import tomllib
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable
 from ctypes import wintypes
 from dataclasses import asdict, dataclass, field
@@ -192,6 +192,8 @@ class Run:
         self.until = inf
         self.stop_at_findings = False
         self.waiting: deque[str] = deque()
+        #: How many turns each target has had in this run.
+        self.turns: Counter[str] = Counter()
         #: Those that are finished, or whose corpus fails.
         self.ended: set[str] = set()
         self.broken: set[str] = set()
@@ -364,7 +366,12 @@ class Run:
     def turn(self, name: str) -> None:
         progress = self.progress[name]
         length = FIRST_TURN if progress.cpu < FIRST_TURN else TURN
-        turn = self.start(name)
+        # Every second one searches in another way: a new value in a comparison counts,
+        # too, not only a new place in the code. So what one way misses, the other finds.
+        with self.lock:
+            self.turns[name] += 1
+            values = self.turns[name] % 2 == 0
+        turn = self.start(name, f"-use_value_profile={int(values)}")
         stopped = False
         while True:
             try:

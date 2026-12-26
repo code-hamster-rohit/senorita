@@ -4,7 +4,7 @@ Every release of Senorita and what it changed. The format follows [Keep a Change
 
 ## [Unreleased]
 
-## [1.0.0] - not released yet
+## [1.0.0] - 2026-12-28
 
 The first stable release: an embedded document database for Python on Windows, with a durable storage engine in Rust. From this release on, the Python API, the file formats, the configuration and the error classes change only as [docs/versioning.md](docs/versioning.md) allows.
 
