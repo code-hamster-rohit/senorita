@@ -692,7 +692,9 @@ def test_reads_of_a_transaction_against_a_model(engine: str, seed: int, tmp_path
 
 def test_big_records_that_a_transaction_looks_up(tmp_path: Path) -> None:
     """The values of one call can be too many for one part."""
-    with senorita.open_cluster(tmp_path / "c", create=True, max_write_set="64MiB") as cluster:
+    with senorita.open_cluster(
+        tmp_path / "c", create=True, max_write_set="64MiB", encryption="none"
+    ) as cluster:
         blob = b"x" * 1_500_000
         coll = cluster["db"]["c"]
         coll.insert_many([{"_id": n, "blob": blob} for n in range(8)])

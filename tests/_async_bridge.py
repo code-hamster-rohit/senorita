@@ -248,6 +248,8 @@ class Bridge:
         self.slow = SlowCallbacks(self.loop)
         LOOP_ENGINE_CALLS.clear()
         self.died: BaseException | None = None
+        #: In a thread: whether it works for a task of the loop (see ``in_thread()``).
+        self._here = threading.local()
         self._thread = threading.Thread(target=self._serve, name="bridge", daemon=True)
         self._thread.start()
 
@@ -258,9 +260,17 @@ class Bridge:
             self.died = exc
 
     def run(self, awaitable: Awaitable[T]) -> T:
+        function = running.get()
+        if function is not None and not (
+            getattr(self._here, "helps", False) or function.owner == identity()
+        ):
+            # A thread that the function has started. On free-threaded Python, it got
+            # the variable from there, but it takes no part (see ``Running.owner``).
+            function = None
+
         async def wrapper() -> T:
-            function = running.get()
             if function is None:
+                running.set(None)
                 return await awaitable
             # A decorated function runs, in a thread (see ``asynchronous()``), and
             # waits for this. So this is a part of it, although not in its task.
@@ -278,13 +288,25 @@ class Bridge:
                 raise AssertionError(f"the event loop died: {self.died!r}")
         return future.result()
 
+    async def in_thread(self, function: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+        """``function()`` in a thread, which works for the task that waits for it here."""
+
+        def work() -> T:
+            self._here.helps = True
+            try:
+                return function(*args, **kwargs)
+            finally:
+                self._here.helps = False
+
+        return await asyncio.to_thread(work)
+
     def asynchronous(self, function: Callable[..., T]) -> Callable[..., Awaitable[T]]:
         """An async function that does what ``function`` does. This one drives the
         async API through the bridge, so it needs a thread while the loop goes on."""
 
         @functools.wraps(function)
         async def call(*args: Any, **kwargs: Any) -> T:
-            return await asyncio.to_thread(function, *args, **kwargs)
+            return await self.in_thread(function, *args, **kwargs)
 
         return call
 
@@ -364,7 +386,7 @@ class SyncCluster(_Bridged):
             # The test's function is synchronous and drives the transaction
             # through this bridge, so it runs in a thread of its own while the
             # loop stays free.
-            return await asyncio.to_thread(fn, SyncTransaction(self, txn), *a, **k)
+            return await self._bridge.in_thread(fn, SyncTransaction(self, txn), *a, **k)
 
         result: T = self._bridge.run(
             self._async.run_transaction(attempt, *args, max_retries=max_retries, **kwargs)

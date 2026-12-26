@@ -170,7 +170,7 @@ def _as_written(text: str, template: Template) -> str:
 
 def _parse(template: Template, source: str, mode: str) -> Any:
     try:
-        return ast.parse(source, mode=mode)
+        return ast.parse(source, "<t-string>", mode)  # Python names it in a warning
     except SyntaxError as error:
         hint = _hint(source, mode) or f"Python cannot read it ({error.msg})"
         raise ValidationError(_as_written(hint, template)) from None
