@@ -566,6 +566,7 @@ def test_any_number_of_records(options: dict[str, Any]) -> None:
 @example([{"$unwind": "$tags"}, {"$limit": 2**63}])
 @example([{"$set": {"x": "$c", "y": ["$c", "$$ROOT"]}}])
 @example([{"$group": {"_id": "$c", "x": {"$push": "$c"}, "y": {"$last": "$c"}}}])
+@example([{"$group": {"_id": {"\ud800": None}}}])  # no UTF-8, so nothing for Rust
 def test_any_pipeline(pipeline: list[Any]) -> None:
     items = collection()
     found = works_or_refuses(lambda: items.aggregate(pipeline).to_list())

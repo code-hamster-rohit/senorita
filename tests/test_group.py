@@ -22,7 +22,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import senorita
-from senorita import F, ResourceLimitExceeded, _core, literal, trusted
+from senorita import F, ResourceLimitExceeded, ValidationError, _core, literal, trusted
 from senorita._client import _planner, selection
 from senorita._client.cursor import Cursor
 from senorita._codec import decode_record, encode_record
@@ -414,6 +414,7 @@ def test_what_python_does_itself(sales: senorita.Collection) -> None:
         [{"$group": {"_id": "$city", "n": {"$sum": 2**63}}}],
         [{"$group": {"_id": "$city", "n": {"$sum": -(2**63) - 1}}}],
         [{"$group": {"_id": "$city", "n": {"$push": "\ud800"}}}],
+        [{"$group": {"_id": "$city", "n": {"$push": {"\ud800": "$total"}}}}],
         [{"$group": {"_id": "$city", "n": {"$max": dt.date(2026, 1, 1)}}}],
         [{"$unwind": "$items"}, {"$group": {"_id": "$city", "n": {"$push": "$$ROOT"}}}],
         [{"$unwind": "$customer.id"}, {"$group": {"_id": "$customer"}}],
@@ -421,6 +422,8 @@ def test_what_python_does_itself(sales: senorita.Collection) -> None:
     ):
         assert not both(lambda p=pipeline: sales.aggregate(p).to_list())[1]
     assert not both(lambda: sales.limit(5).sum("total"))[1]
+    with pytest.raises(ValidationError, match="not valid Unicode"):
+        sales.aggregate([{"$group": {"_id": {"\ud800": "$city"}}}]).to_list()
     for number in (2**63 - 1, -(2**63)):  # the largest and the smallest that it knows
         pipeline = [{"$group": {"_id": "$city", "n": {"$max": number}}}]
         assert both(lambda p=pipeline: sales.aggregate(p).to_list())[1]

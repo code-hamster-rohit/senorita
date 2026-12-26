@@ -401,7 +401,9 @@ def described(spec: Any, unwound: tuple[str, ...] | None = None) -> Described:
     if isinstance(spec, Mapping):
         [name, *others] = spec or [""]
         if others or not name.startswith("$"):
-            return "dict", [(field, described(item, unwound)) for field, item in spec.items()]
+            return "dict", [
+                (_text(field), described(item, unwound)) for field, item in spec.items()
+            ]
         arg = spec[name]
         if name == "$literal":
             return _constant_described(unwrap(arg))
@@ -414,12 +416,18 @@ def described(spec: Any, unwound: tuple[str, ...] | None = None) -> Described:
     return _constant_described(spec.value if isinstance(spec, Literal) else spec)
 
 
+def _text(text: str) -> str:
+    """``text``, if it is valid Unicode."""
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        raise NotDescribed from None
+    return text
+
+
 def _constant_described(value: Any) -> Described:
     if type(value) is str:
-        try:
-            value.encode()
-        except UnicodeEncodeError:
-            raise NotDescribed from None
+        _text(value)
     elif type(value) is int:
         if not -(2**63) <= value < 2**63:
             raise NotDescribed
