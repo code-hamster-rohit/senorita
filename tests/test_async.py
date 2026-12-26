@@ -52,7 +52,7 @@ from senorita._client.selection import Groups
 from senorita.errors import CorruptionError
 from senorita.storage import NotAtOnce, WriteBatch, btree, memory
 
-from ._async_bridge import blocked, gather_gradually, run_in_debug_loop
+from ._async_bridge import Bridge, blocked, gather_gradually, run_in_debug_loop
 from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
 
 Opener = Callable[..., _Opening]
@@ -408,6 +408,48 @@ async def test_an_error_after_the_reader_has_left(
         assert read == list(range(64 + 128))
         await read_all()
         assert len(read) == 64 + 128
+
+
+@pytest.mark.parametrize("closed", [True, False])
+@pytest.mark.parametrize("bridged", [False, True])
+def test_a_program_that_ends_while_records_are_read_ahead(
+    bridged: bool, closed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The end of the event loop waits for the thread that reads. So nothing is left
+    over, which asyncio would log (see ``no_error_is_lost``)."""
+    real = AsyncCursor._fetch
+    ahead: list[asyncio.Task[None] | None] = []
+    clusters: list[AsyncCluster] = []
+
+    def slowly(self: AsyncCursor, n: int) -> None:
+        real(self, n)
+        time.sleep(0.1)
+
+    async def main() -> None:
+        cluster = await senorita.open_async(config=DISK_CONFIG)
+        clusters.append(cluster)
+        coll = cluster["db"]["c"]
+        await coll.insert_many([{"_id": n} for n in range(500)])
+        monkeypatch.setattr(AsyncCursor, "_fetch", slowly)
+        cursor = coll.find()
+        await anext(cursor)
+        ahead.append(cursor._ahead)
+        if closed:
+            await cluster.close()
+
+    if bridged:  # the event loop behind the shared suite
+        bridge = Bridge()
+        try:
+            bridge.run(main())
+        finally:
+            bridge.close()
+    else:
+        run_in_debug_loop(main())
+    clusters.pop().sync.close()
+    task = ahead.pop()
+    assert task is not None and task.cancelled()
+    del task
+    gc.collect()
 
 
 async def test_a_failure_to_close_ends_the_threads(

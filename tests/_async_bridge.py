@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import functools
 import gc
 import inspect
@@ -241,7 +242,9 @@ def run_in_debug_loop[R](coro: Coroutine[Any, Any, R]) -> R:
 
 
 class Bridge:
-    """An event loop in a background thread, in debug mode."""
+    """An event loop in a background thread, in debug mode. It ends as the one of
+    ``asyncio.run()`` does: tasks that are left over, such as one that reads ahead for a
+    cursor, are cancelled, and it waits for them."""
 
     def __init__(self) -> None:
         self.loop = asyncio.new_event_loop()
@@ -258,7 +261,8 @@ class Bridge:
 
     def _serve(self) -> None:
         try:
-            self.loop.run_forever()
+            with asyncio.Runner(loop_factory=lambda: self.loop):  # it closes the loop, too
+                self.loop.run_forever()
         except BaseException as exc:  # e.g. a KeyboardInterrupt, which asyncio lets out
             self.died = exc
 
@@ -323,10 +327,12 @@ class Bridge:
         return call
 
     def close(self) -> None:
-        self.loop.call_soon_threadsafe(self.loop.stop)
+        with contextlib.suppress(RuntimeError):  # it died before, and is closed
+            self.loop.call_soon_threadsafe(self.loop.stop)
         self._thread.join()
-        self.loop.close()
         self.slow.close()
+        if self.died is not None:
+            raise AssertionError(f"the event loop died: {self.died!r}")
 
 
 class _Bridged:
