@@ -17,7 +17,6 @@ TinyDB has neither indexes nor durable writes, and one thread may use it.
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import json
 import socket
@@ -73,15 +72,9 @@ class MongoServer:
             raise
 
     def close(self) -> None:
-        errors = importlib.import_module("pymongo.errors")
-        with contextlib.suppress(errors.PyMongoError):  # it ends, and does not answer
-            self.client.admin.command("shutdown")
         self.client.close()
-        try:
-            self.process.wait(60)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+        self.process.kill()  # nobody needs its data any more
+        self.process.wait()
 
 
 class MongoSystem:
@@ -90,8 +83,8 @@ class MongoSystem:
 
     def __init__(self, name: str, server: MongoServer, *, journal: bool) -> None:
         self.name = name
+        self.server = server
         self.client = server.client
-        self.client.drop_database("bench")
         concern = installed("pymongo").WriteConcern(w=1, j=journal)
         self.coll = self.client["bench"].get_collection("people", write_concern=concern)
 
@@ -147,7 +140,7 @@ class MongoSystem:
         return len(self.coll.aggregate([{"$group": group}]).to_list())
 
     def close(self) -> None:
-        self.client.drop_database("bench")
+        self.server.close()
 
 
 # --- LMDB ---------------------------------------------------------------------------------

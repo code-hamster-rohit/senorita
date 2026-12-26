@@ -733,32 +733,30 @@ def run_uncached_workloads(
 Factories = dict[str, Callable[[str], System]]
 
 
-@contextmanager
-def other_systems(args: argparse.Namespace, base: Path) -> Iterator[tuple[Factories, Any]]:
+def other_systems(args: argparse.Namespace, base: Path) -> tuple[Factories, dict[str, str]]:
     """Those that ``--others`` asks for, as far as they are there; and their versions."""
     systems: Factories = {}
     versions: dict[str, str] = {}
     if not args.others:
-        yield systems, versions
-        return
+        return systems, versions
     if (lmdb := others.installed("lmdb")) is not None:
         systems["lmdb"] = lambda name: others.LmdbSystem(base / name)
         versions["lmdb"] = ".".join(map(str, lmdb.version()))
     if (tinydb := others.installed("tinydb")) is not None:
         systems["tinydb"] = lambda name: others.TinySystem(base / f"{name}.json")
         versions["tinydb"] = tinydb.__version__
-    pymongo = others.installed("pymongo")
-    if pymongo is None or args.mongod is None:
-        yield systems, versions
-        return
-    server = others.MongoServer(args.mongod, base / "mongodb")
-    versions |= {"mongodb": server.version, "pymongo": pymongo.version}
-    for name, journal in (("mongodb", True), ("mongodb-relaxed", False)):
-        systems[name] = functools.partial(others.MongoSystem, server=server, journal=journal)
-    try:
-        yield systems, versions
-    finally:
-        server.close()
+    if (pymongo := others.installed("pymongo")) is not None and args.mongod is not None:
+        versions["pymongo"] = pymongo.version
+
+        def mongodb(name: str, *, journal: bool) -> System:
+            # Only for its turn: a server writes to the disk also if nobody asks it.
+            server = others.MongoServer(args.mongod, base / name)
+            versions["mongodb"] = server.version
+            return others.MongoSystem(name, server, journal=journal)
+
+        systems["mongodb"] = functools.partial(mongodb, journal=True)
+        systems["mongodb-relaxed"] = functools.partial(mongodb, journal=False)
+    return systems, versions
 
 
 def without_home(directory: Path) -> str:
@@ -791,6 +789,7 @@ def main(argv: list[str] | None = None) -> Report:
     parser.add_argument("--seconds", type=float, default=2.0, help="of each mixed workload")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--repeat", type=int, default=1, help="runs, each on fresh data")
+    parser.add_argument("--rest", type=float, default=0, help="idle seconds before each system")
     parser.add_argument("--quick", action="store_true", help="tiny sizes (smoke test)")
     parser.add_argument("--json", type=Path, help="write raw results here")
     parser.add_argument("--dir", type=Path, help="where to put data (default: a temp dir)")
@@ -812,6 +811,7 @@ def main(argv: list[str] | None = None) -> Report:
             "mixed": f"{MIXED_THREADS} threads, {args.seconds} s each, zipfian (0.99)",
             "seed": args.seed,
             "repeat": args.repeat,
+            "rest": args.rest,
             "senorita_durability": "group: durable on return, syncs shared; relaxed: 100 ms",
             "sqlite_durability": "journal_mode=WAL, synchronous=FULL (sqlite) or NORMAL",
             "mongodb_durability": "one mongod, w=1, j=True (mongodb) or j=False (relaxed)",
@@ -828,15 +828,9 @@ def main(argv: list[str] | None = None) -> Report:
         return not args.only or any(fnmatch(name, only) for only in args.only)
 
     for run in range(args.repeat):
-        with (
-            tempfile.TemporaryDirectory(dir=args.dir) as tmp,
-            other_systems(args, Path(tmp)) as (
-                strangers,
-                versions,
-            ),
-        ):
-            report.environment.update(versions)
+        with tempfile.TemporaryDirectory(dir=args.dir) as tmp:
             base = Path(tmp)
+            strangers, versions = other_systems(args, base)
             systems: dict[str, Callable[[str], System]] = {
                 "senorita-btree": lambda name, base=base: SenoritaSystem(
                     name, senorita.open_cluster(base / name, create=True, encryption="none")
@@ -857,10 +851,13 @@ def main(argv: list[str] | None = None) -> Report:
                 ),
                 **strangers,
             }
-            for name, factory in systems.items():
-                if not wanted(name):
-                    continue
-                sut = factory(name)
+            # Another one is the first in each run: what a place in the order does to a
+            # system, it does to all.
+            names = [name for name in systems if wanted(name)]
+            first = run % max(len(names), 1)
+            for name in names[first:] + names[:first]:
+                time.sleep(args.rest)
+                sut = systems[name](name)
                 try:
                     results = run_workloads(
                         sut, args.size, args.durable_ops, args.queries, args.seconds, args.seed
@@ -904,6 +901,7 @@ def main(argv: list[str] | None = None) -> Report:
                 ):
                     result.run = run
                     report.results.append(result)
+            report.environment.update(versions)
 
     print(format_table(report))
     if args.json:
