@@ -266,8 +266,8 @@ class Collection(Records):
 
     def _first(self, what: Template | Condition | None, values: dict[str, Any]) -> Record | None:
         """``where(what, **values).first()``, without a selection."""
-        record: Record | None
-        record = self._find_one(filter_of(what, values), None, None, 0, None, None, "record")
+        spec = filter_of(what, values)
+        record: Record | None = self._find_one(spec, None, None, 0, None, None, "record")
         return record
 
     @overload
@@ -512,8 +512,8 @@ class Collection(Records):
     ) -> dict[str, Any] | None:
         """The first record ``find()`` would return with the same arguments, or
         ``None``."""
-        found: dict[str, Any] | None
-        found = self._find_one(filter, projection, sort, skip, hint, timeout)
+        args = (filter, projection, sort, skip, hint, timeout)
+        found: dict[str, Any] | None = self._find_one(*args)
         return found
 
     def _find_one(

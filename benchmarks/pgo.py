@@ -72,7 +72,13 @@ def build_env(triple: str, flag: str, target_dir: Path) -> dict[str, str]:
 def instrumented(work: Path, triple: str, profiles: Path) -> Path:
     """Build the extension with instrumentation; return its DLL."""
     target = work / "target-generate"
-    env = build_env(triple, f"-Cprofile-generate={profiles.as_posix()}", target)
+    flags = f"-Cprofile-generate={profiles.as_posix()}"
+    if triple.startswith("aarch64-"):
+        # Microsoft's linker puts zeros in front of the functions' names here, and
+        # llvm-profdata cannot read such a profile (llvm/llvm-project#243922). The
+        # one that comes with Rust does not. The wheel is linked as usual.
+        flags += " -Clinker=rust-lld"
+    env = build_env(triple, flags, target)
     run(
         [
             "cargo",
