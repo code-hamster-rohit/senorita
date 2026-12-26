@@ -15,6 +15,8 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyFrozenSet, PyList};
 
+use senorita_core::room::reserve;
+
 use crate::codec::{T_BYTES, T_DICT, T_LIST, T_STR};
 use crate::gil::SMALL_READ;
 use crate::keys::{END, K_LIST, K_NULL};
@@ -155,6 +157,8 @@ impl IndexKeys {
         }
         made.multikey |= several > 0;
         for turn in 0..most {
+            reserve(&mut made.bytes, scratch.bytes.len() + pk.len());
+            reserve(&mut made.keys, 1);
             let from = made.bytes.len();
             let mut nothing = false;
             for of in &scratch.fields {
@@ -342,10 +346,11 @@ impl IndexKeys {
         if pks.len() != records.len() {
             return Err(PyValueError::new_err("each record needs one key"));
         }
-        let pairs = pks.iter().zip(records.iter());
-        let read = pairs
-            .map(|(pk, record)| Ok((pk.extract()?, record.extract()?)))
-            .collect::<PyResult<Vec<_>>>()?;
+        let mut read = Vec::new();
+        reserve(&mut read, pks.len());
+        for (pk, record) in pks.iter().zip(records.iter()) {
+            read.push((pk.extract()?, record.extract()?));
+        }
         let made = if read.len() <= SMALL_READ {
             self.all(&read)
         } else {

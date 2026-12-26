@@ -14,6 +14,7 @@ use super::{Engine, TreeId};
 use crate::error::{Error, Result};
 use crate::mvcc::{Payload, Scan, Step, Ts, VersionedTree, unescape_into};
 use crate::pager::CacheOnly;
+use crate::room::reserve;
 
 /// Versions looked at between two looks at the clock.
 const PAUSE: usize = 64;
@@ -25,16 +26,6 @@ const PAUSE_BY_INDEX: usize = 8;
 /// How long one reader lives at most when a read takes several
 /// ([`Engine::read_on`]): a commit that comes in between waits about that long.
 pub const HOLD: Duration = Duration::from_micros(500);
-
-/// The buffer of [`Rows`] grows as any vector does up to this many bytes, and
-/// from there in one step to [`LARGE_ROOM`].
-///
-/// For each size between the two, the allocator has pages of 4 MiB, and a thread
-/// keeps those that it has used once. A long list went through three sizes: that
-/// was 12 MiB for each thread that had ever read one. What is larger than 512 KiB
-/// has a page of its own, which goes back at once.
-const SMALL_ROOM: usize = 60 << 10;
-const LARGE_ROOM: usize = 1 << 20;
 
 /// Entries that were read, one after the other in one buffer: two vectors for
 /// each of them would take longer to make than the reading.
@@ -86,14 +77,7 @@ impl Rows {
 
     /// Adds an entry at the end.
     pub fn push(&mut self, key: Key<'_>, value: &[u8]) -> Result<()> {
-        let needed = self.bytes.len() + key.len() + value.len();
-        if needed > self.bytes.capacity() {
-            let mut room = needed.max(2 * self.bytes.capacity());
-            if room > SMALL_ROOM {
-                room = room.max(LARGE_ROOM);
-            }
-            self.bytes.reserve_exact(room - self.bytes.len());
-        }
+        reserve(&mut self.bytes, key.len() + value.len());
         key.append_to(&mut self.bytes)?;
         let key = self.bytes.len();
         self.bytes.extend_from_slice(value);
@@ -497,30 +481,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rows_pass_over_the_sizes_that_a_thread_would_keep() {
-        for size in [0, 40, 300, 5_000, 40_000, 70_000, 600_000, 1_500_000] {
-            let (mut rows, mut sizes) = (Rows::default(), Vec::new());
-            let value = vec![7; size];
-            for i in 0u32.. {
-                rows.push(Key::Plain(&i.to_be_bytes()), &value).unwrap();
-                let room = rows.bytes.capacity();
-                assert!(room <= SMALL_ROOM || room >= LARGE_ROOM, "{size}: {room}");
-                assert!(room <= LARGE_ROOM.max(2 * rows.size()), "{size}: {room}");
-                if sizes.last() != Some(&room) {
-                    sizes.push(room);
-                }
-                if rows.size() > 3 * LARGE_ROOM {
-                    break;
-                }
-            }
-            assert!(sizes.len() < 20, "it grows by leaps: {sizes:?}");
-            assert!(rows.iter().all(|(key, v)| key.len() == 4 && v == value));
-
-            let (room, held) = (rows.room(), rows.size());
-            assert!(room >= held + 16 * rows.len());
-            rows.clear();
-            assert!(rows.is_empty() && rows.size() == 0 && rows.room() == room);
-            assert_eq!(rows.iter().count(), 0);
+    fn rows_keep_their_room_for_the_next_ones() {
+        let mut rows = Rows::default();
+        for i in 0u32..900 {
+            rows.push(Key::Plain(&i.to_be_bytes()), &[7; 300]).unwrap();
         }
+        assert_eq!((rows.len(), rows.size()), (900, 900 * 304));
+        let room = rows.room();
+        assert!(room >= rows.size() + 900 * 16);
+        rows.clear();
+        assert!(rows.is_empty() && rows.size() == 0 && rows.iter().next().is_none());
+        rows.push(Key::Plain(b"key"), b"value").unwrap();
+        assert_eq!(rows.to_vec(), [(b"key".to_vec(), b"value".to_vec())]);
+        assert_eq!(rows.room(), room);
     }
 }

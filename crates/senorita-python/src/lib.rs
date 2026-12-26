@@ -39,6 +39,7 @@ use senorita_core::engine::{
 use senorita_core::metrics::{Histogram, Summary};
 use senorita_core::pager::PagerOptions;
 use senorita_core::restore::{Plan, Until};
+use senorita_core::room::reserve;
 use senorita_core::salvage::Salvage;
 use senorita_core::store::StoreOptions;
 use senorita_core::vfs::{OsVfs, Vfs};
@@ -134,8 +135,10 @@ fn read_ops(ops: &Bound<'_, PyList>) -> PyResult<Vec<Op>> {
     let bytes = |value: &Bound<'_, PyAny>| -> PyResult<Vec<u8>> {
         Ok(value.cast::<PyBytes>()?.as_bytes().to_vec())
     };
-    let mut read = Vec::with_capacity(ops.len());
-    for op in ops.iter() {
+    let mut read = Vec::new();
+    let mut ops = ops.iter();
+    reserve(&mut read, ops.len());
+    while let Some(op) = ops.next() {
         let (kind, tree, key, value): (u8, u64, Bound<'_, PyAny>, Bound<'_, PyAny>) =
             op.extract()?;
         read.push(match (kind, key.is_none(), value.is_none()) {
@@ -159,7 +162,7 @@ fn read_ops(ops: &Bound<'_, PyList>) -> PyResult<Vec<Op>> {
                 if keys.len() != values.len() {
                     return Err(PyValueError::new_err("each key needs one value"));
                 }
-                read.reserve(keys.len());
+                reserve(&mut read, keys.len() + ops.len());
                 for (key, value) in keys.iter().zip(values.iter()) {
                     let (key, value) = (bytes(&key)?, bytes(&value)?);
                     read.push(Op::Put { tree, key, value });
@@ -167,7 +170,9 @@ fn read_ops(ops: &Bound<'_, PyList>) -> PyResult<Vec<Op>> {
                 continue;
             }
             (6, false, true) => {
-                for key in key.cast::<PyList>()?.iter() {
+                let keys = key.cast::<PyList>()?;
+                reserve(&mut read, keys.len() + ops.len());
+                for key in keys.iter() {
                     let key = bytes(&key)?;
                     read.push(Op::Check { tree, key });
                 }

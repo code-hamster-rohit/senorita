@@ -30,6 +30,7 @@ use std::sync::Arc;
 use crate::btree::{Along, BTree, ValueRef, Walk};
 use crate::error::{Error, Result};
 use crate::pager::{PageId, Pager};
+use crate::room::reserve;
 
 #[cfg(test)]
 mod tests;
@@ -47,9 +48,10 @@ const KIND_TOMBSTONE: u8 = 1;
 /// A long value goes in steps ([`BTree::delete_run`]): this is the end of one
 /// that no snapshot can read any more. It is always in an overflow chain.
 pub(crate) const KIND_REST: u8 = 2;
-/// [`VersionedTree::put_many`] makes about this many bytes ready at once: they stay in
-/// the cache of the processor.
+/// [`VersionedTree::put_many`] makes about this many bytes ready at once, and no more
+/// entries than this: they stay in the cache of the processor.
 const SOME_BYTES: usize = 64 << 10;
+const SOME: usize = 1024;
 /// A scan that met this many versions of one key which it does not want looks
 /// for the end of them with a descent.
 const MANY: usize = 48;
@@ -425,9 +427,11 @@ impl VersionedTree {
             stored.clear();
             places.clear();
             while stored.len() < SOME_BYTES
+                && places.len() < SOME
                 && let Some((key, value)) = entries.next()
             {
                 let start = stored.len();
+                reserve(&mut stored, stored_len(key) + 1 + value.len());
                 escape_into(key, &mut stored);
                 stored.extend_from_slice(&suffix(ts));
                 let cut = stored.len();

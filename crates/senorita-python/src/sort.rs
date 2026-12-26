@@ -15,6 +15,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
 use senorita_core::engine::Key;
+use senorita_core::room::reserve;
 
 use crate::codec::{Decoder, T_LIST};
 use crate::keys::K_NULL;
@@ -242,6 +243,7 @@ impl Sorter {
         }
         match kept {
             Kept::All(items) if items.len() < self.most => {
+                reserve(items, 1);
                 items.push(Item::new(place, begin, record));
             }
             Kept::First(first) => {

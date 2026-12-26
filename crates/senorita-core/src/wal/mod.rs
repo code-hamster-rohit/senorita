@@ -49,6 +49,7 @@ use crate::crypto::{KeyRing, NONCE_LEN, Place, Stamp, TAG_LEN};
 use crate::error::{Error, Result};
 use crate::metrics::Histogram;
 use crate::pager::{LogSync, Lsn};
+use crate::room::reserve;
 use crate::vfs::{OpenMode, Vfs, VfsFile, unreadable};
 
 mod archive;
@@ -444,7 +445,8 @@ fn record_crc(head: &[u8], payload: &[u8]) -> u32 {
 
 /// The bytes of a record, encrypted if the cluster is.
 fn encode_record(lsn: Lsn, kind: u8, payload: &[u8], keys: &KeyRing) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(RECORD_HEADER + SEAL_LEN + payload.len());
+    let mut out = Vec::new();
+    reserve(&mut out, RECORD_HEADER + SEAL_LEN + payload.len());
     out.resize(RECORD_HEADER, 0);
     if keys.active_key() == 0 {
         out.extend_from_slice(payload);

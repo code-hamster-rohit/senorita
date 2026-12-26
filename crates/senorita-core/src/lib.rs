@@ -19,6 +19,7 @@ pub mod metrics;
 pub mod mvcc;
 pub mod pager;
 pub mod restore;
+pub mod room;
 pub mod salvage;
 pub mod store;
 pub mod vfs;
