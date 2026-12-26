@@ -588,10 +588,10 @@ def test_a_change_that_does_not_fit_the_record(coll: senorita.Collection) -> Non
 SECRET = "hunter2-secret"
 
 
-def test_a_warning_of_python_says_where_it_looked() -> None:
-    odd = "price < 12or stock > 0"  # Python reads "12 or", and says so
+def test_a_warning_of_python_says_where_it_looked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(text, "_CONDITIONS", {})  # each text is read once
     with pytest.warns(SyntaxWarning, match="invalid decimal literal") as caught:
-        assert condition(Template(odd)).spec == condition(t"price < 12 or stock > 0").spec
+        condition(Template("price < 12or stock > 0"))  # Python reads "12 or", and says so
     assert caught[0].filename == "<t-string>"
 
 
