@@ -1174,10 +1174,14 @@ These are aspirational. Measure them before claiming them.
 >
 > **The async API (2026-12-15):** durable inserts from 16 tasks of one event loop run at 3,200/s, 5.9× SQLite's 16 threads, but at 60% of Senorita's own 16 threads: each operation pays about 0.17 ms for its thread hop.
 
-- Point reads by `_id` through the Python API: within 2× of raw LMDB through its Python binding.
-- Durable inserts (`fsync` on commit, 16 concurrent writers): higher throughput than SQLite with `synchronous=FULL` in WAL mode.
-- Indexed queries and scans: clearly faster than SQLite JSON queries with expression indexes.
-- Over 100× faster than TinyDB on every workload, with full durability, which TinyDB does not offer.
+> **v1.0 (2026-12-26):** the first three targets are met, and the last one in part. [docs/benchmarks.md](../benchmarks.md) has all numbers.
+
+| Target | v1.0 |
+|---|---|
+| Point reads by `_id` through the Python API: within 2× of raw LMDB through its Python binding | **Met:** 99,000 a second, LMDB 117,000 |
+| Durable inserts (`fsync` on commit, 16 concurrent writers): higher throughput than SQLite with `synchronous=FULL` in WAL mode | **Met:** 10,200 a second, SQLite 576 |
+| Indexed queries and scans: clearly faster than SQLite JSON queries with expression indexes | **Met:** 3.3× for the records with one value, 1.3× for the first 50 of a range, 3.7× for a filter without an index, 8.8× for a group |
+| Over 100× faster than TinyDB on every workload, with full durability, which TinyDB does not offer | **In part:** 370 to 5,200× for reads and writes of single records and 590× for ranges, but 16× for inserts of 1,000 records in one call and 6 to 13× where all records are read. TinyDB answers a repeated query from its memory, as quickly as Senorita reads the 2,500 records again |
 
 ---
 

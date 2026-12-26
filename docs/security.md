@@ -89,7 +89,7 @@ File sizes, the number of pages, the size of each log record, `senorita.toml`, a
 
 ### What it costs
 
-Reads from the cache cost nothing extra. Encrypting or decrypting a page of 16 KiB takes about 10 µs with AES-256-GCM on a laptop whose processor has instructions for it, and 16 µs with XChaCha20-Poly1305, which the others use. The effect on whole workloads has not been measured yet.
+Reads from the cache cost nothing extra. Encrypting or decrypting a page of 16 KiB takes about 10 µs with AES-256-GCM on a laptop whose processor has instructions for it, and 16 µs with XChaCha20-Poly1305, which the others use. In the [benchmarks](benchmarks.md#what-encryption-costs), 1,000 records inserted in one call take 12% longer with it, and single writes 2 to 3%. To read a record whose page is not in the cache takes about 11 µs more.
 
 ## Copies and other machines
 

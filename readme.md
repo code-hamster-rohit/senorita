@@ -26,6 +26,7 @@ It needs Windows and Python 3.15 or later. New to databases? The [first steps](d
 - **Indexes** on one field or several, unique ones, on the elements of arrays, and ones that let records expire. If one is missing, the log and `doctor()` name the line that adds it.
 - **Transactions** over any records of any collections. Each sees the data as it was when it began, and readers and writers never wait for each other.
 - **Durability.** When a write returns, it is on the disk. After a crash or a power cut, the cluster opens with every commit that had returned. Checksums find damage, and damaged data is never returned as if it were good.
+- **Speed.** The engine is written in Rust, and filters, sorts and groups run in it. In a second, it reads 99,000 records by key on a laptop, and 16 threads store 10,200, each of them safe on the disk. That is more than SQLite and MongoDB do there. The [benchmarks](docs/benchmarks.md) say how it was measured, and where others are faster.
 - **Encryption** of everything on the disk, with a key from the Windows account, a passphrase or a secret store.
 - **Backups** while it is in use, by themselves if you name a folder, full or incremental, and a restore to any moment. Checks, repair, and salvage for the worst case.
 - **asyncio.** The whole API also as coroutines, which never hold up the event loop.

@@ -1,159 +1,198 @@
 # Benchmarks
 
-Where Senorita stands, measured on one machine. Three runs so far: the M2 baseline (2026-12-12), the M3 re-run after group commit (2026-12-14), which adds concurrent writers, and a run for the async API (2026-12-15). Single-threaded, Senorita does not beat SQLite on anything yet. With several threads writing durably, it does.
+How fast Senorita 1.0 is, next to SQLite, LMDB, MongoDB and TinyDB. Measured on one laptop on 2026-12-26, with 20,000 records of about 300 bytes. Each number is the median of five runs.
 
-- **Harness:** [`benchmarks/bench.py`](../benchmarks/bench.py)
-- **Raw results:** [M3 async API, 2026-12-15](../benchmarks/results/2026-12-15-windows11-intel-8cpu.json), [M3, 2026-12-14](../benchmarks/results/2026-12-14-windows11-intel-8cpu.json) and [M2, 2026-12-12](../benchmarks/results/2026-12-12-windows11-intel-8cpu.json)
-- **Reproduce:** `python benchmarks/bench.py --repeat 5 --json results.json`
+- **Writes:** with every write on the disk, 4,040 records a second, one after the other, and 10,200 from 16 threads: 18 times as many as SQLite, and almost three times as many as MongoDB. 1,000 records in one call take 3.4 ms.
+- **Reads by key:** 99,000 a second, twice as many as SQLite. LMDB, which only stores bytes under keys, reads 18% more.
+- **Queries:** filters, sorts and groups run in the engine, on the stored bytes. They are 1.3 to 8.8 times as fast as with SQLite, and 1.4 to 4.7 times as fast as with MongoDB.
+- **Others are faster** at creating indexes (SQLite) and at reading single records (LMDB).
 
-## Systems compared
+## Every write on the disk
 
-| System | What it is | Durability |
-|---|---|---|
-| `senorita-btree` | Senorita's on-disk engine (Rust storage, Python query layer) | Every commit durable when it returns; concurrent commits share one `fsync` (group commit, M3) |
-| `senorita-btree-relaxed` | The same engine with `durability="relaxed"` (M3 run only) | Commits return once written; the log is synced every 100 ms |
-| `senorita-memory` | Senorita's in-memory engine: the Python query layer with no disk I/O | none (memory only) |
-| `sqlite` | Python's built-in `sqlite3`. Records are JSON text; secondary indexes are expression indexes on `json_extract(...)` | `journal_mode=WAL`, `synchronous=FULL`: `fsync` on every commit |
-| `sqlite-normal` | The same with `synchronous=NORMAL` (M3 run only) | In WAL mode, `fsync` only at checkpoints: commits survive a process crash, not a power loss |
+An operation returns once its change is synced to the disk, so that a power loss cannot undo it. This is the default of Senorita, `synchronous=FULL` in SQLite, the default of LMDB, and `j=True` in MongoDB. The best number of each row is bold.
 
-`senorita-btree` and `sqlite` use the **same durability**: every acknowledged commit is synced to disk. `senorita-btree-relaxed` and `sqlite-normal` make the same trade as each other: a crash of the process loses nothing, a power loss may lose recent commits. The `senorita-memory` column isolates the cost of Senorita's Python query layer.
+| Operations per second | Senorita | SQLite | LMDB | MongoDB |
+|---|---:|---:|---:|---:|
+| Insert records, 1,000 in one call (records) | **284,000** | 123,000 | 129,000 | 122,000 |
+| Insert one record | **4,040** | 3,160 | 1,540 | 1,290 |
+| Insert one record, from 4 threads at once | **7,740** | 2,370 | 1,180 | 3,520 |
+| Insert one record, from 16 threads at once | **10,200** | 576 | 1,210 | 3,520 |
+| Update a record: add 1 to a field | **3,240** | 1,980 | 829 | 1,120 |
+| Delete a record | **3,770** | 2,060 | 780 | 1,240 |
+| Create two indexes (records) | 253,000 | **323,000** | 126,000 | 171,000 |
+| Read a record by its key | 99,000 | 48,400 | **117,000** | 2,390 |
+| 8 threads: half reads, half updates (YCSB A) | **12,400** | 3,590 | 1,370 | 3,320 |
+| 8 threads: 95% reads, 5% updates (YCSB B) | **45,500** | 17,600 | 12,800 | 3,820 |
+| 8 threads: only reads (YCSB C) | **91,000** | 17,800 | 65,300 | 3,840 |
+| 8 threads: half reads, half read-change-write (YCSB F) | **8,070** | 3,570 | 1,430 | 2,130 |
+| Find 2,500 records through an index | **173** | 52 | 67 | 92 |
+| The first 50 of a range, in the order of an index | **5,960** | 4,590 | 3,860 | 1,280 |
+| Filter all records by a field without an index | **53** | 14 | 10 | 35 |
+| The first 20 in the order of a field without an index | **114** | 33 | 11 | 84 |
+| Group all records, with a count and an average | **110** | 12 | 10 | 77 |
 
-## Environment
+- **From several threads,** the writes of Senorita and MongoDB share their syncs. SQLite and LMDB let one writer in at a time, so more threads are no help, or even slow them down.
+- **MongoDB is a server.** Each call goes through pymongo and a socket to another process, and its answer comes back the same way, which takes about 0.4 ms here. This makes its rows for single records low, whatever the server itself needs. Where a call takes several milliseconds, as for 2,500 records, a filter, a sort or a group, the way counts for little.
+- **LMDB** stores bytes under keys. Records, indexes, filters, sorts and groups are made in Python here, as a program that uses LMDB would do it.
+
+This is how long one operation takes: half of them at most the first number, and all but one in a hundred at most the second.
+
+| | Senorita | SQLite | LMDB | MongoDB |
+|---|---:|---:|---:|---:|
+| Insert one record | 220 µs · 486 µs | 295 µs · 557 µs | 606 µs · 1.2 ms | 707 µs · 1.4 ms |
+| Insert one record, from 16 threads at once | 1.4 ms · 4.6 ms | 359 µs · 422 ms | 13.0 ms · 14.4 ms | 3.6 ms · 19.3 ms |
+| Update a record: add 1 to a field | 265 µs · 613 µs | 401 µs · 896 µs | 1.1 ms · 1.9 ms | 826 µs · 1.6 ms |
+| Read a record by its key | 9 µs · 23 µs | 20 µs · 47 µs | 8 µs · 16 µs | 389 µs · 794 µs |
+| 8 threads: half reads, half updates (YCSB A) | 403 µs · 3.6 ms | 86 µs · 849 µs | 99 µs · 13.8 ms | 2.2 ms · 5.4 ms |
+| 8 threads: 95% reads, 5% updates (YCSB B) | 12 µs · 4.0 ms | 22 µs · 653 µs | 11 µs · 12.2 ms | 1.9 ms · 5.2 ms |
+
+With several threads, SQLite's writers look quick here, and still get less done. They wait for each other seldom, but then for long: less than one operation in a hundred takes most of the time.
+
+## If the last moment can be lost
+
+With `durability="relaxed"`, a write returns before it is synced, which happens every 100 ms. If the program crashes, nothing is lost, and if the power fails, about the last 100 ms. MongoDB does the same with `j=False`. SQLite makes a similar trade with `synchronous=NORMAL`, where a power loss can undo what came after the last checkpoint.
+
+| Operations per second | Senorita | SQLite | MongoDB |
+|---|---:|---:|---:|
+| Insert records, 1,000 in one call (records) | **482,000** | 134,000 | 141,000 |
+| Insert one record | 22,300 | **22,900** | 2,500 |
+| Insert one record, from 4 threads at once | **14,400** | 7,250 | 4,560 |
+| Insert one record, from 16 threads at once | **13,600** | 646 | 4,140 |
+| Update a record: add 1 to a field | **11,300** | 4,910 | 2,130 |
+| Delete a record | **15,400** | 7,320 | 2,360 |
+| Create two indexes (records) | 299,000 | **330,000** | 171,000 |
+| Read a record by its key | **98,600** | 48,100 | 2,370 |
+| 8 threads: half reads, half updates (YCSB A) | **15,600** | 10,400 | 3,910 |
+| 8 threads: 95% reads, 5% updates (YCSB B) | **55,900** | 32,400 | 3,950 |
+| 8 threads: only reads (YCSB C) | **91,700** | 17,800 | 3,880 |
+| 8 threads: half reads, half read-change-write (YCSB F) | **9,350** | 9,230 | 2,370 |
+| Find 2,500 records through an index | **166** | 54 | 78 |
+| The first 50 of a range, in the order of an index | **5,750** | 4,640 | 1,300 |
+| Filter all records by a field without an index | **54** | 14 | 36 |
+| The first 20 in the order of a field without an index | **113** | 33 | 84 |
+| Group all records, with a count and an average | **110** | 13 | 78 |
+
+## With asyncio
+
+The same calls with `await`, one after the other in one event loop: how many a second, and how long half of them take at most.
+
+| | `asyncio` | Without |
+|---|---:|---:|
+| Read a record by its key | 65,700 · 14 µs | 99,000 · 9 µs |
+| Insert one record | 2,390 · 391 µs | 4,040 · 220 µs |
+| Update a record: add 1 to a field | 1,940 · 480 µs | 3,240 · 265 µs |
+
+A small read whose records are in the cache is done at once, on the thread of the event loop. A write waits for the disk, so it runs in another thread, and handing it over and back costs about 0.17 ms.
+
+When many tasks of one event loop insert single records at the same time, as in a web application, their writes share syncs. Records a second:
+
+| Tasks at once | 1 | 4 | 16 | 64 |
+|---|---:|---:|---:|---:|
+| Every write on the disk | 2,390 | 5,470 | 7,690 | 8,970 |
+| The last 100 ms can be lost | 5,390 | 7,840 | 9,710 | 11,300 |
+
+## What encryption costs
+
+Every page and every log record encrypted with AES-256-GCM, on a processor with instructions for it, as nearly all have:
+
+| Operations per second | Not encrypted | Encrypted |
+|---|---:|---:|
+| Insert records, 1,000 in one call (records) | 284,000 | 255,000 |
+| Insert one record | 4,040 | 3,950 |
+| Insert one record, from 16 threads at once | 10,200 | 10,800 |
+| Update a record: add 1 to a field | 3,240 | 3,170 |
+| Read a record by its key | 99,000 | 95,700 |
+| Filter all records by a field without an index | 53 | 55 |
+| Read a record by its key, its page not in the cache | 41,400 | 28,700 |
+| Count all records, their pages not in the cache | 113 | 56 |
+
+What is in the cache is decrypted already, so reads and queries cost nothing extra. The inserts of 1,000 records take 12% longer, single writes 2 to 3%. The last two rows are the worst case: the cache holds almost nothing, so each read by key has to decrypt a page of 16 KiB, which takes about 11 µs. The files were in the memory of Windows here. If a page comes from the disk, that takes much longer than decrypting it.
+
+## What else programs do
+
+Without a comparison, because the others do most of these differently or not at all. Every write on the disk:
+
+| Operations per second | Senorita |
+|---|---:|
+| Two fields of every record (records) | 1,240,000 |
+| The different values of a field (records) | 2,610,000 |
+| Count with a regular expression (records) | 3,180,000 |
+| All records, in the order of a field without an index (records) | 493,000 |
+| Count through an index | 5,700 |
+| Transactions of 100 updates each (updates) | 14,000 |
+| Update many records in one call (records) | 74,600 |
+| Delete many records in one call (records) | 57,100 |
+| Export as JSON, and import again (records) | 67,800 |
+| `people.get(5)` | 101,000 |
+| `people.get(t"_id == {n}")` | 78,000 |
+| A loop over `people.where(t"age >= {n}").sort("age").limit(50)` | 4,770 |
+| `people.where(_id=5).update(t"age += 1")` | 2,490 |
+| A function below `@people.update` that changes a record | 2,590 |
+
+## TinyDB
+
+TinyDB keeps everything in one JSON file. Every write writes the whole file again, without a sync, and every read reads all of it. The exception is a query that it has answered since the last write: it remembers the answers, which puts it ahead in one row. It has no indexes, and only one thread may use it.
+
+| Operations per second | Senorita | TinyDB |
+|---|---:|---:|
+| Insert records, 1,000 in one call (records) | **284,000** | 17,200 |
+| Insert one record | **4,040** | 8.9 |
+| Update a record: add 1 to a field | **3,240** | 8.8 |
+| Delete a record | **3,770** | 8.8 |
+| Read a record by its key | **99,000** | 19 |
+| Find 2,500 records through an index | 173 | **188** |
+| The first 50 of a range, in the order of an index | **5,960** | 10 |
+| Filter all records by a field without an index | **53** | 9.4 |
+| The first 20 in the order of a field without an index | **114** | 8.5 |
+| Group all records, with a count and an average | **110** | 8.3 |
+
+## How it was measured
 
 | | |
 |---|---|
-| Dates | 2026-12-12 (M2), 2026-12-14 (M3, after step 5) and 2026-12-15 (M3, the async API) |
-| OS | Windows 11 (10.0.26300), x86-64 |
-| CPU | Intel Family 6 Model 142 Stepping 10 (a laptop-class Core i5/i7 of the 8th generation), 8 logical cores |
-| Disk | Local SSD (data in `%TEMP%`, not a cloud-synced folder) |
-| Python | CPython 3.15.3 |
-| Senorita | 0.0.1 (the M2 branch, then the M3 branch) |
-| SQLite | 3.53.4 |
-| Data set | 20,000 records of about 300 bytes (`_id`, name, age, city, score, tags, bio) |
-| Senorita settings | defaults: 16 KiB pages, 64 MiB cache |
-| Runs | 5 per date, each on fresh data |
+| Machine | A laptop: Intel Core processor of the 8th generation, 4 cores with 8 threads, 8 GB of memory, an SSD |
+| System | Windows 11 (10.0.26300), CPython 3.15.3 |
+| Senorita | 1.0.0, a wheel with profile-guided optimisation, built as those of a release are. Default settings: pages of 16 KiB, a cache of 64 MiB |
+| SQLite | 3.53.4, the `sqlite3` module of Python, in WAL mode, otherwise with default settings. Records are JSON text, and the indexes are on `json_extract(...)` |
+| LMDB | 0.9.36, with the `lmdb` package 3.0.0. Records are JSON, and each index is a tree that every write keeps up to date |
+| MongoDB | 9.0.9 on the same machine, with pymongo 4.20.3 and a cache of 256 MiB, the least that it takes |
+| TinyDB | 4.9.0 |
 
-## M3 re-run (2026-12-14): group commit and relaxed durability
+- **The same work for all.** Each system gets the same records and the same calls in the same order, on fresh data. MongoDB's server only runs while it is measured. Each run begins with another system.
+- **The results are what a Python program gets:** dicts, not bytes or rows.
+- **The mixed rows** are workloads of [YCSB](https://github.com/brianfrankcooper/YCSB): each thread takes some records much more often than others.
+- **The spread:** for half of all numbers, the fastest and the slowest of the five runs are less than 6% apart.
 
-Two more systems join this run: `senorita-btree-relaxed`, the btree engine with `durability="relaxed"` (commits return once written; the log is synced every 100 ms, so a crash of the process loses nothing and a power loss about the last 100 ms), and `sqlite-normal`, SQLite in WAL mode with `synchronous=NORMAL` (commits survive a process crash, not a power loss: the same trade).
+What these numbers do not say:
 
-### Concurrent durable inserts
+- It is one machine. How long a sync takes differs a lot between disks, and it decides most of the numbers for single writes.
+- All data fits into memory. For data larger than the cache, only the last rows of the table about encryption say something.
+- Eight threads read no more than one, because only one thread at a time runs Python code. The free-threaded build of Python was not measured.
 
-Single-record inserts, each its own commit, from several threads at once: 500 inserts per row, split between the threads. Senorita's threads share one cluster; SQLite's each have their own connection. Median ops/s over 5 runs, with median p50 and p99 latencies.
+The [harness](../benchmarks/bench.py) runs it all, and prints a table. LMDB, TinyDB and MongoDB are optional:
 
-| Writers | senorita-btree ops/s | p50 · p99 | sqlite ops/s | p50 · p99 | btree ÷ sqlite |
-|---|---|---|---|---|---|
-| 1 | 2,044 | 448 µs · 876 µs | 3,204 | 289 µs · 564 µs | 0.64 |
-| 2 | 3,471 | 533 µs · 973 µs | 2,583 | 288 µs · 1.1 ms | 1.3 |
-| 4 | 4,430 | 792 µs · 1.7 ms | 2,058 | 292 µs · 1.7 ms | 2.2 |
-| 8 | 5,038 | 1.3 ms · 6.9 ms | 1,390 | 347 µs · 113 ms | 3.6 |
-| 16 | 5,368 | 2.3 ms · 6.8 ms | 546 | 476 µs · 439 ms | 9.8 |
+```powershell
+pip install lmdb tinydb pymongo
+python benchmarks/bench.py --repeat 5 --rest 3 --others --mongod C:\mongodb\bin\mongod.exe --json results.json
+```
 
-The same in relaxed mode, against SQLite with `synchronous=NORMAL`:
+The raw results are [here](../benchmarks/results/2026-12-26-windows11-intel-8cpu.json).
 
-| Writers | senorita-btree-relaxed ops/s | p50 · p99 | sqlite-normal ops/s | p50 · p99 | relaxed ÷ normal |
-|---|---|---|---|---|---|
-| 1 | 6,056 | 150 µs · 327 µs | 23,713 | 39 µs · 78 µs | 0.26 |
-| 2 | 5,458 | 315 µs · 986 µs | 10,360 | 37 µs · 1.7 ms | 0.53 |
-| 4 | 5,239 | 732 µs · 2.2 ms | 7,634 | 38 µs · 562 µs | 0.69 |
-| 8 | 5,266 | 1.3 ms · 5.0 ms | 3,323 | 51 µs · 43 ms | 1.6 |
-| 16 | 5,237 | 2.6 ms · 10 ms | 645 | 83 µs · 332 ms | 8.1 |
+## How it got here
 
-### Every workload
+The same workloads on the same machine, with every write on the disk. M2 was the first milestone with queries, M3 the one with transactions and shared syncs.
 
-Median ops/s over 5 runs; the first column is the M2 baseline, the others are this run.
+| Operations per second | M2, 2026-12-12 | M3, 2026-12-14 | 1.0 |
+|---|---:|---:|---:|
+| Insert records, 1,000 in one call (records) | 11,700 | 23,900 | **284,000** |
+| Insert one record | 1,890 | 2,040 | **4,040** |
+| Insert one record, from 16 threads at once |  | 5,370 | **10,200** |
+| Update a record: add 1 to a field | 827 | 944 | **3,240** |
+| Read a record by its key | 7,090 | 8,150 | **99,000** |
+| Read a record by its key, with `asyncio` |  | 3,270 | **65,700** |
+| Find 2,500 records through an index | 10 | 26 | **173** |
+| The first 50 of a range, in the order of an index | 409 | 776 | **5,960** |
+| Filter all records by a field without an index | 3 | 3 | **53** |
+| Group all records, with a count and an average | 4 | 4 | **110** |
 
-| Workload | btree (M2) | btree | btree relaxed | memory | sqlite | sqlite NORMAL | btree ÷ sqlite |
-|---|---|---|---|---|---|---|---|
-| Bulk insert (1,000 records per transaction) | 11,717 | 23,946 | 25,706 | 45,942 | 117,167 | 132,446 | 0.20 |
-| Single insert (one commit each) | 1,890 | 2,044 | 6,056 | 11,530 | 3,204 | 23,713 | 0.64 |
-| Point read by `_id` | 7,087 | 8,153 | 8,194 | 8,142 | 51,152 | 50,005 | 0.16 |
-| Update by `_id` (`$inc`, one commit each) | 827 | 944 | 1,682 | 2,815 | 2,114 | 5,046 | 0.45 |
-| Indexed equality (about 2,500 matching records) | 10 | 26 | 27 | 28 | 52 | 53 | 0.50 |
-| Indexed range, sorted, limit 50 | 409 | 776 | 790 | 842 | 4,686 | 4,693 | 0.17 |
-| Full scan with a filter (unindexed field) | 3 | 3 | 3 | 3 | 14 | 15 | 0.21 |
-| Group by (`$group` with `$count` and `$avg`) | 4 | 4 | 4 | 4 | 12 | 12 | 0.33 |
-
-### What the M3 numbers say
-
-1. **Group commit scales durable writes with threads; SQLite's fall.** From 1 to 16 writers, Senorita goes from 2,044 to 5,368 inserts/s, while SQLite drops from 3,204 to 546: it lets one writer in at a time, each commit waits for its own `fsync`, and the others sleep on the lock (its p99 reaches 439 ms). At 16 writers Senorita is 9.8× faster, which meets the plan's target for this workload (section 9.4).
-2. **Relaxed mode triples a single thread's writes:** 6,056 inserts/s and 1,682 updates/s, against 2,044 and 944 when every commit waits for its sync. SQLite with `synchronous=NORMAL` is still 3.9× faster single-threaded, so the gap there is per-insert work, not the disk. From 8 writers on, both Senorita modes are ahead of `sqlite-normal`, whose writers queue on its lock.
-3. **The ceiling is above the disk now.** From 8 writers on, both modes run at about the same 5,000–5,400 inserts/s, so syncs no longer limit them. Without the disk, the memory engine tops out near 11,000 inserts/s at any thread count: that is the Python layer's ceiling under the GIL. The engine alone, measured in Rust, commits 7,100 times a second from 16 threads. What limits it is the work done under the engine's latch, about 55 µs per commit with 16 KiB pages, most of it writing whole page images to the log.
-4. **A Windows detail cost half of that.** The first run of this benchmark showed no grouping at all, and 16 writers managed only 2,764 inserts/s: Windows serializes I/O on one file handle, so each commit's log sync held up the next commit's append. Syncing through a second handle fixed it.
-5. **Queries got faster, single operations a little slower.** Indexed queries run 2–2.6× faster than in M2 (in-place node searches, streaming with early stop). But each operation now runs as a transaction on its own snapshot, so a single read or write costs more Python work: the memory engine shows it, with single inserts down from 17,908 to 11,530 and point reads from 10,337 to 8,142. Moving per-operation work into Rust is meant to win that back.
-
-## The async API (2026-12-15)
-
-The same workloads through `senorita.open_async`, the way a FastAPI app would use Senorita: on a fresh cluster loaded and indexed like the sync one, each operation awaited in turn in a running event loop, and durable inserts from 4, 16 and 64 tasks of one event loop at once. Every operation runs in the cluster's thread pool (12 threads on this machine). This run measured the sync workloads again, and the async rows below are compared with those. Median ops/s over 5 runs, with median p50 latencies.
-
-### One caller
-
-| Workload | btree | btree, async | btree relaxed | relaxed, async | memory | memory, async |
-|---|---|---|---|---|---|---|
-| Single insert (one commit each) | 2,072 · 450 µs | 1,416 · 644 µs | 6,108 · 152 µs | 2,942 · 312 µs | 11,605 · 82 µs | 4,009 · 238 µs |
-| Point read by `_id` | 8,081 · 111 µs | 3,273 · 278 µs | 8,257 · 113 µs | 3,221 · 281 µs | 8,664 · 106 µs | 3,397 · 274 µs |
-| Update by `_id` (`$inc`, one commit each) | 923 · 987 µs | 663 · 1.4 ms | 1,660 · 522 µs | 1,277 · 704 µs | 2,843 · 321 µs | 1,847 · 494 µs |
-
-### Concurrent durable inserts
-
-About 500 single-record inserts per row (496 with 16 writers, 448 with 64), each its own commit, split evenly between the writers.
-
-| Writers | btree, threads | btree, tasks | relaxed, threads | relaxed, tasks | memory, threads | memory, tasks | sqlite, threads |
-|---|---|---|---|---|---|---|---|
-| 4 | 4,309 | 2,848 | 5,246 | 3,409 | 11,268 | 4,162 | 2,013 |
-| 16 | 5,356 | 3,200 | 5,210 | 3,874 | 10,240 | 4,883 | 546 |
-| 64 | | 3,775 | | 4,137 | | 5,934 | |
-
-### What the async numbers say
-
-1. **Each operation pays for a thread hop:** about 0.17 ms at the median on this machine. A point read takes 111 µs through the sync API and 278 µs through the async one, nearly the same on all three systems, so the difference is the hop, not the engine. Cheap operations feel it most: point reads run at 40% of the sync rate, durable inserts at 68%.
-2. **Group commit works through the async API.** Durable inserts rise from 1,416/s for one caller to 3,775/s with 64 tasks. With 16 writers, the async API does 3,200/s, 5.9× SQLite's 546 with 16 threads.
-3. **The event loop sets a ceiling.** Without a disk, the memory engine tops out near 5,900 inserts/s through the async API, against about 11,000 from threads. Each operation adds work for the event loop's thread and for the GIL (scheduling, futures, wake-ups), and that work is serial. Durable inserts from 64 tasks reach 70% of what 16 threads do.
-4. **What comes next:** the faster path in plan section 8.8, where the engine's work is awaited directly as Rust futures with no Python thread hop, moves into M6, the speed milestone. The free-threaded build was not measured.
-
-## M2 baseline (2026-12-12)
-
-### Results
-
-Median throughput over 5 runs, with the [min–max] across runs and the median p50 latency. Higher ops/s is better.
-
-| Workload | senorita-btree ops/s | senorita-memory ops/s | sqlite ops/s | btree ÷ sqlite |
-|---|---|---|---|---|
-| Bulk insert (1,000 records per transaction) | 11,717 [10,565–11,834] · p50 84 ms | 52,176 [51,540–52,396] · p50 19 ms | 119,462 [97,398–119,927] · p50 7.2 ms | 0.10 |
-| Single insert, durable (one commit each) | 1,890 [1,730–1,913] · p50 493 µs | 17,908 · p50 53 µs | 3,195 [3,165–3,199] · p50 291 µs | 0.59 |
-| Point read by `_id` | 7,087 [7,026–7,106] · p50 130 µs | 10,337 · p50 89 µs | 52,562 [51,416–53,588] · p50 19 µs | 0.13 |
-| Update by `_id`, durable (`$inc`) | 827 [729–892] · p50 1.1 ms | 3,394 · p50 272 µs | 2,012 [1,602–2,038] · p50 397 µs | 0.41 |
-| Indexed equality (about 2,500 matching records) | 10 · p50 100 ms | 34 · p50 30 ms | 60 · p50 16 ms | 0.17 |
-| Indexed range, sorted, limit 50 | 409 [408–412] · p50 2.4 ms | 927 · p50 1.0 ms | 4,630 [4,344–4,705] · p50 203 µs | 0.09 |
-| Full scan with a filter (unindexed field) | 3 · p50 342 ms | 3 · p50 340 ms | 15 · p50 59 ms | 0.19 |
-| Group by (`$group` with `$count` and `$avg`) | 4 · p50 248 ms | 4 · p50 242 ms | 14 · p50 72 ms | 0.29 |
-
-Read the last column as "Senorita does this many times as much work per second as SQLite": 0.5 means half as fast.
-
-### What the M2 numbers said
-
-1. **Durable writes are closest:** 0.4–0.6× SQLite. Both systems wait for `fsync`, which dominates. Senorita's commit record also logs **whole page images**, at least one 16 KiB page (compressed) per commit, more when indexes change. SQLite logs 4 KiB frames, so Senorita writes more bytes per commit. Logging only the changed bytes of each page is the known fix (plan section 8.5).
-2. **Reads and queries are 3–11× slower, and the cause is the Python query layer, not the storage engine.** The in-memory engine, which has no disk I/O at all, is nearly as slow as the on-disk one: scans and `$group` run at the same speed on both, and point reads reach 69% of the memory engine's rate. The cost is per-call overhead (about 90 µs per `find_one`, against SQLite's 19 µs) and per-record work: decoding every record into Python objects and running the filter in Python.
-3. **Bulk inserts are 10× slower.** Encoding each record and computing its keys happen in Python, record by record.
-4. **The limit and sort path works.** A sorted range query with `limit 50` reads only what it returns, on both engines. An earlier version of this step read every match on the btree engine; fixing that took this workload from 22 to 409 ops/s.
-
-## What to speed up next, in order
-
-Taken from the numbers above, following plan section 9.2:
-
-1. **Move per-record work into Rust:** decode records there, evaluate filters on the encoded bytes so non-matching records never become Python objects, and decode only the fields a projection needs. This targets the scan, equality, `$group` and bulk-insert rows.
-2. **Cut per-call overhead for simple operations:** a fast path for `find_one({"_id": ...})`, cached query plans, and less Python work per single-operation transaction. This targets point reads, single writes and the Python layer's ceiling for concurrent writers.
-3. **Shrink commit records:** log the changed byte ranges of each page instead of whole images. Commits then spend less time under the latch, so group commit batches more of them, and durable inserts and updates get faster.
-4. **Take the thread hop out of the async API** (plan section 8.8's faster path): about 0.17 ms per operation today, and a ceiling near 5,900 operations/s from one event loop.
-
-M6 did most of this, and measured each step ([M6 design](design/m6-speed.md)): records, keys, filters and projections in Rust, the `_id` fast paths, the plan cache, smaller commit records, and an async path without executor layers. One thing is left: the thread hop itself, which the async API still makes for every call, at a lower cost. The numbers on this page are from before M6; they are measured again after v1.0.
-
-Of the plan's v1.0 targets (section 9.4), only the one for concurrent durable inserts is met (M3). Measuring the gap was the purpose of the M2 baseline.
-
-## Caveats
-
-- One machine. `fsync` costs differ a lot between disks.
-- SQLite is mature C code. This comparison measures Senorita's current Python query layer against it on purpose, because that layer is what M3 onwards will replace.
-- Concurrent workloads cover inserts only, from threads or tasks of one process.
-- In the 2026-12-15 run, a durable bulk-insert commit in three of the five `senorita-btree` runs waited about 0.45 s for its `fsync` (the p99), which halved those runs' throughput. Relaxed mode, which doesn't wait for syncs, showed no such stall, and the code path is the one measured on 2026-12-14. Use the 2026-12-14 figures for bulk inserts.
-- No comparison yet against LMDB, RocksDB, TinyDB or MongoDB (plan section 9.3).
+M6 moved records, keys and filters into Rust and made the log smaller ([M6 design](design/m6-speed.md)). Groups, sorts, lists, index entries and small reads with `asyncio` followed right before 1.0 ([M7 design](design/m7-v1.md#step-10-benchmarks)). The raw results of [M2](../benchmarks/results/2026-12-12-windows11-intel-8cpu.json) and of M3 ([threads](../benchmarks/results/2026-12-14-windows11-intel-8cpu.json), [asyncio](../benchmarks/results/2026-12-15-windows11-intel-8cpu.json)) are still there.
