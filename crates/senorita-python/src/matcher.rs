@@ -173,7 +173,7 @@ enum Node {
 
 /// Where a path leads in one record.
 #[derive(Clone, Copy)]
-enum Found {
+pub(crate) enum Found {
     Missing,
     /// The position of the value's type tag.
     At(usize),
@@ -208,17 +208,17 @@ fn class_of(tag: u8) -> u8 {
 
 // --- reading records --------------------------------------------------------------------
 
-fn array<const N: usize>(data: &[u8], pos: usize) -> Option<[u8; N]> {
+pub(crate) fn array<const N: usize>(data: &[u8], pos: usize) -> Option<[u8; N]> {
     data.get(pos..pos.checked_add(N)?)?.try_into().ok()
 }
 
-fn count(data: &[u8], pos: usize) -> Option<(usize, usize)> {
+pub(crate) fn count(data: &[u8], pos: usize) -> Option<(usize, usize)> {
     let n = usize::try_from(u32::from_le_bytes(array(data, pos)?)).ok()?;
     Some((n, pos + 4))
 }
 
 /// The bytes of a sized value at `pos` (after its tag), and where it ends.
-fn sized(data: &[u8], pos: usize) -> Option<(&[u8], usize)> {
+pub(crate) fn sized(data: &[u8], pos: usize) -> Option<(&[u8], usize)> {
     let (n, start) = count(data, pos)?;
     let end = start.checked_add(n)?;
     Some((data.get(start..end)?, end))
@@ -321,7 +321,7 @@ pub(crate) fn check(data: &[u8], pos: usize, depth: usize) -> Option<usize> {
 }
 
 /// The end of the value at `pos`, in a record that is well formed.
-fn skip(data: &[u8], pos: usize) -> Option<usize> {
+pub(crate) fn skip(data: &[u8], pos: usize) -> Option<usize> {
     let at = pos + 1;
     match *data.get(pos)? {
         T_NONE | T_FALSE | T_TRUE => Some(at),
@@ -347,9 +347,51 @@ fn skip(data: &[u8], pos: usize) -> Option<usize> {
     }
 }
 
+/// Goes once through the fields of a stored record, and notes in `top` where those
+/// with one of the `names` are: the last one of each, as in the decoded dict. With
+/// `careful`, it checks the record as the decoder would. `false`: the decoder would
+/// refuse it, or it is deeper than the matcher goes.
+#[inline]
+pub(crate) fn fields_of(
+    data: &[u8],
+    names: &[Vec<u8>],
+    top: &mut Vec<Option<usize>>,
+    careful: bool,
+) -> bool {
+    if data.first() != Some(&FORMAT_VERSION) || data.get(1) != Some(&T_DICT) {
+        return false;
+    }
+    top.clear();
+    top.resize(names.len(), None);
+    let Some((n, mut entry)) = count(data, 2) else {
+        return false;
+    };
+    for _ in 0..n {
+        let Some((name, value)) = sized(data, entry) else {
+            return false;
+        };
+        if careful && !is_utf8(name) {
+            return false;
+        }
+        if let Some(i) = names.iter().position(|known| known.as_slice() == name) {
+            top[i] = Some(value);
+        }
+        let end = if careful {
+            check(data, value, 1)
+        } else {
+            skip(data, value)
+        };
+        match end {
+            Some(end) => entry = end,
+            None => return false,
+        }
+    }
+    entry == data.len()
+}
+
 /// The value of the field `name` of the dict at `pos`: the last one, as in
 /// the decoded dict. The outer `None`: the record is not well formed.
-fn field(data: &[u8], pos: usize, name: &[u8]) -> Option<Option<usize>> {
+pub(crate) fn field(data: &[u8], pos: usize, name: &[u8]) -> Option<Option<usize>> {
     let (n, mut entry) = count(data, pos + 1)?;
     let mut found = None;
     for _ in 0..n {
@@ -364,7 +406,7 @@ fn field(data: &[u8], pos: usize, name: &[u8]) -> Option<Option<usize>> {
 
 /// Where `rest` leads from the value at `pos`, in a well-formed record
 /// (`paths.resolve`).
-fn resolve(data: &[u8], mut pos: usize, rest: &[Vec<u8>]) -> Found {
+pub(crate) fn resolve(data: &[u8], mut pos: usize, rest: &[Vec<u8>]) -> Found {
     for part in rest {
         match data.get(pos) {
             Some(&T_DICT) => match field(data, pos, part) {
@@ -382,7 +424,7 @@ fn resolve(data: &[u8], mut pos: usize, rest: &[Vec<u8>]) -> Found {
 
 /// The key of the stored value at `pos` (`keys.encode_key` of the decoded
 /// value), added to `out`; `None` for those whose key Python makes.
-fn key_of(data: &[u8], pos: usize, out: &mut Vec<u8>, depth: usize) -> Option<()> {
+pub(crate) fn key_of(data: &[u8], pos: usize, out: &mut Vec<u8>, depth: usize) -> Option<()> {
     if depth > MAX_DECODE_DEPTH {
         return None;
     }
@@ -950,34 +992,7 @@ impl Matcher {
     /// as the decoder would (anything else: the predicate decides, and
     /// decoding raises), and notes where the fields that the filter reads are.
     pub(crate) fn verdict(&self, data: &[u8], scratch: &mut Scratch) -> Truth {
-        if data.first() != Some(&FORMAT_VERSION) || data.get(1) != Some(&T_DICT) {
-            return Truth::Unknown;
-        }
-        scratch.top.clear();
-        scratch.top.resize(self.firsts.len(), None);
-        let Some((n, mut entry)) = count(data, 2) else {
-            return Truth::Unknown;
-        };
-        for _ in 0..n {
-            let Some((name, value)) = sized(data, entry) else {
-                return Truth::Unknown;
-            };
-            if !is_utf8(name) {
-                return Truth::Unknown;
-            }
-            if let Some(i) = self
-                .firsts
-                .iter()
-                .position(|first| first.as_slice() == name)
-            {
-                scratch.top[i] = Some(value); // the last one, as in the decoded dict
-            }
-            match check(data, value, 1) {
-                Some(end) => entry = end,
-                None => return Truth::Unknown,
-            }
-        }
-        if entry != data.len() {
+        if !fields_of(data, &self.firsts, &mut scratch.top, true) {
             return Truth::Unknown;
         }
         scratch.found.clear();

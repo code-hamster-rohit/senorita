@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Protocol, Self, runtime_checkable
 from ..errors import ResourceLimitExceeded
 
 if TYPE_CHECKING:
-    from .._core import Matcher
+    from .._core import Grouper, Matcher
 
 __all__ = [
     "CHUNK_BYTES",
@@ -236,6 +236,7 @@ class Snapshot(Protocol):
         matcher: Matcher | None = None,
         docs: bool = True,
         records: TreeId | None = None,
+        into: Grouper | None = None,
     ) -> Selected:
         """A ``chunk`` without the entries that ``matcher`` rules out, which the
         engine need not even copy. It looks at about ``looks`` of them at most,
@@ -250,7 +251,12 @@ class Snapshot(Protocol):
         them it is: ``i`` if it matches, ``~i`` if the Python predicate has to
         decide. ``None`` instead of a list, without a matcher: it has to decide
         them all. Without ``docs``, those that match are not returned but only
-        counted: ``sure``. ``resume`` is as for ``chunk``."""
+        counted: ``sure``. ``resume`` is as for ``chunk``.
+
+        ``into`` gets the records that match (without a matcher: all of them), if the
+        engine can do that without copying them, and they are only counted, too. From
+        the first one on that it cannot take, or that the Python predicate has to
+        decide, they are returned as without it."""
         ...
 
     def count(

@@ -1,6 +1,6 @@
 # Fuzzing Senorita
 
-The fuzz targets of every parser of bytes that Senorita did not just write itself: files from the disk, files given to restore and salvage, and the extension's record codec and matcher. What each one checks, and why, is in the [M7 design](../docs/design/m7-v1.md), step 6. The Python side (extended JSON, NDJSON, queries, names, settings, `$regex`, backup manifests) is fuzzed with Hypothesis in `tests/test_fuzz.py`.
+The fuzz targets of every parser of bytes that Senorita did not just write itself: files from the disk, files given to restore and salvage, and the extension's record codec, matcher and grouper. What each one checks, and why, is in the [M7 design](../docs/design/m7-v1.md), step 6. The Python side (extended JSON, NDJSON, queries, names, settings, `$regex`, backup manifests) is fuzzed with Hypothesis in `tests/test_fuzz.py`.
 
 This folder is a Cargo workspace of its own, built with stable Rust and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer). It runs on Windows, like the engine: cargo-fuzz links libFuzzer for MSVC targets, and without a sanitizer (`-s none`) it needs no nightly compiler. `src/windows.rs` supplies what a sanitizer's runtime would: the ends of the coverage sections, and failures that libFuzzer can see. Every target must call `senorita_fuzz::init()`, because without it a panic does not leave its input.
 
@@ -12,7 +12,7 @@ pip install -e .                                     # the extension, for the re
 $env:PYO3_PYTHON = (Resolve-Path .venv/Scripts/python.exe)
 ```
 
-The extension's targets (`record`, `fields`, `matcher`, `keys`) compile its `codec.rs`, `keys.rs` and `matcher.rs`, and what these need, into this crate as they are (`src/lib.rs`), and run them in an interpreter that they start: the Python of `PYO3_PYTHON`, whose DLL must be on `PATH` when they run. They also import `senorita` from the checkout's `python/` folder, to compare the decoder with the Python codec and with the classes of records.
+The extension's targets (`record`, `fields`, `matcher`, `keys`, `group`) compile its `codec.rs`, `keys.rs`, `matcher.rs` and `group.rs`, and what these need, into this crate as they are (`src/lib.rs`), and run them in an interpreter that they start: the Python of `PYO3_PYTHON`, whose DLL must be on `PATH` when they run. They also import `senorita` from the checkout's `python/` folder, to compare the decoder with the Python codec and with the classes of records, and the grouper with the pipelines' code in Python (`src/group.py`).
 
 ## The targets
 
@@ -33,6 +33,7 @@ The extension's targets (`record`, `fields`, `matcher`, `keys`) compile its `cod
 | `fields` | a flag (keep or leave out), names, and a record |
 | `matcher` | a matcher's program, and a record |
 | `keys` | a record |
+| `group` | one to three records, and a query for the grouper |
 
 Each harness in `src/engine.rs` and `src/extension.rs` says what it reads and what it checks. A harness panics only for a finding; every documented refusal of a bad input is a normal return.
 

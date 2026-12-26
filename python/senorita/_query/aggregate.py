@@ -12,31 +12,46 @@ memory, up to ``sort_memory_limit`` each (and :data:`MAX_GROUPS` groups);
 spilling to disk comes later. The operation's time is checked for every record
 that enters a stage.
 
+A ``$group`` that comes first, or after an ``$unwind``, is computed by
+``senorita._core.Grouper`` on the stored records, unless there is something in it, or
+in one of the records, that only the Python code here knows (:class:`Grouping`; M7
+design, step 10). Other pipelines have only the fields decoded that their stages look
+at.
+
 No two fields share a list or a dict, in one record or in two: a stage would change
 both. So what a stage puts into a record is a copy (``own_copy``).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from itertools import islice
 from typing import Any
 
 from .._codec import check_field_name
 from .._config import Config
+from .._core import Grouper
 from .._keys import encode_key
 from ..errors import ResourceLimitExceeded, ValidationError, shown
-from .expr import MISSING, Expr, compile_expr
-from .filter import compile_filter, filter_spec
+from .expr import (
+    MISSING,
+    Described,
+    Expr,
+    NotDescribed,
+    compile_expr,
+    described,
+    fields_of,
+)
+from .filter import compile_query, filter_spec
 from .limits import MOST_RECORDS, Budget, size_of
 from .operators import is_operator
 from .paths import candidates, position, resolve, split_path
 from .shape import _include, _path_tree, compile_projection, compile_sort, normalize_sort
-from .totals import Total, is_number
+from .totals import Total, exact_digits, is_number
 from .update import _get, _pad, _set, check_depth, own_copy
 
-__all__ = ["MAX_GROUPS", "Pushdown", "Stage", "compile_stages", "split_pipeline"]
+__all__ = ["MAX_GROUPS", "Grouping", "Pushdown", "Stages", "compile_stages", "split_pipeline"]
 
 MAX_GROUPS = 1_000_000
 
@@ -126,11 +141,43 @@ def _sort_spec(spec: Any) -> Any:
     return list(spec.items())
 
 
+# --- which fields the stages look at --------------------------------------------------------
+
+
+class _Reads:
+    """The top-level fields of a record of the collection that the stages look at."""
+
+    def __init__(self) -> None:
+        self._names: set[str] = set()
+        self._whole = False  # they look at all of it
+        self._over = False  # the later stages get other records, made of those fields
+
+    def add(self, fields: Iterable[str] | None) -> None:
+        """``None``: all of them."""
+        if self._over:
+            return
+        if fields is None:
+            self._whole = True
+        else:
+            self._names.update(fields)
+
+    def only_those(self) -> None:
+        """The last stage lets nothing through but what it has made of its fields."""
+        self._over = True
+
+    @property
+    def fields(self) -> frozenset[str] | None:
+        """``None``: each record is needed whole."""
+        return frozenset(self._names) if self._over and not self._whole else None
+
+
 # --- stage builders ---------------------------------------------------------------------
 
 
-def _match(spec: Any, config: Config) -> Stage:
-    pred = compile_filter(filter_spec(spec), config)
+def _match(spec: Any, config: Config, reads: _Reads) -> Stage:
+    names: set[str] = set()
+    pred, _ = compile_query(filter_spec(spec), config, names)
+    reads.add(names)
     return lambda docs: (d for d in docs if pred(d))
 
 
@@ -182,14 +229,17 @@ def _with(there: Any, parts: tuple[str, ...], value: Any, i: int = 0) -> Any:
     return there
 
 
-def _project(spec: Any) -> Stage:
+def _project(spec: Any, reads: _Reads) -> Stage:
     flags: dict[tuple[str, ...], bool] = {}
     computed: list[tuple[tuple[str, ...], Expr]] = []
     for parts, value in _fields("$project", spec).items():
         if not is_number(value) and not isinstance(value, bool):
             computed.append((parts, compile_expr(value)))
+            reads.add(parts[:1])
+            reads.add(fields_of(value))
         elif isinstance(value, (int, float)) and value in (0, 1):
             flags[parts] = bool(value)
+            reads.add(parts[:1])
         else:
             raise ValidationError(
                 f"$project takes 1 or 0 or an expression for {shown('.'.join(parts))}. A number "
@@ -202,6 +252,8 @@ def _project(spec: Any) -> Stage:
     with_id = flags.pop(("_id",), True)
     if not all(flags.values()):
         raise ValidationError("$project cannot mix exclusion with inclusion or new fields")
+    reads.add(("_id",))
+    reads.only_those()
     tree = _path_tree(flags)
     for parts, _ in computed:
         # What is on the way to a new field stays as an empty dict, or a list of them.
@@ -222,8 +274,12 @@ def _project(spec: Any) -> Stage:
     return lambda docs: map(apply, docs)
 
 
-def _add_fields(spec: Any) -> Stage:
-    fields = [(parts, compile_expr(value)) for parts, value in _fields("$addFields", spec).items()]
+def _add_fields(spec: Any, reads: _Reads) -> Stage:
+    fields = []
+    for parts, value in _fields("$addFields", spec).items():
+        fields.append((parts, compile_expr(value)))
+        reads.add(parts[:1])
+        reads.add(fields_of(value))
 
     def apply(doc: Doc) -> Doc:
         for parts, value in [(parts, own_copy(expr(doc))) for parts, expr in fields]:
@@ -246,7 +302,7 @@ def _unset_stage(spec: Any) -> Stage:
     return lambda docs: map(project, docs)
 
 
-def _unwind(spec: Any) -> Stage:
+def _unwind(spec: Any, reads: _Reads) -> Stage:
     options: Mapping[str, Any] = {"path": spec} if isinstance(spec, str) else spec
     if not isinstance(options, Mapping) or set(options) - {
         "path",
@@ -264,6 +320,7 @@ def _unwind(spec: Any) -> Stage:
     if index_name is not None:
         check_field_name(index_name)
     preserve = bool(options.get("preserveNullAndEmptyArrays", False))
+    reads.add(parts[:1])
 
     def run(docs: Iterator[Doc]) -> Iterator[Doc]:
         for doc in docs:
@@ -370,10 +427,25 @@ class _Accumulator:
         return self.own(state[1] if self.op in ("$min", "$max") else state)
 
 
-def _group(spec: Any, budget: Budget) -> Stage:
+#: The accumulators, and what ``senorita._core.Grouper`` calls them.
+_ACCUMULATORS = {
+    "$sum": "sum",
+    "$avg": "average",
+    "$min": "min",
+    "$max": "max",
+    "$push": "list",
+    "$addToSet": "distinct",
+    "$first": "first",
+    "$last": "last",
+    "$count": "count",
+}
+
+
+def _group(spec: Any, budget: Budget, reads: _Reads) -> Stage:
     if not isinstance(spec, Mapping) or "_id" not in spec:
         raise ValidationError("$group needs a dict with an _id expression")
     key_expr = compile_expr(spec["_id"])
+    reads.add(fields_of(spec["_id"]))
     accumulators: dict[str, _Accumulator] = {}
     for name, acc in spec.items():
         if name == "_id":
@@ -384,21 +456,13 @@ def _group(spec: Any, budget: Budget) -> Stage:
                 f"$group field {shown(name)} needs one accumulator, e.g. {{'$sum': 1}}"
             )
         ((op, arg),) = acc.items()
-        if op not in (
-            "$sum",
-            "$avg",
-            "$min",
-            "$max",
-            "$push",
-            "$addToSet",
-            "$first",
-            "$last",
-            "$count",
-        ):
+        if op not in _ACCUMULATORS:
             raise ValidationError(f"unknown accumulator {shown(op)}")
         if op == "$count" and arg != {}:
             raise ValidationError("$count takes an empty dict: {'$count': {}}")
         accumulators[name] = _Accumulator(op, arg)
+        reads.add(fields_of(arg))
+    reads.only_those()
     keeping = [acc for acc in accumulators.values() if acc.op not in ("$sum", "$avg", "$count")]
     if whole := [acc for acc in keeping if acc.plain]:
         # One of them, such as {"$push": "$$ROOT"}, can have the records themselves,
@@ -416,7 +480,7 @@ def _group(spec: Any, budget: Budget) -> Stage:
             first = entry is None
             if entry is None:
                 if len(groups) >= MAX_GROUPS:
-                    raise ResourceLimitExceeded(f"$group produced more than {MAX_GROUPS} groups")
+                    raise _too_many_groups()
                 held += 2 * len(k) + 9 * len(accumulators)
                 entry = (key, {n: a.start() for n, a in accumulators.items()})
                 groups[k] = entry
@@ -436,8 +500,77 @@ def _group(spec: Any, budget: Budget) -> Stage:
     return run
 
 
-def _sort(spec: Any, budget: Budget) -> Stage:
-    key = compile_sort(normalize_sort(_sort_spec(spec)))
+def _too_many_groups() -> ResourceLimitExceeded:
+    return ResourceLimitExceeded(f"$group produced more than {MAX_GROUPS} groups")
+
+
+class Grouping:
+    """A ``$group``, with an ``$unwind`` before it or without, as ``senorita._core.Grouper``
+    computes it. Made from stages that were compiled before, so they are valid."""
+
+    def __init__(self, group: Mapping[str, Any], unwind: Any = None) -> None:
+        """Raises ``NotDescribed`` if there is something in it that only Python knows."""
+        path = None
+        self._unwind = None
+        if unwind is not None:
+            options = {"path": unwind} if isinstance(unwind, str) else unwind
+            if options.get("includeArrayIndex") is not None:
+                raise NotDescribed
+            path = split_path(options["path"][1:])
+            self._unwind = path, bool(options.get("preserveNullAndEmptyArrays", False))
+        #: How many stages it stands for.
+        self.stages = 1 if unwind is None else 2
+        self._key = described(group["_id"], path)
+        self._totals: list[tuple[str, str, Described]] = []
+        for name, accumulator in group.items():
+            if name != "_id":
+                ((op, arg),) = accumulator.items()
+                self._totals.append((name, _ACCUMULATORS[op], described(arg, path)))
+
+    @classmethod
+    def of(cls, parts: list[tuple[str, Any]]) -> Grouping | None:
+        """For a pipeline that begins like this, or ``None``."""
+        names = [name for name, _ in parts[:2]]
+        try:
+            if names[:1] == ["$group"]:
+                return cls(parts[0][1])
+            if names == ["$unwind", "$group"]:
+                return cls(parts[1][1], parts[0][1])
+        except NotDescribed:
+            pass
+        return None
+
+    def run(self, give: Callable[[Grouper], bool], budget: Budget) -> Iterator[Doc] | None:
+        """What the stages make of the records that ``give`` gives to a grouper, or
+        ``None`` if one of them has something that only Python knows."""
+        grouper = Grouper.stage(
+            self._unwind,
+            self._key,
+            self._totals,
+            most=MAX_GROUPS,
+            memory=budget.memory,
+            digits=exact_digits(),
+        )
+        if give(grouper):
+            return self._results(grouper)
+        if grouper.over == "groups":
+            raise _too_many_groups()
+        if grouper.over == "memory":
+            raise budget.out_of_memory("$group")
+        return None
+
+    @staticmethod
+    def _results(grouper: Grouper) -> Iterator[Doc]:
+        start, most = 0, 1000
+        while rows := grouper.rows(start, most):
+            yield from rows
+            start += most
+
+
+def _sort(spec: Any, budget: Budget, reads: _Reads) -> Stage:
+    fields = normalize_sort(_sort_spec(spec))
+    key = compile_sort(fields)
+    reads.add(parts[0] for parts, _ in fields)
 
     def run(docs: Iterator[Doc]) -> Iterator[Doc]:
         rows: list[Doc] = []
@@ -453,10 +586,11 @@ def _sort(spec: Any, budget: Budget) -> Stage:
     return run
 
 
-def _count_stage(spec: Any) -> Stage:
+def _count_stage(spec: Any, reads: _Reads) -> Stage:
     if not isinstance(spec, str) or not spec:
         raise ValidationError("$count needs a field name")
     check_field_name(spec)
+    reads.only_those()
 
     def run(docs: Iterator[Doc]) -> Iterator[Doc]:
         n = sum(1 for _ in docs)
@@ -466,7 +600,7 @@ def _count_stage(spec: Any) -> Stage:
     return run
 
 
-def _lookup(spec: Any, lookup: Lookup) -> Stage:
+def _lookup(spec: Any, lookup: Lookup, reads: _Reads) -> Stage:
     if not isinstance(spec, Mapping):
         raise ValidationError("$lookup needs a dict")
     if "pipeline" in spec or "let" in spec:
@@ -481,6 +615,7 @@ def _lookup(spec: Any, lookup: Lookup) -> Stage:
     local = split_path(spec["localField"])
     split_path(spec["foreignField"])
     target = split_path(spec["as"])
+    reads.add((local[0], target[0]))
 
     def run(docs: Iterator[Doc]) -> Iterator[Doc]:
         for doc in docs:
@@ -492,26 +627,41 @@ def _lookup(spec: Any, lookup: Lookup) -> Stage:
     return run
 
 
+@dataclass(frozen=True)
+class Stages:
+    """The stages after the ``find()``."""
+
+    #: The name of each, and what it does.
+    run: list[tuple[str, Stage]]
+    #: The top-level fields of a record that they look at (``None``: all).
+    reads: frozenset[str] | None
+    #: The first ones, if ``senorita._core.Grouper`` can do them.
+    grouping: Grouping | None
+    #: The field of a ``$count`` that comes first: the records need only be counted.
+    count: str | None
+
+
 def compile_stages(
     parts: list[tuple[str, Any]], config: Config, budget: Budget, lookup: Lookup
-) -> list[tuple[str, Stage]]:
+) -> Stages:
     """Validate and compile the stages that run after the pushed-down find()."""
     stages: list[tuple[str, Stage]] = []
+    reads = _Reads()
     for name, spec in parts:
         if name == "$match":
-            stage = _match(spec, config)
+            stage = _match(spec, config, reads)
         elif name == "$project":
-            stage = _project(spec)
+            stage = _project(spec, reads)
         elif name in ("$addFields", "$set"):
-            stage = _add_fields(spec)
+            stage = _add_fields(spec, reads)
         elif name == "$unset":
             stage = _unset_stage(spec)
         elif name == "$unwind":
-            stage = _unwind(spec)
+            stage = _unwind(spec, reads)
         elif name == "$group":
-            stage = _group(spec, budget)
+            stage = _group(spec, budget, reads)
         elif name == "$sort":
-            stage = _sort(spec, budget)
+            stage = _sort(spec, budget, reads)
         elif name == "$skip":
             n = _count("$skip", spec)
             stage = (lambda k: lambda docs: islice(docs, k, None))(n)
@@ -519,12 +669,13 @@ def compile_stages(
             n = _count("$limit", spec, positive=True)
             stage = (lambda k: lambda docs: islice(docs, k))(n)
         elif name == "$count":
-            stage = _count_stage(spec)
+            stage = _count_stage(spec, reads)
         elif name == "$lookup":
-            stage = _lookup(spec, lookup)
+            stage = _lookup(spec, lookup, reads)
         elif name in _LATER:
             raise ValidationError(f"stage {name} is not supported yet")
         else:
             raise ValidationError(f"unknown stage {shown(name)}")
         stages.append((name, stage))
-    return stages
+    count = parts[0][1] if parts and parts[0][0] == "$count" else None
+    return Stages(stages, reads.fields, Grouping.of(parts), count)

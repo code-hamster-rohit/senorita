@@ -3,11 +3,11 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Clamped, Decimal, Inexact, Rounded, Subnormal, getcontext
 from math import isfinite
 from typing import Any
 
-__all__ = ["Total", "as_decimal", "in_one_kind", "is_number"]
+__all__ = ["Total", "as_decimal", "exact_digits", "in_one_kind", "is_number"]
 
 
 def is_number(value: Any) -> bool:
@@ -26,6 +26,21 @@ def in_one_kind(a: Any, b: Any) -> tuple[Any, Any]:
     if isinstance(a, Decimal) or isinstance(b, Decimal):
         return as_decimal(a), as_decimal(b)
     return a, b
+
+
+def exact_digits() -> int:
+    """For ``senorita._core.Grouper``: a decimal with fewer digits than this many, or as
+    many, comes out of the current context as it is. 0: this context does more than
+    round the others."""
+    context = getcontext()
+    unusual = (
+        context.rounding == ROUND_FLOOR  # then 1 - 1 is -0
+        or context.clamp
+        or context.Emin > -2000
+        or context.Emax < 2000
+        or any(context.traps[signal] for signal in (Clamped, Inexact, Rounded, Subnormal))
+    )
+    return 0 if unusual else context.prec
 
 
 def _plus(total: float, lost: float, value: float) -> tuple[float, float]:

@@ -45,6 +45,7 @@ class AggregationCursor(Results):
             hint=hint,
             budget=budget,
             running=True,
+            reads=self._stages.reads,
         )
 
     def batch_size(self, count: int) -> Self:
@@ -82,8 +83,18 @@ class AggregationCursor(Results):
             self._finished(error)
 
     def _run(self) -> Generator[Doc]:
-        docs = self._find._resume()
-        for name, stage in self._stages:
+        stages, grouping = self._stages.run, self._stages.grouping
+        docs: Iterator[Doc] | None = None
+        if grouping is not None:
+            docs = grouping.run(self._find._given, self._budget)
+            if docs is not None:
+                docs, stages = self._checked(docs), stages[grouping.stages :]
+        elif self._stages.count is not None:
+            count = self._find._count()
+            docs, stages = iter([{self._stages.count: count}] if count else ()), stages[1:]
+        if docs is None:
+            docs = self._find._resume()
+        for name, stage in stages:
             docs = stage(docs)
             if name in ("$unwind", "$group", "$sort"):
                 # These hand out many records for each one, or none, that they
@@ -108,5 +119,5 @@ class AggregationCursor(Results):
         :class:`Explain`. ``stages``: the names of those after them."""
         return {
             "find": self._find.explain().to_dict(),
-            "stages": [name for name, _ in self._stages],
+            "stages": [name for name, _ in self._stages.run],
         }

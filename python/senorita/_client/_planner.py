@@ -46,7 +46,7 @@ from time import monotonic
 from typing import Any, Literal
 
 from .._codec import NaivePolicy, decode_record
-from .._core import Decoder, Matcher, as_record
+from .._core import Decoder, Grouper, Matcher, as_record
 from .._keys import K_LIST, K_NAN, K_NULL, K_POS_INF, encode_key, invert
 from .._query import Predicate, always, compile_sort, filter_spec
 from .._query.limits import Budget
@@ -68,6 +68,7 @@ __all__ = [
     "count_matches",
     "execute",
     "extract_bounds",
+    "give_matches",
     "plan_query",
 ]
 
@@ -897,11 +898,13 @@ class _Parts:
 
     Parts are small at first, so a reader who stops early has not paid for much
     more than it took. Each reads the same snapshot, so they fit together.
+
+    With ``into``, all of them are wanted, and only what it does not get is returned.
     """
 
     __slots__ = (
-        *("_batch", "_budget", "_docs", "_first", "_index", "_matcher", "_ranges", "_tree"),
-        *("_view", "most"),
+        *("_batch", "_budget", "_docs", "_first", "_index", "_into", "_matcher", "_ranges"),
+        *("_tree", "_view", "most"),
     )
 
     def __init__(
@@ -916,6 +919,7 @@ class _Parts:
         batch: int | None = None,
         docs: bool = True,
         first: int = _FIRST,
+        into: Grouper | None = None,
     ) -> None:
         self._view = view
         self._tree = tree
@@ -926,13 +930,14 @@ class _Parts:
         self._batch = batch
         self._first = batch or first
         self._docs = docs
+        self._into = into
         #: How many matches the reader still wants (``None``: all).
         self.most = most
 
     def __iter__(self) -> Iterator[tuple[list[tuple[bytes, bytes]], Iterable[int], int, int]]:
-        budget, index = self._budget, self._index
+        budget, index, into = self._budget, self._index, self._into
         tree, records = (self._tree, None) if index is None else (index.tree, self._tree)
-        size, looks = self._first, _LOOKS
+        size, looks = self._first if into is None else _MOST_LOOKS, _LOOKS
         for lo, hi, reverse in self._ranges:
             while True:
                 if monotonic() > budget.deadline:
@@ -944,10 +949,11 @@ class _Parts:
                     hi,
                     reverse=reverse,
                     limit=limit,
-                    looks=max(looks, limit),
+                    looks=max(looks, limit) if into is None else looks,
                     matcher=self._matcher,
                     docs=self._docs,
                     records=records,
+                    into=into,
                 )
                 yield rows, range(-1, ~len(rows), -1) if picks is None else picks, sure, examined
                 if resume is None:
@@ -1483,6 +1489,65 @@ def count_matches(
         plan.ran(stats)
     stats.returned = max(found - skip, 0)
     return stats.returned
+
+
+def give_matches(
+    view: Snapshot,
+    tree: TreeId,
+    plan: Plan,
+    pred: Predicate,
+    grouper: Grouper,
+    budget: Budget,
+    *,
+    alive: Predicate | None = None,
+    matcher_of: Callable[[], Matcher | None] | None = None,
+    decode: Decode = decode_record,
+) -> bool:
+    """Give the records that ``execute`` finds to ``grouper``, in the same order. Those
+    that match for sure are not even copied. ``False``: it has given up."""
+    stats = explain_of(plan)
+    first = budget.stats is None
+    if first:
+        budget.stats = stats
+    rest = _rest_of(alive, None, None)
+    accept = _accepting(pred, rest)
+    given = True
+    if plan.kind == "IDHACK" or plan.repeats:
+        matches = _by_keys(
+            view, tree, plan, accept, rest, matcher_of, stats, budget, decode, False, None, None
+        )
+        for some in batched(matches, _FIRST, strict=False):
+            given = grouper.take([raw for _, raw, _ in some])
+            if not given:
+                break
+    else:
+        by_index = plan.index is not None
+        matcher = None if pred is always or matcher_of is None else matcher_of()
+        # If each record needs a look from Python, the engine cannot give it any.
+        into = grouper if rest is None and (pred is always or matcher is not None) else None
+        parts = _Parts(view, tree, plan.index, plan.ranges, matcher, budget, None, into=into)
+        for rows, picks, _, examined in parts:
+            raws = []
+            for few in batched(zip(picks, rows, strict=True), _CHECK_EVERY, strict=False):
+                if monotonic() > budget.deadline:
+                    raise budget.out_of_time()
+                for pick, (pk, raw) in few:
+                    check = accept if pick < 0 else rest
+                    if check is None or check(pk, decode(raw)):
+                        raws.append(raw)
+            given = grouper.take(raws)
+            if not given:
+                break
+            stats.records_examined += examined
+            if by_index:
+                stats.keys_examined = stats.records_examined
+    if given and grouper.finish():
+        plan.ran(stats)
+        stats.returned = grouper.taken
+        return True
+    if first:
+        budget.stats = None  # the next try counts
+    return False
 
 
 def _accepting(pred: Predicate, rest: Accept | None) -> Accept | None:

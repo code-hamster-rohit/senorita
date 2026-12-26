@@ -101,7 +101,7 @@ fn fill(place: &mut [u8], mut n: u64) {
 
 /// Write the decimal digits of `n`, which is 2^127 at most, to the start of
 /// `place`, and return how many they are.
-fn digits_of(n: u128, place: &mut [u8]) -> usize {
+pub(crate) fn digits_of(n: u128, place: &mut [u8]) -> usize {
     const PART: u128 = 10u128.pow(19);
     let len = n.checked_ilog10().map_or(1, |log| log as usize + 1);
     // With 64 bits that goes much faster than with 128.

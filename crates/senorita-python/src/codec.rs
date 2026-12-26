@@ -429,6 +429,18 @@ impl<'a, 'py> Reader<'a, 'py> {
     }
 }
 
+/// The stored value at `pos` of `data`.
+pub(crate) fn value_at<'py>(py: Python<'py>, data: &[u8], pos: usize) -> Usual<Bound<'py, PyAny>> {
+    let shape = Shape::Plain;
+    let mut reader = Reader {
+        py,
+        data,
+        pos,
+        shape,
+    };
+    reader.value(1)
+}
+
 /// Decodes the records that a query reads: whole, or only the top-level fields
 /// that it needs (M6 design, step 8): `names`, or with `keep` false, all but
 /// `names`. `shape` says what they become: "dict", "record" (a `Record` of

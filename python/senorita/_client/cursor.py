@@ -11,6 +11,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
 from .._codec import decode_record
+from .._core import Grouper
 from .._query import (
     Predicate,
     compile_sort,
@@ -33,6 +34,7 @@ from ._planner import (
     decoding,
     execute,
     explain_of,
+    give_matches,
 )
 
 if TYPE_CHECKING:
@@ -407,6 +409,37 @@ class Cursor(Results):
                 self._query.pred,
                 self._skip,
                 self._limit,
+                self._budget,
+                alive=alive,
+                matcher_of=self._query.matcher,
+                decode=decode,
+            )
+
+    def _given(self, grouper: Grouper) -> bool:
+        """Give every record that the query finds to ``grouper``, in the order of the
+        cursor, which stays as it is. ``False``: it has not taken all of them, or
+        this query needs Python."""
+        if self._closed:
+            return grouper.finish()
+        if self._skip or self._limit:
+            return False
+        with self._collection._ctx._read() as snapshot:
+            planned = self._plan(snapshot, self._budget)
+            if planned is None:
+                return grouper.finish()
+            plan, tree, alive, expiring = planned
+            if self._order() is not None and not (
+                plan.provides_sort and (plan.kind != "IXSCAN" or plan.ties_in_pk_order)
+            ):
+                return False
+            nothing = Projection(dict, frozenset(), True, True)
+            decode, _ = decoding(nothing, self._query.fields, None, expiring)
+            return give_matches(
+                snapshot,
+                tree,
+                plan,
+                self._query.pred,
+                grouper,
                 self._budget,
                 alive=alive,
                 matcher_of=self._query.matcher,

@@ -52,7 +52,7 @@ from ..storage._pmap import SortedMap
 from . import _catalog
 
 if TYPE_CHECKING:
-    from .._core import Matcher
+    from .._core import Grouper, Matcher
     from .cluster import Cluster
     from .database import Database
 
@@ -456,9 +456,13 @@ class _TxnView:
         matcher: Matcher | None = None,
         docs: bool = True,
         records: TreeId | None = None,
+        into: Grouper | None = None,
     ) -> Selected:
         written = self._tree(tree) is not None or records in self._writes
-        select = partial(select_from_chunk, self) if written else self._snapshot.select
+        if written:
+            select = partial(select_from_chunk, self)
+        else:
+            select = partial(self._snapshot.select, into=into)
         return select(
             tree,
             lo,

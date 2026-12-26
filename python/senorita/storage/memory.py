@@ -40,7 +40,7 @@ from .base import (
 )
 
 if TYPE_CHECKING:
-    from .._core import Matcher
+    from .._core import Grouper, Matcher
 
 __all__ = ["MemoryEngine"]
 
@@ -128,6 +128,7 @@ class _Snapshot:
         matcher: Matcher | None = None,
         docs: bool = True,
         records: TreeId | None = None,
+        into: Grouper | None = None,
     ) -> Selected:
         return select_from_chunk(
             self,

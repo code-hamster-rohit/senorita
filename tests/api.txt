@@ -765,7 +765,7 @@ class Snapshot(Protocol)
     def release(self) -> 'None'
     property released
     def scan(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int | None' = None) -> 'Iterator[Entry]'
-    def select(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int', looks: 'int', matcher: 'Matcher | None' = None, docs: 'bool' = True, records: 'TreeId | None' = None) -> 'Selected'
+    def select(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int', looks: 'int', matcher: 'Matcher | None' = None, docs: 'bool' = True, records: 'TreeId | None' = None, into: 'Grouper | None' = None) -> 'Selected'
     property ts
 class StorageEngine(Protocol)
     def __init__(self, *args, **kwargs)

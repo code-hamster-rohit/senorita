@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import struct
 from collections.abc import Iterator
+from itertools import batched
 from pathlib import Path
 
 from senorita import _codec, _keys, ejson
@@ -80,6 +81,18 @@ def conditions() -> Iterator[bytes]:
     yield bytes([11]) + name + bytes([1])  # regex
     longer = bytes([5, 1, 0]) + piece(b"n") + piece(_keys.encode_key(2)) + bytes([0])
     yield bytes([12]) + name + longer  # length
+
+
+def queries() -> Iterator[bytes]:
+    """Queries for the grouper, as ``Maker`` in group.py reads them."""
+    a, b, c = (bytes([1, i]) for i in range(3))  # the first paths in the records
+    field = bytes([0])
+    yield bytes([1, 0]) + field + a + bytes([1, 0, 3, 1])  # by one field, and {"$sum": 1}
+    yield bytes([1, 0, 6, 2]) + field + a + field + b + bytes([1, 1]) + field + c  # by two
+    yield bytes([1, 1, 0]) + b + field + b + bytes([2, 4]) + field + a + bytes([5, 4, 1])  # unwound
+    yield bytes([1, 0]) + field + a + bytes([1, 0, 7, 2, 1]) + field + b + field + c  # a product
+    for word in range(6):
+        yield bytes([0, 1]) + a + bytes([word]) + b
 
 
 def seeds() -> dict[str, list[bytes]]:
@@ -149,6 +162,11 @@ def seeds() -> dict[str, list[bytes]]:
         # The conditions that came with the simple syntax, on two records each.
         + [condition + record for condition in conditions() for record in encoded[:2]],
         "keys": encoded,
+        "group": [
+            bytes([2]) + b"".join(map(piece, some)) + query
+            for some in batched([raw for raw in encoded if len(raw) <= 1000][:9], 3, strict=True)
+            for query in queries()
+        ],
     }
     return out
 

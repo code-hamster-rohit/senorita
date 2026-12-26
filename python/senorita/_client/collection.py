@@ -67,7 +67,7 @@ from .aggregation import AggregationCursor
 from .cursor import Cursor, _count_arg
 from .records import Record, read_record
 from .results import DeleteResult, InsertManyResult, InsertOneResult, ReturnDocument, UpdateResult
-from .selection import Records, Selection, _Distinct, every_record, filter_of
+from .selection import Records, Selection, every_record, filter_of
 
 if TYPE_CHECKING:
     from .database import Database
@@ -723,7 +723,7 @@ class Collection(Records):
         its elements."""
         found = Selection(self)
         found._filter = None if filter is None else filter_spec(filter)
-        values: list[Any] = found._answer(field, _Distinct, "distinct", timeout)
+        values: list[Any] = found._answer("distinct", field, "distinct", timeout)
         return values
 
     # --- update ---------------------------------------------------------------------

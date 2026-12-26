@@ -18,6 +18,11 @@
 //! the GIL back. The system may have had the page within 10 microseconds. So
 //! who had to wait that long may keep the GIL for its next pages, for as long
 //! as it has waited: both threads get their share then, as two do that compute.
+//!
+//! The thread of an event loop must not wait at all, or every task of the loop
+//! waits with it. For such a thread, a read is `at_once`: it stops with
+//! [`Error::NotInCache`] where another one would give up the GIL, and also if it
+//! finds so much that Python would take long with it.
 
 use std::cell::Cell;
 use std::sync::{Mutex, PoisonError};
@@ -34,6 +39,9 @@ pub(crate) const SMALL_READ: usize = 256;
 /// So does a search that looks at up to this many versions: that takes about 100
 /// microseconds.
 pub(crate) const SMALL_SEARCH: usize = 1024;
+
+/// A read that is `at_once` finds at most this many bytes.
+pub(crate) const AT_ONCE_BYTES: usize = 64 << 10;
 
 /// How long a call goes on reading without the GIL before it returns to Python,
 /// which may want to stop: the operation's time can be up.
@@ -61,8 +69,15 @@ fn may_keep(ready: Instant, now: Instant, kept: Option<Instant>) -> Option<Insta
     counts.then(|| now + waited.min(LONGEST))
 }
 
-/// Run `read` without the GIL.
-fn without_gil<T: Send>(py: Python<'_>, read: impl FnOnce() -> T + Send) -> T {
+/// Run `read` without the GIL, or not at all if it has to be `at_once`.
+pub(crate) fn without_gil<T: Send>(
+    py: Python<'_>,
+    at_once: bool,
+    read: impl FnOnce() -> Result<T> + Send,
+) -> Result<T> {
+    if at_once {
+        return Err(Error::NotInCache(None));
+    }
     let (result, ready) = py.detach(|| (read(), Instant::now()));
     let now = Instant::now();
     if now.saturating_duration_since(ready) >= LONG_WAIT {
@@ -77,9 +92,13 @@ fn without_gil<T: Send>(py: Python<'_>, read: impl FnOnce() -> T + Send) -> T {
 
 /// Run `read` with the GIL held, as far as it need not wait. `None`: it had to
 /// before it got anywhere. (It can also stop with [`Error::NotInCache`] later.)
-fn with_gil<T>(engine: &Engine, read: impl FnOnce(&Reader<'_>) -> Result<T>) -> Option<Result<T>> {
-    let keeps = KEEPS.get().is_some_and(|until| Instant::now() < until);
-    match read(&engine.try_reader(keeps)?) {
+fn with_gil<T>(
+    engine: &Engine,
+    at_once: bool,
+    read: impl FnOnce(&Reader<'_>) -> Result<T>,
+) -> Option<Result<T>> {
+    let disk = !at_once && KEEPS.get().is_some_and(|until| Instant::now() < until);
+    match read(&engine.try_reader(disk)?) {
         Err(Error::NotInCache(None)) => None,
         done => Some(done),
     }
@@ -90,12 +109,15 @@ fn with_gil<T>(engine: &Engine, read: impl FnOnce(&Reader<'_>) -> Result<T>) -> 
 pub(crate) fn read<T: Send>(
     py: Python<'_>,
     engine: &Engine,
+    at_once: bool,
     small: bool,
     read: impl Fn(&Reader<'_>) -> Result<T> + Sync,
 ) -> Result<T> {
-    let done = small.then(|| with_gil(engine, &read)).flatten();
+    let done = small.then(|| with_gil(engine, at_once, &read)).flatten();
     match done {
-        None | Some(Err(Error::NotInCache(_))) => without_gil(py, || read(&engine.reader())),
+        None | Some(Err(Error::NotInCache(_))) => {
+            without_gil(py, at_once, || read(&engine.reader()))
+        }
         Some(done) => done,
     }
 }
@@ -104,9 +126,11 @@ pub(crate) fn read<T: Send>(
 /// long as it need not wait, and not for long; then without the GIL, in parts
 /// between which commits get in. `span.ts` is a snapshot's, so that all parts
 /// read the same.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_span(
     py: Python<'_>,
     engine: &Engine,
+    at_once: bool,
     small: bool,
     span: &Span<'_>,
     limits: Limits,
@@ -115,16 +139,30 @@ pub(crate) fn read_span(
 ) -> Result<Option<Vec<u8>>> {
     let quick = Limits {
         time: HOLD,
+        bytes: limits
+            .bytes
+            .min(if at_once { AT_ONCE_BYTES } else { usize::MAX }),
         ..limits
     };
-    let done = small.then(|| with_gil(engine, |r| r.read(span, &quick, found, &mut want)));
+    let quickly = |r: &Reader<'_>| r.read(span, &quick, found, &mut want);
+    let done = small.then(|| with_gil(engine, at_once, quickly));
     let rest = match done.flatten() {
         None => None,
         Some(Err(Error::NotInCache(rest))) => rest,
+        Some(done) if at_once => return done.and_then(|rest| if_small(found.rows.size(), rest)),
         Some(done) => return done,
     };
     let left = span.rest_from(rest.as_deref());
-    without_gil(py, || engine.read_on(&left, &limits, found, want))
+    without_gil(py, at_once, || engine.read_on(&left, &limits, found, want))
+}
+
+/// What a read `at_once` returns that found so many `bytes`.
+pub(crate) fn if_small<T>(bytes: usize, found: T) -> Result<T> {
+    if bytes < AT_ONCE_BYTES {
+        Ok(found)
+    } else {
+        Err(Error::NotInCache(None))
+    }
 }
 
 /// The values of the first `keys`, at least one: it stops once they hold
@@ -133,20 +171,30 @@ pub(crate) fn read_span(
 pub(crate) fn get_many(
     py: Python<'_>,
     engine: &Engine,
+    at_once: bool,
     tree: TreeId,
     keys: &[Vec<u8>],
     max_bytes: usize,
     ts: Option<Ts>,
 ) -> Result<Vec<Option<Vec<u8>>>> {
     let small = keys.len() <= SMALL_READ;
-    let done = small.then(|| with_gil(engine, |r| r.get_many(tree, keys, max_bytes, HOLD, ts)));
+    let max_bytes = if at_once {
+        max_bytes.min(AT_ONCE_BYTES)
+    } else {
+        max_bytes
+    };
+    let quickly = |r: &Reader<'_>| r.get_many(tree, keys, max_bytes, HOLD, ts);
+    let done = small.then(|| with_gil(engine, at_once, quickly));
     let mut values = done.flatten().transpose()?.unwrap_or_default();
     let bytes: usize = values.iter().flatten().map(Vec::len).sum();
     if values.len() < keys.len() && (values.is_empty() || bytes < max_bytes) {
         let (keys, left) = (&keys[values.len()..], max_bytes - bytes);
-        values.extend(without_gil(py, || {
+        values.extend(without_gil(py, at_once, || {
             engine.get_many(tree, keys, left, LONGEST, ts)
         })?);
+    }
+    if at_once {
+        return if_small(bytes, values);
     }
     Ok(values)
 }

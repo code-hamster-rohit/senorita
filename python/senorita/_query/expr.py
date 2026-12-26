@@ -20,6 +20,10 @@ null or missing value give ``None``, as in MongoDB. Truthiness is MongoDB's:
 
 A result may be a part of the record, or of the expression. Who puts it into a
 record makes a copy (``update.own_copy``).
+
+``described`` says the same to ``senorita._core.Grouper``, which computes on stored
+records without decoding them, for most expressions. The functions here are the
+reference: a grouper leaves to them what it does not know.
 """
 
 from __future__ import annotations
@@ -37,7 +41,17 @@ from .paths import DICT, split_path
 from .text import Template
 from .totals import in_one_kind, is_number
 
-__all__ = ["MISSING", "Expr", "compile_expr", "is_missing", "truthy"]
+__all__ = [
+    "MISSING",
+    "Described",
+    "Expr",
+    "NotDescribed",
+    "compile_expr",
+    "described",
+    "fields_of",
+    "is_missing",
+    "truthy",
+]
 
 
 class _Missing:
@@ -68,14 +82,19 @@ def _nullish(value: Any) -> bool:
     return value is None or value is MISSING
 
 
-def _field(path: str) -> Expr:
+def _parts(path: str) -> tuple[str, ...]:
+    """The names in ``"$a.b"`` without its ``$``: none for the whole record."""
     if path in ("$ROOT", "$CURRENT"):
-        return lambda doc: doc
+        return ()
     path = path.removeprefix("$ROOT.").removeprefix("$CURRENT.")
     if path.startswith("$"):
         raise ValidationError(f"unknown variable ${path}; supported: $$ROOT, $$CURRENT")
-    parts = split_path(path)
-    return lambda doc: _walk(doc, parts)
+    return split_path(path)
+
+
+def _field(path: str) -> Expr:
+    parts = _parts(path)
+    return (lambda doc: _walk(doc, parts)) if parts else (lambda doc: doc)
 
 
 def _walk(value: Any, parts: tuple[str, ...]) -> Any:
@@ -324,3 +343,86 @@ def _none_if_missing(value: Any) -> Any:
 def compile_expr(spec: Any) -> Expr:
     """Validate an expression and compile it into a function of a record."""
     return _Compiler().compile(spec)
+
+
+def fields_of(spec: Any) -> frozenset[str] | None:
+    """The top-level fields that an expression (one that ``compile_expr`` accepts) looks
+    at. ``None``: the whole record."""
+    if isinstance(spec, str):
+        if not spec.startswith("$"):
+            return frozenset()
+        parts = _parts(spec[1:])
+        return frozenset(parts[:1]) if parts else None
+    items: Any = ()
+    if isinstance(spec, Mapping):
+        items = () if "$literal" in spec else spec.values()
+    elif isinstance(spec, (list, tuple)):
+        items = spec
+    found: frozenset[str] = frozenset()
+    for item in items:
+        fields = fields_of(item)
+        if fields is None:
+            return None
+        found |= fields
+    return found
+
+
+Described = tuple[str, Any]
+"""An expression for ``senorita._core.Grouper``: its kind or operator, and its parts."""
+
+#: The operators that it knows.
+_KNOWN = frozenset(
+    {
+        *("$add", "$subtract", "$multiply", "$divide", "$mod", "$abs"),
+        *("$eq", "$ne", "$gt", "$gte", "$lt", "$lte"),
+        *("$and", "$or", "$not", "$cond", "$ifNull", "$size"),
+    }
+)
+
+
+class NotDescribed(Exception):
+    """There is something in an expression that only Python knows."""
+
+
+def described(spec: Any, unwound: tuple[str, ...] | None = None) -> Described:
+    """``spec``, which ``compile_expr`` accepts, for ``senorita._core.Grouper``.
+    ``unwound``: the path of a list that an ``$unwind`` before it has taken apart. Then
+    this path leads to one of its elements."""
+    if isinstance(spec, str) and spec.startswith("$"):
+        parts = _parts(spec[1:])
+        if unwound is not None:
+            if parts[: len(unwound)] == unwound:
+                return "element", parts[len(unwound) :]
+            if parts == unwound[: len(parts)]:
+                raise NotDescribed  # what the list is in, with one element in its place
+        return ("field", parts) if parts else ("root", None)
+    if isinstance(spec, (list, tuple)):
+        return "list", [described(item, unwound) for item in spec]
+    if isinstance(spec, Mapping):
+        [name, *others] = spec or [""]
+        if others or not name.startswith("$"):
+            return "dict", [(field, described(item, unwound)) for field, item in spec.items()]
+        arg = spec[name]
+        if name == "$literal":
+            return _constant_described(unwrap(arg))
+        if name not in _KNOWN:
+            raise NotDescribed
+        if name == "$cond" and isinstance(arg, Mapping):
+            arg = [arg["if"], arg["then"], arg["else"]]
+        items = arg if isinstance(arg, (list, tuple)) else [arg]
+        return name, [described(item, unwound) for item in items]
+    return _constant_described(spec.value if isinstance(spec, Literal) else spec)
+
+
+def _constant_described(value: Any) -> Described:
+    if type(value) is str:
+        try:
+            value.encode()
+        except UnicodeEncodeError:
+            raise NotDescribed from None
+    elif type(value) is int:
+        if not -(2**63) <= value < 2**63:
+            raise NotDescribed
+    elif value is not None and type(value) not in (bool, float):
+        raise NotDescribed
+    return "constant", value

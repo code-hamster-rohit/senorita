@@ -108,9 +108,12 @@ class _Snapshot:
         matcher: Matcher | None = None,
         docs: bool = True,
         records: TreeId | None = None,
+        into: _core.Grouper | None = None,
     ) -> Selected:
-        return self._live().select(
-            tree, lo, hi, reverse, limit, CHUNK_BYTES, looks, matcher, docs, records, self.ts
+        select = self._live().select
+        ts = self.ts
+        return select(
+            tree, lo, hi, reverse, limit, CHUNK_BYTES, looks, matcher, docs, records, ts, into
         )
 
     def count(

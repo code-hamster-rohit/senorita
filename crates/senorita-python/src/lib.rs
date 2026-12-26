@@ -15,6 +15,7 @@ use std::time::Duration;
 mod codec;
 mod errors;
 mod gil;
+mod group;
 mod ids;
 mod keys;
 mod matcher;
@@ -40,7 +41,8 @@ use senorita_core::vfs::{OsVfs, Vfs};
 use senorita_core::wal::WalOptions;
 
 use crate::errors::senorita_error;
-use crate::gil::{LONGEST, SMALL_READ, SMALL_SEARCH, read, read_span};
+use crate::gil::{LONGEST, SMALL_READ, SMALL_SEARCH, if_small, read, read_span, without_gil};
+use crate::group::Grouper;
 use crate::matcher::{Matcher, Scratch, Truth};
 
 /// mimalloc serves the allocations of the Rust code (M6 design, step 3): pages,
@@ -88,7 +90,7 @@ fn class_of(e: &Error) -> (&'static str, String) {
             ErrorKind::StorageFull | ErrorKind::QuotaExceeded => ("DiskFullError", io.to_string()),
             _ => ("StorageError", e.to_string()),
         },
-        // Never: the read goes on without the GIL then.
+        // Never: see `raise`.
         Error::NotInCache(_) => ("StorageError", e.to_string()),
     }
 }
@@ -98,11 +100,21 @@ fn to_py(e: Error) -> PyErr {
     senorita_error(class, message)
 }
 
+pyo3::create_exception!(
+    senorita._core,
+    NotAtOnce,
+    pyo3::exceptions::PyException,
+    "A read of `BTreeEngine.at_once()` would have to wait, or would take long."
+);
+
 /// Raise `e`. The engine remembers damage, because the cluster goes read-only
 /// over it.
 fn raise(engine: &Engine, e: Error) -> PyErr {
-    if matches!(e, Error::Corruption(_)) {
-        engine.report_damage(&e.to_string());
+    match e {
+        // Only from a read that is `at_once`: the others wait for the page.
+        Error::NotInCache(_) => return NotAtOnce::new_err(()),
+        Error::Corruption(_) => engine.report_damage(&e.to_string()),
+        _ => {}
     }
     to_py(e)
 }
@@ -117,7 +129,9 @@ type RawOp = (u8, u64, Option<Vec<u8>>, Option<Vec<u8>>);
 /// The durable `btree` storage engine.
 #[pyclass(frozen, name = "BTreeEngine", module = "senorita._core")]
 struct PyEngine {
-    inner: RwLock<Option<Arc<Engine>>>,
+    inner: Arc<RwLock<Option<Arc<Engine>>>>,
+    /// Its reads do not wait (see `at_once()`).
+    at_once: bool,
 }
 
 impl PyEngine {
@@ -287,13 +301,24 @@ impl PyEngine {
             })
             .map_err(to_py)?;
         Ok(Self {
-            inner: RwLock::new(Some(Arc::new(engine))),
+            inner: Arc::new(RwLock::new(Some(Arc::new(engine)))),
+            at_once: false,
         })
     }
 
     #[getter]
     fn closed(&self) -> bool {
         self.open().is_none()
+    }
+
+    /// The same engine for the thread of an event loop: a read raises `NotAtOnce`
+    /// where it would have to wait for a commit or for the disk, or if it is not
+    /// small, or finds much.
+    fn at_once(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            at_once: true,
+        }
     }
 
     // Reads take `ts`: read as of that timestamp (from `snapshot()`), or as
@@ -308,8 +333,14 @@ impl PyEngine {
         ts: Option<u64>,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let engine = self.engine()?;
-        let value =
-            read(py, &engine, true, |r| r.get(tree, key, ts)).map_err(|e| raise(&engine, e))?;
+        let value = read(py, &engine, self.at_once, true, |r| {
+            let value = r.get(tree, key, ts)?;
+            match value.as_ref().map(Vec::len) {
+                Some(size) if self.at_once => if_small(size, value),
+                _ => Ok(value),
+            }
+        })
+        .map_err(|e| raise(&engine, e))?;
         Ok(value.map(|v| PyBytes::new(py, &v)))
     }
 
@@ -327,7 +358,7 @@ impl PyEngine {
         ts: Option<u64>,
     ) -> PyResult<Bound<'py, PyList>> {
         let engine = self.engine()?;
-        let rows = read(py, &engine, small_limit(limit), |r| {
+        let rows = read(py, &engine, self.at_once, small_limit(limit), |r| {
             r.scan(tree, lo, hi, reverse, limit, ts)
         })
         .map_err(|e| raise(&engine, e))?;
@@ -368,10 +399,10 @@ impl PyEngine {
         };
         let mut found = Found::default();
         let small = limit <= SMALL_READ;
-        let rest = read_span(py, &engine, small, &span, limits, &mut found, |_| {
-            Want::Copy
-        })
-        .map_err(|e| raise(&engine, e))?;
+        let want = |_: &[u8]| Want::Copy;
+        let at_once = self.at_once;
+        let rest = read_span(py, &engine, at_once, small, &span, limits, &mut found, want)
+            .map_err(|e| raise(&engine, e))?;
         let rest = rest.map(|key| PyBytes::new(py, &key));
         Ok((bytes_list(py, found.rows.iter())?, rest))
     }
@@ -386,7 +417,14 @@ impl PyEngine {
     /// which of them it is: `i` if it matches, `~i` if the Python predicate has
     /// to decide; it is None without a matcher, when that decides them all.
     /// Without `docs`, those that match are only counted (`sure`).
-    #[pyo3(signature = (tree, lo, hi, reverse, limit, max_bytes, looks, matcher, docs, records, ts))]
+    ///
+    /// `into` gets those that match (without a matcher: all of them), and they are
+    /// only counted, too: up to the first one that it cannot take, or that the
+    /// Python predicate has to decide. From there on they are for Python, because
+    /// their order can make a difference.
+    #[pyo3(signature = (
+        tree, lo, hi, reverse, limit, max_bytes, looks, matcher, docs, records, ts, into = None
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn select<'py>(
         &self,
@@ -402,6 +440,7 @@ impl PyEngine {
         docs: bool,
         records: Option<u64>,
         ts: u64,
+        into: Option<&Bound<'py, Grouper>>,
     ) -> PyResult<Selected<'py>> {
         let engine = self.engine()?;
         let span = Span {
@@ -419,33 +458,44 @@ impl PyEngine {
             time: LONGEST,
         };
         let matcher = matcher.map(Bound::get);
+        let mut into = into.map(|into| into.get().taking()).transpose()?;
+        let picking = matcher.is_some() || into.is_some();
         let mut scratch = Scratch::default();
         let (mut found, mut picks, mut examined) = (Found::default(), Vec::new(), 0i64);
         let want = |value: &[u8]| {
             let this = examined;
             examined += 1;
-            let Some(matcher) = matcher else {
-                return Want::Copy;
+            let verdict = match matcher {
+                Some(matcher) => matcher.verdict(value, &mut scratch),
+                None if picking => Truth::Yes,
+                None => return Want::Copy,
             };
-            match matcher.verdict(value, &mut scratch) {
-                Truth::No => Want::No,
-                Truth::Yes if !docs => Want::Count,
+            match verdict {
+                Truth::No => return Want::No,
                 Truth::Yes => {
+                    if let Some(grouper) = &mut into {
+                        if grouper.take(value, matcher.is_some()) {
+                            return Want::Count;
+                        }
+                    } else if !docs {
+                        return Want::Count;
+                    }
                     picks.push(this);
-                    Want::Copy
                 }
                 Truth::Unknown => {
+                    into = None;
                     picks.push(!this);
-                    Want::Copy
                 }
             }
+            Want::Copy
         };
         let small = looks <= SMALL_SEARCH;
-        let rest = read_span(py, &engine, small, &span, limits, &mut found, want)
+        let at_once = self.at_once;
+        let rest = read_span(py, &engine, at_once, small, &span, limits, &mut found, want)
             .map_err(|e| raise(&engine, e))?;
         Ok((
             bytes_list(py, found.rows.iter())?,
-            matcher.map(|_| PyList::new(py, picks)).transpose()?,
+            picking.then(|| PyList::new(py, picks)).transpose()?,
             found.wanted - found.rows.len(),
             examined,
             rest.map(|key| PyBytes::new(py, &key)),
@@ -466,7 +516,7 @@ impl PyEngine {
     ) -> PyResult<Vec<Option<Bound<'py, PyBytes>>>> {
         let engine = self.engine()?;
         let max_bytes = max_bytes.unwrap_or(usize::MAX);
-        let values = gil::get_many(py, &engine, tree, &keys, max_bytes, ts)
+        let values = gil::get_many(py, &engine, self.at_once, tree, &keys, max_bytes, ts)
             .map_err(|e| raise(&engine, e))?;
         Ok(values
             .into_iter()
@@ -477,8 +527,7 @@ impl PyEngine {
     #[pyo3(signature = (tree, ts = None))]
     fn count(&self, py: Python<'_>, tree: u64, ts: Option<u64>) -> PyResult<u64> {
         let engine = self.engine()?;
-        py.detach(|| engine.count(tree, ts))
-            .map_err(|e| raise(&engine, e))
+        without_gil(py, self.at_once, || engine.count(tree, ts)).map_err(|e| raise(&engine, e))
     }
 
     /// Part of `count`: the keys from `start` on, and before `end`, until about
@@ -497,9 +546,9 @@ impl PyEngine {
         let engine = self.engine()?;
         let count = |r: &Reader<'_>| r.count_from(tree, start, end, budget, ts);
         let (count, next) = if budget <= SMALL_SEARCH {
-            read(py, &engine, true, count)
+            read(py, &engine, self.at_once, true, count)
         } else {
-            py.detach(|| count(&engine.next_reader()))
+            without_gil(py, self.at_once, || count(&engine.next_reader()))
         }
         .map_err(|e| raise(&engine, e))?;
         Ok((count, next.map(|key| PyBytes::new(py, &key))))
@@ -1133,12 +1182,14 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(keys::encode_key, m)?)?;
     m.add_function(wrap_pyfunction!(ids::new_id, m)?)?;
     m.add_function(wrap_pyfunction!(ids::uuid7, m)?)?;
+    m.add_class::<group::Grouper>()?;
     m.add_class::<matcher::Matcher>()?;
     m.add_function(wrap_pyfunction!(objects::use_classes, m)?)?;
     m.add_function(wrap_pyfunction!(objects::as_record, m)?)?;
     m.add_class::<objects::FieldsAsAttributes>()?;
     m.add_function(wrap_pyfunction!(restore, m)?)?;
     m.add_class::<PyEngine>()?;
+    m.add("NotAtOnce", m.py().get_type::<NotAtOnce>())?;
     m.add_class::<PyHistogram>()?;
     m.add_class::<pattern::PyRegex>()?;
     m.add_class::<PySalvage>()?;

@@ -1,6 +1,6 @@
-//! The extension's targets (M7 design, step 6, targets 12 to 15): its record
-//! decoder, field decoder, matcher and keys, compiled into this crate as they
-//! are (`src/lib.rs`), in an interpreter that the first input starts.
+//! The extension's targets (M7 design, step 6, targets 12 to 15, and 20): its record
+//! decoder, field decoder, matcher, keys and grouper, compiled into this crate
+//! as they are (`src/lib.rs`), in an interpreter that the first input starts.
 //!
 //! The record target compares the decoder with the Python codec, the
 //! reference, and compares records with a function of its own ([`same`]), so
@@ -16,6 +16,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
 use crate::codec::{Decoder, encode_record};
+use crate::group::Grouper;
 use crate::input::Input;
 use crate::keys::encode_key;
 use crate::matcher::Matcher;
@@ -478,5 +479,30 @@ pub fn keys(data: &[u8]) {
                 }
             }
         }
+    });
+}
+
+/// Target 20: the grouper, with one to three records and a query from the input
+/// (`group.py` makes it). What it says about them is what the code in Python
+/// says, or it leaves the query to that code.
+pub fn group(data: &[u8]) {
+    static AGREE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    const SOURCE: &str = concat!(include_str!("group.py"), "\0");
+    Python::attach(|py| {
+        let agree = AGREE.get_or_init(py, || {
+            python(py); // makes `senorita` known
+            let source = CStr::from_bytes_with_nul(SOURCE.as_bytes()).expect("no NUL in it");
+            let module = PyModule::from_code(py, source, c"group.py", c"group").expect("group.py");
+            module
+                .call_method1("use", (py.get_type::<Grouper>(),))
+                .expect("use() returns");
+            module.getattr("agree").expect("agree").unbind()
+        });
+        let agree = agree.bind(py).call1((PyBytes::new(py, data),));
+        let agree = agree.unwrap_or_else(|e| panic!("the grouper, or Python after it: {e}"));
+        assert!(
+            agree.is_truthy().expect("a bool"),
+            "the grouper and the code in Python disagree"
+        );
     });
 }

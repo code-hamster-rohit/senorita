@@ -72,6 +72,7 @@ class BTreeEngine:
         docs: bool,
         records: int | None,
         ts: int,
+        into: Grouper | None = None,
     ) -> tuple[list[tuple[bytes, bytes]], list[int] | None, int, int, bytes | None]:
         """``chunk`` without the entries that ``matcher`` rules out: see
         ``Snapshot.select`` in ``storage/base.py``."""
@@ -287,3 +288,53 @@ class Matcher:
     def verdicts(self, items: list[Any]) -> bytes:
         """One answer per item: 1 matches, 0 does not (or ``None``: no record),
         2 the Python predicate has to decide."""
+
+class Grouper:
+    """Groups stored records, and adds them up, without decoding them (M7 design,
+    step 10). At the first record with something that it does not know it gives up,
+    and Python has to start again from the first one.
+
+    ``most``: groups, at most. ``memory``: the bytes that they can hold. ``digits``:
+    see ``totals.exact_digits``."""
+
+    @staticmethod
+    def stage(
+        unwind: tuple[tuple[str, ...], bool] | None,
+        key: tuple[str, Any],
+        totals: list[tuple[str, str, tuple[str, Any]]],
+        *,
+        most: int,
+        memory: int,
+        digits: int,
+    ) -> Grouper:
+        """For a ``$group`` with the expression ``key`` (see ``expr.described``) and
+        ``totals``: the name of each, what it does, and with which expression.
+        ``unwind``: the path of an ``$unwind`` before it, and whether that keeps
+        records without elements."""
+    @staticmethod
+    def words(
+        by: list[tuple[str, ...]],
+        op: str,
+        value: tuple[str, ...] | None,
+        *,
+        most: int,
+        memory: int,
+        digits: int,
+    ) -> Grouper:
+        """For the words of ``selection.py``: what ``op`` says about the values at the
+        path ``value`` in each group by the values at the paths ``by``."""
+    def take(self, records: list[bytes]) -> bool:
+        """Give it the next records. ``False``: it has given up."""
+    def finish(self) -> bool:
+        """It has all of them. ``False``: it has given up, now or before."""
+    @property
+    def taken(self) -> int:
+        """How many records it has."""
+    @property
+    def over(self) -> Literal["unusual", "groups", "memory"] | None:
+        """Why it has given up: something that only Python knows, too many groups, or
+        too much for its memory."""
+    def rows(self, start: int, most: int) -> list[dict[str, Any]]:
+        """The results of a ``$group``, from the one with the number ``start`` on."""
+    def answers(self) -> dict[Any, Any]:
+        """The results of the words, by group."""

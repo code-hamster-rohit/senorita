@@ -21,6 +21,7 @@ from functools import partial
 from itertools import product
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, cast
 
+from .._core import Grouper
 from .._keys import encode_key
 from .._query import (
     DESC,
@@ -36,7 +37,7 @@ from .._query.builder import Descending, Field, _operand
 from .._query.limits import Budget, size_of
 from .._query.paths import resolve, split_path
 from .._query.text import Template, changes, condition, refuse_text
-from .._query.totals import Total, is_number
+from .._query.totals import Total, exact_digits, is_number
 from .._query.update import Steps
 from ..errors import ResourceLimitExceeded, ValidationError, shown, types_of
 from ._metrics import Timed
@@ -298,6 +299,49 @@ class _Distinct:
         return [self._values[key] for key in sorted(self._values)]
 
 
+#: What each word answers with: made with the name of the field, and what the
+#: operation keeps in memory.
+_ANSWERS: dict[str, Callable[[str, _Memory], _Answer]] = {
+    "count": lambda field, memory: _Count(),
+    "sum": lambda field, memory: _Sum("sum", field),
+    "average": lambda field, memory: _Sum("average", field),
+    "min": lambda field, memory: _Least(memory),
+    "max": lambda field, memory: _Greatest(memory),
+    "distinct": lambda field, memory: _Distinct(memory),
+}
+
+
+def _quickly(
+    records: Cursor,
+    by: tuple[tuple[str, ...], ...],
+    word: str,
+    value: tuple[str, ...] | None,
+    budget: Budget,
+) -> dict[Any, Any] | None:
+    """What ``word`` says about the field ``value`` in each group, found out without
+    decoding the records (M7 design, step 10). ``None``: they have something that only
+    the code here knows, which is also the one that raises errors about them."""
+    grouper = Grouper.words(
+        list(by),
+        word,
+        value,
+        most=MAX_GROUPS,
+        memory=budget.memory,
+        digits=exact_digits(),
+    )
+    if records._given(grouper):
+        return grouper.answers()
+    if grouper.over == "groups":
+        raise _too_many_groups()
+    if grouper.over == "memory":
+        raise budget.out_of_memory("group()" if by else f"{word}()")
+    return None
+
+
+def _too_many_groups() -> ResourceLimitExceeded:
+    return ResourceLimitExceeded(f"group() found more than {MAX_GROUPS} groups")
+
+
 def _values(doc: Mapping[str, Any], parts: tuple[str, ...]) -> list[Any]:
     """What a record has in a field. A list counts for each of its elements."""
     if len(parts) == 1:
@@ -458,27 +502,27 @@ class Records:
         """The sum of the numbers in ``field``, 0 if there are none. A record
         without the field does not count, a list counts for each of its elements,
         and anything else that is no number is an error."""
-        return self._selected()._answer(field, lambda _: _Sum("sum", field), "aggregate")
+        return self._selected()._answer("sum", field)
 
     def average(self, field: str) -> Any:
         """The average of the numbers in ``field``, or ``None`` if there are none
         (see :meth:`sum`)."""
-        return self._selected()._answer(field, lambda _: _Sum("average", field), "aggregate")
+        return self._selected()._answer("average", field)
 
     def min(self, field: str) -> Any:
         """The least value of ``field``, the first in the order of :meth:`sort`, or
         ``None`` if no record has one. A list counts for each of its elements."""
-        return self._selected()._answer(field, _Least, "aggregate")
+        return self._selected()._answer("min", field)
 
     def max(self, field: str) -> Any:
         """The greatest value of ``field``, or ``None`` if no record has one (see
         :meth:`min`)."""
-        return self._selected()._answer(field, _Greatest, "aggregate")
+        return self._selected()._answer("max", field)
 
     def distinct(self, field: str) -> list[Any]:
         """The different values of ``field``, in order. A list counts for each of
         its elements."""
-        found: list[Any] = self._selected()._answer(field, _Distinct, "distinct")
+        found: list[Any] = self._selected()._answer("distinct", field, "distinct")
         return found
 
     def group(self, /, *fields: str) -> Groups:
@@ -676,16 +720,19 @@ class Selection(Records):
 
     def _answer(
         self,
+        word: str,
         field: str,
-        make: Callable[[_Memory], _Answer],
-        kind: str,
+        kind: str = "aggregate",
         timeout: float | str | None = None,
     ) -> Any:
-        """What ``make`` says about all values of ``field``."""
+        """What ``word`` says about all values of ``field``."""
         parts = split_path(field)
         clock, records = self._reading(kind, parts[:1], timeout)
         with clock as budget:
-            answer = make(_Memory(budget))
+            answer = _ANSWERS[word](field, _Memory(budget))
+            answers = _quickly(records, (), word, parts, budget)
+            if answers is not None:
+                return answers[()] if answers else answer.answer()
             add = answer.add
             for doc in records._resume():
                 for value in _values(doc, parts):
@@ -723,47 +770,48 @@ class Groups:
 
     def count(self) -> dict[Any, int]:
         """How many records each group has."""
-        return self._answers(None, lambda _: _Count())
+        return self._answers("count", None)
 
     def sum(self, field: str) -> dict[Any, Any]:
         """The sum of the numbers in ``field`` (see :meth:`Selection.sum`)."""
-        return self._answers(field, lambda _: _Sum("sum", field))
+        return self._answers("sum", field)
 
     def average(self, field: str) -> dict[Any, Any]:
         """The average of the numbers in ``field`` (see
         :meth:`Selection.average`)."""
-        return self._answers(field, lambda _: _Sum("average", field))
+        return self._answers("average", field)
 
     def min(self, field: str) -> dict[Any, Any]:
         """The least value of ``field`` (see :meth:`Selection.min`)."""
-        return self._answers(field, _Least)
+        return self._answers("min", field)
 
     def max(self, field: str) -> dict[Any, Any]:
         """The greatest value of ``field`` (see :meth:`Selection.max`)."""
-        return self._answers(field, _Greatest)
+        return self._answers("max", field)
 
     def distinct(self, field: str) -> dict[Any, list[Any]]:
         """The different values of ``field`` (see :meth:`Selection.distinct`)."""
-        return self._answers(field, _Distinct)
+        return self._answers("distinct", field)
 
-    def _answers(self, field: str | None, make: Callable[[_Memory], _Answer]) -> dict[Any, Any]:
+    def _answers(self, word: str, field: str | None) -> dict[Any, Any]:
         parts = () if field is None else split_path(field)
         reads = {path[0] for path in self._fields} | set(parts[:1])
         clock, records = self._selection._reading("aggregate", reads)
         groups: dict[Any, _Answer] = {}
         with clock as budget:
-            memory = _Memory(budget)
+            answers = _quickly(records, self._fields, word, parts or None, budget)
+            if answers is not None:
+                return answers
+            make, memory = _ANSWERS[word], _Memory(budget)
             for doc in records._resume():
                 values = _values(doc, parts) if parts else (None,)
                 for key in self._keys(doc):
                     group = groups.get(key)
                     if group is None:
                         if len(groups) >= MAX_GROUPS:
-                            raise ResourceLimitExceeded(
-                                f"group() found more than {MAX_GROUPS} groups"
-                            )
+                            raise _too_many_groups()
                         memory.take(2 * size_of(key) + 9, "group()")
-                        group = groups[key] = make(memory)
+                        group = groups[key] = make(field or "", memory)
                     for value in values:
                         group.add(value)
             in_order = sorted(groups, key=lambda key: encode_key(key, "utc"))
