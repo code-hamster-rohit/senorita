@@ -1,4 +1,5 @@
-"""One version everywhere (M7 design, step 4; docs/versioning.md)."""
+"""The metadata of the package: one version everywhere (M7 design, step 4;
+docs/versioning.md), and the licenses (step 11)."""
 
 from __future__ import annotations
 
@@ -25,6 +26,17 @@ def test_the_version_is_the_same_everywhere() -> None:
     assert installed == version, "the installed metadata is older: pip install -e ."
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert f"\n## [{version}]" in changelog, "the changelog has no entry for this version"
+
+
+def test_the_package_brings_its_licenses() -> None:
+    """The license, and the notices that those of the compiled-in crates ask for."""
+    installed = importlib.metadata.distribution("senorita")
+    names = installed.metadata.get_all("License-File")
+    assert names == ["LICENSE", "THIRD-PARTY-NOTICES.txt"], "older metadata: pip install -e ."
+    for name in names:
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert (installed.read_text(f"licenses/{name}") or "").splitlines() == text.splitlines()
+        assert "Apache License" in text
 
 
 def test_the_version_is_semantic() -> None:

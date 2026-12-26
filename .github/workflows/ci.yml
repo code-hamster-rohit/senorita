@@ -67,6 +67,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15"
+      - name: The notices of the crates in the wheels
+        run: python .github/scripts/notices.py --check
       - name: pip-audit of the build backend and the development tools
         shell: bash
         run: |

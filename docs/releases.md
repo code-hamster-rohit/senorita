@@ -18,6 +18,8 @@ Releases are published on the repository's [releases page](https://github.com/co
 | `senorita-1.0.0.provenance.sigstore.json` | The attestation of where every file above was built, as a Sigstore bundle |
 | `senorita-1.0.0-x86-64.sbom.sigstore.json`, `senorita-1.0.0-arm64.sbom.sigstore.json` | The attestations that bind each SBOM to its wheels |
 
+The wheels and the source distribution bring the license, and the [notices](../THIRD-PARTY-NOTICES.txt) of the projects whose code is compiled into the wheels.
+
 Every wheel is built with profile-guided optimisation on its own processor: an x86-64 runner builds the x86-64 wheels, and an arm64 runner the arm64 ones. Before anything is published, each wheel is installed on its processor and Python, and the whole test suite runs against it. A wheel is built from the source distribution as well, and tested too.
 
 The wheels are built for one Python version each. A stable-ABI (`abi3`) wheel would serve later versions too, but it made most operations 1–6% slower, and encoding records 23% slower, so it is not used ([the measurement](design/m7-v1.md), step 5). A new CPython version gets wheels in a new release. Until then, pip can build one from the source distribution, which needs Rust and the Visual Studio Build Tools ([setup](../readme.md#development-setup)).

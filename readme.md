@@ -312,4 +312,4 @@ cargo test -p senorita-python
 
 Please report vulnerabilities in private, as [SECURITY.md](SECURITY.md) says. No outside expert has reviewed Senorita so far. The [security guide](docs/security.md) says what it protects and what not, so that you can decide whether that is enough for your data.
 
-Senorita is licensed under the [Apache License 2.0](LICENSE).
+Senorita is licensed under the [Apache License 2.0](LICENSE). Its wheels also hold compiled code of other projects, under licenses that allow it: [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) names them.

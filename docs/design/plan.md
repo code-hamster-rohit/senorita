@@ -1305,6 +1305,7 @@ senorita/
 |-- SECURITY.md                     # vulnerability disclosure policy
 |-- CHANGELOG.md
 |-- LICENSE
+|-- THIRD-PARTY-NOTICES.txt         # the crates in the wheels, written by .github/scripts/notices.py
 |-- crates/
 |   |-- senorita-python/            # PyO3 bindings only: builds the senorita._core extension
 |   `-- senorita-core/              # Rust engine, no Python dependency (cargo test runs anywhere)
