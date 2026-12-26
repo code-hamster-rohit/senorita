@@ -1,13 +1,17 @@
 """Snapshot lifetimes: streaming cursors, max_txn_duration, cursor_idle_timeout,
-background vacuum."""
+background vacuum. And what a closed cluster leaves behind: nothing."""
 
 from __future__ import annotations
 
+import asyncio
+import ctypes
 import gc
 import itertools
+import shutil
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +23,7 @@ from senorita._client._maintenance import Lease
 from senorita._config import Config
 
 from ._clusters import wait_for
-from .conftest import DISK_CONFIG
+from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
 
 
 def open_with(engine: str, tmp_path: Path, **limits: str) -> senorita.Cluster:
@@ -258,3 +262,54 @@ def test_closing_stops_the_maintenance_thread(tmp_path: Path) -> None:
     del other
     gc.collect()
     wait_for(lambda: not thread.is_alive())
+
+
+def open_handles() -> int:
+    """How many files, threads and other objects of Windows this process holds."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    count = wintypes.DWORD()
+    assert kernel32.GetProcessHandleCount(kernel32.GetCurrentProcess(), ctypes.byref(count))
+    return count.value
+
+
+def _use(path: Path) -> None:
+    """What opens files and starts threads, some of it given up half way."""
+    copy, again = path.with_name("copy"), path.with_name("again")
+    with senorita.open_cluster(path, create=True, config=ENCRYPTED_CONFIG) as cluster:
+        people = cluster["shop"]["people"]
+        people.insert_many([{"n": n} for n in range(1000)])
+        next(iter(people.find({})))
+        with pytest.raises(senorita.ClusterLockedError):
+            senorita.open_cluster(path)
+        cluster.backup(copy)
+        cluster.compact()
+    senorita.restore(copy, again, encryption=senorita.Encryption("env"))
+    with senorita.open_cluster(again, config=ENCRYPTED_CONFIG) as cluster:
+        assert cluster["shop"]["people"].count({}) == 1000
+
+
+def _use_with_asyncio(path: Path) -> None:
+    async def use() -> None:
+        async with await senorita.open_async(path, create=True, config=DISK_CONFIG) as cluster:
+            people = cluster["shop"]["people"]
+            await people.insert_many([{"n": n} for n in range(1000)])
+            await anext(aiter(people.find({})))
+
+    asyncio.run(use())
+
+
+@pytest.mark.parametrize("use", [_use, _use_with_asyncio])
+def test_a_closed_cluster_leaves_nothing_open(use: Callable[[Path], None], tmp_path: Path) -> None:
+    def rounds(number: int) -> tuple[int, int]:
+        for _ in range(number):
+            use(tmp_path / "all" / "cluster")
+            shutil.rmtree(tmp_path / "all")  # Windows refuses if a file is open
+        gc.collect()
+        return open_handles(), threading.active_count()
+
+    handles, threads = rounds(3)  # what Python and Windows keep for themselves is there now
+    handles_later, threads_later = rounds(8)
+    assert handles_later < handles + 8
+    assert threads_later <= threads

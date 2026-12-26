@@ -19,6 +19,10 @@ on:
         description: Hours of processor time for each target (twice as many for the large ones)
         type: number
         default: 8
+      targets:
+        description: Only these targets, with spaces between them (all of them if this is empty)
+        type: string
+        default: ""
   pull_request:
     types: [labeled]
 
@@ -54,11 +58,16 @@ jobs:
       - name: List the targets, those with the most hours first
         id: list
         shell: python
+        env:
+          ONLY: ${{ inputs.targets }}
         run: |
           import json, os, sys
           sys.path.insert(0, "fuzz")
           import run
-          names = sorted(run.targets(), key=lambda name: name not in run.LARGE)
+          only = os.environ["ONLY"].split()
+          if unknown := set(only) - set(run.targets()):
+              sys.exit(f"no such target: {', '.join(sorted(unknown))}")
+          names = sorted(only or run.targets(), key=lambda name: name not in run.LARGE)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print(f"targets={json.dumps(names)}", file=output)
       - uses: actions/upload-artifact@v7

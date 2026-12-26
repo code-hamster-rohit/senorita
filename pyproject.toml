@@ -52,6 +52,9 @@ features = ["pyo3/extension-module"]
 [tool.pytest.ini_options]
 testpaths = ["tests", "examples"]
 addopts = "-ra --strict-markers"
+# A warning is a mistake here: a forgotten await, an open file, an error in a
+# thread that nobody noticed, something deprecated.
+filterwarnings = ["error"]
 # A test that runs this long has hung: dump every thread's stack, so CI shows where.
 faulthandler_timeout = 300
 

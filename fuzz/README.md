@@ -53,7 +53,7 @@ It builds the targets, replays the corpora, and runs the targets in turns, four 
 
 ### On GitHub
 
-The workflow `fuzz.yml` does the same on GitHub's runners, with a job for each target: four processes share its corpus, for at most five hours. Start it by hand (*Actions*, *Fuzzing*, *Run workflow*), or give a pull request the label `fuzz`. A job that finds something ends at once and fails. The others go on.
+The workflow `fuzz.yml` does the same on GitHub's runners, with a job for each target: four processes share its corpus, for at most five hours. Start it by hand (*Actions*, *Fuzzing*, *Run workflow*; there you can also name the targets that shall run), or give a pull request the label `fuzz`. A job that finds something ends at once and fails. The others go on.
 
 Every job leaves an artifact, `results-<target>`, with its logs, the inputs of its findings (`artifacts/`), and the new inputs for the corpus. Copy the last ones into the checkout, and the next run begins with them:
 
