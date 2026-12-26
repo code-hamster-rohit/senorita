@@ -1385,58 +1385,52 @@ async def test_what_the_event_loop_does_not_wait_for(tmp_path: Path) -> None:
         assert ticks == 4
 
 
-async def test_who_reads_without_end_lets_others_go_on(open_cluster: Opener) -> None:
+@pytest.mark.parametrize("many", [1, 2, 50])
+async def test_who_reads_without_end_lets_others_go_on(
+    open_cluster: Opener, trips: list[str], monkeypatch: pytest.MonkeyPatch, many: int
+) -> None:
+    """All who read share a part of each turn of the event loop."""
+    # By a clock on which one can read 100 times in that part, on any computer.
+    clock = itertools.count(0.0, _runner._TURN / 99.5)
+    monkeypatch.setattr(_runner, "perf_counter", lambda: next(clock))
+    for engine in (btree, memory):  # no read takes too long for the event loop
+        monkeypatch.setattr(engine, "AT_ONCE", 60.0)
     async with open_cluster() as cluster:
         coll = cluster["db"]["c"]
         await coll.insert_one({"_id": 1})
-        reads = 0
 
-        async def read_on() -> None:
-            nonlocal reads
-            while True:
-                await coll.get(1)
-                reads += 1
+        async def shares() -> tuple[list[int], list[int], list[int]]:
+            reads = [0] * many
 
-        reader = asyncio.ensure_future(read_on())
-        for _ in range(100):  # each one waits until the reader lets it go on
-            await asyncio.sleep(0)
-        assert reads > 300
-        reader.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await reader
+            async def read_on(n: int) -> None:
+                while True:
+                    await coll.get(1)
+                    reads[n] += 1
 
+            async def turns(count: int) -> list[int]:
+                """How often each one reads in so many turns."""
+                before = reads.copy()
+                for _ in range(count):
+                    await asyncio.sleep(0)  # until each of them lets this go on
+                return [new - old for new, old in zip(reads, before, strict=True)]
 
-async def test_many_who_read_share_each_turn(open_cluster: Opener) -> None:
-    async with open_cluster() as cluster:
-        coll = cluster["db"]["c"]
-        await coll.insert_one({"_id": 1})
-        reads = [0] * 50
+            readers = [asyncio.ensure_future(read_on(n)) for n in range(many)]
+            try:
+                first, later = await turns(1), await turns(10)
+                for reader in readers[1:]:
+                    reader.cancel()
+                await turns(2)
+                return first, later, await turns(10)
+            finally:
+                for reader in readers:
+                    reader.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
 
-        async def read_on(n: int) -> None:
-            while True:
-                await coll.get(1)
-                reads[n] += 1
-
-        async def turns(count: int) -> int:
-            """The most reads by one task in so many turns."""
-            before = reads.copy()
-            for _ in range(count):
-                await asyncio.sleep(0)
-            return max(new - old for new, old in zip(reads, before, strict=True))
-
-        readers = [asyncio.ensure_future(read_on(n)) for n in range(50)]
-        await turns(1)
-        assert sum(reads) < 500  # 50 that read alone would have made 1,500 in their turns
-        await turns(2)
-        assert 0 < await turns(20) <= 100  # one or two in each turn
-        for reader in readers[1:]:
-            reader.cancel()
-        await asyncio.gather(*readers[1:], return_exceptions=True)
-        await turns(2)
-        assert await turns(100) > 300  # one alone has all the time again
-        readers[0].cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await readers[0]
+        first, later, alone = await without_a_trip(trips, shares)
+        # In the first turn, nobody knows how many are still to come.
+        assert first == [int(99.5 / n) + 1 for n in range(1, many + 1)]
+        assert later == [10 * 100 // many] * many
+        assert alone == [10 * 100] + [0] * (many - 1)  # it has all the time again
 
 
 async def test_each_task_can_read_in_each_turn(
