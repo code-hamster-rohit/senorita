@@ -45,7 +45,7 @@ When two goals conflict, the higher one wins. A fast database that loses data is
 | 1 | **Correct and durable** | A committed write survives a process crash or power loss. Corruption is always detected and never silently ignored. |
 | 2 | **Secure by default** | Nothing is network-exposed or unauthenticated unless you explicitly opt out. Untrusted input cannot become a query operator. Encryption at rest is on when you configure a key, and a new cluster without one warns you. |
 | 3 | **Fast** | Matches or beats the best embedded engines **at equal durability settings**, with published and reproducible benchmarks. |
-| 4 | **Modular** | Storage engine, codec, auth provider, key provider and transport each sit behind an interface and can be swapped or extended with plugins. |
+| 4 | **Customizable and modular** | Whatever two projects could want differently is a setting, with a good default: for the project, one collection or one call. Storage engine, codec, auth provider, key provider and transport each sit behind an interface and can be swapped or extended with plugins. |
 | 5 | **Lightweight** | `pip install senorita`, no mandatory runtime dependencies besides the compiled core, and a cluster is just a directory you can copy (while it is closed). |
 | 6 | **Pythonic** | Sync and async APIs with identical semantics, full type hints and context managers everywhere. |
 
@@ -417,7 +417,7 @@ Tiers: **MVP** is the first usable release, **v1.0** is industry-ready, **Later*
 | On-disk format versioning | Safe upgrades; refuses to open files written by a newer, unknown format | MVP |
 | Compression | LZ4 for speed or Zstd for size, per collection | After 1.0 |
 | Free-space reuse and online compaction | Files do not grow forever after deletes | v1.0 |
-| Large records and blobs | Overflow pages, plus chunked blob storage for large files | v1.0 (records up to 16 MiB), After 1.0 (chunked blobs) |
+| Large records and big files | Overflow pages, plus a folder for pictures, sound and films that the cluster manages | v1.0 (records up to 16 MiB), After 1.0 (the folder) |
 | Read-only open | Open a cluster for reads without taking the writer lock | After 1.0 |
 
 ### 6.2 Data model
@@ -1372,7 +1372,21 @@ On 2026-12-14 the order after M3 changed to put the embedded library first: secu
 
 **State:** M0 to M7 are done, and 1.0.0 is what came out of them ([the design of M7](m7-v1.md) has the state of each step).
 
-**In 1.x,** as somebody needs them: what section 6 marks as "After 1.0". Compression, `bulk_write`, sparse and partial indexes, covered queries, schema validation and typed models, a read-only open, CSV, quotas, OpenTelemetry, and plugins through entry points.
+**The next versions** (2026-12-27). Each is a [milestone on GitHub](https://github.com/code-hamster-rohit/senorita/milestones), with an issue for everything in it. The order can change. What adds to the API, the file formats or the security begins with a design in this folder. And each new feature brings its settings with it: what it decides, the project can decide.
+
+| Version | Deliverables |
+|---|---|
+| **[1.0.1: clean, and on PyPI](https://github.com/code-hamster-rohit/senorita/milestone/1)** | The code cleaned up, without a change to what 1.0 promises; CI every week with the newest versions of everything, a job on the next Python, and Dependabot; PyPI |
+| **[1.1: faster searches](https://github.com/code-hamster-rohit/senorita/milestone/2)** | What a test shop with a million products showed. An index on a list gives the order of its next field; the rarest word of a search is looked up first; searches that differ only in their values share a plan; records that are not in memory are read ahead; a restored cluster is checked in seconds; selections have an `explain()`; a full backup gives way to a busy application |
+| **[1.2: settings for everything](https://github.com/code-hamster-rohit/senorita/milestone/9)** | 1.0 has 30 settings, and each counts for the whole cluster. About 40 more values are fixed in the code: they become settings where projects can differ. Settings for one collection, one transaction or one call; `configure()`, which changes them while the program runs; a command that lists them all, with where each value comes from. What stays fixed: the file formats, what protects the data, and values with one right answer |
+| **[1.3: data in and out](https://github.com/code-hamster-rohit/senorita/milestone/3)** | `bulk_write`, CSV, and imports that build the indexes at the end |
+| **[1.4: rules, classes and reactions](https://github.com/code-hamster-rohit/senorita/milestone/4)** | Schema validation, typed models, functions that run after a change, and ids, types and providers of keys of one's own, also as plugins |
+| **[1.5: big files](https://github.com/code-hamster-rohit/senorita/milestone/5)** | The folder for pictures, sound and films. It takes the place of the chunked blobs that this plan had before |
+| **[1.6: smarter indexes, more operators](https://github.com/code-hamster-rohit/senorita/milestone/6)** | Indexes that create themselves, sparse and partial indexes, and more of MongoDB's operators |
+| **[1.7: smaller files, more readers](https://github.com/code-hamster-rohit/senorita/milestone/7)** | Compression, and a read-only open while another program writes |
+| **[Later: a server](https://github.com/code-hamster-rohit/senorita/milestone/8)** | M8+ in the table above |
+
+**In no version yet,** of what section 6 marks as "After 1.0": covered queries and statistics on the use of indexes, quotas, OpenTelemetry and an endpoint for metrics, plugins for storage engines, an encryption key for each collection, a binary dump, fixtures for pytest, and timeouts on metadata locks. They come when somebody needs them.
 
 ---
 
