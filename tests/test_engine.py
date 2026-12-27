@@ -43,6 +43,7 @@ from senorita.storage._pmap import SortedMap
 from senorita.storage.base import AT_ONCE_BYTES, AT_ONCE_ENTRIES
 from senorita.storage.btree import BTreeEngine
 
+from ._clusters import unhurried
 from .conftest import DISK_CONFIG
 
 Op = tuple[str, int, bytes, bytes]
@@ -533,6 +534,26 @@ def thread() -> Iterator[ThreadPoolExecutor]:
 
 Read = Callable[[Snapshot], object]
 
+
+def compare(
+    what: object,
+    read: Read,
+    one: Snapshot,
+    other: Snapshot,
+    thread: ThreadPoolExecutor | None = None,
+) -> None:
+    """Both give the same, ``one`` perhaps to a ``thread``."""
+
+    def check() -> None:
+        try:
+            found = read(one) if thread is None else thread.submit(read, one).result()
+        except NotAtOnce as error:
+            raise AssertionError(f"{what}: it took too long") from error
+        assert found == read(other), what
+
+    unhurried(check)
+
+
 #: Small reads of tree 1, which has the keys 000 to 099.
 READS: dict[str, Read] = {
     "get": lambda s: s.get(1, b"007"),
@@ -560,7 +581,7 @@ def test_a_snapshot_for_an_event_loop_reads_the_same(engine: StorageEngine, no_h
     with engine.snapshot() as usual, engine.snapshot(at_once=True) as quick:
         assert quick.ts == usual.ts
         for name, read in READS.items():
-            assert read(quick) == read(usual), name
+            compare(name, read, quick, usual)
         engine.commit(batch(put(1, b"007", b"new")), None)
         assert quick.get(1, b"007") == encode_record({"n": 7})
     with pytest.raises(InvalidOperation, match="released"):
@@ -581,7 +602,7 @@ def test_it_stops_when_its_time_is_up(
             with pytest.raises(NotAtOnce):
                 read(quick)
             # Another thread may take as long as it likes.
-            assert thread.submit(read, quick).result() == read(usual), name
+            compare(name, read, quick, usual, thread)
 
 
 def test_what_it_reads_is_small(
@@ -605,7 +626,7 @@ def test_what_it_reads_is_small(
             lambda s: s.count(2, lo=b"0", most=1000),
         ]
         for n, read in enumerate(few):
-            assert read(quick) == read(usual), n
+            compare(n, read, quick, usual)
         much: list[Read] = [
             lambda s: s.get(1, b"a"),
             lambda s: s.get_many(1, [b"a"]),
@@ -622,7 +643,7 @@ def test_what_it_reads_is_small(
         for n, read in enumerate(much):
             with pytest.raises(NotAtOnce):
                 print(n, read(quick))
-            assert thread.submit(read, quick).result() == read(usual), n
+            compare(n, read, quick, usual, thread)
 
 
 def test_the_memory_engine_has_no_large_reads_for_it(
@@ -679,12 +700,12 @@ def test_it_does_not_wait_for_the_disk(
         lambda s: s.documents(1, keys[1700], limit=1, looks=1, decoder=WHOLE),
         lambda s: s.count(1, lo=keys[1900], hi=keys[1901]),
     ]
-    with engine.snapshot(at_once=True) as snap:
+    with engine.snapshot() as usual, engine.snapshot(at_once=True) as quick:
         for n, read in enumerate(reads):
             with pytest.raises(NotAtOnce):
-                print(n, read(snap))
-            found = thread.submit(read, snap).result()
-            assert read(snap) == found  # it is in the cache now
+                print(n, read(quick))
+            thread.submit(read, quick).result()
+            compare(n, read, quick, usual)  # it is in the cache now
     engine.close()
 
 

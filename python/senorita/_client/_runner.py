@@ -19,7 +19,7 @@ from typing import Any, TypeVar
 
 from .._core import NotAtOnce
 from ..errors import InvalidOperation
-from ._functions import Owner, identity, on_behalf, running
+from ._functions import Owner, identity, on_my_behalf, running
 
 __all__ = ["AT_ONCE", "Lane", "Runner", "route", "settle"]
 
@@ -303,7 +303,7 @@ class Runner:
         if running.get() is None:
             work = functools.partial(context.run, fn, *args, **kwargs)
         else:  # a function runs, and this may belong to its transaction
-            work = functools.partial(context.run, on_behalf, identity(), fn, *args, **kwargs)
+            work = functools.partial(context.run, on_my_behalf(fn, *args, **kwargs))
         call = _Call(work, inbox)
         if inbox.slots is None:  # while the cluster opens
             return await runner._make(call)  # type: ignore[no-any-return]

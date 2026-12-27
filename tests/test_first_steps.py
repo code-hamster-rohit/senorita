@@ -48,6 +48,9 @@ VARIES = [
     (re.compile(r"\b\d{4}-\d\d-\d\d-\d{6}\b"), "<time>"),
     (re.compile(r"\b\d[\d,.]*(?= (?:ms|µs|seconds|times)\b)"), "<number>"),
     (re.compile(r"\bpid \d+ on [\w-]+"), "<program>"),
+    # On a busy computer, not all customers come before the first sale. With 2 left, no
+    # sale would be lost, and the careless function would have nothing to show.
+    (re.compile(r"(?<=Careless: 10 of 12 lamps sold, left: )(?:[3-9]|1[01])$", re.M), "<too many>"),
 ]
 
 #: What the log says on a slow computer, and not on others.

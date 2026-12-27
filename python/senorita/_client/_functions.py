@@ -70,6 +70,7 @@ __all__ = [
     "name_of",
     "obey",
     "on_behalf",
+    "on_my_behalf",
     "rules_of",
     "running",
     "with_rule",
@@ -99,6 +100,9 @@ Owner = tuple[int, object | None]
 
 class _Acting(threading.local):
     owner: Owner | None = None
+    #: The functions that ran when that owner, a task that they have started, made the
+    #: call. They may have returned since.
+    starters: tuple[Running, ...] = ()
 
 
 _acting = _Acting()
@@ -124,6 +128,27 @@ def on_behalf[T](owner: Owner, fn: Callable[..., T], /, *args: Any, **kwargs: An
         _acting.owner = before
 
 
+def on_my_behalf[T](fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> Callable[[], T]:
+    """``fn()``, for a thread that comes to it a moment later, on behalf of whoever makes
+    the call now. What is refused now is refused then, too: a write must not happen on
+    its own because the function that has started its task was undone meanwhile."""
+    owner, starters = identity(), []
+    found = running.get()
+    while found is not None:
+        if found.has_started(owner):
+            starters.append(found)
+        found = found.outer
+
+    def call() -> T:
+        before, _acting.starters = _acting.starters, tuple(starters)
+        try:
+            return on_behalf(owner, fn, *args, **kwargs)
+        finally:
+            _acting.starters = before
+
+    return call
+
+
 class Running:
     """A function that runs now, for the operations it makes."""
 
@@ -143,6 +168,10 @@ class Running:
         #: The function that called it.
         self.outer = running.get()
 
+    def has_started(self, who: Owner) -> bool:
+        """Whether ``who`` is a task that was started in this function, which still runs."""
+        return self.context is not None and self.owner != who and self.owner[0] == who[0]
+
 
 running: ContextVar[Running | None] = ContextVar("senorita_running", default=None)
 
@@ -154,11 +183,11 @@ def context_of(cluster: Cluster, own: Context) -> Context:
     found = running.get()
     while found is not None:
         context = found.context
-        if context is not None and found.cluster is cluster:
-            if found.owner == me:
+        if found.cluster is cluster:
+            if context is not None and found.owner == me:
                 # Handles of a transaction that somebody began by hand stay in it.
                 return context if own is cluster._auto or own is context.own else own
-            if found.owner[0] == me[0] and own is cluster._auto:
+            if own is cluster._auto and (found in _acting.starters or found.has_started(me)):
                 raise InvalidOperation(
                     f"this task was started in {shown(found.name)}, which is a transaction and "
                     "still runs, but a transaction belongs to one task. Let the function await "
