@@ -13,7 +13,7 @@ import pickle
 import random
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,7 @@ import senorita
 import senorita.asyncio
 from senorita import InvalidOperation, NotFound, Record, ValidationError, WriteConflict
 from senorita._client import _async_functions as functions
-from senorita._client import _runner
+from senorita._client import _functions, _runner
 from senorita._client._functions import running
 from senorita._client.main import AsyncMainDatabase, MainDatabase
 
@@ -238,6 +238,61 @@ async def test_tasks_that_a_function_starts(shop: Opener) -> None:
 
         assert await work(with_a_limit) == 1
         assert await db.products.sum("stock") == 106
+
+
+@pytest.mark.parametrize("what", ["update", "add", "function", "count", "loop", "migrate"])
+async def test_a_refused_call_whose_thread_comes_late(
+    shop: Opener, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    """A function is undone because a task that it has started was refused, while the call
+    of another one still waits for its thread. That one is refused, too: it must not
+    happen on its own then."""
+    over = threading.Event()
+    tasks: list[asyncio.Future[Any]] = []
+    real = _functions.on_behalf
+
+    def late(owner: Any, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        if tasks and owner[1] is tasks[-1]:
+            assert over.wait(10)
+        return real(owner, fn, *args, **kwargs)
+
+    monkeypatch.setattr(_functions, "on_behalf", late)
+    async with shop() as db:
+
+        @db.products.update
+        def sell(product: Any) -> None:
+            product.stock -= 1
+
+        async def names() -> list[str]:
+            return [product.name async for product in db.products]
+
+        def empty(old: Any) -> None:
+            old.products.all().delete()
+
+        calls: dict[str, Callable[[], Coroutine[Any, Any, Any]]] = {
+            "update": lambda: db.products.where(name="Lamp").update(stock=0),
+            "add": lambda: db.products.add(name="Vase", price=20, stock=1),
+            "function": lambda: sell("Lamp"),
+            "count": db.products.count,
+            "loop": names,
+            "migrate": lambda: db.migrate([senorita.Migration(1, "nothing left", empty)]),
+        }
+
+        @db.transaction
+        async def work() -> None:
+            tasks.extend(asyncio.ensure_future(calls[what]()) for _ in range(2))
+            await asyncio.gather(*tasks)
+
+        message = "this task was started in 'work', which is a transaction and still runs"
+        with pytest.raises(InvalidOperation, match=message):
+            await work()
+        assert not tasks[1].done()
+        over.set()
+        with pytest.raises(InvalidOperation, match=message):
+            await tasks[1]
+        stock = {product.name: product.stock async for product in db.products}
+        assert stock == {"Lamp": 12, "Mug": 100}
+        assert await db.migrations() == []
 
 
 async def test_a_function_that_is_cancelled(shop: Opener) -> None:

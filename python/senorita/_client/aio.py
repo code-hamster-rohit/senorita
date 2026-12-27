@@ -74,7 +74,7 @@ from ..errors import InvalidOperation, SenoritaError, ValidationError
 from ..storage import CHUNK_BYTES
 from . import migrations as _migrations
 from ._async_functions import again, changing, in_transaction, with_rule
-from ._functions import identity, on_behalf, running
+from ._functions import identity, on_behalf, on_my_behalf, running
 from ._ndjson import ImportResult
 from ._planner import Explain, Match
 from ._runner import Runner, settle
@@ -578,7 +578,6 @@ class AsyncDatabase:
         share a list.
         """
         loop = asyncio.get_running_loop()
-        owner = identity()
 
         def call(up: Callable[[Any], Any], database: Database) -> Any:
             if not inspect.iscoroutinefunction(up):
@@ -588,7 +587,7 @@ class AsyncDatabase:
 
         # Not in the cluster's threads: the operations of an async ``up`` need
         # those, while this one only waits.
-        run = asyncio.to_thread(on_behalf, owner, _migrations.migrate, self._sync, migrations, call)
+        run = asyncio.to_thread(on_my_behalf(_migrations.migrate, self._sync, migrations, call))
         return await settle(asyncio.ensure_future(run))
 
     async def migrations(self) -> list[AppliedMigration]:

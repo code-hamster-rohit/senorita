@@ -33,6 +33,7 @@ from senorita._query.paths import resolve
 from senorita._query.update import Updater
 from senorita.storage import CHUNK_BYTES, Snapshot, btree
 
+from ._clusters import unhurried
 from .conftest import DISK_CONFIG
 from .test_engine import selected
 
@@ -272,19 +273,23 @@ def test_big_records_are_read_a_few_at_a_time(tmp_path: Path) -> None:
         for i in range(12):
             coll.insert_one({"_id": i, "g": 1, "blob": blob})
         coll.create_index("g")
-        largest = 0
-        keys: list[bytes] = []
         with cluster._snapshot() as view:
-            tree, resume = coll._tree(view), None
+            tree = coll._tree(view)
             assert tree is not None
-            while True:
-                rows, resume = view.chunk(tree, resume, limit=4096)
-                largest = max(largest, len(rows))
-                keys += [pk for pk, _ in rows]
-                if resume is None:
-                    break
-            assert (largest, len(keys)) == (CHUNK_BYTES // 2**20, 12)
-            assert len(view.get_many(tree, keys)) == largest
+
+            def check() -> None:
+                largest, resume = 0, None
+                keys: list[bytes] = []
+                while True:
+                    rows, resume = view.chunk(tree, resume, limit=4096)
+                    largest = max(largest, len(rows))
+                    keys += [pk for pk, _ in rows]
+                    if resume is None:
+                        break
+                assert (largest, len(keys)) == (CHUNK_BYTES // 2**20, 12)
+                assert len(view.get_many(tree, keys)) == largest
+
+            unhurried(check)
         for filter in ({}, {"g": 1}, F._id.in_(list(range(12)))):
             assert [d["_id"] for d in coll.find(filter)] == list(range(12))
 
