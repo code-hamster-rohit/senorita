@@ -18,6 +18,7 @@ import struct
 from collections.abc import Iterator
 from itertools import batched
 from pathlib import Path
+from typing import Any
 
 from senorita import _codec, _keys, ejson
 
@@ -59,6 +60,16 @@ def records(limit: int = 40) -> list[bytes]:
     out.append(_codec.encode_record({}))
     out.append(_codec.encode_record({"a": [1, 2.5, "x", None, True], "b": {"c": b"\x00"}}))
     return out
+
+
+def wide() -> Iterator[dict[str, Any]]:
+    """Records with a long list and a dict of many fields, in no order.
+
+    From 21, 33 and 64 on, the standard library of Rust sorts in other ways, and a
+    fuzzer needs hours to get there by itself."""
+    for count in (33, 64, 150):
+        order = [n * 7919 % count for n in range(count)]
+        yield {"a": order, "b": {f"f{n}": None for n in order}}
 
 
 def recovery_key(secret: bytes) -> str:
@@ -110,6 +121,7 @@ def seeds() -> dict[str, list[bytes]]:
     archived = sorted((FIXTURES / "archive" / "plain").glob("*/*.wal"))
     keys = [FIXTURES / "encrypted" / "KEYS", FIXTURES / "encrypted" / "KEYS.bak"]
     encoded = records()
+    many = [_codec.encode_record(record) for record in wide()]
     nodes = [page for page in pages(plain_data) if page[4] in (3, 4)]
     data = plain_data.read_bytes()
     out: dict[str, list[bytes]] = {
@@ -157,7 +169,7 @@ def seeds() -> dict[str, list[bytes]]:
             struct.pack("<Q", 5) + piece(b"a\x00b") + b"a",
             struct.pack("<Q", 2**63) + piece(b"") + b"\x00\x00\x01",
         ],
-        "record": encoded,
+        "record": encoded + many,
         "fields": [bytes([1, 1]) + piece(b"name") + record for record in encoded[:8]],
         "matcher": [
             # ("eq", ["name"], key, False, None) on each record.
@@ -168,15 +180,22 @@ def seeds() -> dict[str, list[bytes]]:
                 b"\x01\x09" + u32(1) + u32(4) + b"name" + b"\x09" + u32(2**32 - 1),
             ]
         ]
+        # The same for a dict of many fields, on its own record.
+        + [
+            bytes([3, 0]) + piece(b"b") + piece(_keys.encode_key(record["b"])) + bytes([0, 0]) + raw
+            for record, raw in zip(wide(), many, strict=True)
+        ]
         # The conditions that came with the simple syntax, on two records each.
         + [condition + record for condition in conditions() for record in encoded[:2]],
-        "keys": encoded,
+        "keys": encoded + many,
         "group": [
             bytes([2]) + b"".join(map(piece, some)) + query
             for some in batched([raw for raw in encoded if len(raw) <= 1000][:9], 3, strict=True)
             for query in queries()
         ],
-        "entries": [piece(raw) + some for raw in encoded if len(raw) <= 4000 for some in fields()],
+        "entries": [
+            piece(raw) + some for raw in encoded + many if len(raw) <= 4000 for some in fields()
+        ],
     }
     return out
 
