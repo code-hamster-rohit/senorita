@@ -2,27 +2,38 @@
 
 ::
 
-    import senorita
+    from senorita import db
 
-    with senorita.open("./data", create=True) as cluster:
-        products = cluster["shop"]["products"]
-        products.insert_one({"name": "Laptop", "price": 999.0})
-        print(products.find_one(senorita.F.price < 1000))
+    db.products.add(name="Desk lamp", price=35)
+    for product in db.products.where(t"price < 200").sort("-price"):
+        print(product.name)
 
 The same from ``asyncio``::
 
-    async with senorita.open_async("./data", create=True) as cluster:
+    from senorita.asyncio import db
+
+    await db.products.add(name="Desk lamp", price=35)
+
+The methods that are named as in pymongo work as well, and so do several databases
+in one folder::
+
+    import senorita
+
+    with senorita.open_cluster("./data", create=True) as cluster:
         products = cluster["shop"]["products"]
-        await products.insert_one({"name": "Laptop", "price": 999.0})
+        products.insert_one({"name": "Laptop", "price": 999.0})
+        print(products.find_one(senorita.F.price < 1000))
 """
 
+from . import asyncio as asyncio
 from . import ejson
-from .client import (
+from ._client import (
     AppliedMigration,
     AsyncCluster,
     AsyncCollection,
     AsyncCursor,
     AsyncDatabase,
+    AsyncSelection,
     AsyncTransaction,
     BackupInfo,
     CloudSyncWarning,
@@ -40,41 +51,47 @@ from .client import (
     Migration,
     NoRecoveryKeyWarning,
     Problem,
+    Record,
     RepairReport,
     RestoreResult,
     ReturnDocument,
     SalvageReport,
+    Selection,
     Transaction,
     UnencryptedClusterWarning,
     UpdateResult,
+    db,
     generate_key,
     list_backups,
     open_async,
     open_cluster,
+    open_database,
     prune_backups,
     restore,
     salvage,
     verify_backup,
 )
-from .config import Config
+from ._config import Config
+from ._ids import new_id, uuid7
+from ._logs import JsonFormatter, request_id
+from ._query import ASC, DESC, Condition, F, Literal, Trusted, literal, trusted
 from .errors import *  # noqa: F403
 from .errors import __all__ as _error_names
-from .ids import uuid7
-from .logs import JsonFormatter, request_id
-from .query import ASC, DESC, Condition, F, Literal, Trusted, literal, trusted
 
-__version__ = "0.0.1"
+__version__ = "1.0.0"
 
-open = open_cluster
+#: Neither this nor ``asyncio`` is in ``__all__``: a star import would hide Python's
+#: own.
+open = open_database
 
 __all__ = [
     "ASC",
-    "DESC",
     "AppliedMigration",
     "AsyncCluster",
     "AsyncCollection",
     "AsyncCursor",
     "AsyncDatabase",
+    "AsyncSelection",
     "AsyncTransaction",
     "BackupInfo",
     "CloudSyncWarning",
@@ -84,6 +101,7 @@ __all__ = [
     "Condition",
     "Config",
     "Cursor",
+    "DESC",
     "Database",
     "DeleteResult",
     "Encryption",
@@ -97,20 +115,23 @@ __all__ = [
     "Migration",
     "NoRecoveryKeyWarning",
     "Problem",
+    "Record",
     "RepairReport",
     "RestoreResult",
     "ReturnDocument",
     "SalvageReport",
+    "Selection",
     "Transaction",
     "Trusted",
     "UnencryptedClusterWarning",
     "UpdateResult",
     "__version__",
+    "db",
     "ejson",
     "generate_key",
     "list_backups",
     "literal",
-    "open",
+    "new_id",
     "open_async",
     "open_cluster",
     "prune_backups",

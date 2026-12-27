@@ -1,0 +1,15 @@
+# The setup of the shop. docs/fastapi.md explains each line, and says what to
+# change before others use it: a folder that is not next to the code, backups, and a key.
+
+[database]
+folder = "data"
+
+[collections.products]
+key = "name"
+index = ["price"]
+
+[collections.orders]
+index = ["customer"]
+
+[security]
+encryption = "none"

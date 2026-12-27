@@ -199,6 +199,24 @@ fn one_good_copy_is_enough_and_repairs_the_other() {
 }
 
 #[test]
+fn a_copy_that_cannot_be_read_leaves_the_other() {
+    let source = passphrase("p");
+    let (vfs, _) = stored(&source);
+    let fail_reads = |count| {
+        vfs.set_faults(Faults {
+            fail_reads: count,
+            ..Faults::default()
+        });
+    };
+    fail_reads(1); // KEYS, as on a bad sector
+    load(&vfs, &source).unwrap();
+    assert_eq!(vfs.faults().fail_reads, 0);
+    fail_reads(2);
+    assert!(matches!(load(&vfs, &source), Err(Error::Io(_))));
+    load(&vfs, &source).unwrap();
+}
+
+#[test]
 fn the_newer_of_two_copies_wins() {
     let source = passphrase("p");
     for outdated in [KEY_FILE, KEY_BACKUP] {

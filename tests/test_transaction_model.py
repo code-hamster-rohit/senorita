@@ -56,7 +56,7 @@ class SnapshotIsolation(RuleBasedStateMachine):
         self.conflicts = 0
 
     def make_cluster(self) -> senorita.Cluster:
-        return senorita.open()
+        return senorita.open_cluster()
 
     def teardown(self) -> None:
         for o in self.open:
@@ -166,7 +166,7 @@ class SnapshotIsolationOnDisk(SnapshotIsolation):
 
     def make_cluster(self) -> senorita.Cluster:
         self.directory = Path(tempfile.mkdtemp(prefix="senorita-model-"))
-        return senorita.open(self.directory / "c", create=True, config=self.config)
+        return senorita.open_cluster(self.directory / "c", create=True, config=self.config)
 
     def teardown(self) -> None:
         super().teardown()

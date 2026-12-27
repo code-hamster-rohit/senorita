@@ -1,0 +1,805 @@
+# senorita
+ASC = 1
+class AlreadyExistsError(SenoritaError)
+    code = 44
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class AppliedMigration()
+    field version: int
+    field name: str
+    field applied: _dt.datetime
+class AsyncCluster()
+    async def __aenter__(self) -> 'Self'
+    async def __aexit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
+    def __getitem__(self, name: 'str') -> 'AsyncDatabase'
+    async def backup(self, target: 'str | os.PathLike[str]', *, incremental: 'bool' = False, full_every: 'float | str | None' = '7d', encryption: 'Encryption | None' = None) -> 'BackupInfo'
+    async def check(self, deep: 'bool' = False, *, strict: 'bool' = True) -> 'dict[str, Any]'
+    async def close(self) -> 'None'
+    property closed
+    async def compact(self) -> 'CompactReport'
+    property config
+    async def create_database(self, name: 'str', *, exist_ok: 'bool' = False) -> 'AsyncDatabase'
+    def database(self, name: 'str') -> 'AsyncDatabase'
+    async def doctor(self) -> 'list[Finding]'
+    async def drop_database(self, name: 'str') -> 'bool'
+    property encryption
+    async def health(self) -> 'dict[str, Any]'
+    async def list_databases(self) -> 'list[str]'
+    async def metrics(self) -> 'dict[str, Any]'
+    async def metrics_text(self) -> 'str'
+    async def repair(self) -> 'RepairReport'
+    async def resume_writes(self) -> 'None'
+    async def run_transaction(self, fn: 'Callable[..., Awaitable[T]]', /, *args: 'Any', max_retries: 'int' = 5, **kwargs: 'Any') -> 'T'
+    async def stats(self) -> 'dict[str, Any]'
+    property sync
+    def transaction(self) -> 'AsyncTransaction'
+class AsyncCollection(AsyncRecords)
+    def __aiter__(self) -> 'AsyncIterator[Record]'
+    def __bool__(self) -> 'NoReturn'
+    async def add(self, record: 'Any' = Ellipsis, /, **values: 'Any') -> 'Record | list[Record]'
+    def aggregate(self, pipeline: 'Sequence[Mapping[str, Any]]', *, hint: 'str | None' = None, timeout: 'Timeout' = None) -> 'AsyncAggregationCursor'
+    def all(self) -> 'AsyncSelection'
+    async def average(self, field: 'str') -> 'Any'
+    async def count(self, filter: 'Filter' = None, *, timeout: 'Timeout' = None) -> 'int'
+    async def create_index(self, keys: 'Any', *, unique: 'bool' = False, name: 'str | None' = None, expire_after: 'float | str | None' = None) -> 'str'
+    property database
+    def delete(self, /, *what: 'Any', **values: 'Any') -> 'NoReturn'
+    async def delete_many(self, filter: 'Filter', *, timeout: 'Timeout' = None) -> 'DeleteResult'
+    async def delete_one(self, filter: 'Filter', *, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'DeleteResult'
+    async def distinct(self, field: 'str', filter: 'Filter' = None, *, timeout: 'Timeout' = None) -> 'list[Any]'
+    async def drop(self) -> 'bool'
+    async def drop_index(self, name: 'str') -> 'None'
+    async def drop_indexes(self) -> 'None'
+    async def exists(self) -> 'bool'
+    async def export_ndjson(self, target: 'Any', filter: 'Filter' = None) -> 'int'
+    def find(self, filter: 'Filter' = None, projection: 'Projection' = None, *, sort: 'Any' = None, skip: 'int' = 0, limit: 'int' = 0, hint: 'str | None' = None, after: 'str | None' = None, timeout: 'Timeout' = None) -> 'AsyncCursor'
+    async def find_one(self, filter: 'Filter' = None, projection: 'Projection' = None, *, sort: 'Any' = None, skip: 'int' = 0, hint: 'str | None' = None, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
+    async def find_one_and_delete(self, filter: 'Filter', *, projection: 'Projection' = None, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
+    async def find_one_and_replace(self, filter: 'Filter', replacement: 'Mapping[str, Any]', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
+    async def find_one_and_update(self, filter: 'Filter', update: 'Update', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
+    async def first(self) -> 'Record | None'
+    property full_name
+    async def get(self, key: 'Any' = Ellipsis, /, **values: 'Any') -> 'Record | None'
+    def group(self, /, *fields: 'str') -> 'AsyncGroups'
+    async def import_ndjson(self, source: 'Any', *, batch_size: 'int' = 1000, mode: 'str' = 'insert', start_line: 'int' = 1) -> 'ImportResult'
+    async def insert_many(self, records: 'Iterable[Mapping[str, Any]]') -> 'InsertManyResult'
+    async def insert_one(self, record: 'Mapping[str, Any]') -> 'InsertOneResult'
+    def limit(self, count: 'int') -> 'AsyncSelection'
+    async def list_indexes(self) -> 'list[dict[str, Any]]'
+    async def max(self, field: 'str') -> 'Any'
+    async def min(self, field: 'str') -> 'Any'
+    property name
+    def only(self, /, *fields: 'str') -> 'AsyncSelection'
+    async def rename(self, new_name: 'str') -> 'AsyncCollection'
+    async def replace_one(self, filter: 'Filter', replacement: 'Mapping[str, Any]', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
+    def rule(self, function: 'Rule' = Ellipsis, /) -> 'Rule'
+    async def set_expire_after(self, name: 'str', expire_after: 'float | str | None') -> 'None'
+    async def show(self, count: 'int' = 20) -> 'None'
+    def skip(self, count: 'int') -> 'AsyncSelection'
+    def sort(self, /, *fields: 'str | Field | Descending') -> 'AsyncSelection'
+    async def stats(self) -> 'dict[str, Any]'
+    async def sum(self, field: 'str') -> 'Any'
+    async def truncate(self) -> 'int'
+    def update(self, /, *changes: 'Any', **values: 'Any') -> 'Any'
+    async def update_many(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, timeout: 'Timeout' = None) -> 'UpdateResult'
+    async def update_one(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
+    def where(self, /, *conditions: 'Template | Condition', **values: 'Any') -> 'AsyncSelection'
+class AsyncCursor(_Fetching)
+    async def __aenter__(self) -> 'Self'
+    async def __aexit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
+    def __aiter__(self) -> 'Self'
+    async def __anext__(self) -> 'Doc'
+    def after(self, token: 'str') -> 'Self'
+    def batch_size(self, count: 'int') -> 'Self'
+    async def close(self) -> 'None'
+    async def explain(self) -> 'Explain'
+    def hint(self, index: 'str') -> 'Self'
+    property last_token
+    def limit(self, count: 'int') -> 'Self'
+    def skip(self, count: 'int') -> 'Self'
+    def sort(self, key_or_list: 'Any', direction: 'int | None' = None) -> 'Self'
+    async def to_list(self, length: 'int | None' = None) -> 'list[Doc]'
+class AsyncDatabase()
+    async def __aenter__(self) -> 'Self'
+    async def __aexit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
+    def __getattr__(self, name: 'str') -> 'AsyncCollection'
+    def __getitem__(self, name: 'str') -> 'AsyncCollection'
+    async def close(self) -> 'None'
+    property cluster
+    def collection(self, name: 'str') -> 'AsyncCollection'
+    async def create_collection(self, name: 'str', *, key: 'str | None' = None, exist_ok: 'bool' = False) -> 'AsyncCollection'
+    async def drop(self) -> 'bool'
+    async def drop_collection(self, name: 'str') -> 'bool'
+    async def exists(self) -> 'bool'
+    async def list_collections(self) -> 'list[str]'
+    async def migrate(self, migrations: 'Sequence[Migration]') -> 'list[AppliedMigration]'
+    async def migrations(self) -> 'list[AppliedMigration]'
+    property name
+    async def rename(self, new_name: 'str') -> 'AsyncDatabase'
+    async def stats(self) -> 'dict[str, Any]'
+    def transaction(self, function: 'Callable[P, Coroutine[Any, Any, R]]' = Ellipsis, /) -> 'Callable[P, Coroutine[Any, Any, R]]'
+class AsyncSelection(AsyncRecords)
+    def __aiter__(self) -> 'AsyncIterator[Record]'
+    def __bool__(self) -> 'NoReturn'
+    def all(self) -> 'AsyncSelection'
+    async def average(self, field: 'str') -> 'Any'
+    async def count(self) -> 'int'
+    async def delete(self) -> 'int'
+    async def distinct(self, field: 'str') -> 'list[Any]'
+    async def first(self) -> 'Record | None'
+    def group(self, /, *fields: 'str') -> 'AsyncGroups'
+    def limit(self, count: 'int') -> 'AsyncSelection'
+    async def max(self, field: 'str') -> 'Any'
+    async def min(self, field: 'str') -> 'Any'
+    def only(self, /, *fields: 'str') -> 'AsyncSelection'
+    async def show(self, count: 'int' = 20) -> 'None'
+    def skip(self, count: 'int') -> 'AsyncSelection'
+    def sort(self, /, *fields: 'str | Field | Descending') -> 'AsyncSelection'
+    async def sum(self, field: 'str') -> 'Any'
+    async def update(self, /, *changes: 'Template', **values: 'Any') -> 'int'
+    def where(self, /, *conditions: 'Template | Condition', **values: 'Any') -> 'AsyncSelection'
+class AsyncTransaction()
+    async def __aenter__(self) -> 'Self'
+    async def __aexit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
+    def __await__(self) -> 'Generator[Any, None, Self]'
+    def __getitem__(self, name: 'str') -> 'AsyncDatabase'
+    property active
+    property cluster
+    async def commit(self) -> 'None'
+    def database(self, name: 'str') -> 'AsyncDatabase'
+    async def list_databases(self) -> 'list[str]'
+    async def rollback(self) -> 'None'
+class AuthenticationError(SenoritaError)
+    code = 30
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class BackupInfo()
+    field path: Path
+    field id: str
+    field kind: str
+    field created: _dt.datetime
+    field base: str | None
+    field last_commit: _dt.datetime | None
+    field last_ts: int
+    field encrypted: bool
+    field size: int
+    field history: str
+    field log_from: int
+    field log_to: int
+    field files: dict[str, dict[str, Any]]
+    field page_size: int
+class CloudSyncWarning(UserWarning)
+class Cluster()
+    def __enter__(self) -> 'Self'
+    def __exit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
+    def __getitem__(self, name: 'str') -> 'Database'
+    def backup(self, target: 'str | os.PathLike[str]', *, incremental: 'bool' = False, full_every: 'float | str | None' = '7d', encryption: 'Encryption | None' = None) -> 'BackupInfo'
+    def check(self, deep: 'bool' = False, *, strict: 'bool' = True) -> 'dict[str, Any]'
+    def close(self) -> 'None'
+    property closed
+    def compact(self) -> 'CompactReport'
+    property config
+    def create_database(self, name: 'str', *, exist_ok: 'bool' = False) -> 'Database'
+    def database(self, name: 'str') -> 'Database'
+    def doctor(self) -> 'list[Finding]'
+    def drop_database(self, name: 'str') -> 'bool'
+    property encryption
+    def health(self) -> 'dict[str, Any]'
+    def list_databases(self) -> 'list[str]'
+    def metrics(self) -> 'dict[str, Any]'
+    def metrics_text(self) -> 'str'
+    def repair(self) -> 'RepairReport'
+    def resume_writes(self) -> 'None'
+    def run_transaction(self, fn: 'Callable[..., T]', /, *args: 'Any', max_retries: 'int' = 5, **kwargs: 'Any') -> 'T'
+    def stats(self) -> 'dict[str, Any]'
+    def transaction(self) -> 'Transaction'
+class ClusterLockedError(SenoritaError)
+    code = 80
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class Collection(Records)
+    def __bool__(self) -> 'bool'
+    def __contains__(self, key: 'object') -> 'NoReturn'
+    def __iter__(self) -> 'Iterator[Record]'
+    def add(self, record: 'Any' = Ellipsis, /, **values: 'Any') -> 'Record | list[Record]'
+    def aggregate(self, pipeline: 'Sequence[Mapping[str, Any]]', *, hint: 'str | None' = None, timeout: 'Timeout' = None) -> 'AggregationCursor'
+    def all(self) -> 'Selection'
+    def average(self, field: 'str') -> 'Any'
+    def count(self, filter: 'Filter' = None, *, timeout: 'Timeout' = None) -> 'int'
+    def create_index(self, keys: 'Any', *, unique: 'bool' = False, name: 'str | None' = None, expire_after: 'float | str | None' = None) -> 'str'
+    property database
+    def delete(self, /, *what: 'Any', **values: 'Any') -> 'NoReturn'
+    def delete_many(self, filter: 'Filter', *, timeout: 'Timeout' = None) -> 'DeleteResult'
+    def delete_one(self, filter: 'Filter', *, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'DeleteResult'
+    def distinct(self, field: 'str', filter: 'Filter' = None, *, timeout: 'Timeout' = None) -> 'list[Any]'
+    def drop(self) -> 'bool'
+    def drop_index(self, name: 'str') -> 'None'
+    def drop_indexes(self) -> 'None'
+    def exists(self) -> 'bool'
+    def export_ndjson(self, target: 'Any', filter: 'Filter' = None) -> 'int'
+    def find(self, filter: 'Filter' = None, projection: 'Projection' = None, *, sort: 'Any' = None, skip: 'int' = 0, limit: 'int' = 0, hint: 'str | None' = None, after: 'str | None' = None, timeout: 'Timeout' = None) -> 'Cursor'
+    def find_one(self, filter: 'Filter' = None, projection: 'Projection' = None, *, sort: 'Any' = None, skip: 'int' = 0, hint: 'str | None' = None, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
+    def find_one_and_delete(self, filter: 'Filter', *, projection: 'Projection' = None, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
+    def find_one_and_replace(self, filter: 'Filter', replacement: 'Mapping[str, Any]', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
+    def find_one_and_update(self, filter: 'Filter', update: 'Update', *, projection: 'Projection' = None, sort: 'Any' = None, upsert: 'bool' = False, return_document: 'ReturnDocument' = <ReturnDocument.BEFORE: 'before'>, timeout: 'Timeout' = None) -> 'dict[str, Any] | None'
+    def first(self) -> 'Record | None'
+    property full_name
+    def get(self, key: 'Any' = Ellipsis, /, **values: 'Any') -> 'Record | None'
+    def group(self, /, *fields: 'str') -> 'Groups'
+    def import_ndjson(self, source: 'Any', *, batch_size: 'int' = 1000, mode: 'str' = 'insert', start_line: 'int' = 1) -> 'ImportResult'
+    def insert_many(self, records: 'Iterable[Mapping[str, Any]]') -> 'InsertManyResult'
+    def insert_one(self, record: 'Mapping[str, Any]') -> 'InsertOneResult'
+    def limit(self, count: 'int') -> 'Selection'
+    def list_indexes(self) -> 'list[dict[str, Any]]'
+    def max(self, field: 'str') -> 'Any'
+    def min(self, field: 'str') -> 'Any'
+    property name
+    def only(self, /, *fields: 'str') -> 'Selection'
+    def rename(self, new_name: 'str') -> 'Collection'
+    def replace_one(self, filter: 'Filter', replacement: 'Mapping[str, Any]', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
+    def rule(self, function: 'Rule' = Ellipsis, /) -> 'Rule'
+    def set_expire_after(self, name: 'str', expire_after: 'float | str | None') -> 'None'
+    def show(self, count: 'int' = 20) -> 'None'
+    def skip(self, count: 'int') -> 'Selection'
+    def sort(self, /, *fields: 'str | Field | Descending') -> 'Selection'
+    def stats(self) -> 'dict[str, Any]'
+    def sum(self, field: 'str') -> 'Any'
+    def truncate(self) -> 'int'
+    def update(self, /, *changes: 'Any', **values: 'Any') -> 'Any'
+    def update_many(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, timeout: 'Timeout' = None) -> 'UpdateResult'
+    def update_one(self, filter: 'Filter', update: 'Update', *, upsert: 'bool' = False, sort: 'Any' = None, timeout: 'Timeout' = None) -> 'UpdateResult'
+    def where(self, /, *conditions: 'Template | Condition', **values: 'Any') -> 'Selection'
+class CollectionNotFound(NotFound)
+    code = 42
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class CommitOutcomeUnknown(NetworkError)
+    code = 22
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class CompactReport()
+    field before: int
+    field after: int
+    field moved: int
+class Condition()
+    def __bool__(self) -> 'NoReturn'
+    def __init__(self, spec: 'Mapping[str, Any]') -> 'None'
+    attribute spec: member_descriptor
+class Config()
+    field engine: str
+    field page_size: int
+    field cache_size: int
+    field wal_segment_size: int
+    field checkpoint_wal_size: int
+    field checkpoint_interval: float
+    field min_free_space: int
+    field scrub_interval: float
+    field durability: Literal['group', 'relaxed']
+    field sync_interval: float
+    field max_write_set: int
+    field max_txn_duration: float
+    field max_record_size: int
+    field max_nesting_depth: int
+    field cursor_idle_timeout: float
+    field max_concurrent_ops: int
+    field query_timeout: float
+    field sort_memory_limit: int
+    field max_in_values: int
+    field max_regex_length: int
+    field naive_datetime: Literal['reject', 'utc']
+    field strict_values: bool
+    field encryption: str
+    field key_provider: str | None
+    field backup_folder: str | None
+    field backup_every: float
+    field backup_keep: float | None
+    field wal_archive: str | None
+    field slow_query_threshold: float
+    field redact_literals: bool
+    classmethod load(cls, path: 'str | os.PathLike[str] | None' = None, *, env: 'Mapping[str, str] | None' = None, **overrides: 'Any') -> 'Config'
+    def with_overrides(self, **overrides: 'Any') -> 'Config'
+class ConfigurationError(SenoritaError)
+    code = 10
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class CorruptionError(StorageError)
+    code = 92
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class Cursor(Results)
+    def __enter__(self) -> 'Self'
+    def __exit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
+    def __iter__(self) -> 'Self'
+    def __next__(self) -> 'dict[str, Any]'
+    def after(self, token: 'str') -> 'Self'
+    def batch_size(self, count: 'int') -> 'Self'
+    def close(self) -> 'None'
+    def explain(self) -> 'Explain'
+    def hint(self, index: 'str') -> 'Self'
+    property last_token
+    def limit(self, count: 'int') -> 'Self'
+    def skip(self, count: 'int') -> 'Self'
+    def sort(self, key_or_list: 'Any', direction: 'int | None' = None) -> 'Self'
+    def to_list(self, length: 'int | None' = None) -> 'list[dict[str, Any]]'
+DESC = -1
+class Database()
+    def __enter__(self) -> 'Self'
+    def __exit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
+    def __getattr__(self, name: 'str') -> 'Collection'
+    def __getitem__(self, name: 'str') -> 'Collection'
+    def close(self) -> 'None'
+    property cluster
+    def collection(self, name: 'str') -> 'Collection'
+    def create_collection(self, name: 'str', *, key: 'str | None' = None, exist_ok: 'bool' = False) -> 'Collection'
+    def drop(self) -> 'bool'
+    def drop_collection(self, name: 'str') -> 'bool'
+    def exists(self) -> 'bool'
+    def list_collections(self) -> 'list[str]'
+    def migrate(self, migrations: 'Sequence[Migration]') -> 'list[AppliedMigration]'
+    def migrations(self) -> 'list[AppliedMigration]'
+    property name
+    def rename(self, new_name: 'str') -> 'Database'
+    def stats(self) -> 'dict[str, Any]'
+    def transaction(self, function: 'Callable[P, R]' = Ellipsis, /) -> 'Callable[P, R]'
+class DatabaseNotFound(NotFound)
+    code = 41
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class DeleteResult()
+    field deleted_count: int
+class DiskFullError(StorageError)
+    code = 91
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class DuplicateKeyError(SenoritaError)
+    code = 51
+    retryable = False
+    def __init__(self, message: 'str' = '', *, key: 'Any' = None) -> 'None'
+class Encryption()
+    field key_provider: str
+    field passphrase: Passphrase | Callable[[], Passphrase] | None
+    field variable: str
+    field recovery_key: str | None
+    field cipher: Cipher
+class EncryptionKeyError(ConfigurationError)
+    code = 12
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+F: Fields
+class Finding()
+    field level: str
+    field topic: str
+    field message: str
+class ImportResult()
+    field inserted: int
+    field replaced: int
+    field lines: int
+class IncompatibleFormatError(StorageError)
+    code = 93
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class InsertManyResult()
+    field inserted_ids: list[Any]
+class InsertOneResult()
+    field inserted_id: Any
+class InvalidOperation(SenoritaError)
+    code = 11
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class JsonFormatter(Formatter)
+    def format(self, record: 'logging.LogRecord') -> 'str'
+class Literal()
+    def __init__(self, value: 'Any') -> 'None'
+    attribute value: member_descriptor
+class Migration()
+    field version: int
+    field name: str
+    field up: Callable[[Any], Any]
+    field transaction: bool
+class NetworkError(SenoritaError)
+    code = 20
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class NoRecoveryKeyWarning(UserWarning)
+class NotFound(SenoritaError)
+    code = 40
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class OperationTimeout(NetworkError)
+    code = 21
+    retryable = True
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class PermissionDenied(SenoritaError)
+    code = 31
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class Problem()
+    field kind: str
+    field where: str
+    field what: str
+    field repairable: bool
+    field target: tuple[Any, ...]
+class ReadOnlyError(SenoritaError)
+    code = 81
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class Record(dict)
+    def __getattr__(self, name: 'str') -> 'Any'
+    def clear(self, /, *_: 'object', **__: 'object') -> 'NoReturn'
+    def copy(self) -> 'dict[str, Any]'
+    def pop(self, /, *_: 'object', **__: 'object') -> 'NoReturn'
+    def popitem(self, /, *_: 'object', **__: 'object') -> 'NoReturn'
+    def setdefault(self, /, *_: 'object', **__: 'object') -> 'NoReturn'
+    def update(self, /, *_: 'object', **__: 'object') -> 'NoReturn'
+class RepairReport()
+    field fixed: list[Problem]
+    field left: list[Problem]
+    property ok
+class ResourceLimitExceeded(SenoritaError)
+    code = 70
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class RestoreResult()
+    field path: Path
+    field backups: list[Path]
+    field last_commit: _dt.datetime | None
+    field last_ts: int
+    field reached: bool
+class ReturnDocument(Enum)
+    member BEFORE = 'before'
+    member AFTER = 'after'
+class SalvageReport()
+    field path: Path
+    field records: dict[str, int]
+    field lost: int
+    field unsure: int
+    field damaged_pages: int
+    field log_gaps: int
+    field notes: list[str]
+class Selection(Records)
+    def __bool__(self) -> 'bool'
+    def __contains__(self, key: 'object') -> 'NoReturn'
+    def __iter__(self) -> 'Iterator[Record]'
+    def all(self) -> 'Selection'
+    def average(self, field: 'str') -> 'Any'
+    def count(self) -> 'int'
+    def delete(self) -> 'int'
+    def distinct(self, field: 'str') -> 'list[Any]'
+    def first(self) -> 'Record | None'
+    def group(self, /, *fields: 'str') -> 'Groups'
+    def limit(self, count: 'int') -> 'Selection'
+    def max(self, field: 'str') -> 'Any'
+    def min(self, field: 'str') -> 'Any'
+    def only(self, /, *fields: 'str') -> 'Selection'
+    def show(self, count: 'int' = 20) -> 'None'
+    def skip(self, count: 'int') -> 'Selection'
+    def sort(self, /, *fields: 'str | Field | Descending') -> 'Selection'
+    def sum(self, field: 'str') -> 'Any'
+    def update(self, /, *changes: 'Template', **values: 'Any') -> 'int'
+    def where(self, /, *conditions: 'Template | Condition', **values: 'Any') -> 'Selection'
+class SenoritaDeprecationWarning(DeprecationWarning)
+class SenoritaError(Exception)
+    code = 1
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class StorageError(SenoritaError)
+    code = 90
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class Transaction()
+    def __enter__(self) -> 'Self'
+    def __exit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
+    def __getitem__(self, name: 'str') -> 'Database'
+    property active
+    property cluster
+    def commit(self) -> 'None'
+    def database(self, name: 'str') -> 'Database'
+    def list_databases(self) -> 'list[str]'
+    def rollback(self) -> 'None'
+class TransactionError(SenoritaError)
+    code = 60
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class TransactionExpired(TransactionError)
+    code = 63
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class TransactionTooLarge(TransactionError)
+    code = 62
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class Trusted()
+    def __init__(self, operators: 'Mapping[str, Any]') -> 'None'
+    attribute operators: member_descriptor
+class UnencryptedClusterWarning(UserWarning)
+class UpdateResult()
+    field matched_count: int
+    field modified_count: int
+    field upserted_id: Any
+class ValidationError(SenoritaError)
+    code = 50
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class WriteConflict(TransactionError)
+    code = 61
+    retryable = True
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+__version__: str
+db: Database
+module ejson
+def generate_key() -> 'str'
+def list_backups(folder: 'StrPath') -> 'list[BackupInfo]'
+def literal(value: 'Any') -> 'Literal'
+def new_id() -> 'str'
+def open(folder: 'str | os.PathLike[str]', *, create: 'bool' = True, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **settings: 'Any') -> 'Database'
+def open_async(path: 'str | os.PathLike[str] | None' = None, *, create: 'bool' = False, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **overrides: 'Any') -> '_Opening[AsyncCluster]'
+def open_cluster(path: 'str | os.PathLike[str] | None' = None, *, create: 'bool' = False, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **overrides: 'Any') -> 'Cluster'
+def prune_backups(folder: 'StrPath', *, daily: 'int' = 7, weekly: 'int' = 4, monthly: 'int' = 12, archive: 'StrPath | None' = None, dry_run: 'bool' = False) -> 'list[Path]'
+request_id: ContextVar
+def restore(backup: 'StrPath', target: 'StrPath', *, until: 'Until' = None, archive: 'StrPath | None' = None, encryption: 'Encryption | str | None' = None, check: 'bool' = True) -> 'RestoreResult'
+def salvage(source: 'StrPath', target: 'StrPath', *, encryption: 'Encryption | str | None' = None, config: 'Config | None' = None) -> 'SalvageReport'
+def trusted(operators: 'Mapping[str, Any]') -> 'Trusted'
+def uuid7() -> 'uuid.UUID'
+def verify_backup(backup: 'StrPath', *, drill: 'bool' = False, encryption: 'Encryption | str | None' = None) -> 'BackupInfo'
+# returned by the above
+class AggregationCursor(Results)
+    def __enter__(self) -> 'Self'
+    def __exit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
+    def __iter__(self) -> 'Self'
+    def __next__(self) -> 'dict[str, Any]'
+    def batch_size(self, count: 'int') -> 'Self'
+    def close(self) -> 'None'
+    def explain(self) -> 'dict[str, Any]'
+    def to_list(self, length: 'int | None' = None) -> 'list[dict[str, Any]]'
+class AsyncAggregationCursor(_Fetching)
+    async def __aenter__(self) -> 'Self'
+    async def __aexit__(self, exc_type: 'type[BaseException] | None', exc: 'BaseException | None', tb: 'TracebackType | None') -> 'None'
+    def __aiter__(self) -> 'Self'
+    async def __anext__(self) -> 'Doc'
+    def batch_size(self, count: 'int') -> 'Self'
+    async def close(self) -> 'None'
+    async def explain(self) -> 'dict[str, Any]'
+    async def to_list(self, length: 'int | None' = None) -> 'list[Doc]'
+class AsyncClusterEncryption()
+    async def change_provider(self, encryption: 'Encryption') -> 'None'
+    async def create_recovery_key(self) -> 'str'
+    async def enable(self, encryption: 'Encryption') -> 'None'
+    property enabled
+    async def rotate_data_key(self) -> 'None'
+    async def rotate_master_key(self, encryption: 'Encryption | None' = None) -> 'str | None'
+    async def status(self) -> 'dict[str, Any]'
+class AsyncGroups()
+    async def average(self, field: 'str') -> 'dict[Any, Any]'
+    async def count(self) -> 'dict[Any, int]'
+    async def distinct(self, field: 'str') -> 'dict[Any, list[Any]]'
+    async def max(self, field: 'str') -> 'dict[Any, Any]'
+    async def min(self, field: 'str') -> 'dict[Any, Any]'
+    async def sum(self, field: 'str') -> 'dict[Any, Any]'
+class ClusterEncryption()
+    def change_provider(self, encryption: 'Encryption') -> 'None'
+    def create_recovery_key(self) -> 'str'
+    def enable(self, encryption: 'Encryption') -> 'None'
+    property enabled
+    def rotate_data_key(self) -> 'None'
+    def rotate_master_key(self, encryption: 'Encryption | None' = None) -> 'str | None'
+    def status(self) -> 'dict[str, Any]'
+class Explain()
+    field plan: str
+    field winning_index: str | None
+    field bounds: dict[str, Any]
+    field reverse: bool
+    field sort_in_memory: bool
+    field keys_examined: int
+    field records_examined: int
+    field returned: int
+    field candidates: list[dict[str, Any]]
+    def to_dict(self) -> 'dict[str, Any]'
+class Field()
+    def __bool__(self) -> 'NoReturn'
+    def __contains__(self, value: 'object') -> 'NoReturn'
+    def __getattr__(self, name: 'str') -> 'Field'
+    def __getitem__(self, key: 'str | int') -> 'Field'
+    def contains(self, value: 'Any') -> 'Condition'
+    def elem_match(self, condition: 'Condition | Mapping[str, Any] | Trusted') -> 'Condition'
+    def exists(self, present: 'bool' = True) -> 'Condition'
+    def in_(self, values: 'Iterable[Any]') -> 'Condition'
+    def matches(self, pattern: 'str | re.Pattern[str]', flags: 'str' = '') -> 'Condition'
+    def not_in(self, values: 'Iterable[Any]') -> 'Condition'
+class Groups()
+    def average(self, field: 'str') -> 'dict[Any, Any]'
+    def count(self) -> 'dict[Any, int]'
+    def distinct(self, field: 'str') -> 'dict[Any, list[Any]]'
+    def max(self, field: 'str') -> 'dict[Any, Any]'
+    def min(self, field: 'str') -> 'dict[Any, Any]'
+    def sum(self, field: 'str') -> 'dict[Any, Any]'
+# senorita.asyncio
+db: AsyncDatabase
+def open(folder: 'str | os.PathLike[str]', *, create: 'bool' = True, config: 'Config | None' = None, encryption: 'Encryption | str | None' = None, **settings: 'Any') -> '_Opening[AsyncDatabase]'
+# senorita.ejson
+def dumps(record: 'Mapping[str, Any]') -> 'str'
+def from_json(value: 'Any') -> 'Any'
+def loads(text: 'str') -> 'dict[str, Any]'
+def to_json(value: 'Any') -> 'Any'
+# senorita.errors
+class AlreadyExistsError(SenoritaError)
+    code = 44
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class AuthenticationError(SenoritaError)
+    code = 30
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class ClusterLockedError(SenoritaError)
+    code = 80
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class CollectionNotFound(NotFound)
+    code = 42
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class CommitOutcomeUnknown(NetworkError)
+    code = 22
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class ConfigurationError(SenoritaError)
+    code = 10
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class CorruptionError(StorageError)
+    code = 92
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class DatabaseNotFound(NotFound)
+    code = 41
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class DiskFullError(StorageError)
+    code = 91
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class DuplicateKeyError(SenoritaError)
+    code = 51
+    retryable = False
+    def __init__(self, message: 'str' = '', *, key: 'Any' = None) -> 'None'
+class EncryptionKeyError(ConfigurationError)
+    code = 12
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class IncompatibleFormatError(StorageError)
+    code = 93
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class InvalidOperation(SenoritaError)
+    code = 11
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class NetworkError(SenoritaError)
+    code = 20
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class NotFound(SenoritaError)
+    code = 40
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class OperationTimeout(NetworkError)
+    code = 21
+    retryable = True
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class PermissionDenied(SenoritaError)
+    code = 31
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class ReadOnlyError(SenoritaError)
+    code = 81
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class ResourceLimitExceeded(SenoritaError)
+    code = 70
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class SenoritaDeprecationWarning(DeprecationWarning)
+class SenoritaError(Exception)
+    code = 1
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class StorageError(SenoritaError)
+    code = 90
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class TransactionError(SenoritaError)
+    code = 60
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class TransactionExpired(TransactionError)
+    code = 63
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class TransactionTooLarge(TransactionError)
+    code = 62
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class ValidationError(SenoritaError)
+    code = 50
+    retryable = False
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+class WriteConflict(TransactionError)
+    code = 61
+    retryable = True
+    def __init__(self, message: 'str' = '', *, retryable: 'bool | None' = None) -> 'None'
+# senorita.storage (provisional)
+CHUNK_BYTES = 4194304
+class Check()
+    field tree: TreeId
+    field key: bytes
+class CheckMany()
+    field tree: TreeId
+    field keys: list[bytes]
+class CreateTree()
+    field tree: TreeId
+class Delete()
+    field tree: TreeId
+    field key: bytes
+Documents: GenericAlias
+class DropTree()
+    field tree: TreeId
+class MemoryEngine()
+    def __init__(self) -> 'None'
+    def checkpoint(self) -> 'None'
+    def close(self) -> 'None'
+    property closed
+    def commit(self, batch: 'WriteBatch', read_ts: 'int | None', *, sync: 'bool | None' = None) -> 'int'
+    attribute name: str
+    def snapshot(self, at_once: 'bool' = False) -> '_Snapshot'
+    def vacuum(self) -> 'None'
+    def vacuum_step(self, budget: 'int') -> 'bool'
+class NotAtOnce(Exception)
+class Put()
+    field tree: TreeId
+    field key: bytes
+    field value: bytes
+class PutMany()
+    field tree: TreeId
+    field keys: list[bytes]
+    field values: list[bytes]
+Selected: GenericAlias
+class Snapshot(Protocol)
+    def __enter__(self) -> 'Self'
+    def __exit__(self, *exc: 'object') -> 'None'
+    def __init__(self, *args, **kwargs)
+    def chunk(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int') -> 'tuple[list[Entry], bytes | None]'
+    def count(self, tree: 'TreeId', check: 'Callable[[], None] | None' = None, *, lo: 'bytes | None' = None, hi: 'bytes | None' = None, most: 'int | None' = None) -> 'int'
+    def documents(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int', looks: 'int', matcher: 'Matcher | None' = None, records: 'TreeId | None' = None, decoder: 'Decoder') -> 'Documents | None'
+    def expire(self, message: 'str') -> 'None'
+    def get(self, tree: 'TreeId', key: 'bytes') -> 'bytes | None'
+    def get_many(self, tree: 'TreeId', keys: 'list[bytes]') -> 'list[bytes | None]'
+    def release(self) -> 'None'
+    property released
+    def scan(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int | None' = None) -> 'Iterator[Entry]'
+    def select(self, tree: 'TreeId', lo: 'bytes | None' = None, hi: 'bytes | None' = None, *, reverse: 'bool' = False, limit: 'int', looks: 'int', matcher: 'Matcher | None' = None, docs: 'bool' = True, records: 'TreeId | None' = None, into: 'Grouper | Sorter | None' = None) -> 'Selected'
+    property ts
+class StorageEngine(Protocol)
+    def __init__(self, *args, **kwargs)
+    def checkpoint(self) -> 'None'
+    def close(self) -> 'None'
+    property closed
+    def commit(self, batch: 'WriteBatch', read_ts: 'int | None', *, sync: 'bool | None' = None) -> 'int'
+    def snapshot(self, at_once: 'bool' = False) -> 'Snapshot'
+    def vacuum(self) -> 'None'
+    def vacuum_step(self, budget: 'int') -> 'bool'
+class TreeId()
+class WriteBatch()
+    def __init__(self, max_bytes: 'int | None' = None, too_big: 'Callable[[], Exception]' = <function _too_big_to_commit>) -> 'None'
+    def __iter__(self) -> 'Iterator[WriteOp]'
+    def check(self, tree: 'TreeId', key: 'bytes') -> 'None'
+    def check_many(self, tree: 'TreeId', keys: 'list[bytes]') -> 'None'
+    def create_tree(self, tree: 'TreeId') -> 'None'
+    def delete(self, tree: 'TreeId', key: 'bytes') -> 'None'
+    def drop_tree(self, tree: 'TreeId') -> 'None'
+    attribute ops: member_descriptor
+    def put(self, tree: 'TreeId', key: 'bytes', value: 'bytes') -> 'None'
+    def put_many(self, tree: 'TreeId', keys: 'list[bytes]', values: 'list[bytes]') -> 'None'
+    attribute size: member_descriptor
+    attribute writes: member_descriptor
+WriteOp: Union
+def documents_from_select(view: 'Snapshot', tree: 'TreeId', lo: 'bytes | None', hi: 'bytes | None', *, reverse: 'bool', limit: 'int', looks: 'int', matcher: 'Matcher | None', records: 'TreeId | None', decoder: 'Decoder') -> 'Documents | None'
+def select_from_chunk(view: 'Snapshot', tree: 'TreeId', lo: 'bytes | None', hi: 'bytes | None', *, reverse: 'bool', limit: 'int', looks: 'int', matcher: 'Matcher | None', docs: 'bool', records: 'TreeId | None') -> 'Selected'

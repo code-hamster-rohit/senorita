@@ -115,6 +115,17 @@ pub(crate) fn set_id(buf: &mut [u8], id: PageId) {
     write_u64(buf, 8, id);
 }
 
+/// Make the page an empty free one. Every page in memory has its id from its
+/// first moment on, before anything is logged or written: a commit that logs
+/// only the bytes it changed names the version it changed, and replay would
+/// not find that if the id came later. And it is always a page that can be
+/// read back, also after a rolled-back batch.
+pub(crate) fn renew(buf: &mut [u8], id: PageId) {
+    buf.fill(0);
+    set_page_type(buf, PageType::Free);
+    set_id(buf, id);
+}
+
 /// What is encrypted: all but the checksum and the trailer.
 fn content(buf: &mut [u8]) -> &mut [u8] {
     let end = buf.len() - TRAILER_SIZE;
@@ -170,7 +181,9 @@ pub(crate) fn check_crc(buf: &[u8], id: PageId) -> Result<()> {
     Ok(())
 }
 
-fn check_identity(buf: &[u8], id: PageId) -> Result<()> {
+/// The page holds page `id`, and its type is one this build knows: what every
+/// read from the disk checks, and recovery checks of the pages it makes.
+pub(crate) fn check_identity(buf: &[u8], id: PageId) -> Result<()> {
     let found = read_u64(buf, 8);
     if found != id {
         return Err(Error::Corruption(format!(

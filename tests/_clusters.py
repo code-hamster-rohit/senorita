@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -17,6 +18,18 @@ CATALOG, RECORDS = 0, 1  # the catalog's tree, and that of the first collection
 
 Contents = dict[str, dict[Any, dict[str, Any]]]
 
+
+def unhurried(check: Callable[[], object]) -> None:
+    """Run a ``check`` of how much a read finds at a time. A read that takes long ends
+    early: a small one after half a millisecond, any other after 20. On a busy computer,
+    that can be any of them. It is no mistake, and the check runs again."""
+    for _ in range(50):
+        with contextlib.suppress(AssertionError):
+            check()
+            return
+    check()
+
+
 #: Both kinds of files: the settings, and what opens them.
 KINDS: dict[str, tuple[senorita.Config, senorita.Encryption | None]] = {
     "plain": (DISK_CONFIG, None),
@@ -25,7 +38,25 @@ KINDS: dict[str, tuple[senorita.Config, senorita.Encryption | None]] = {
 
 
 def create(path: Path, kind: str = "plain", **settings: Any) -> senorita.Cluster:
-    return senorita.open(path, create=True, config=KINDS[kind][0].with_overrides(**settings))
+    return senorita.open_cluster(
+        path, create=True, config=KINDS[kind][0].with_overrides(**settings)
+    )
+
+
+def damage_record(
+    coll: senorita.Collection,
+    number: int,
+    damage: Callable[[bytes], bytes] = lambda raw: raw + b"\0",
+) -> None:
+    """Write bytes that are no record in the place of the one with this ``number``."""
+    cluster = coll.database.cluster
+    batch = senorita.storage.WriteBatch()
+    with cluster._snapshot() as view:
+        layout = coll._layout(view)
+        assert layout is not None
+        key, raw = list(view.scan(layout.tree))[number]
+    batch.put(layout.tree, key, damage(raw))
+    cluster._engine.commit(batch, None)
 
 
 def contents(cluster: senorita.Cluster) -> Contents:
@@ -39,7 +70,7 @@ def contents(cluster: senorita.Cluster) -> Contents:
 
 def contents_of(path: Path, kind: str = "plain") -> Contents:
     """What is in a cluster that nobody has open, after a thorough check."""
-    with senorita.open(path, config=KINDS[kind][0]) as cluster:
+    with senorita.open_cluster(path, config=KINDS[kind][0]) as cluster:
         assert cluster.check(deep=True)["ok"]
         return contents(cluster)
 

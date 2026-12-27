@@ -13,15 +13,15 @@
 //!   changes survives. A rename is therefore atomic: after a crash the file
 //!   has either its old name or its new one.
 //!
-//! [`Faults`] injects failed syncs, failed writes and a full disk. File syncs
-//! are counted ([`MemVfs::sync_count`]) and can be held
-//! ([`MemVfs::hold_syncs`]), to stop a commit inside its `fsync`.
+//! [`Faults`] injects failed syncs, reads and writes, and a full disk. File syncs
+//! are counted ([`MemVfs::sync_count`]), and each kind of I/O can be held, to
+//! stop a commit inside its `fsync`, for example ([`MemVfs::hold_syncs`]).
 //!
 //! As on Windows, a file handle does one I/O at a time: a sync in progress,
 //! or held, holds up that handle's reads and writes, but not another
-//! handle's. (Windows serializes I/O on a synchronous handle. The WAL syncs
-//! through a second handle for that reason, and this makes the tests notice
-//! if it stops doing so.)
+//! handle's. (Windows serializes I/O on a synchronous handle. The WAL and the
+//! pager sync through a handle of their own for that reason, and this makes the
+//! tests notice if they stop doing so.)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -38,9 +38,19 @@ const SECTOR: u64 = 512;
 pub struct Faults {
     /// Fail this many upcoming syncs (`sync_data`, `sync_all`, `sync_dir`).
     pub fail_syncs: u32,
-    /// Fail this many upcoming writes.
+    /// Fail this many upcoming writes, half-way: some of the first sectors
+    /// are written.
     pub fail_writes: u32,
-    /// Total bytes all files may hold; growing past it fails with `StorageFull`.
+    /// Fail this many upcoming reads.
+    pub fail_reads: u32,
+    /// Give this many upcoming reads a wrong byte, as when somebody writes
+    /// there just then.
+    pub spoil_reads: u32,
+    /// Fail this many upcoming removals of a file, as when another program
+    /// has it open.
+    pub fail_removes: u32,
+    /// Total bytes all files may hold; growing past it fails with
+    /// `StorageFull`. A write puts there what fits.
     pub space_limit: Option<u64>,
     /// Let this many more changes through (writes, syncs, creates, renames,
     /// removals), then fail every one. Followed by [`MemVfs::crash`], this is
@@ -64,12 +74,14 @@ pub enum Crash {
 #[derive(Clone, Debug, Default)]
 pub struct MemVfs {
     state: Arc<Mutex<State>>,
-    syncs: Arc<SyncGate>,
+    syncs: Arc<Gate>,
+    reads: Arc<Gate>,
+    writes: Arc<Gate>,
 }
 
-/// Counts file syncs, and holds them while a test wants.
+/// Counts file I/O of one kind, and holds it while a test wants.
 #[derive(Debug, Default)]
-struct SyncGate {
+struct Gate {
     count: AtomicU64,
     held: Mutex<Held>,
     released: Condvar,
@@ -78,8 +90,40 @@ struct SyncGate {
 #[derive(Debug, Default)]
 struct Held {
     on: bool,
-    /// Syncs waiting for the release.
+    /// How many wait for the release.
     waiting: usize,
+}
+
+impl Gate {
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn hold(&self) {
+        self.held().on = true;
+    }
+
+    fn release(&self) {
+        self.held().on = false;
+        self.released.notify_all();
+    }
+
+    /// One I/O passes, after waiting while they are held.
+    fn pass(&self) {
+        let mut held = self.held();
+        if held.on {
+            held.waiting += 1;
+            while held.on {
+                held = self
+                    .released
+                    .wait(held)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            held.waiting -= 1;
+        }
+        drop(held);
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -138,6 +182,8 @@ struct Inode {
     durable: Vec<u8>,
     current: Vec<u8>,
     pending: Vec<DataOp>,
+    /// Where the sectors begin that cannot be read ([`MemVfs::break_sector`]).
+    bad: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -256,6 +302,23 @@ impl MemVfs {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Let every read fail from now on that touches byte `at` of the file at
+    /// `path`, or another one of its sector.
+    pub fn break_sector(&self, path: &Path, at: u64) {
+        let sector = at / SECTOR * SECTOR;
+        self.state().inode_at(path).bad.push(sector);
+    }
+
+    /// Drop what was written to the file at `path` since its last sync, as a
+    /// system may do if the disk does not take it. Who has the file open goes
+    /// on with what the disk has.
+    pub fn lose_unsynced(&self, path: &Path) {
+        let mut st = self.state();
+        let inode = st.inode_at(path);
+        inode.current.clone_from(&inode.durable);
+        inode.pending.clear();
+    }
+
     /// Replace the fault settings.
     pub fn set_faults(&self, faults: Faults) {
         self.state().faults = faults;
@@ -275,44 +338,48 @@ impl MemVfs {
 
     /// Make every file sync wait until [`MemVfs::release_syncs`].
     pub fn hold_syncs(&self) {
-        self.held().on = true;
+        self.syncs.hold();
     }
 
     /// Let held syncs, and later ones, go ahead.
     pub fn release_syncs(&self) {
-        self.held().on = false;
-        self.syncs.released.notify_all();
+        self.syncs.release();
     }
 
     /// Syncs waiting right now because syncs are held.
     #[must_use]
     pub fn held_syncs(&self) -> usize {
-        self.held().waiting
+        self.syncs.held().waiting
     }
 
-    fn held(&self) -> MutexGuard<'_, Held> {
-        self.syncs
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// Make every read of a file wait until [`MemVfs::release_reads`].
+    pub fn hold_reads(&self) {
+        self.reads.hold();
     }
 
-    /// Count a file sync, first waiting while syncs are held.
-    fn sync_gate(&self) {
-        let mut held = self.held();
-        if held.on {
-            held.waiting += 1;
-            while held.on {
-                held = self
-                    .syncs
-                    .released
-                    .wait(held)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-            held.waiting -= 1;
-        }
-        drop(held);
-        self.syncs.count.fetch_add(1, Ordering::SeqCst);
+    pub fn release_reads(&self) {
+        self.reads.release();
+    }
+
+    /// Reads waiting right now because reads are held.
+    #[must_use]
+    pub fn held_reads(&self) -> usize {
+        self.reads.held().waiting
+    }
+
+    /// Make every write to a file wait until [`MemVfs::release_writes`].
+    pub fn hold_writes(&self) {
+        self.writes.hold();
+    }
+
+    pub fn release_writes(&self) {
+        self.writes.release();
+    }
+
+    /// Writes waiting right now because writes are held.
+    #[must_use]
+    pub fn held_writes(&self) -> usize {
+        self.writes.held().waiting
     }
 
     /// Simulate a power cut and restart.
@@ -384,6 +451,11 @@ impl State {
         }
     }
 
+    fn inode_at(&mut self, path: &Path) -> &mut Inode {
+        let inode = self.current_ns.files[&key(path).expect("a path of the tests")];
+        self.inodes.entry(inode).or_default()
+    }
+
     fn take_sync_fault(&mut self) -> io::Result<()> {
         self.change()?;
         if self.faults.fail_syncs > 0 {
@@ -393,25 +465,47 @@ impl State {
         Ok(())
     }
 
-    fn used_space(&self) -> u64 {
-        self.inodes.values().map(|i| i.current.len() as u64).sum()
+    fn length(&self, inode: u64) -> u64 {
+        self.inodes[&inode].current.len() as u64
     }
 
-    fn check_space(&self, inode: u64, new_len: u64) -> io::Result<()> {
-        if let Some(limit) = self.faults.space_limit {
-            let current = self
-                .inodes
-                .get(&inode)
-                .map_or(0, |i| i.current.len() as u64);
-            if new_len > current && self.used_space() - current + new_len > limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::StorageFull,
-                    "injected disk full",
-                ));
-            }
+    /// How long a file can be: as long as it is, or longer if there is space.
+    fn room(&self, inode: u64) -> u64 {
+        let Some(limit) = self.faults.space_limit else {
+            return u64::MAX;
+        };
+        let files = self.current_ns.files.values();
+        let others: u64 = files
+            .filter(|&&other| other != inode)
+            .map(|&other| self.length(other))
+            .sum();
+        limit.saturating_sub(others).max(self.length(inode))
+    }
+
+    fn write(&mut self, inode: u64, offset: u64, data: &[u8]) -> io::Result<()> {
+        let inode = self.inodes.get_mut(&inode).expect("open inode exists");
+        write_into(&mut inode.current, offset, data)?;
+        inode.pending.push(DataOp::Write {
+            offset,
+            data: data.to_vec(),
+        });
+        Ok(())
+    }
+
+    /// A write that fails on the way: whole sectors of it, up to position
+    /// `end` of the file, are written.
+    fn write_some(&mut self, inode: u64, offset: u64, data: &[u8], end: u64) -> io::Result<()> {
+        let sectors = (end / SECTOR * SECTOR).saturating_sub(offset);
+        let some = usize::try_from(sectors).map_or(data.len(), |n| n.min(data.len()));
+        if some > 0 {
+            self.write(inode, offset, &data[..some])?;
         }
         Ok(())
     }
+}
+
+fn disk_full() -> io::Error {
+    io::Error::new(io::ErrorKind::StorageFull, "injected disk full")
 }
 
 #[derive(Debug)]
@@ -434,6 +528,17 @@ impl MemFile {
         self.inode_op(f)
     }
 
+    /// The same for I/O that can be held: the handle stays busy meanwhile.
+    fn through<T>(
+        &self,
+        gate: &Gate,
+        f: impl FnOnce(&mut State) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let _busy = self.busy();
+        gate.pass();
+        self.inode_op(f)
+    }
+
     fn inode_op<T>(&self, f: impl FnOnce(&mut State) -> io::Result<T>) -> io::Result<T> {
         let mut st = self.vfs.state();
         if st.generation != self.generation {
@@ -447,8 +552,17 @@ impl MemFile {
 
 impl VfsFile for MemFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        self.with_inode(|st| {
-            let content = &st.inodes[&self.inode].current;
+        self.through(&self.vfs.reads, |st| {
+            if st.faults.fail_reads > 0 {
+                st.faults.fail_reads -= 1;
+                return Err(io::Error::other("injected read failure"));
+            }
+            let inode = &st.inodes[&self.inode];
+            let end = offset.saturating_add(buf.len() as u64);
+            if inode.bad.iter().any(|&at| at < end && offset < at + SECTOR) {
+                return Err(io::Error::from_raw_os_error(23)); // ERROR_CRC
+            }
+            let content = &inode.current;
             let Ok(start) = usize::try_from(offset) else {
                 return Ok(0);
             };
@@ -457,41 +571,64 @@ impl VfsFile for MemFile {
             }
             let n = buf.len().min(content.len() - start);
             buf[..n].copy_from_slice(&content[start..start + n]);
+            if st.faults.spoil_reads > 0 {
+                st.faults.spoil_reads -= 1;
+                buf[n / 2] ^= 1;
+            }
             Ok(n)
         })
     }
 
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
-        self.with_inode(|st| {
+        self.through(&self.vfs.writes, |st| {
             st.change()?;
-            if st.faults.fail_writes > 0 {
-                st.faults.fail_writes -= 1;
-                return Err(io::Error::other("injected write failure"));
-            }
             let end = offset
                 .checked_add(buf.len() as u64)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
-            let current_len = st.inodes[&self.inode].current.len() as u64;
-            st.check_space(self.inode, end.max(current_len))?;
-            let inode = st.inodes.get_mut(&self.inode).expect("open inode exists");
-            write_into(&mut inode.current, offset, buf)?;
-            inode.pending.push(DataOp::Write {
-                offset,
-                data: buf.to_vec(),
-            });
+            let room = st.room(self.inode);
+            if st.faults.fail_writes > 0 {
+                st.faults.fail_writes -= 1;
+                let half = offset + buf.len() as u64 / 2;
+                st.write_some(self.inode, offset, buf, half.min(room))?;
+                return Err(io::Error::other("injected write failure"));
+            }
+            if end > room {
+                st.write_some(self.inode, offset, buf, room)?;
+                return Err(disk_full());
+            }
+            st.write(self.inode, offset, buf)?;
+            // The disk takes another sector for one that is written anew.
+            let inode = st.inodes.entry(self.inode).or_default();
+            inode.bad.retain(|&at| at < offset || at + SECTOR > end);
             Ok(())
         })
     }
 
     fn size(&self) -> io::Result<u64> {
-        self.with_inode(|st| Ok(st.inodes[&self.inode].current.len() as u64))
+        self.with_inode(|st| Ok(st.length(self.inode)))
+    }
+
+    /// As early as it can be: whoever takes this for the end of a record that
+    /// ends with zeros is to be noticed.
+    fn written_end(&self) -> io::Result<u64> {
+        const ZEROS: [u8; 4096] = [0; 4096];
+        self.with_inode(|st| {
+            let mut content = st.inodes[&self.inode].current.as_slice();
+            while let Some(rest) = content.strip_suffix(&ZEROS) {
+                content = rest;
+            }
+            let last = content.iter().rposition(|&b| b != 0);
+            Ok(last.map_or(0, |last| last as u64 + 1))
+        })
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.with_inode(|st| {
             let new_len = to_usize(len)?;
             st.change()?;
-            st.check_space(self.inode, len)?;
+            if len > st.room(self.inode) {
+                return Err(disk_full());
+            }
             let inode = st.inodes.get_mut(&self.inode).expect("open inode exists");
             inode.current.resize(new_len, 0);
             inode.pending.push(DataOp::SetLen(len));
@@ -500,10 +637,7 @@ impl VfsFile for MemFile {
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        // The handle stays busy for the whole sync, held or not.
-        let _busy = self.busy();
-        self.vfs.sync_gate();
-        self.inode_op(|st| {
+        self.through(&self.vfs.syncs, |st| {
             st.take_sync_fault()?;
             let inode = st.inodes.get_mut(&self.inode).expect("open inode exists");
             inode.durable.clone_from(&inode.current);
@@ -585,9 +719,17 @@ impl Vfs for MemVfs {
         let key = key(path)?;
         let mut st = self.state();
         st.change()?;
-        if st.current_ns.files.remove(&key).is_none() {
+        if !st.current_ns.files.contains_key(&key) {
             return Err(not_found("file"));
         }
+        if st.faults.fail_removes > 0 {
+            st.faults.fail_removes -= 1;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected sharing violation",
+            ));
+        }
+        st.current_ns.files.remove(&key);
         st.pending_ns.push(NsOp::Remove(key));
         Ok(())
     }

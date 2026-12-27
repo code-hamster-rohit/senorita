@@ -32,7 +32,7 @@ use super::recovery::{self, RECOVERY_LEN};
 use super::{Cipher, KEY_LEN, NONCE_LEN, Sealer, Secret, TAG_LEN, random};
 use crate::checksum::crc32c;
 use crate::error::{Error, Result};
-use crate::vfs::{OpenMode, Vfs, read_file, write_file_atomic};
+use crate::vfs::{Vfs, read_file, write_file_atomic};
 
 pub const KEY_FILE: &str = "KEYS";
 pub const KEY_BACKUP: &str = "KEYS.bak";
@@ -372,13 +372,14 @@ impl Keys {
         let mut copies = Vec::new();
         let mut problem = None;
         for name in [KEY_FILE, KEY_BACKUP] {
-            match read_file(vfs, &dir.join(name)) {
-                Ok(bytes) => match File::parse(bytes) {
-                    Ok(file) => copies.push(file),
-                    Err(e) => problem = Some(e),
-                },
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+            let bytes = read_file(vfs, &dir.join(name)).map_err(Error::from);
+            match bytes.and_then(File::parse) {
+                Ok(file) => copies.push(file),
+                Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound => {}
+                // Damaged, or it cannot be read, as on a bad sector: that is
+                // what the other copy is for. Both are complete, because no
+                // key is used before both copies of the file have it.
+                Err(e) => problem = Some(e),
             }
         }
         // A crash while the keys were being saved leaves two generations.
@@ -405,8 +406,6 @@ impl Keys {
         for name in [KEY_FILE, KEY_BACKUP] {
             write_file_atomic(vfs, &dir.join(name), &bytes)?;
         }
-        // Windows makes a rename durable with the next sync on the volume.
-        vfs.open(&dir.join(KEY_FILE), OpenMode::Open)?.sync_all()?;
         Ok(())
     }
 
@@ -520,26 +519,6 @@ impl Keys {
             old.retiring = true;
         }
         self.data.push(key);
-        Ok(())
-    }
-
-    /// Take over the data keys of `other` that are missing here, for what they
-    /// still protect. Both belong to the same cluster.
-    pub fn adopt(&mut self, other: &Self) -> Result<()> {
-        for key in &other.data {
-            if self.data.iter().any(|known| known.number == key.number) {
-                continue;
-            }
-            let context = data_context(&self.cluster_id, key.number);
-            self.data.push(DataKey {
-                number: key.number,
-                retiring: true,
-                key: Secret::new(*key.key.expose()),
-                wrapped: Wrapped::new(&self.master, &context, &key.key)?,
-                sealer: Arc::clone(&key.sealer),
-            });
-        }
-        self.has_plaintext |= other.has_plaintext;
         Ok(())
     }
 

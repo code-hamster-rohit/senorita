@@ -12,6 +12,8 @@ name = "_core"
 crate-type = ["cdylib"]
 
 [dependencies]
+# Finds a part of a stored text: "in" of a condition. `regex` brings it, too.
+memchr = "2.8.4"
 # The allocator of the extension's Rust code (M6 design, step 3).
 mimalloc = "0.1.52"
 pyo3 = "0.30.1"

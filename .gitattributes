@@ -1,0 +1,7 @@
+# The compatibility fixtures are what a release wrote, byte for byte: no
+# line-ending conversion, whatever git's settings (their manifests hold the
+# SHA-256 of each file).
+tests/compat/** -text
+tests/compat/*/make.py text
+# The fuzz corpora: inputs byte for byte, each named by its SHA-1.
+fuzz/corpus/** -text

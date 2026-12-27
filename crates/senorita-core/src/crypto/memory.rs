@@ -1,6 +1,6 @@
 //! Secrets in memory, and data that only this Windows account can decrypt.
 //!
-//! This is the only module of the crate with `unsafe` code: it calls Windows.
+//! The code is `unsafe` because it calls Windows.
 #![allow(unsafe_code)]
 
 use std::alloc::{Layout, handle_alloc_error};
@@ -136,6 +136,9 @@ fn dpapi(data: &[u8], purpose: &[u8], decrypt: bool) -> io::Result<Zeroizing<Vec
         };
         if done == 0 {
             return Err(io::Error::last_os_error());
+        }
+        if output.pbData.is_null() {
+            return Ok(Zeroizing::new(Vec::new())); // nothing, of length 0
         }
         let bytes = slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
         let copy = Zeroizing::new(bytes.to_vec());

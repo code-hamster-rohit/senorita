@@ -1,12 +1,14 @@
 [workspace]
 resolver = "3"
 members = ["crates/senorita-core", "crates/senorita-python"]
+# The fuzz targets are a workspace of their own (fuzz/README.md).
+exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.0.1"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.100"
-license = "UNLICENSED"
+license = "Apache-2.0"
 publish = false
 
 [workspace.lints.rust]

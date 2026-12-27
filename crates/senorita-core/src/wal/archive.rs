@@ -9,15 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{
-    RECORD_HEADER, SEGMENT_HEADER, Wal, lock, parse_segment_header, parse_segment_name,
-    read_stored, segment_path,
+    Header, PIECE, Records, SEGMENT_HEADER, Wal, lock, read_header, read_pieces, segment_numbers,
+    segment_path,
 };
 use crate::error::Result;
 use crate::pager::Lsn;
 use crate::vfs::{OpenMode, Vfs, VfsFile};
-
-/// Bytes copied at a time.
-const PIECE: usize = 1 << 20;
 
 /// Keeps the log from a position on, until it is dropped.
 #[derive(Debug)]
@@ -62,7 +59,7 @@ impl Wal {
 
     /// The segments on the disk, oldest first: number, and the LSN of the
     /// first record.
-    fn segments(&self) -> Vec<(u64, Lsn)> {
+    pub(super) fn segments(&self) -> Vec<(u64, Lsn)> {
         let writer = lock(&self.writer);
         writer
             .segments
@@ -115,22 +112,25 @@ fn parts(wal: &Wal, from: Lsn, to: Lsn, skip: bool) -> Vec<Part> {
     out
 }
 
-fn copy(from: &dyn VfsFile, to: &dyn VfsFile, mut at: u64, end: u64) -> Result<()> {
-    let mut piece = vec![0; PIECE];
-    while at < end {
-        let n = usize::try_from((end - at).min(PIECE as u64)).expect("a piece");
-        from.read_exact_at(&mut piece[..n], at)?;
-        to.write_all_at(&piece[..n], at)?;
-        at += n as u64;
-    }
-    Ok(())
+/// Copy a part of a file to the same place in another one.
+fn copy(from: &dyn VfsFile, to: &dyn VfsFile, start: u64, end: u64) -> Result<()> {
+    read_pieces(
+        from,
+        start,
+        end,
+        |at, piece| Ok(to.write_all_at(piece, at)?),
+    )
 }
 
 /// Copy the log from `from` to `to`, which must be durable and held, into the
-/// empty folder `dir`. Returns the files.
+/// new folder `dir`. Returns the files. Without any, there is no folder either:
+/// many ways to copy a backup pass over an empty one.
 pub fn copy_log(wal: &Wal, vfs: &dyn Vfs, from: Lsn, to: Lsn, dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for part in parts(wal, from, to, false) {
+        if files.is_empty() {
+            vfs.create_dir_all(dir)?;
+        }
         let source = vfs.open(&segment_path(&wal.dir, part.number), OpenMode::Open)?;
         let path = segment_path(dir, part.number);
         let target = vfs.open(&path, OpenMode::CreateNew)?;
@@ -138,7 +138,9 @@ pub fn copy_log(wal: &Wal, vfs: &dyn Vfs, from: Lsn, to: Lsn, dir: &Path) -> Res
         target.sync_all()?;
         files.push(path);
     }
-    vfs.sync_dir(dir)?;
+    if !files.is_empty() {
+        vfs.sync_dir(dir)?;
+    }
     Ok(files)
 }
 
@@ -155,28 +157,11 @@ pub struct Archive {
     gap: bool,
 }
 
-/// The first LSN of a segment file, and the end of its valid records.
-fn extent(file: &dyn VfsFile, number: u64) -> Result<Option<(Lsn, Lsn)>> {
-    let size = file.size()?;
-    if size < SEGMENT_HEADER as u64 {
-        return Ok(None);
-    }
-    let mut head = [0; SEGMENT_HEADER];
-    file.read_exact_at(&mut head, 0)?;
-    let Some((found, first_lsn)) = parse_segment_header(&head)? else {
-        return Ok(None);
-    };
-    if found != number {
-        return Ok(None);
-    }
-    let mut lsn = first_lsn;
-    loop {
-        let pos = SEGMENT_HEADER as u64 + (lsn - first_lsn);
-        match read_stored(file, size, pos, lsn)? {
-            Some((_, stored)) => lsn += (RECORD_HEADER + stored.len()) as u64,
-            None => return Ok(Some((first_lsn, lsn))),
-        }
-    }
+/// Where the valid records of a segment end that starts at `first_lsn`.
+fn end_of(file: &dyn VfsFile, size: u64, first_lsn: Lsn) -> Result<Lsn> {
+    let mut records = Records::new(file, size, first_lsn, first_lsn).expect("it has a header");
+    while records.next()?.is_some() {}
+    Ok(records.lsn)
 }
 
 /// Whether `copy`, segment `number` in an archive with the log from `first` to
@@ -221,27 +206,31 @@ impl Archive {
     pub fn open(wal: &Arc<Wal>, vfs: Arc<dyn Vfs>, dir: &Path) -> Result<Option<Self>> {
         let hold = wal.hold(0); // nothing may go while this looks around
         vfs.create_dir_all(dir)?;
-        let mut numbers: Vec<u64> = vfs
-            .list_dir(dir)?
-            .iter()
-            .filter_map(|name| parse_segment_name(name))
-            .collect();
-        numbers.sort_unstable();
         let mut archived = None;
-        while let Some(number) = numbers.pop() {
+        for number in segment_numbers(vfs.as_ref(), dir)?.into_iter().rev() {
             let path = segment_path(dir, number);
             let file = vfs.open(&path, OpenMode::Open)?;
-            if let Some((first, end)) = extent(file.as_ref(), number)? {
-                if end > wal.next_lsn()
-                    || !same_log(wal, vfs.as_ref(), number, file.as_ref(), (first, end))?
-                {
-                    return Ok(None);
+            let size = file.size()?;
+            match read_header(file.as_ref(), size, number)? {
+                Header::Starts(first) => {
+                    let end = end_of(file.as_ref(), size, first)?;
+                    if end > wal.next_lsn()
+                        || !same_log(wal, vfs.as_ref(), number, file.as_ref(), (first, end))?
+                    {
+                        return Ok(None);
+                    }
+                    archived = Some(end);
+                    break;
                 }
-                archived = Some(end);
-                break;
+                // Nobody else has it any more, so it stays. It counts as
+                // missing.
+                Header::Damaged if wal.segments().iter().all(|&(n, _)| n != number) => {}
+                // A crash while it was being created, or it is copied again.
+                _ => {
+                    drop(file);
+                    vfs.remove_file(&path)?;
+                }
             }
-            drop(file);
-            vfs.remove_file(&path)?; // a crash while it was being created
         }
         let oldest = wal.first_lsn();
         let (upto, gap) = match archived {

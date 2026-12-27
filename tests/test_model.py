@@ -1,7 +1,7 @@
 """Model-based test: random operation sequences against Senorita and a plain dict.
 
 After every step the collection must hold exactly what the model holds, and
-queries must return the same records in the same order (readme section 11).
+queries must return the same records in the same order (plan section 11).
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ tags = st.sampled_from(["x", "y", "z"])
 class CollectionMachine(RuleBasedStateMachine):
     def __init__(self) -> None:
         super().__init__()
-        self.cluster = senorita.open(config=senorita.Config())
+        self.cluster = senorita.open_cluster(config=senorita.Config())
         self.coll = self.cluster["db"]["c"]
         self.model: dict[int, dict[str, Any]] = {}
 

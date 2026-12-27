@@ -296,6 +296,22 @@ fn a_change_of_the_data_key_waits_for_a_running_step() {
 }
 
 #[test]
+fn pages_that_a_compaction_cut_off_need_no_new_key() {
+    // Re-encryption finds pages without the latch, and changes them under it.
+    // A compaction may shorten the file in between; that is no damage.
+    let key = key_number(1);
+    let (vfs, all) = filled(Some(&key));
+    let engine = open(&vfs, Some(&key)).unwrap();
+    engine.rotate_data_key().unwrap();
+    let end = engine.store.pager().page_count();
+    engine.change_pages(&[end - 1, end, end + 7]).unwrap();
+    while !engine.reencrypt_step(64).unwrap().finished {}
+    assert_eq!(engine.trouble(), None);
+    assert_eq!(contents(&engine), all);
+    engine.check().unwrap();
+}
+
+#[test]
 fn changes_of_the_data_key_may_overlap() {
     let key = key_number(1);
     let (vfs, all) = filled(Some(&key));
@@ -540,4 +556,102 @@ fn a_crash_while_creating_can_be_tried_again() {
         assert!(open(&vfs, Some(&key_number(2))).is_err());
     }
     assert!(created > 0, "the test never got to the end of creating one");
+}
+
+#[test]
+fn encrypting_waits_for_whoever_needs_the_old_log() {
+    let key = key_number(1);
+    let (vfs, _) = filled(None);
+    let engine = open(&vfs, None).unwrap();
+    engine.start_archive(Path::new("archive")).unwrap();
+    engine.archive_step().unwrap();
+    put(&engine, 1).unwrap(); // the log has a plain record, and the archive not yet
+    let all = contents(&engine);
+    engine.enable_encryption(&key).unwrap();
+    let copy = engine.store.start_copy().unwrap();
+    let step = || engine.reencrypt_step(1000).unwrap();
+    let mut steps = 0;
+    while !step().waiting {
+        steps += 1;
+        assert!(steps < 100);
+    }
+    // Everything is encrypted, except for the log.
+    let plain = files_with(&vfs, MARKER);
+    assert!(!plain.is_empty() && plain.iter().all(|name| name.ends_with(".wal")));
+    // First the archive gets it, and then the copy is done.
+    engine.archive_step().unwrap();
+    for _ in 0..3 {
+        let step = step();
+        assert!(step.waiting && !step.finished);
+        assert!(engine.encryption().unwrap().rotating);
+    }
+    drop(copy);
+    // Nothing else has to happen: no commit, no checkpoint.
+    let done = engine.checkpoints().done;
+    assert!(!step().waiting);
+    reencrypt(&engine, || Ok(())).unwrap();
+    assert_eq!(engine.checkpoints().done, done);
+    assert_eq!(files_with(&vfs, MARKER), [""; 0]);
+    assert_eq!(contents(&engine), all);
+}
+
+#[test]
+fn encrypting_waits_for_the_end_of_a_file_that_was_cut() {
+    let key = key_number(1);
+    let (vfs, _) = filled(None);
+    let engine = open(&vfs, None).unwrap();
+    engine.commit(&[Op::DropTree { tree: 1 }], None).unwrap();
+    engine.checkpoint().unwrap();
+    let pages = || {
+        let file = vfs.open(&data_file(), OpenMode::Open).unwrap();
+        file.size().unwrap() / PS as u64
+    };
+    // The compaction frees the end of the file, but it is being copied.
+    let copy = engine.store.start_copy().unwrap();
+    let before = pages();
+    assert_eq!(copy.saved.page_count, before);
+    while !engine.vacuum(1000).unwrap().finished {}
+    engine.start_compaction();
+    while !engine.compact_step(1000).unwrap().finished {}
+    assert!(engine.page_count() < before);
+    engine.enable_encryption(&key).unwrap();
+    while !engine.reencrypt_step(1000).unwrap().waiting {}
+    assert_eq!(pages(), before);
+    // The next copy needs neither the old log nor the end of the file. But the
+    // file keeps its length for that one, too.
+    let next = engine.store.start_copy().unwrap();
+    drop(copy);
+    for _ in 0..3 {
+        let step = engine.reencrypt_step(1000).unwrap();
+        assert!(step.waiting && !step.finished);
+    }
+    assert_eq!(files_with(&vfs, MARKER), [DATA_FILE]);
+    assert_eq!(pages(), before);
+    drop(next);
+    reencrypt(&engine, || Ok(())).unwrap();
+    assert_eq!(files_with(&vfs, MARKER), [""; 0]);
+    assert_eq!(pages(), engine.page_count());
+}
+
+#[test]
+fn encrypting_is_not_done_while_the_old_log_is_there() {
+    let key = key_number(1);
+    let (vfs, _) = filled(None);
+    let engine = open(&vfs, None).unwrap();
+    put(&engine, 1).unwrap(); // the log has a plain record
+    engine.enable_encryption(&key).unwrap();
+    vfs.set_faults(Faults {
+        fail_removes: u32::MAX, // another program has the log open
+        ..Faults::default()
+    });
+    for _ in 0..2 {
+        let err = reencrypt(&engine, || Ok(())).unwrap_err();
+        assert!(err.to_string().contains("still there"), "{err}");
+        assert!(engine.encryption().unwrap().rotating);
+    }
+    vfs.set_faults(Faults::default());
+    reencrypt(&engine, || Ok(())).unwrap();
+    assert!(!engine.encryption().unwrap().rotating);
+    engine.check().unwrap();
+    assert_eq!(files_with(&vfs, MARKER), [""; 0]);
 }

@@ -4,6 +4,10 @@
 //! system. This thread then syncs the log at least every `interval`, so a
 //! power loss can lose only about the last interval of commits. It syncs
 //! only after relaxed commits: durable ones make themselves durable.
+//!
+//! It also makes the next log segment ahead ([`Wal::prepare_segment`]), so
+//! that a commit that starts it does not hold the engine's latch through the
+//! syncs of a new file (M7 design, step 1).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -65,15 +69,14 @@ impl Shared {
             if *stopping {
                 return;
             }
-            if self.wanted.swap(false, Ordering::AcqRel) {
-                drop(stopping);
-                if wal.sync(wal.next_lsn()).is_err() {
-                    // The WAL is failed for good now; the next commit
-                    // reports it.
-                    return;
-                }
-                stopping = lock(&self.stopping);
+            drop(stopping);
+            if self.wanted.swap(false, Ordering::AcqRel) && wal.sync(wal.next_lsn()).is_err() {
+                // The WAL is failed for good now; the next commit reports it.
+                return;
             }
+            // If this fails, the segment is made when it is needed.
+            let _ = wal.prepare_segment();
+            stopping = lock(&self.stopping);
         }
     }
 }

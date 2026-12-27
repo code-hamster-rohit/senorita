@@ -10,6 +10,10 @@
 //!    too, so they are right at the end of the walk, whatever was committed
 //!    meanwhile.
 //! 2. [`Mode::Mapped`]: the list is gone, and every page without a mark is free.
+//!
+//! A [`Census`] learns the same way which pages are in use, to compare that
+//! with the list. It keeps a map of its own, so it does not matter whether a
+//! compaction runs, begins or ends meanwhile.
 
 use super::page::PageId;
 
@@ -100,30 +104,18 @@ pub(super) enum Mode {
     Mapped,
 }
 
-/// The pager's knowledge of free space.
+/// The pages in use.
 #[derive(Debug, Default)]
-pub(super) struct Space {
-    pub(super) mode: Mode,
+pub(super) struct Used {
     pub(super) map: PageMap,
     /// What the open batch changed in the map (the page, and whether it was in
     /// use before), to undo if the batch is rolled back.
     journal: Vec<(PageId, bool)>,
 }
 
-impl Space {
-    /// Start over: an empty map, used as `mode` says.
-    pub(super) fn reset(&mut self, mode: Mode) {
-        *self = Self {
-            mode,
-            ..Self::default()
-        };
-    }
-
+impl Used {
     /// A page was allocated (`used`) or freed.
-    pub(super) fn note(&mut self, id: PageId, used: bool) {
-        if self.mode == Mode::Listed {
-            return;
-        }
+    fn note(&mut self, id: PageId, used: bool) {
         let changed = if used {
             self.map.insert(id)
         } else {
@@ -135,7 +127,7 @@ impl Space {
     }
 
     /// The open batch ended.
-    pub(super) fn end_batch(&mut self, committed: bool) {
+    fn end_batch(&mut self, committed: bool) {
         for (id, used) in std::mem::take(&mut self.journal).into_iter().rev() {
             if committed {
                 break;
@@ -145,6 +137,64 @@ impl Space {
             } else {
                 self.map.remove(id);
             }
+        }
+    }
+}
+
+/// What a census knows so far.
+#[derive(Debug, Default)]
+pub(super) struct Count {
+    /// Found in a tree, or allocated since the census began.
+    pub(super) used: Used,
+    /// Found in a tree, and neither freed nor allocated since.
+    pub(super) found: PageMap,
+    /// The page of the free list to look at next, and how many the list has
+    /// from there on. `None`: begin at its head.
+    ///
+    /// The list only changes at its head. So what lies behind this page stays
+    /// as it is until this page is allocated.
+    pub(super) next_free: Option<(PageId, u64)>,
+}
+
+/// The pager's knowledge of free space.
+#[derive(Debug, Default)]
+pub(super) struct Space {
+    pub(super) mode: Mode,
+    pub(super) used: Used,
+    pub(super) census: Option<Count>,
+}
+
+impl Space {
+    /// Start over: an empty map, used as `mode` says.
+    pub(super) fn reset(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.used = Used::default();
+    }
+
+    /// A page was allocated (`used`) or freed.
+    pub(super) fn note(&mut self, id: PageId, used: bool) {
+        if self.mode != Mode::Listed {
+            self.used.note(id, used);
+        }
+        if let Some(census) = &mut self.census {
+            census.used.note(id, used);
+            census.found.remove(id);
+            census.next_free.take_if(|(next, _)| *next == id);
+        }
+    }
+
+    /// There is no free list any more, or a new one.
+    pub(super) fn relisted(&mut self) {
+        if let Some(census) = &mut self.census {
+            census.next_free = None;
+        }
+    }
+
+    /// The open batch ended.
+    pub(super) fn end_batch(&mut self, committed: bool) {
+        self.used.end_batch(committed);
+        if let Some(census) = &mut self.census {
+            census.used.end_batch(committed);
         }
     }
 }
@@ -185,7 +235,7 @@ mod tests {
         let mut space = Space::default();
         space.note(5, true);
         assert!(
-            space.map.is_empty(),
+            space.used.map.is_empty(),
             "nothing is kept while the list is used"
         );
         space.reset(Mode::Learning);
@@ -197,7 +247,7 @@ mod tests {
         space.note(6, false);
         space.note(7, true);
         space.end_batch(false);
-        let used: Vec<_> = (0..10).filter(|&id| space.map.contains(id)).collect();
+        let used: Vec<_> = (0..10).filter(|&id| space.used.map.contains(id)).collect();
         assert_eq!(used, [5]);
     }
 }

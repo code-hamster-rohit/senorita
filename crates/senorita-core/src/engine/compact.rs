@@ -4,84 +4,62 @@
 //! Vacuum frees pages for reuse, but they stay where they are. A compaction
 //! moves pages from the end of the file into the gaps and cuts the file:
 //!
-//! 1. **Learn** which pages are in use, by walking all trees. Commits go on in
-//!    between; the pager keeps the map right (`pager/space.rs`).
+//! 1. **Learn** which pages are in use, by walking all trees, which verifies
+//!    them on the way. Commits go on in between; the pager keeps the map right
+//!    (`pager/space.rs`).
 //! 2. **Switch** from the free list to the map. Root slot [`SPACE_SLOT`] says
 //!    so, because after a crash the list is gone: then free pages are lost,
 //!    not damaged, and the next open starts a compaction to find them.
 //! 3. **Move** what lies behind the new end of the file, tree by tree.
 //! 4. **Cut** the file, and make a new list of what is still free.
 //!
-//! Every step holds the structure latch for a few milliseconds at most.
+//! It works in slices, as vacuum does: the structure latch is held for about
+//! half a millisecond at a time. What has to be read from the disk is read
+//! with the latch shared, before a slice holds it alone.
 
-use std::ops::Bound;
 use std::sync::Arc;
+use std::time::Instant;
 
-use super::{DIRECTORY_OWNER, DIRECTORY_SLOT, Engine, dir_key, lock, owner_of, read, root_value};
-use super::{TreeId, parse_root, tree_number};
-use crate::btree::{BTree, Progress};
-use crate::error::{Error, Result};
-use crate::mvcc::{self, Ts};
-use crate::pager::{PageId, PageMap, Pager, SPACE_SLOT};
+use super::vacuum::{SLICE_PAGES, SLICE_TIME};
+use super::walk::{PART, Pages, Position, Spot};
+use super::{DIRECTORY_SLOT, Engine, Holder, PATIENCE, dir_key, lock, read, root_value};
+use crate::btree::{Along, BTree, Progress};
+use crate::error::Result;
+use crate::pager::{PageId, Pager};
 
-/// Pages a step looks at for each one it may change.
+/// Pages a step looks at for each one it may move.
 const LOOKS: usize = 8;
 /// How often to go through the trees again for pages that were allocated
 /// behind the new end meanwhile.
 const PASSES: u32 = 4;
 
-/// A tree on the way through all of them. Trees that were dropped but not yet
-/// freed count too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Spot {
-    /// The tree that has the roots of all others.
-    Directory,
-    /// The version of a tree that was created at `ts`.
-    Tree { number: TreeId, ts: Ts },
-}
-
-impl Spot {
-    /// Where to look for the next one.
-    fn after(self) -> Self {
-        match self {
-            Self::Directory => Self::Tree {
-                number: 0,
-                ts: Ts::MAX,
-            },
-            Self::Tree { number, ts: 0 } => Self::Tree {
-                number: number + 1,
-                ts: Ts::MAX,
-            },
-            Self::Tree { number, ts } => Self::Tree { number, ts: ts - 1 },
-        }
-    }
-
-    fn owner(self) -> u64 {
-        match self {
-            Self::Directory => DIRECTORY_OWNER,
-            Self::Tree { number, .. } => owner_of(number),
-        }
-    }
-}
-
-/// How far a walk over all trees got: in this tree, at the leaf of this key.
-#[derive(Clone, Debug)]
-struct Position {
-    spot: Spot,
+/// Looks for a leaf that has pages from `limit` on: itself, on the way to it,
+/// or with its values. It stops there.
+struct Behind {
+    limit: PageId,
+    started: Instant,
+    looked: usize,
+    found: bool,
+    /// Where it stopped, if it found one. `None`: in a tree without keys.
     key: Option<Vec<u8>>,
 }
 
-impl Position {
-    const START: Self = Self {
-        spot: Spot::Directory,
-        key: None,
-    };
+impl Along for Behind {
+    fn begin(&mut self) {
+        self.started = Instant::now();
+    }
 
-    fn next_tree(&mut self) {
-        *self = Self {
-            spot: self.spot.after(),
-            key: None,
-        };
+    fn page(&mut self, id: PageId, _again: bool) -> Result<()> {
+        self.looked += 1;
+        self.found |= id >= self.limit;
+        Ok(())
+    }
+
+    fn enough(&mut self, key: &[u8]) -> bool {
+        if self.found {
+            self.key = Some(key.to_vec());
+        }
+        self.found || self.started.elapsed() >= PART
     }
 }
 
@@ -130,44 +108,7 @@ pub struct Compacted {
     pub pages: u64,
 }
 
-/// What the pages of a cluster are used for ([`Engine::check_space`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Space {
-    pub used: u64,
-    /// On the free list.
-    pub free: u64,
-    /// Neither: lost until the next compaction.
-    pub lost: u64,
-}
-
 impl Engine {
-    /// The tree at `spot`, or the next one after it, and its root page.
-    /// Caller holds the latch.
-    fn tree_from(&self, spot: Spot) -> Result<Option<(Spot, PageId)>> {
-        let Spot::Tree { number, ts } = spot else {
-            return Ok(Some((spot, self.store.pager().root(DIRECTORY_SLOT))));
-        };
-        let directory = self.directory()?;
-        let from = mvcc::escape(&dir_key(number));
-        for group in directory.groups(Bound::Included(&from))? {
-            let group = group?;
-            let found = tree_number(&group.escaped)?;
-            for stored in group.versions {
-                let created = stored.version.ts;
-                if stored.version.tombstone || (found == number && created > ts) {
-                    continue;
-                }
-                let root = parse_root(&directory.payload(stored.value)?, found)?;
-                let spot = Spot::Tree {
-                    number: found,
-                    ts: created,
-                };
-                return Ok(Some((spot, root)));
-            }
-        }
-        Ok(None)
-    }
-
     /// Start a compaction, unless one is running. [`Engine::compact_step`]
     /// does the work.
     pub fn start_compaction(&self) {
@@ -228,59 +169,78 @@ impl Engine {
         let pager = self.store.pager();
         match &mut state.phase {
             Phase::Learn(at) => {
-                // Readers may go on: this only looks.
-                let _r = read(&self.latch);
                 let mut left = budget * LOOKS;
-                while left > 0 {
-                    let Some((spot, root)) = self.tree_from(at.spot)? else {
-                        state.phase = Phase::Switch;
-                        break;
-                    };
-                    if spot != at.spot {
-                        *at = Position { spot, key: None };
+                let end = loop {
+                    if left == 0 {
+                        break false;
                     }
-                    let tree = BTree::open(Arc::clone(pager), root)?;
-                    let mut seen = 0;
-                    let next = tree.visit_pages(at.key.as_deref(), left, &mut |id| {
+                    let mut looked = 0;
+                    let mut pages = Pages::new(|id, _| {
                         pager.mark_used(id);
-                        seen += 1;
-                    })?;
-                    left = left.saturating_sub(seen.max(1));
-                    state.looked += seen as u64;
-                    match next {
-                        Some(key) => at.key = Some(key),
-                        None => at.next_tree(),
+                        looked += 1;
+                        Ok(())
+                    });
+                    if self.walk_on(at, &mut pages)?.is_none() {
+                        break true;
                     }
+                    state.looked += looked as u64;
+                    left = left.saturating_sub(looked);
+                };
+                if end {
+                    state.phase = Phase::Switch;
                 }
                 Ok(false)
             }
             Phase::Switch => {
-                let _w = self.exclusive();
-                let txn = self.store.begin()?;
-                pager.unlist_free_pages();
-                txn.append()?;
-                pager.allocate_from_map();
+                let record = {
+                    let _w = self.exclusive(Holder::Compaction);
+                    let txn = self.store.begin()?;
+                    pager.unlist_free_pages();
+                    let record = txn.place()?;
+                    pager.allocate_from_map();
+                    record
+                };
                 state.phase = Phase::Move {
                     at: Position::START,
                     limit: pager.used_pages(),
                     pass: 1,
                 };
+                record.write()?;
                 Ok(false)
             }
             Phase::Move { at, limit, pass } => {
-                let _w = self.exclusive();
+                let (limit, pass) = (*limit, *pass);
                 let mut left = budget * LOOKS;
-                let end = self.move_some(at, *limit, budget, &mut left, &mut state.moved)?;
-                state.looked += (budget * LOOKS - left) as u64;
+                let most = state.moved + budget as u64;
+                let end = loop {
+                    if left == 0 || state.moved >= most {
+                        break false;
+                    }
+                    let mut next = Behind {
+                        limit,
+                        started: Instant::now(),
+                        looked: 0,
+                        found: false,
+                        key: None,
+                    };
+                    let Some(spot) = self.walk_on(at, &mut next)? else {
+                        break true;
+                    };
+                    state.looked += next.looked as u64;
+                    left = left.saturating_sub(next.looked);
+                    if next.found
+                        && self.move_leaf(spot, next.key.as_deref(), limit, &mut state.moved)?
+                    {
+                        break true;
+                    }
+                };
                 if end {
-                    let pass = *pass;
                     state.phase = Phase::Cut { pass };
                 }
-                self.checkpoint_if_due_locked();
                 Ok(false)
             }
             Phase::Cut { pass } => {
-                let _w = self.exclusive();
+                let _w = self.exclusive(Holder::Compaction);
                 let used = pager.used_pages();
                 let gaps = pager.page_count().saturating_sub(used);
                 // Commits may have taken pages behind the limit meanwhile.
@@ -296,131 +256,82 @@ impl Engine {
                     };
                     return Ok(false);
                 }
-                txn.append()?;
+                let record = txn.place()?;
                 pager.forget_space();
-                let _ = self.run_checkpoint(); // shortens the file
+                drop(_w);
+                record.write()?;
+                // The file gets shorter once a checkpoint has saved that
+                // nothing needs its end. If this one fails, the next one does.
+                let _ = self.checkpoint();
                 Ok(true)
             }
         }
     }
 
-    /// Move pages from `limit` on before it, in one log transaction. Returns
-    /// whether the walk is over: at its end, or because no page before `limit`
-    /// is free any more. Caller holds the latch alone.
-    fn move_some(
+    /// Move the pages from `limit` on that belong to the leaf of `key` in the
+    /// tree at `spot`. Returns whether no page before `limit` is free any more.
+    pub(super) fn move_leaf(
         &self,
-        at: &mut Position,
+        spot: Spot,
+        key: Option<&[u8]>,
         limit: PageId,
-        budget: usize,
-        left: &mut usize,
         moved: &mut u64,
     ) -> Result<bool> {
-        let mut here = at.clone();
-        let mut count = 0;
-        let mut changed = Vec::new();
-        let txn = self.store.begin()?;
-        let pager = txn.pager();
-        let over = loop {
-            if pager.batch_len() >= budget || *left == 0 {
-                break false;
-            }
-            let Some((spot, root)) = self.tree_from(here.spot)? else {
-                break true;
-            };
-            if spot != here.spot {
-                here = Position { spot, key: None };
-            }
-            let mut tree = BTree::open(Arc::clone(pager), root)?.with_owner(spot.owner());
-            let progress = tree.move_pages(here.key.take(), limit, budget, left, &mut count)?;
-            if tree.root() != root {
-                match spot {
-                    Spot::Directory => pager.set_root(DIRECTORY_SLOT, tree.root()),
-                    Spot::Tree { number, ts } => {
-                        // The same version again, with its root's new place.
-                        let root = root_value(tree.root());
-                        self.directory()?.put(&dir_key(number), ts, &root)?;
-                        changed.push(number);
-                    }
-                }
-            }
+        loop {
+            let progress = self.move_slice(spot, key, limit, moved)?;
+            self.checkpoint_backstop(); // without the latch
             match progress {
-                Progress::More(key) => {
-                    here.key = key;
-                    break false;
-                }
-                Progress::Done => here.next_tree(),
-                Progress::Full => break true,
+                Progress::More => self.let_waiters_in(PATIENCE),
+                Progress::Done => return Ok(false),
+                Progress::Full => return Ok(true),
             }
-        };
-        if pager.batch_len() == 0 {
-            txn.rollback();
-        } else {
-            txn.append()?;
         }
-        let mut cache = lock(&self.directory_cache);
-        for tree in changed {
-            cache.remove(&tree);
-        }
-        *moved += count;
-        *at = here;
-        Ok(over)
     }
 
-    /// Account for every page: used by exactly one place in one tree, or on
-    /// the free list, or lost. Anything else is damage. Commits wait until it
-    /// is done.
-    pub fn check_space(&self) -> Result<Space> {
-        let _r = read(&self.latch);
-        let pager = self.store.pager();
-        let count = pager.page_count();
-        let mut map = PageMap::default();
-        map.insert(0);
-        map.insert(1);
-        let mut twice = None;
-        let mut spot = Spot::Directory;
-        while let Some((found, root)) = self.tree_from(spot)? {
-            // The walk comes by inner pages many times, once for each leaf.
-            let mut this = PageMap::default();
-            BTree::open(Arc::clone(pager), root)?.visit_pages(None, usize::MAX, &mut |id| {
-                if this.insert(id) && !map.insert(id) {
-                    twice.get_or_insert(id);
-                }
-            })?;
-            spot = found.after();
+    /// One slice of that: one hold of the latch, one log record.
+    fn move_slice(
+        &self,
+        spot: Spot,
+        key: Option<&[u8]>,
+        limit: PageId,
+        moved: &mut u64,
+    ) -> Result<Progress> {
+        let _w = self.exclusive(Holder::Compaction);
+        let started = Instant::now();
+        // The tree may be gone by now.
+        let Some((_, root)) = self.tree_from(spot)?.filter(|&(found, _)| found == spot) else {
+            return Ok(Progress::Done);
+        };
+        let txn = self.store.begin()?;
+        let pager = txn.pager();
+        let mut tree = BTree::open(Arc::clone(pager), root)?.with_owner(spot.owner());
+        let mut count = 0;
+        // Every slice moves something, however long it takes to get there.
+        let progress = tree.move_leaf(key, limit, &mut count, &mut || {
+            let changed = pager.batch_len();
+            changed >= SLICE_PAGES || (changed > 0 && started.elapsed() >= SLICE_TIME)
+        })?;
+        if pager.batch_len() == 0 {
+            txn.rollback();
+            return Ok(progress);
         }
-        let used = map.len();
-        let mut free = 0;
-        let listed = pager.root(SPACE_SLOT) == 0;
-        if listed {
-            pager.walk_free_list(|id| {
-                free += 1;
-                if !map.insert(id) {
-                    twice.get_or_insert(id);
-                }
-                Ok(())
-            })?;
-        }
-        if let Some(id) = twice {
-            return Err(Error::Corruption(format!(
-                "page {id} is used in two places"
-            )));
-        }
-        if map.highest().is_some_and(|id| id >= count) {
-            return Err(Error::Corruption(format!(
-                "a tree has pages behind the end of the file, at page {count}"
-            )));
-        }
-        let rest = count - map.len();
-        Ok(if listed {
-            let lost = rest;
-            Space { used, free, lost }
-        } else {
-            // A compaction is sorting that out.
-            Space {
-                used,
-                free: rest,
-                lost: 0,
+        let new_root = (tree.root() != root).then(|| tree.root());
+        match (spot, new_root) {
+            (_, None) => {}
+            (Spot::Directory, Some(root)) => pager.set_root(DIRECTORY_SLOT, root),
+            // The same version again, with its root's new place.
+            (Spot::Tree { number, ts }, Some(root)) => {
+                self.directory()?
+                    .put(&dir_key(number), ts, &root_value(root))?;
             }
-        })
+        }
+        let record = txn.place()?;
+        if let (Spot::Tree { number, .. }, Some(_)) = (spot, new_root) {
+            lock(&self.directory_cache).remove(&number);
+        }
+        *moved += count;
+        drop(_w);
+        record.write()?;
+        Ok(progress)
     }
 }

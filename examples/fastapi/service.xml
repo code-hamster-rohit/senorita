@@ -1,0 +1,17 @@
+<!-- The shop as a Windows service, for WinSW 2.15. The paths are examples.
+     docs/fastapi.md, "On a server, as a Windows service", says how to use it. -->
+<service>
+  <id>shop</id>
+  <name>Shop</name>
+  <description>The web application of the shop. Its data is in D:\data\shop.</description>
+  <executable>D:\shop\.venv\Scripts\python.exe</executable>
+  <arguments>-m uvicorn main:app --port 8000 --log-config logging.json --timeout-graceful-shutdown 10</arguments>
+  <workingdirectory>D:\shop</workingdirectory>
+  <stoptimeout>60 sec</stoptimeout>
+  <onfailure action="restart" delay="10 sec"/>
+  <logpath>D:\logs\shop</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>51200</sizeThreshold>
+    <keepFiles>10</keepFiles>
+  </log>
+</service>

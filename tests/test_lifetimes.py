@@ -1,35 +1,37 @@
 """Snapshot lifetimes: streaming cursors, max_txn_duration, cursor_idle_timeout,
-background vacuum."""
+background vacuum. And what a closed cluster leaves behind: nothing."""
 
 from __future__ import annotations
 
+import asyncio
+import ctypes
 import gc
+import itertools
+import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator
+from ctypes import wintypes
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import senorita
-from senorita import F, TransactionExpired
-from senorita.client._maintenance import Lease
-from senorita.config import Config
+from senorita import F, InvalidOperation, StorageError, TransactionExpired
+from senorita._client._maintenance import Lease
+from senorita._config import Config
 
-from .conftest import DISK_CONFIG
-
-
-def wait_for(condition: Callable[[], bool], timeout: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not condition():
-        assert time.monotonic() < deadline, "timed out"
-        time.sleep(0.02)
+from ._clusters import wait_for
+from .conftest import DISK_CONFIG, ENCRYPTED_CONFIG
 
 
 def open_with(engine: str, tmp_path: Path, **limits: str) -> senorita.Cluster:
     if engine == "memory":
-        return senorita.open(**limits)
-    return senorita.open(tmp_path / "c", create=True, config=DISK_CONFIG.with_overrides(**limits))
+        return senorita.open_cluster(**limits)
+    return senorita.open_cluster(
+        tmp_path / "c", create=True, config=DISK_CONFIG.with_overrides(**limits)
+    )
 
 
 @pytest.fixture(params=["memory", "btree"])
@@ -44,6 +46,30 @@ def short_lived(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[seno
 def open_snapshots(cluster: senorita.Cluster) -> int:
     count: int = cluster.stats()["open_snapshots"]
     return count
+
+
+def test_a_close_that_fails_ends_the_cursors(
+    cluster: senorita.Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coll = cluster["db"]["c"]
+    coll.insert_many([{"_id": i} for i in range(500)])
+    close = type(cluster._engine).close
+
+    def fails(engine: Any) -> None:
+        close(engine)
+        raise StorageError("the disk does not answer")
+
+    monkeypatch.setattr(type(cluster._engine), "close", fails)
+    records = iter(coll.all())
+    for _ in range(5):
+        next(records)
+    with pytest.raises(StorageError, match="does not answer"):
+        cluster.close()
+    # At once, although it has read the next records already. (One for asyncio still
+    # gives those that it has.)
+    more = 1 if isinstance(cluster, senorita.Cluster) else 500
+    with pytest.raises(InvalidOperation, match="cluster is closed"):
+        list(itertools.islice(records, more))
 
 
 def test_cursors_stream_one_snapshot_and_release_it(cluster: senorita.Cluster) -> None:
@@ -205,7 +231,7 @@ def test_stats_report_the_oldest_snapshot(cluster: senorita.Cluster) -> None:
 
 
 def test_vacuum_runs_in_the_background(tmp_path: Path) -> None:
-    with senorita.open(tmp_path / "c", create=True, config=DISK_CONFIG) as cluster:
+    with senorita.open_cluster(tmp_path / "c", create=True, config=DISK_CONFIG) as cluster:
         coll = cluster["db"]["c"]
         coll.insert_one({"_id": 1, "n": 0})
         for _ in range(50):
@@ -225,14 +251,65 @@ def test_vacuum_runs_in_the_background(tmp_path: Path) -> None:
 
 
 def test_closing_stops_the_maintenance_thread(tmp_path: Path) -> None:
-    cluster = senorita.open(tmp_path / "c", create=True, config=DISK_CONFIG)
+    cluster = senorita.open_cluster(tmp_path / "c", create=True, config=DISK_CONFIG)
     thread = cluster._maintenance
     assert thread.is_alive()
     cluster.close()
     assert not thread.is_alive()
     # An unclosed cluster that is garbage-collected stops its thread too.
-    other = senorita.open()
+    other = senorita.open_cluster()
     thread = other._maintenance
     del other
     gc.collect()
     wait_for(lambda: not thread.is_alive())
+
+
+def open_handles() -> int:
+    """How many files, threads and other objects of Windows this process holds."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    count = wintypes.DWORD()
+    assert kernel32.GetProcessHandleCount(kernel32.GetCurrentProcess(), ctypes.byref(count))
+    return count.value
+
+
+def _use(path: Path) -> None:
+    """What opens files and starts threads, some of it given up half way."""
+    copy, again = path.with_name("copy"), path.with_name("again")
+    with senorita.open_cluster(path, create=True, config=ENCRYPTED_CONFIG) as cluster:
+        people = cluster["shop"]["people"]
+        people.insert_many([{"n": n} for n in range(1000)])
+        next(iter(people.find({})))
+        with pytest.raises(senorita.ClusterLockedError):
+            senorita.open_cluster(path)
+        cluster.backup(copy)
+        cluster.compact()
+    senorita.restore(copy, again, encryption=senorita.Encryption("env"))
+    with senorita.open_cluster(again, config=ENCRYPTED_CONFIG) as cluster:
+        assert cluster["shop"]["people"].count({}) == 1000
+
+
+def _use_with_asyncio(path: Path) -> None:
+    async def use() -> None:
+        async with await senorita.open_async(path, create=True, config=DISK_CONFIG) as cluster:
+            people = cluster["shop"]["people"]
+            await people.insert_many([{"n": n} for n in range(1000)])
+            await anext(aiter(people.find({})))
+
+    asyncio.run(use())
+
+
+@pytest.mark.parametrize("use", [_use, _use_with_asyncio])
+def test_a_closed_cluster_leaves_nothing_open(use: Callable[[Path], None], tmp_path: Path) -> None:
+    def rounds(number: int) -> tuple[int, int]:
+        for _ in range(number):
+            use(tmp_path / "all" / "cluster")
+            shutil.rmtree(tmp_path / "all")  # Windows refuses if a file is open
+        gc.collect()
+        return open_handles(), threading.active_count()
+
+    handles, threads = rounds(3)  # what Python and Windows keep for themselves is there now
+    handles_later, threads_later = rounds(8)
+    assert handles_later < handles + 8
+    assert threads_later <= threads

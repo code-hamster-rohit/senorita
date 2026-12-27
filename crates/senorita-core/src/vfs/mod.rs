@@ -1,4 +1,4 @@
-//! Virtual file system (readme section 7.1).
+//! Virtual file system (plan section 7.1).
 //!
 //! Every disk operation of the engine goes through [`Vfs`]. That gives one
 //! place to get durability right on each OS ([`OsVfs`]) and lets tests swap
@@ -11,11 +11,15 @@
 //! * Creating, renaming or removing a file is durable only after
 //!   [`Vfs::sync_dir`] on its directory returns `Ok`.
 //! * A failed sync means the data may be lost. Callers must treat it as fatal
-//!   and recover from the WAL instead of retrying (readme section 8.5).
+//!   and recover from the WAL instead of retrying (plan section 8.5).
+//! * A sector that the disk cannot read any more is damage, just as if it had
+//!   given something else than what was written (`unreadable`).
 
-use std::fmt::Debug;
+use std::fmt::{Debug, Display};
 use std::io;
 use std::path::Path;
+
+use crate::error::Error;
 
 mod mem;
 mod os;
@@ -47,6 +51,12 @@ pub trait VfsFile: Send + Sync + Debug {
 
     /// Current size in bytes.
     fn size(&self) -> io::Result<u64>;
+
+    /// From here on the file reads as zeros only, because nothing was ever
+    /// written there. Its size, if the system does not say.
+    fn written_end(&self) -> io::Result<u64> {
+        self.size()
+    }
 
     /// Truncate or extend (with zeros) to `len` bytes.
     fn set_len(&self, len: u64) -> io::Result<()>;
@@ -108,6 +118,18 @@ pub trait Vfs: Send + Sync + Debug {
     fn try_lock(&self, path: &Path, owner: &str) -> io::Result<Box<dyn VfsLock>>;
 }
 
+/// Reading `what` failed. If the disk cannot read its sector any more, that is
+/// damage. Everything else may pass, such as a loose cable.
+pub(crate) fn unreadable(e: io::Error, what: impl Display) -> Error {
+    match e.raw_os_error() {
+        // ERROR_CRC, ERROR_SECTOR_NOT_FOUND, ERROR_DATA_CHECKSUM_ERROR
+        Some(23 | 27 | 323) => {
+            Error::Corruption(format!("the disk cannot read {what} any more ({e})"))
+        }
+        _ => Error::Io(e),
+    }
+}
+
 /// Replace the file at `path` with `data` so that a crash leaves either the
 /// old contents or the new contents, never a mix.
 ///
@@ -133,9 +155,17 @@ pub fn write_file_atomic(vfs: &dyn Vfs, path: &Path, data: &[u8]) -> io::Result<
 /// Read a whole file.
 pub fn read_file(vfs: &dyn Vfs, path: &Path) -> io::Result<Vec<u8>> {
     let file = vfs.open(path, OpenMode::Open)?;
-    let size = usize::try_from(file.size()?)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file too large for memory"))?;
-    let mut data = vec![0; size];
+    let size = usize::try_from(file.size()?).unwrap_or(usize::MAX);
+    let mut data = Vec::new();
+    // The files read whole are small, but this one may be damaged, and an
+    // allocation that fails ends the whole process.
+    data.try_reserve_exact(size).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("{} is too large for memory: {size} bytes", path.display()),
+        )
+    })?;
+    data.resize(size, 0);
     file.read_exact_at(&mut data, 0)?;
     Ok(data)
 }

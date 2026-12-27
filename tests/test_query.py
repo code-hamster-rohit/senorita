@@ -9,9 +9,9 @@ from typing import Any
 import pytest
 
 import senorita
-from senorita.config import Config
+from senorita._config import Config
+from senorita._query import compile_filter, literal, trusted
 from senorita.errors import ResourceLimitExceeded, ValidationError
-from senorita.query import compile_filter, literal, trusted
 
 from ._operators import mark
 
@@ -49,7 +49,7 @@ def ids(spec: Any) -> list[int]:
         ({"name": "ann"}, [1]),
         ({"age": 30.0}, [1]),  # numbers compare by value
         ({"age": {"$gt": 26}}, [1, 5]),  # bracketing: "unknown" and None are not numbers
-        ({"age": {"$gte": 25.5, "$lt": 40}}, [2, 1][::-1]),
+        ({"age": {"$gte": 25.5, "$lt": 40}}, [1, 2]),
         ({"age": {"$lte": 30}}, [1, 2]),
         ({"age": {"$ne": 30}}, [2, 3, 4, 5]),
         ({"age": {"$in": [30, "unknown"]}}, [1, 3]),
@@ -121,11 +121,12 @@ def test_array_and_type_semantics_follow_mongodb(spec: Any, doc: Any, matches: b
 @pytest.mark.parametrize(
     ("spec", "message"),
     [
-        ("not a dict", "must be a dict"),
+        ("not a dict", "put a t before the quotes"),
+        (5, "must be a dict"),
         ({"a": {"$gt": 1, "b": 2}}, "cannot mix"),
         ({"a": {"$bogus": 1}}, "unknown operator"),
         ({"$where": "this.a > 1"}, "never runs code"),
-        ({"a": {"$text": "x"}}, "full-text"),
+        ({"a": {"$text": "x"}}, "not supported yet"),
         ({"$or": []}, "non-empty list"),
         ({"a": {"$in": 5}}, "needs a list"),
         ({"a": {"$size": -1}}, "non-negative"),
@@ -194,5 +195,5 @@ def test_operator_injection_is_refused(coll: senorita.Collection) -> None:
 
 
 def test_count_follows_the_datetime_policy_on_a_missing_collection() -> None:
-    with senorita.open(naive_datetime="utc") as cluster:
+    with senorita.open_cluster(naive_datetime="utc") as cluster:
         assert cluster["db"]["none"].count({"t": dt.datetime(2026, 1, 1)}) == 0

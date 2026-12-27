@@ -16,15 +16,12 @@ from hypothesis import strategies as st
 
 import senorita
 from senorita import _core, trusted
-from senorita.client import _planner
-from senorita.codec import decode_record, encode_record
+from senorita._client import _planner
+from senorita._client import cursor as cursors
+from senorita._client.records import Record, RecordPart
+from senorita._codec import decode_record, encode_record
+from senorita._query import compile_projection, compile_query, compiled_projection
 from senorita.errors import SenoritaError, ValidationError
-from senorita.query import (
-    compile_projection,
-    compile_query,
-    compiled_projection,
-    projection_fields,
-)
 
 NAMES = ["_id", "a", "b", "c", "d"]
 scalars = st.one_of(
@@ -63,10 +60,17 @@ def test_the_fields_are_those_of_the_whole_record(
     record: dict[str, Any], names: frozenset[str], keep: bool
 ) -> None:
     raw = encode_record(record)
-    part = _core.Fields(names, keep).decode(raw)
+    decoder = _core.Decoder(names, keep)
+    part = decoder.quickly(raw)
     assert part is not None  # a usual record is decoded in Rust
     # The same values of the same types, in the same order (NaN included).
-    assert repr(part) == repr(kept(decode_record(raw), names, keep))
+    whole = decode_record(raw)
+    want = repr(kept(whole, names, keep))
+    assert repr(part) == repr(decoder.decode(raw)) == repr(decoder.pick(whole)) == want
+    decoder = _core.Decoder(names, keep, "record")
+    for made in (decoder.decode(raw), decoder.pick(_core.Decoder(shape="record").decode(raw))):
+        assert type(made) is Record and repr(made) == want
+        assert not any(type(value) in (dict, list) for value in made.values())
 
 
 @given(records, some_names, st.booleans(), st.data())
@@ -82,14 +86,18 @@ def test_a_damaged_record_is_left_to_the_decoder(
     else:
         raw += data.draw(st.binary(min_size=1, max_size=3))
     damaged = bytes(raw)
-    part = _core.Fields(names, keep).decode(damaged)
+    decoder = _core.Decoder(names, keep)
+    part = decoder.quickly(damaged)
     try:
         whole = decode_record(damaged)
-    except SenoritaError:
-        assert part is None  # so that the query decodes it whole, and raises the same
+    except SenoritaError as error:
+        assert part is None  # so that it is decoded whole, and raises the same
+        with pytest.raises(type(error), match=re.escape(str(error))):
+            decoder.decode(damaged)
     else:
-        if part is not None:
-            assert repr(part) == repr(kept(whole, names, keep))
+        want = repr(kept(whole, names, keep))
+        assert part is None or repr(part) == want
+        assert repr(decoder.decode(damaged)) == want
 
 
 def test_a_name_given_twice_keeps_its_first_place_and_its_last_value() -> None:
@@ -98,18 +106,29 @@ def test_a_name_given_twice_keeps_its_first_place_and_its_last_value() -> None:
 
     raw = b"\x01\x09" + struct.pack("<I", 3) + entry(b"a", 1) + entry(b"b", 2) + entry(b"a", 3)
     assert list(decode_record(raw).items()) == [("a", 3), ("b", 2)]
-    assert list(_core.Fields({"a", "b"}, True).decode(raw).items()) == [("a", 3), ("b", 2)]
-    assert _core.Fields({"a"}, True).decode(raw) == {"a": 3}
-    assert _core.Fields({"b"}, False).decode(raw) == {"a": 3}
-    assert _core.Fields({"a"}, False).decode(raw) == {"b": 2}
+    assert list(_core.Decoder({"a", "b"}, True).quickly(raw).items()) == [("a", 3), ("b", 2)]
+    assert _core.Decoder({"a"}, True).quickly(raw) == {"a": 3}
+    assert _core.Decoder({"b"}, False).quickly(raw) == {"a": 3}
+    assert _core.Decoder({"a"}, False).quickly(raw) == {"b": 2}
+
+
+def test_many_names() -> None:
+    record = {f"n{i}": i for i in range(100)}
+    raw = encode_record(record)
+    for names in ({f"n{i}" for i in range(0, 100, 3)}, {"n1", "n99", "other"}):
+        for keep in (True, False):
+            want = kept(record, frozenset(names), keep)
+            assert _core.Decoder(names, keep).quickly(raw) == want
 
 
 def test_what_is_not_a_record_is_left_to_the_decoder() -> None:
-    fields = _core.Fields({"a"}, True)
-    assert fields.decode(b"") is None
-    assert fields.decode(b"\x02" + encode_record({"a": 1})[1:]) is None  # another version
-    assert fields.decode(b"\x01\x03" + struct.pack("<q", 1)) is None  # not a dict
-    assert fields.decode(bytearray(encode_record({"a": 1}))) is None  # not bytes
+    fields = _core.Decoder({"a"}, True)
+    assert fields.quickly(b"") is None
+    assert fields.quickly(b"\x02" + encode_record({"a": 1})[1:]) is None  # another version
+    assert fields.quickly(b"\x01\x03" + struct.pack("<q", 1)) is None  # not a dict
+    assert fields.quickly(bytearray(encode_record({"a": 1}))) is None  # not bytes
+    with pytest.raises(ValueError, match="shape"):
+        _core.Decoder(shape="list")  # type: ignore[arg-type]
     deep: Any = 1
     for _ in range(300):
         deep = [deep]
@@ -119,7 +138,8 @@ def test_what_is_not_a_record_is_left_to_the_decoder() -> None:
     for _ in range(300):
         nested = b"\x08" + struct.pack("<I", 1) + nested
     raw += struct.pack("<I", 1) + b"z" + nested
-    assert fields.decode(raw) is None  # too deep, even where it is left out
+    assert fields.quickly(raw) is None  # too deep, even where it is left out
+    assert fields.decode(raw) == {"a": 1}
 
 
 # --- what a query reads -------------------------------------------------------------------------
@@ -187,13 +207,18 @@ def test_a_projection_looks_only_at_its_fields(record: dict[str, Any], spec: Any
         project = compile_projection(spec)
     except ValidationError:
         assume(False)
-    fields = projection_fields(spec)
+    compiled = compiled_projection(spec)
     if project is None:
-        assert fields is None
+        assert compiled is None
         return
-    assert fields is not None
-    names, keep = fields
-    assert repr(project(kept(record, names, keep))) == repr(project(record))
+    assert compiled is not None
+    part = kept(record, compiled.names, compiled.keep)
+    if "_id" in record:  # it comes first in every stored record
+        record = {"_id": record["_id"], **record}
+        part = kept(record, compiled.names, compiled.keep)
+    assert repr(project(part)) == repr(project(record))
+    if compiled.flat:
+        assert repr(part) == repr(project(record))
 
 
 def test_projections_are_kept_by_their_spec() -> None:
@@ -202,9 +227,19 @@ def test_projections_are_kept_by_their_spec() -> None:
     assert compiled_projection({"a": 1}) is first
     assert compiled_projection({"a": True}) is first  # does the same
     spec["b"] = 1  # changed after use: another projection
-    assert compiled_projection(spec)[1] == (frozenset({"_id", "a", "b"}), True)
-    assert compiled_projection(["a"])[1] == (frozenset({"_id", "a"}), True)
-    assert compiled_projection(None) == (None, None)
+    second, third = compiled_projection(spec), compiled_projection(["a"])
+    assert second is not None and third is not None
+    assert second[1:] == (frozenset({"_id", "a", "b"}), True, True)
+    assert third[1:] == (frozenset({"_id", "a"}), True, True)
+    assert compiled_projection(None) is None
+    assert compiled_projection({}) is None
+    assert compiled_projection({}) is None  # kept
+    # One with very many names would take much memory.
+    names = [f"f{n}" for n in range(200)]
+    assert compiled_projection(names) is compiled_projection(names)
+    names.append("a")
+    assert compiled_projection(names) is not compiled_projection(names)
+    assert compiled_projection(dict.fromkeys(names, 0)) is not None
     for bad in ({"a": 2}, {"a": 1, "b": 0}, {"a": 1, "a.b": 1}, {"a": 1.0}):
         for _ in range(2):  # never kept: it raises every time
             with pytest.raises(ValidationError):
@@ -212,27 +247,35 @@ def test_projections_are_kept_by_their_spec() -> None:
 
 
 def test_what_a_query_decodes() -> None:
-    def names(fields: _core.Fields | None) -> list[str] | None:
-        doc = dict.fromkeys(["_id", "a", "b", "c", "d", "e", "at"], 1)
-        return None if fields is None else list(fields.decode(encode_record(doc)) or {})
+    doc = dict.fromkeys(["_id", "a", "b", "c", "d", "e", "at"], 1)
 
-    projection = projection_fields({"a": 1})
-    assert names(_planner.decoded_fields(None, {"a"}, None, ())) is None
-    assert names(_planner.decoded_fields(projection, (), None, ())) == ["_id", "a"]
+    def names(*query: Any) -> tuple[list[str], list[str]]:
+        """The fields that are decoded, and those that the reader gets."""
+        decode, finish = _planner.decoding(*query)
+        decoded = decode(encode_record(doc))
+        for_reader = list(decoded if finish is None else finish(dict(decoded)))
+        # The same as a Record.
+        decode, finish = _planner.decoding(*query, shape="record")
+        record = decode(encode_record(doc))
+        assert list(record) == list(decoded)
+        if finish is not None:
+            record = finish(record)
+        assert type(record) is Record and list(record) == for_reader
+        return list(decoded), for_reader
+
+    whole = list(doc)
+    projection = compiled_projection({"a": 1})
+    assert names(None, {"a"}) == (whole, whole)
+    assert names(projection, ()) == (["_id", "a"], ["_id", "a"])
     order = [(("c", "x"), 1)]
-    assert names(_planner.decoded_fields(projection, {"b"}, order, ())) == ["_id", "a", "b", "c"]
-    without = projection_fields({"a": 0, "b": 0, "d.x": 0})
-    assert names(_planner.decoded_fields(without, (), None, ())) == ["_id", "c", "d", "e", "at"]
-    assert names(_planner.decoded_fields(without, {"a"}, None, ())) == [
-        "_id",
-        "a",
-        "c",
-        "d",
-        "e",
-        "at",
-    ]
-    # Nothing left out: the record is decoded whole, as without a projection.
-    assert _planner.decoded_fields(without, {"a", "b"}, None, ()) is None
+    assert names(projection, {"b"}, order) == (["_id", "a", "b", "c"], ["_id", "a"])
+    without = compiled_projection({"a": 0, "b": 0})
+    rest = ["_id", "c", "d", "e", "at"]
+    assert names(without, ()) == (rest, rest)
+    assert names(without, {"a"}) == (["_id", "a", *rest[1:]], rest)
+    assert names(without, {"a", "b"}) == (whole, rest)
+    without = compiled_projection({"a": 0, "b": 0, "d.x": 0})  # looks into a field
+    assert names(without, {"a"}) == (["_id", "a", *rest[1:]], rest)
 
 
 # --- queries ------------------------------------------------------------------------------------
@@ -240,18 +283,28 @@ def test_what_a_query_decodes() -> None:
 
 @pytest.fixture
 def spied(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Counts the records decoded in part, by any query."""
+    """Counts the records decoded in part, by any query. (Lists of them count once.)"""
     calls: list[int] = []
 
     class Spy:
-        def __init__(self, names: frozenset[str], keep: bool) -> None:
-            self.inner = _core.Fields(names, keep)
+        def __init__(self, names: frozenset[str], keep: bool, shape: Any) -> None:
+            self.names = names
+            self.inner = _core.Decoder(names, keep, shape)
+            self.pick = self.inner.pick
 
-        def decode(self, raw: bytes) -> dict[str, Any] | None:
-            calls.append(1)
+        def decode(self, raw: bytes) -> Any:
+            if self.names:
+                calls.append(1)
             return self.inner.decode(raw)
 
-    monkeypatch.setattr(_planner, "_fields", Spy)
+    def list_decoder(*args: Any, real: Any = cursors.list_decoder) -> Any:
+        spy = real(*args)
+        if spy is not None and spy.names:
+            calls.append(1)
+        return spy and spy.inner  # for the engine
+
+    monkeypatch.setattr(cursors, "list_decoder", list_decoder)
+    monkeypatch.setattr(_planner, "_decoder", Spy)
     return calls
 
 
@@ -289,6 +342,7 @@ def test_queries_answer_as_with_whole_records(cluster: senorita.Cluster, spied: 
         assert spied, "decoded in part"
         got = coll.find(spec, projection, sort=sort, limit=3).to_list()
         assert got == want[:3]
+        assert list(map(list, got)) == list(map(list, want[:3]))  # in the same order
         assert coll.find_one(spec, projection, sort=sort) == (want[0] if want else None)
     assert coll.find_one({"_id": 4}, {"s": 1}) == {"_id": 4, "s": "s4"}
 
@@ -330,3 +384,18 @@ def test_expired_records_stay_out_whatever_is_projected(
     assert coll.find_one({"_id": 1}, {"k": 1}) is None  # expired
     assert coll.find_one({"_id": 2}, {"k": 1}) == {"_id": 2, "k": 2}
     assert coll.find_one({"k": 1}, {"s": 1}, sort="_id") == {"_id": 4, "s": "x" * 20}
+
+
+def test_records_with_only_some_fields(cluster: senorita.Cluster) -> None:
+    coll = cluster["db"]["c"]
+    coll.insert_many({"_id": i, "k": i % 3, "d": {"v": [i], "w": 1}, "s": "x"} for i in range(30))
+    for found in (coll.where(k=1), coll.where(t"k in {[1]}"), coll.where(_id=4), coll):
+        for names in (("k", "d"), ("_id", "s"), ("d.v",), ("s",)):
+            records = list(found.only(*names).sort("_id"))
+            keys = [name.split(".")[0] for name in names]
+            assert records and all(list(record) == keys for record in records)
+            assert all(type(record) is Record for record in records)
+            assert found.only(*names).sort("_id").first() == records[0]
+            if "d" in records[0]:
+                assert type(records[0].d) is RecordPart
+                assert type(records[0].d.v) is not list
