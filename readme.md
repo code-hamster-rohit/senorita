@@ -31,7 +31,7 @@ It needs Windows and Python 3.15 or later. New to databases? The [first steps](d
 - **Backups** while it is in use, by themselves if you name a folder, full or incremental, and a restore to any moment. Checks, repair, and salvage for the worst case.
 - **asyncio.** The whole API also as coroutines, which never hold up the event loop.
 - **What operation needs:** health, metrics, a log of slow queries, migrations, and `doctor()`, which looks at how it is deployed.
-- **Types.** Records hold text, integers of any size, floats, `Decimal`, booleans, `None`, bytes, `datetime`, `date`, `UUID`, lists and dicts. The package has full type hints, and no dependencies.
+- **Types.** Records hold text, integers of any size, floats, `Decimal`, booleans, `None`, bytes, `datetime`, `date`, `UUID`, lists and dicts. Small pictures and sounds can go into a record as bytes, up to 16 MiB. Big files belong in a folder, with their path in the record. The package has full type hints, and no dependencies.
 
 ## What it is not for
 
@@ -152,6 +152,8 @@ with senorita.open_cluster() as cluster:
 | A transaction | 64 MiB of changes, on as many pages as fit into the cache, within a minute | `max_write_set`, `cache_size`, `max_txn_duration` |
 | A query | 30 seconds, and 100 MiB held by a sort or a group | `query_timeout`, `sort_memory_limit` |
 | A cursor | 10 minutes between two reads | `cursor_idle_timeout` |
+| A group | 1,000,000 groups | none, it is fixed |
+| A collection | 64 indexes, besides the one on `_id` | none, it is fixed |
 
 What goes beyond a limit raises an error that names it. The [queries guide](docs/queries.md#what-is-not-there) lists the operators of MongoDB that Senorita does not have.
 
