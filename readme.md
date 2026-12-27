@@ -271,7 +271,18 @@ SenoritaError
 
 ## What comes later
 
-In releases of 1.x, as they are needed: compression, `bulk_write`, partial indexes, validation of records, and CSV, among others. A server for several processes and machines, with users and roles, comes after that. The [plan](docs/design/plan.md#13-roadmap) has the whole list, and no dates.
+| Version | What it brings |
+|---|---|
+| [1.0.1](https://github.com/code-hamster-rohit/senorita/milestone/1) | The same in cleaner code, and `pip install senorita` |
+| [1.1](https://github.com/code-hamster-rohit/senorita/milestone/2) | Faster searches, above all for words in a list |
+| [1.2](https://github.com/code-hamster-rohit/senorita/milestone/3) | `bulk_write()`, CSV, and quicker imports |
+| [1.3](https://github.com/code-hamster-rohit/senorita/milestone/4) | Records as classes, with types that are checked, and functions that run after a change |
+| [1.4](https://github.com/code-hamster-rohit/senorita/milestone/5) | A folder for pictures, sound and films, which Senorita looks after |
+| [1.5](https://github.com/code-hamster-rohit/senorita/milestone/6) | Indexes that create themselves, indexes on some of the records, and more operators |
+| [1.6](https://github.com/code-hamster-rohit/senorita/milestone/7) | Compression, and a second program that reads while the first one writes |
+| [Later](https://github.com/code-hamster-rohit/senorita/milestone/8) | A server for several programs and machines, with users and roles |
+
+Behind each link are the issues of that version: what is missing today, and what is to be done about it. The order can change, and only the first one has a date. Do you miss something? [Open an issue](https://github.com/code-hamster-rohit/senorita/issues). What has no version yet is in [the plan](docs/design/plan.md#13-roadmap).
 
 ## Working on Senorita
 
